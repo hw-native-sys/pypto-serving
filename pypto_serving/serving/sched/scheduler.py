@@ -826,6 +826,7 @@ class Scheduler:
         self._record_waiting_group_prefix(request, cache.acquire_group_prefix_blocks(
             request.request_id, request.group_block_hashes,
             max_cache_hit_tokens=request.group_checkpoint_boundary, preferred_partition=partition,
+            load_tokens=request.num_prompt_tokens,
         ))
         return True
 
@@ -1400,6 +1401,7 @@ class Scheduler:
                     request.request_id,
                     total_tokens,
                     partition=request.cache_partition,
+                    load_tokens=request.num_prompt_tokens,
                 )
                 request.cache_partition = self.kv_cache_manager.group_request_partition(
                     request.request_id

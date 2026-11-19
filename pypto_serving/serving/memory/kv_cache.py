@@ -219,6 +219,7 @@ class KvCacheManager:
         num_blocks: int | None = None,
         block_size: int = 64,
         enable_prefix_cache: bool = True,
+        enable_dplb: bool = False,
     ) -> None:
         """Create an empty registry of model-specific KV pools."""
         self._pools: dict[str, _CachePool] = {}
@@ -231,6 +232,8 @@ class KvCacheManager:
         self._group_pools: dict[str, _GroupBlockPool] = {}
         self._group_request_partitions: dict[str, int] = {}
         self._group_revisions: list[int] = []
+        self.enable_dplb = enable_dplb
+        self._group_request_tokens: dict[str, int] = {}
         self._next_group_partition = 0
         self._group_checkpoints: GroupPrefixCheckpoints | None = None
         self.checkpoint_writer = GroupCheckpointWriter(self)
@@ -873,6 +876,7 @@ class KvCacheManager:
         preferred_partition: int | None = None,
         partitions: Sequence[int] | None = None,
         token_count: int | None = None,
+        load_tokens: int | None = None,
     ) -> tuple[dict[str, list[int]], int, int | None]:
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
@@ -882,17 +886,23 @@ class KvCacheManager:
             block_hashes, max_cache_hit_tokens=max_cache_hit_tokens,
             shareable_group_names=shareable_group_names, partition=partition,
             preferred_partition=preferred_partition, partitions=partitions,
+            load_tokens=load_tokens,
             score=(lambda owner, blocks, hit: () if self.can_place_group_prefix(
                 owner, blocks, hit, token_count) else None) if token_count is not None else None)
         if best_partition is None or not best_hit_tokens:
             return {}, 0, None
-        return self.claim_group_prefix_blocks(request_id, best_blocks, best_hit_tokens, best_partition)
+        return self.claim_group_prefix_blocks(
+            request_id, best_blocks, best_hit_tokens, best_partition, load_tokens=load_tokens,
+        )
 
-    def claim_group_prefix_blocks(self, request_id, blocks, boundary, partition):
+    def claim_group_prefix_blocks(self, request_id, blocks, boundary, partition, *, load_tokens=None):
         """Take ownership of a match selected in the current scheduler pass."""
         if request_id in self._group_request_partitions:
             raise ValueError(f"Request {request_id!r} already owns grouped KV cache blocks")
         self._group_request_partitions[request_id] = partition
+        if self.enable_dplb:
+            self._next_group_partition = (partition + 1) % self.group_partition_count
+        self._group_request_tokens[request_id] = max(boundary, load_tokens or 0)
         for name, pool in self._group_pools.items():
             owned = blocks[name]
             pool.request_blocks[request_id] = list(owned)
@@ -910,7 +920,7 @@ class KvCacheManager:
     def select_group_prefix_blocks(
         self, block_hashes, *, max_cache_hit_tokens, shareable_group_names=None, partition=None,
         lookup=None, shared_checkpoint_boundaries=(), score=None, preferred_partition=None,
-        equivalent_partitions=(), partitions=None,
+        equivalent_partitions=(), partitions=None, load_tokens=None,
     ):
         """Select the longest complete grouped prefix without mutating ownership.
 
@@ -973,7 +983,9 @@ class KvCacheManager:
             raise ValueError(f"Invalid cache partition {partition}")
         if partition is not None:
             candidate_partitions = (partition,) if partition in candidate_partitions else ()
-        elif preferred_partition is not None and preferred_partition in candidate_partitions:
+        elif self.enable_dplb and preferred_partition is None:
+            candidate_partitions = self._rank_group_partitions(list(candidate_partitions), load_tokens or max_hit_tokens)
+        elif preferred_partition in candidate_partitions:
             candidate_partitions = (preferred_partition, *(owner for owner in candidate_partitions
                                                            if owner != preferred_partition))
         request_limit = next(iter(self._group_pools.values())).spec.max_requests_per_partition
@@ -1590,8 +1602,37 @@ class KvCacheManager:
             )
         ]
 
+    def _rank_group_partitions(self, candidates: list[int], token_count: int) -> list[int]:
+        """Rank admission targets using DeepInfer's two-dimensional heuristic.
+
+        Short sequences fill concurrency gaps, breaking ties toward larger KV
+        loads. Long sequences fill KV gaps. Exact ties rotate to avoid rank bias.
+        KV ownership never moves after admission. Logical lengths include the
+        full prompt even while chunked prefill has allocated only its first chunk.
+        """
+        counts = [0] * self.group_partition_count
+        tokens = [0] * self.group_partition_count
+        for request_id, partition in self._group_request_partitions.items():
+            counts[partition] += 1
+            tokens[partition] += self._group_request_tokens.get(request_id, 0)
+        short = token_count * sum(counts) <= sum(tokens)
+
+        def score(partition):
+            rotation = (partition - self._next_group_partition) % self.group_partition_count
+            if self.enable_dplb:
+                load = (
+                    (counts[partition], -tokens[partition]) if short
+                    else (tokens[partition], counts[partition])
+                )
+            else:
+                load = (counts[partition], 0)
+            return (*load, rotation)
+
+        return sorted(candidates, key=score)
+
     def select_group_partition(
         self, request_id: str, token_count: int, *, partitions: Sequence[int] | None = None,
+        load_tokens: int | None = None,
     ) -> int | None:
         """Choose among capacity-qualified partitions, optionally restricted by the caller."""
         candidates = self._candidate_group_partitions(request_id, token_count, partitions)
@@ -1601,17 +1642,17 @@ class KvCacheManager:
         if assigned is not None:
             return assigned
 
-        first_pool = next(iter(self._group_pools.values()))
-        owned_counts = {
-            partition: sum(
-                request_partition == partition
-                for request_partition in first_pool.request_partitions.values()
-            )
-            for partition in candidates
-        }
-        from .placement import least_loaded_partition
-        partition = least_loaded_partition(candidates, owned_counts, self._next_group_partition,
-                                           self.group_partition_count)
+        if self.enable_dplb:
+            partition = self._rank_group_partitions(candidates, max(token_count, load_tokens or 0))[0]
+        else:
+            first_pool = next(iter(self._group_pools.values()))
+            owned_counts = dict.fromkeys(candidates, 0)
+            for owner in first_pool.request_partitions.values():
+                if owner in owned_counts:
+                    owned_counts[owner] += 1
+            from .placement import least_loaded_partition
+            partition = least_loaded_partition(candidates, owned_counts, self._next_group_partition,
+                                               self.group_partition_count)
         if partition not in candidates:
             raise RuntimeError("placement selected an ineligible cache partition")
         self._next_group_partition = (partition + 1) % self.group_partition_count
@@ -1642,6 +1683,7 @@ class KvCacheManager:
         token_count: int,
         *,
         partition: int | None = None,
+        load_tokens: int | None = None,
     ) -> dict[str, list[int]]:
         """Atomically grow all cache groups for a request and return block IDs."""
         if not self._group_pools:
@@ -1670,7 +1712,7 @@ class KvCacheManager:
         selected = (
             partition
             if partition is not None
-            else self.select_group_partition(request_id, token_count)
+            else self.select_group_partition(request_id, token_count, load_tokens=load_tokens)
         )
         if selected is None or not self.can_ensure_group_blocks(
             request_id,
@@ -1699,6 +1741,7 @@ class KvCacheManager:
             )
 
         self._group_request_partitions.setdefault(request_id, selected)
+        self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
         for name, pool in self._group_pools.items():
             owned = pool.request_blocks.setdefault(request_id, [])
             pool.request_partitions.setdefault(request_id, selected)
@@ -1773,6 +1816,7 @@ class KvCacheManager:
         if partition is not None and next(iter(self._group_pools.values())).spec.max_requests_per_partition is not None:
             # The request slot opens even if a snapshot still holds every page.
             self._group_revisions[partition] += 1
+        self._group_request_tokens.pop(request_id, None)
         self._maintain_group_checkpoints()
 
     @property
