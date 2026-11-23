@@ -28,7 +28,7 @@ from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpar
 from pypto_serving.pd.config import Config, Endpoint
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
-from pypto_serving.pd.protocol import Binding, CapacityExhausted, Component, Completion, Continuation, Contract, Copy, Node, Placement, Plan, Topology, digest
+from pypto_serving.pd.protocol import DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract, Copy, Node, Placement, Plan, Topology, digest
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -259,6 +259,7 @@ def service():
     core = SimpleNamespace(kv_cache_manager=cache, scheduler=SimpleNamespace(requests={}), is_ready=lambda: True)
     result = Service(config, config.endpoint("decode"), "decode", None, core, None)
     result.node = d
+    result.drafter_capacity = 64
     return result, p, d
 
 
@@ -294,9 +295,51 @@ def test_active_handoff_capacity_uses_the_retryable_error():
     s, p, d = service()
     s.config = replace(s.config, capacity=1)
     s.entry(Binding.create(p, d, {}), create=True)
-    with pytest.raises(CapacityExhausted):
+    with pytest.raises(CapacityExhausted) as error:
         s.entry(Binding.create(p, d, {}), create=True)
+    assert error.value.stage == DECODE_RESERVATION
     assert len(s.requests) == 1
+
+
+@pytest.mark.parametrize("worker_full", [False, True])
+def test_decode_placement_skips_a_full_drafter_group(worker_full):
+    async def run():
+        node, p, d = service()
+        tokens = tuple(range(1025))
+        node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
+        node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
+        node.adapter, node.drafter_capacity = DeepSeekDSpark(), 1
+        for partition, hit in enumerate((896, 384)):
+            warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
+
+        attempts = []
+        async def worker(operation, payload):
+            if operation == "reserve_state":
+                partition = payload["partition"]
+                attempts.append(partition)
+                assert not node.cache.group_cache_reservation(payload["request"]).write_authorized
+                return {"capacity_exhausted": True} if worker_full and partition == 0 else {"bootstrap": 0}
+        node.worker = worker
+
+        entries = []
+        continuation = msgspec.to_builtins(Continuation(tokens, {"max_new_tokens": 32}, None, None))
+        async def reserve():
+            entry = node.register_http(Binding.create(p, d, {}), {})
+            entries.append(entry)
+            return await node.control(p, (), "begin", dict(binding=msgspec.to_builtins(entry.binding),
+                                                          continuation=continuation))
+
+        if not worker_full:
+            assert (await reserve()).partition == 0
+        placement = await reserve()
+        assert (placement.partition, placement.hit) == (1, 384)
+        assert attempts == [0, 1]
+        for entry in entries:
+            entry.response_closed = True
+            await node.abort(entry, stopped=True)
+            assert node.cache.group_cache_reservation(entry.binding.request) is None
+        assert not node.requests
+    asyncio.run(run())
 
 
 def test_status_reads_current_lease_without_changing_cache():
