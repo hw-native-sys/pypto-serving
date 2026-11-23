@@ -374,7 +374,7 @@ class ReplicaEngineCore:
                 getattr(self, "_engine_index", 0),
                 SchedulerStats(
                     num_running_reqs=len(self.scheduler.running),
-                    num_waiting_reqs=len(self.scheduler.waiting),
+                    num_waiting_reqs=self.scheduler.num_waiting_reqs,
                     kv_cache_usage=self.kv_cache_manager.usage,
                     prefix_cache_queries=output.prefix_cache_queries if output else 0,
                     prefix_cache_query_tokens=output.prefix_cache_query_tokens if output else 0,
