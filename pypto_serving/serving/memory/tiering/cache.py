@@ -312,10 +312,10 @@ class TieredCache:
         return int(load_queued) + int(store_queued)
 
     def touch_prefix(self, tables):
-        for name, values in tables.items():
-            for page in values:
-                if page is not None:
-                    self.tier.touch(page.key if isinstance(page, Page) else (name, page.block_hash))
+        self.tier.touch_many(
+            page.key if isinstance(page, Page) else (name, page.block_hash)
+            for name, values in tables.items() for page in values if page is not None
+        )
 
     def start_restore(self, request, hashes, tokens, match, *, reserve_step=None, started_ns=0, headroom=1,
                       on_ready=None):
