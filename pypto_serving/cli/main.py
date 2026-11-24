@@ -207,6 +207,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    # V4.1 prefill
+    parser.add_argument(
+        "--bounded-decoder-replay",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable bounded Decoder Prefill replay for DeepSeek V4.1 (default: True).",
+    )
     # Prefill/decode disaggregated serving
     parser.add_argument("--pd-role", choices=("prefill", "decode"), default=None)
     parser.add_argument("--pd-config", default=None, help="Shared PD deployment JSON.")
@@ -573,6 +580,7 @@ def _build_runtime_config(
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_prefill_tokens_per_request=max_prefill_tokens_per_request,
         prefill_chunk_size_choices=prefill_chunk_size_choices,
+        bounded_decoder_replay=args.bounded_decoder_replay,
         supports_chunked_prefill_with_speculation=supports_chunked_prefill_with_speculation,
         speculative_prefix_cache_replay_tokens=speculative_prefix_cache_replay_tokens,
         prefix_cache_retention_interval=args.prefix_cache_retention_interval,

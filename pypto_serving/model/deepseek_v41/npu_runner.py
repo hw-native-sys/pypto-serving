@@ -44,6 +44,7 @@ from .task_args import (
     RequestSlice,
     V41CacheGroups,
     build_cache_groups,
+    plan_decoder_replay_batch,
     validate_cache_groups,
 )
 from .engram import EngramWindowSources, HostEngram
@@ -2195,13 +2196,39 @@ class InputStateRuntime:
 
 # prefill_layer_resources
 # prefill_metadata_resources
+def dspark_draft_context_rows(request, plan, row_offset):
+    """Map a request's visible DSpark window onto Decoder output rows.
+
+    The target taps (layers 37-39) are produced only for Decoder rows. Under
+    bounded replay those rows are the request's replay interval rather than its
+    full Encoder chunk, so the draft context must be indexed in that space.
+    Return ``(row_slice, positions)`` or ``None`` when the chunk contributes
+    no draft context.
+    """
+    window_start = max(0, request.prompt_length - DSPARK_WINDOW)
+    keep_start = max(request.start, window_start)
+    keep_end = request.end
+    if keep_start >= keep_end:
+        return None
+    if plan is None:
+        decoder_start, decoder_end = request.start, request.end
+    elif plan.positions:
+        decoder_start, decoder_end = plan.positions[0], plan.positions[-1] + 1
+    else:
+        decoder_start = decoder_end = request.start
+    if keep_start < decoder_start or keep_end > decoder_end:
+        raise RuntimeError("DSpark draft context exceeds the Decoder replay rows")
+    row_slice = slice(row_offset + keep_start - decoder_start, row_offset + keep_end - decoder_start)
+    return row_slice, torch.arange(keep_start, keep_end, dtype=torch.int64)
+
+
 class PrefillMetadataResources:
     """Keep C2A and C1A page/length contracts separate for full forwards."""
 
     def __init__(self, topology, *, max_seq_len, max_requests, window_pages,
                  c2a_pages, c1a_pages, rope_tables, compressed_rope_tables,
                  full_hidden_size=None, dspark_hidden_size=None, engram_k=6144,
-                 dspark_prefill=False):
+                 dspark_prefill=False, bounded_decoder_replay=False):
         if any(type(value) is not int or value <= 0 for value in
                (max_seq_len, max_requests, window_pages, c2a_pages, c1a_pages)):
             raise ValueError("prefill metadata capacities must be positive integers")
@@ -2225,6 +2252,9 @@ class PrefillMetadataResources:
                 type(dspark_hidden_size) is not int or dspark_hidden_size <= 0):
             raise ValueError("DSpark hidden size must be positive")
         self.dspark_hidden_size = dspark_hidden_size
+        if type(bounded_decoder_replay) is not bool:
+            raise ValueError("bounded decoder replay flag must be boolean")
+        self.bounded_decoder_replay = bounded_decoder_replay
 
         def shared(name, shape, dtype, fill=0):
             value = torch.empty(shape, dtype=dtype).share_memory_()
@@ -2373,16 +2403,79 @@ class PrefillMetadataResources:
             f["full_identity_rows"].fill_(-1)
             f["full_replay_rows"].fill_(-1)
             f["full_counts"].zero_()
+            replay_plan = None
+            if self.bounded_decoder_replay:
+                replay_plan = plan_decoder_replay_batch(step.requests, self.topology.dp)
+                _LOG.info(
+                    "V4.1 bounded prefill replay: encoder=%s decoder=%s rows=%s",
+                    replay_plan.encoder_counts, replay_plan.decoder_counts,
+                    replay_plan.replay_rows,
+                )
+            self.decoder_replay_plan = replay_plan
             for rank, count in enumerate(counts):
-                f["full_counts"][rank] = count
+                dp_rank = rank // self.topology.tp
+                decoder_count = (replay_plan.decoder_counts[dp_rank]
+                                 if replay_plan is not None else count)
+                f["full_counts"][rank] = torch.tensor((count, decoder_count), dtype=torch.int32)
                 f["full_identity_rows"][rank, :count] = torch.arange(count, dtype=torch.int32)
-                f["full_replay_rows"][rank, :count] = torch.arange(count, dtype=torch.int32)
+                rows = (replay_plan.replay_rows[dp_rank]
+                        if replay_plan is not None else tuple(range(count)))
+                if len(rows) != decoder_count:
+                    raise RuntimeError("decoder replay row count disagrees with stage metadata")
+                if rows:
+                    f["full_replay_rows"][rank, :decoder_count] = torch.tensor(rows, dtype=torch.int32)
             for stage, family in enumerate(("c2a", "c1a")):
                 f["full_position_ids"][:, stage].copy_(f[family + "_position_ids"])
                 f["full_window_slots"][:, stage].copy_(f["window_slots"])
                 f["full_window_indices"][:, stage].copy_(f["window_indices"])
                 f["full_token_requests"][:, stage].copy_(f[family + "_request_ids"])
                 f["full_query_starts"][:, stage].copy_(f[family + "_query_start_loc"])
+            if replay_plan is not None:
+                # Decoder metadata follows replay_rows, rather than the full
+                # current chunk. Keep per-request query boundaries packed in
+                # the same order as the scheduler's request list. The SWA
+                # window is clipped at each request's fixed replay origin.
+                f["full_position_ids"][:, 1].fill_(-1)
+                f["full_window_slots"][:, 1].fill_(-1)
+                f["full_window_indices"][:, 1].fill_(-1)
+                f["full_token_requests"][:, 1].fill_(-1)
+                f["full_query_starts"][:, 1].zero_()
+                encoder_offsets = [0] * self.topology.dp
+                decoder_offsets = [0] * self.topology.dp
+                for request_index, (request, request_plan) in enumerate(zip(
+                        step.requests, replay_plan.request_plans, strict=True)):
+                    dp_rank = request.partition
+                    source_rows = [encoder_offsets[dp_rank] + row
+                                   for row in request_plan.replay_rows]
+                    start = decoder_offsets[dp_rank]
+                    end = start + len(source_rows)
+                    for rank in range(dp_rank * self.topology.tp,
+                                      (dp_rank + 1) * self.topology.tp):
+                        if source_rows:
+                            source = torch.tensor(source_rows, dtype=torch.long)
+                            target = slice(start, end)
+                            f["full_position_ids"][rank, 1, target] = f["c1a_position_ids"][rank, source]
+                            f["full_window_slots"][rank, 1, target] = f["window_slots"][rank, source]
+                            f["full_token_requests"][rank, 1, target] = f["c1a_request_ids"][rank, source]
+                            for output_row, source_row in enumerate(source_rows, start=start):
+                                position = int(f["c1a_position_ids"][rank, source_row])
+                                window = f["window_indices"][rank, source_row]
+                                full_start = max(
+                                    0, request.shared_prefix_tokens - 128, position - 127)
+                                drop = max(0, request_plan.replay_start - full_start)
+                                valid = window[window >= 0]
+                                bounded = valid[drop:]
+                                f["full_window_indices"][rank, 1, output_row].fill_(-1)
+                                f["full_window_indices"][rank, 1, output_row, :bounded.numel()] = bounded
+                    decoder_offsets[dp_rank] = end
+                    encoder_offsets[dp_rank] += len(request.token_ids)
+                    for rank in range(dp_rank * self.topology.tp,
+                                      (dp_rank + 1) * self.topology.tp):
+                        # Query starts are local to each DP rank; derive the
+                        # request's ordinal within that rank from prior rows.
+                        ordinal = sum(1 for prior in step.requests[:request_index]
+                                      if prior.partition == dp_rank) + 1
+                        f["full_query_starts"][rank, 1, ordinal] = decoder_offsets[dp_rank]
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
             if stage_draft:
@@ -2393,27 +2486,28 @@ class PrefillMetadataResources:
             per_rank = [0] * self.topology.world
             rows_per_rank = [0] * self.topology.world
             cos_table, sin_table = self.tables[""]
+            request_index = 0
             for request in step.requests:
                 rank = request.partition
                 slot = per_rank[rank]
                 if slot >= 16:
                     raise ValueError("full prefill supports at most 16 output requests per rank")
+                plan = replay_plan.request_plans[request_index] if replay_plan is not None else None
+                # Decoder rows (and therefore logits and DSpark target taps)
+                # follow replay_rows rather than the full Encoder chunk.
                 row_offset = rows_per_rank[rank]
-                f["full_logit_rows"][rank, slot] = row_offset + len(request.token_ids) - 1
+                count = plan.decoder_count if plan is not None else len(request.token_ids)
+                if count:
+                    f["full_logit_rows"][rank, slot] = row_offset + count - 1
                 if stage_draft:
                     if self.topology.tp != 1:
                         raise ValueError("DSpark prefill draft context KV requires TP1")
                     state_slot = request.state_slot
                     if not 0 <= state_slot < DSPARK_MAX_BATCH_PER_DP:
                         raise ValueError("DSpark prefill state slot exceeds draft cache capacity")
-                    window_start = max(0, request.prompt_length - DSPARK_WINDOW)
-                    keep_start = max(request.start, window_start)
-                    keep_end = request.end
-                    if keep_start < keep_end:
-                        local_start = keep_start - request.start
-                        local_end = keep_end - request.start
-                        row_slice = slice(row_offset + local_start, row_offset + local_end)
-                        positions = torch.arange(keep_start, keep_end, dtype=torch.int64)
+                    draft_rows = dspark_draft_context_rows(request, plan, row_offset)
+                    if draft_rows is not None:
+                        row_slice, positions = draft_rows
                         draft_slots = (
                             (state_slot * 3 + (positions // DSPARK_WINDOW) % 3) * DSPARK_WINDOW
                             + (positions % DSPARK_WINDOW)
@@ -2421,9 +2515,10 @@ class PrefillMetadataResources:
                         f["draft_context_slots"][rank, :, row_slice] = draft_slots.unsqueeze(0)
                         f["draft_context_rope_cos"][rank, row_slice].copy_(cos_table[positions])
                         f["draft_context_rope_sin"][rank, row_slice].copy_(sin_table[positions])
-                        f["draft_num_tokens"][rank, 0] += keep_end - keep_start
-                rows_per_rank[rank] += len(request.token_ids)
+                        f["draft_num_tokens"][rank, 0] += positions.numel()
+                rows_per_rank[rank] += count
                 per_rank[rank] += 1
+                request_index += 1
             return counts
 
     def full_arguments(self):
@@ -4192,6 +4287,7 @@ def make_production_bindings(
             compressed_rope_tables=compressed_tables,
             engram_k=getattr(abi, "ENGRAM_K", 6144),
             dspark_hidden_size=getattr(abi, "DSPARK_MAIN_IN", None),
+            bounded_decoder_replay=runtime.bounded_decoder_replay,
         )
         decode_host = PrefillMetadataResources(topology, **host_kwargs)
         input_host = make_input_host_resources(prefill_topology, plan.weights.config.hidden_size)
