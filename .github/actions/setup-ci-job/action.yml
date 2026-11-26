@@ -621,7 +621,16 @@ runs:
         # bound class, which is what pypto's TileView uses for `start_offset`, so
         # `ir.TileView()` no longer matches its own all-defaulted overload and
         # every `pl.Tile` annotation fails to parse.
-        pip install 'scikit-build-core>=0.10' 'nanobind<3' cmake ninja
+        attempt=0
+        until pip install 'scikit-build-core>=0.10' 'nanobind<3' cmake ninja; do
+          attempt=$((attempt + 1))
+          if [ "$attempt" -ge 3 ]; then
+            echo "::error::build dependencies failed after $attempt attempts"
+            exit 1
+          fi
+          echo "::warning::build dependency install failed; retrying in $((attempt * 10))s"
+          sleep $((attempt * 10))
+        done
         # torch BEFORE pypto is built. pypto declares torch>=2.0.0, and if it is
         # not installed yet pip resolves that from the default index, where the
         # aarch64 wheel now drags ~1.5 GB of CUDA onto an Ascend host. Under

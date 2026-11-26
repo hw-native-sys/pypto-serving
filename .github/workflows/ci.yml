@@ -164,8 +164,18 @@ jobs:
           run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
           run_cmd="$run_cmd PYTHONPATH=$PYTHONPATH"
           run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$PYPTO_QWEN3_MODEL_DIR"
-          run_cmd="$run_cmd python -m pytest tests/test_qwen3_accuracy.py -q -s"
+          printf -v diagnostics '%q' "$GITHUB_WORKSPACE/dist-checkout/qwen-ci-diagnostics/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          run_cmd="$run_cmd bash .github/scripts/qwen-accuracy-guard.sh $diagnostics"
           task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
+
+      - name: Preserve Qwen accuracy failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen-accuracy-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist-checkout/qwen-ci-diagnostics/${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Run Qwen3 serving guard (prefix cache, chunked prefill, multi-batch)
         env:
