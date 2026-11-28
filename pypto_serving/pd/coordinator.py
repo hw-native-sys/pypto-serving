@@ -68,6 +68,25 @@ class PDCoordinator:
         self.registry.set_ready(name, False)
         return False
 
+    def _probe_read_timed_out(self, name):
+        """Return whether a timed-out probe read leaves the node routable.
+
+        A read timeout is evidence of load, not proof of death: a long-input
+        prefill burst can hold a healthy node past the short control timeout
+        while it keeps finishing every admitted request. A known node keeps
+        its last good snapshot for the bounded grace; a node with no snapshot
+        has nothing to keep, and an expired grace demotes it.
+        """
+        now = monotonic()
+        since = self._unresponsive_since.setdefault(name, now)
+        if name in self.nodes and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
+            logger.debug("descriptor probe of %s timed out; keeping the busy node routable", name)
+            return True
+        self._unresponsive_since.pop(name, None)
+        self.registry.set_draining(name, False)
+        self._unready(name)
+        return False
+
     async def probe(self, spec):
         url = spec.base_url + "/internal/pd/descriptor"
         timeout = self._timeout(PROBE_TIMEOUT_SECONDS, control=True)
@@ -79,7 +98,10 @@ class PDCoordinator:
             except httpx.PoolTimeout:
                 if attempt == attempts - 1:
                     raise  # Local connection pressure does not demote a node.
-            except (asyncio.TimeoutError, httpx.TransportError, OSError):
+            except (asyncio.TimeoutError, httpx.ReadTimeout):
+                if self._probe_read_timed_out(spec.name):
+                    return True
+            except (httpx.TransportError, OSError):
                 self._unready(spec.name)
             else:
                 break
@@ -107,14 +129,7 @@ class PDCoordinator:
         except httpx.PoolTimeout:
             raise  # The shared HealthMonitor classifies local pool pressure.
         except httpx.ReadTimeout:
-            now = monotonic()
-            since = self._unresponsive_since.setdefault(spec.name, now)
-            if spec.name in self.nodes and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
-                logger.debug("descriptor probe of %s timed out; keeping the busy node routable", spec.name)
-                return True
-            self._unresponsive_since.pop(spec.name, None)
-            self.registry.set_draining(spec.name, False)
-            return self._unready(spec.name)
+            return self._probe_read_timed_out(spec.name)
         except (httpx.HTTPError, ValueError):
             self._unresponsive_since.pop(spec.name, None)
             return self._unready(spec.name)

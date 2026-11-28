@@ -666,10 +666,12 @@ class WorkerProcess:
         try:
             self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
             self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-            self._release_finished_request_state(cmd.finished_request_ids, expected_cache_entries=expected_cache_entries)
+            released = self._release_finished_request_state(
+                cmd.finished_request_ids, expected_cache_entries=expected_cache_entries)
         except Exception:
             logger.exception("Worker cleanup after fatal maintenance failed")
             return False
+        self._publish_release(released, cmd.step_id)
         return True
 
     def _maintain_eplb(self, output_work_queue: queue.Queue[object] | None = None) -> None:
@@ -986,8 +988,7 @@ class WorkerProcess:
             cmd.finished_request_ids,
             expected_cache_entries=expected_cache_entries,
         )
-        if released:
-            self.output_queue.put(encode_result(ReleaseResult(released, cmd.step_id)))
+        self._publish_release(released, cmd.step_id)
         for new_request in cmd.new_requests:
             previous_state = self._constraint_states.pop(new_request.request_id, None)
             if previous_state is not None:
@@ -1046,6 +1047,11 @@ class WorkerProcess:
                 release_sampler([req_id])
             released.append(req_id)
         return released
+
+    def _publish_release(self, request_ids, step_id: int) -> None:
+        """Send the FIFO release acknowledgement the engine's barrier waits for."""
+        if request_ids:
+            self.output_queue.put(encode_result(ReleaseResult(request_ids, step_id)))
 
     def _execute_step(
         self,

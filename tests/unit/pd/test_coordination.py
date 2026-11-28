@@ -145,13 +145,17 @@ def test_json_and_sse_generation(stream):
     asyncio.run(run())
 
 
-def test_busy_node_probe_read_timeout_keeps_the_last_good_snapshot():
+@pytest.mark.parametrize("timeout", [
+    pytest.param(httpx.ReadTimeout("busy with a long-input burst"), id="httpx-read-timeout"),
+    pytest.param(asyncio.TimeoutError(), id="probe-deadline"),
+])
+def test_busy_node_probe_read_timeout_keeps_the_last_good_snapshot(timeout):
     async def run():
         cfg = config()
         peers = Peers(cfg)
         router = peers.router(cfg)
         async with router.app.router.lifespan_context(router.app):
-            peers.timeouts["p0"] = httpx.ReadTimeout("busy with a long-input burst")
+            peers.timeouts["p0"] = timeout
             await router.health.probe_once()
             assert router.proxy.nodes.get("p0") is not None
             assert any(p is not None and p.node_id == "p0" for p, _ in router.proxy.pairs())

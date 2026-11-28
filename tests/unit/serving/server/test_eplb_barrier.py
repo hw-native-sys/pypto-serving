@@ -17,7 +17,7 @@ import pytest
 
 from pypto_serving.serving.server import serving_worker as module
 from pypto_serving.serving.server.ipc import (
-    ShutdownCommand, StepCommand, StepResult, decode_result, encode_command, encode_result,
+    ReleaseResult, ShutdownCommand, StepCommand, StepResult, decode_result, encode_command, encode_result,
 )
 
 
@@ -163,12 +163,57 @@ def test_fatal_worker_acknowledges_release_without_running_compute():
     released = []
     worker._wait_for_pending_decode_reclaims = lambda ids: None
     worker._wait_for_pending_prefill_reclaims = lambda ids: None
-    worker._release_finished_request_state = lambda ids, **_: released.extend(ids)
+
+    def release_state(ids, **_):
+        released.extend(ids)
+        return list(ids)
+
+    worker._release_finished_request_state = release_state
     worker._handle_step_command = lambda _: pytest.fail("compute after fatal maintenance")
     cleanup = step(1)
     cleanup.finished_request_ids = ["retired"]
     worker.input_queue.put(encode_command(cleanup))
     worker.input_queue.put(encode_command(ShutdownCommand()))
     worker._serial_busy_loop()
-    result = decode_result(worker.output_queue.get_nowait())
-    assert released == ["retired"] and result.error is None and not result.executor_fatal
+    messages = [decode_result(worker.output_queue.get_nowait()) for _ in range(worker.output_queue.qsize())]
+    assert released == ["retired"]
+    assert [type(message) for message in messages] == [ReleaseResult, StepResult]
+    assert messages[0].request_ids == ["retired"] and messages[0].step_id == cleanup.step_id
+    assert messages[1].step_id == cleanup.step_id
+    assert messages[1].error is None and not messages[1].executor_fatal
+
+
+def test_fatal_pipelined_cleanup_acknowledges_release_before_the_step_result():
+    worker = module.WorkerProcess.__new__(module.WorkerProcess)
+    worker.model_record = SimpleNamespace(runtime_model=object())
+    worker.output_queue = Queue()
+    worker._executor_fatal_error = "EPLB partial installation"
+    worker.executor = SimpleNamespace()
+    released = []
+    worker._wait_for_pending_decode_reclaims = lambda ids: None
+    worker._wait_for_pending_prefill_reclaims = lambda ids: None
+
+    def release_state(ids, **_):
+        released.extend(ids)
+        return list(ids)
+
+    worker._release_finished_request_state = release_state
+    worker._handle_step_command = lambda _: pytest.fail("compute after fatal maintenance")
+    cleanup = step(2)
+    cleanup.finished_request_ids = ["retired-a", "retired-b"]
+    work, output_work = Queue(), Queue()
+    work.put((cleanup, None, {}))
+    work.put((ShutdownCommand(), None, {}))
+    output = Thread(target=worker._output_reclaim_loop, args=(output_work, []), daemon=True)
+    output.start()
+    execution = Thread(target=worker._device_execution_loop, args=(work, output_work), daemon=True)
+    execution.start()
+    execution.join(3)
+    output.join(3)
+    assert not execution.is_alive() and not output.is_alive()
+    messages = [decode_result(worker.output_queue.get_nowait()) for _ in range(worker.output_queue.qsize())]
+    assert released == ["retired-a", "retired-b"]
+    assert [type(message) for message in messages] == [ReleaseResult, StepResult]
+    assert messages[0].request_ids == ["retired-a", "retired-b"]
+    assert messages[0].step_id == cleanup.step_id == messages[1].step_id
+    assert messages[1].error is None and not messages[1].executor_fatal

@@ -31,22 +31,34 @@ class NativeOwner:
     def __init__(self, *_args):
         self.retained = []
         self.write = None
+        self.device = None
+
+    def start(self, device):
+        self.device = device
 
     def call(self, operation, **payload):
         assert operation == "write"
         return self.write(payload)
 
-    def close(self):
+    def release(self):
+        pass
+
+    def close(self, startup_failed=False):
         pass
 
 
 def runtime_pair(monkeypatch, case, write):
-    monkeypatch.setattr(worker_module, "Owner", NativeOwner)
+    monkeypatch.setattr(worker_module, "TransferWorker", NativeOwner)
     runtimes, observers = [], []
     for node in case.nodes:
         parent, child = socket.socketpair()
-        runtime = WorkerRuntime(WorkerSettings(node.boot, "local", "mooncake", 8, 2, 2),
-                                SimpleNamespace(ranks=node.topology.ranks), child)
+        devices = tuple(range(node.topology.ranks))
+        model = SimpleNamespace(
+            ranks=node.topology.ranks,
+            worker=lambda: SimpleNamespace(dc=SimpleNamespace(device_ids=devices)),
+        )
+        runtime = WorkerRuntime(WorkerSettings(node.boot, "local", "mooncake", 8, 2, 2), model, child)
+        runtime.worker_ready()
         runtime.start_progress()
         runtimes.append(runtime)
         observers.append(Progress(parent, 2, 8))
