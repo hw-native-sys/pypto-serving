@@ -33,6 +33,7 @@ from .config import Config, log_context
 from .protocol import Binding, CapacityExhausted, Continuation, Node, decode
 from .service import ExecutionError, NodeUnavailable, Service
 from .worker import Progress, Services, WorkerSettings
+from pypto_serving.observability import pd_diag
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ class Chunk:
     blocks: dict[str, tuple[int, ...]]
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
+    diag_ready_ns: int | None = None
+    diag_step_id: int | None = None
 
 
 def prefill_scheduler(*, config, kv_cache_manager):
@@ -120,6 +123,7 @@ class Server(ServingServer):
         return await self.handle(request, "chat")
 
     async def handle(self, request, kind):
+        resolve_started = pd_diag.now_ns()
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
         raw = await request.json()
@@ -131,6 +135,11 @@ class Server(ServingServer):
             raise ValueError("HTTP peer differs from route binding")
         public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
         entry = self.service.register_http(binding, raw)
+        if self.service.role == "decode":
+            entry.diag_request_start_ns = resolve_started
+            entry.diag_resolve_end_ns = pd_diag.now_ns()
+            pd_diag.interval("req_resolve", resolve_started, end_ns=entry.diag_resolve_end_ns,
+                             rid=binding.request, role="decode")
         if self.service.role == "prefill":
             try:
                 if kind == "chat":
@@ -139,7 +148,13 @@ class Server(ServingServer):
                     prompt, config = self.prepare_completion(public)
                     parser = constraint = None
                 self.service.adapter.validate(config)
+                tokenizer_start = pd_diag.now_ns()
                 tokens = tuple(self.real_engine._tokenize_prompt(prompt))
+                tokenizer_end = pd_diag.now_ns() if tokenizer_start is not None else None
+                pd_diag.interval("req_resolve", resolve_started, end_ns=tokenizer_start, rid=binding.request)
+                pd_diag.interval("tokenizer", tokenizer_start, end_ns=tokenizer_end, rid=binding.request)
+                entry.diag_request_start_ns = resolve_started
+                entry.diag_tokenizer_end_ns = tokenizer_end
                 continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                             constraint.to_wire() if constraint else None)
                 entry.task = asyncio.create_task(self.service.prefill(entry, continuation, peer))
@@ -149,7 +164,8 @@ class Server(ServingServer):
                     entry.cancelled = True
                     await asyncio.shield(entry.task)
                     raise
-                return JSONResponse(dict(request=binding.request, status="ready"))
+                response = JSONResponse(dict(request=binding.request, status="ready"))
+                return response
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
                     entry.cancelled = True
@@ -173,7 +189,7 @@ class Server(ServingServer):
             else:
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
-                response.body_iterator = self.stream(response.body_iterator)
+                response.body_iterator = self.stream(response.body_iterator, binding.request)
             return response
         except BaseException:
             entry.response_closed = True
@@ -181,11 +197,26 @@ class Server(ServingServer):
             raise
 
     @staticmethod
-    async def stream(iterator):
+    async def stream(iterator, request_id=None):
         from contextlib import aclosing
         try:
+            output_count = 0
+            last_output = None
+            timing_outputs = request_id is not None and pd_diag.enabled()
             async with aclosing(iterator):
                 async for chunk in iterator:
+                    if timing_outputs and isinstance(chunk, str) and chunk.startswith("data: "):
+                        try:
+                            payload = json.loads(chunk[6:])
+                        except ValueError:
+                            payload = None
+                        if pd_diag.has_generated_content(payload):
+                            now = pd_diag.now_ns()
+                            pd_diag.interval("output_interval", last_output, end_ns=now, rid=request_id,
+                                             role="decode", output_index=output_count)
+                            last_output = now
+                            output_count += 1
+                            timing_outputs = output_count < 4
                     yield chunk
         except Exception as exc:
             yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
@@ -251,6 +282,12 @@ class Application:
                     first = first[0] if first else None
                 if final and first is None:
                     raise RuntimeError("final Prefill has no sampled first token")
+                if final:
+                    entry = self.service.requests.get(rid)
+                    sampled = output.diag_sample_ready_ns.get(rid)
+                    if entry is not None and sampled is not None:
+                        pd_diag.interval("prefill_ttft", entry.diag_request_start_ns,
+                                         end_ns=sampled, rid=rid, step_id=output.diag_step_id)
                 if scheduled.cache_partition is None:
                     raise RuntimeError("Prefill has no cache partition")
                 self.core.scheduler.hold_request(rid)
@@ -260,7 +297,9 @@ class Application:
                     counters.pop(rid)
                 self.service.chunks[rid].put_nowait(Chunk(rid, chunk, scheduled.num_computed_tokens,
                     end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                    scheduled.cache_partition))
+                    scheduled.cache_partition,
+                    diag_ready_ns=output.diag_worker_end_ns,
+                    diag_step_id=output.diag_step_id))
         return complete
 
     async def start(self):

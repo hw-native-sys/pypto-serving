@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 import logging
 import time
 
+from pypto_serving.observability import pd_diag
+
 from ..kv_cache import KVCacheCapacityError
 from .manager import CacheTier, Page
 
@@ -46,14 +48,16 @@ class PendingPrefix:
     snapshot: object
     loads: tuple
     started_ns: int = 0
+    diag_started_ns: int | None = None
     remaining: int = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class TieredCache:
-    def __init__(self, cache, backend, capacity, *, trace=None, notify=None):
+    def __init__(self, cache, backend, capacity, *, trace=None, notify=None, diag_prefill=False):
         self.cache, self.backend = cache, backend
         self.trace = trace
+        self.diag_prefill = diag_prefill
         self.tier = CacheTier(capacity, backend, cache.release_group_block_snapshot, trace=trace, notify=notify)
         self.pending, self.loads = {}, {}
         self.quarantined = []
@@ -206,6 +210,7 @@ class TieredCache:
         shared_with = ({self.loads[key].request for key in missing if key not in fresh}
                        if self.trace is not None else set())
         targets = target_pin = None
+        diag_started = pd_diag.now_ns() if self.diag_prefill else None
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(
@@ -221,7 +226,7 @@ class TieredCache:
             for key in missing:
                 self.loads[key].waiters.add(request)
             self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
-                tuple(missing), started_ns=started_ns,
+                tuple(missing), started_ns=started_ns, diag_started_ns=diag_started,
                 remaining=sum(not self.loads[key].ready for key in missing))
             if self.trace is not None:
                 counts = {}
@@ -269,6 +274,9 @@ class TieredCache:
             load.waiters.discard(request)
             if load.ready and not load.waiters:
                 self._finish_load(key)
+        if completed:
+            pd_diag.interval("kv.ddr_restore", pending.diag_started_ns, rid=request,
+                             pages=len(pending.loads), prefix_tokens=pending.boundary)
         if self.trace is not None:
             self.trace.emit("restore_ready" if completed else "restore_cancelled",
                 request_id=request, prefix_tokens=pending.boundary, partition=pending.partition,

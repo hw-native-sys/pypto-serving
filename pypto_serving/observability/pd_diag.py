@@ -1,0 +1,196 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Optional request and step timing for PD Serving."""
+
+import contextvars
+from contextlib import contextmanager
+from functools import wraps
+import json
+import logging
+import os
+import socket
+import time
+import uuid
+
+_LOG = logging.getLogger("pypto_serving.pd_diag")
+_HOST = socket.gethostname()
+_RUN = uuid.uuid4().hex[:12]
+_RID = contextvars.ContextVar("pd_diag_request", default=None)
+_ADMISSION = contextvars.ContextVar("pd_diag_admission", default=None)
+_PARTS = contextvars.ContextVar("pd_diag_schedule_parts", default=None)
+_WORKER_STEP = contextvars.ContextVar("pd_diag_worker_step", default=None)
+_SAMPLED = contextvars.ContextVar("pd_diag_sampled", default=None)
+
+
+def enabled():
+    return os.environ.get("PYPTO_SERVING_PD_DIAG") == "1"
+
+
+def now_ns():
+    return time.perf_counter_ns() if enabled() else None
+
+
+def has_generated_content(value):
+    return isinstance(value, dict) and not value.get("error") and any(
+        choice.get("text") or any((choice.get("delta") or {}).get(key)
+                                  for key in ("content", "reasoning", "reasoning_content", "tool_calls"))
+        for choice in (value.get("choices") or ())
+    )
+
+
+def rid_value():
+    return _RID.get()
+
+
+@contextmanager
+def request_scope(request_id, *, admission_ns=None):
+    request = _RID.set(request_id)
+    admission = _ADMISSION.set(admission_ns)
+    try:
+        yield
+    finally:
+        _ADMISSION.reset(admission)
+        _RID.reset(request)
+
+
+def admission_start(request_id):
+    return _ADMISSION.get() if request_id == _RID.get() else None
+
+
+def _emit(fields):
+    try:
+        if not _LOG.handlers:
+            path = os.environ.get("PYPTO_SERVING_PD_DIAG_LOG")
+            handler = logging.FileHandler(path, encoding="utf-8") if path else logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            _LOG.addHandler(handler)
+            _LOG.setLevel(logging.INFO)
+            _LOG.propagate = False
+        row = {"version": 2, "event": "span", "host": _HOST, "pid": os.getpid(),
+               "run_id": _RUN, "role": "prefill", **fields}
+        _LOG.info("[PD_DIAG] %s", json.dumps(row, separators=(",", ":")))
+    except Exception:
+        pass
+
+
+def worker_step_id():
+    state = _WORKER_STEP.get()
+    return state[0] if state is not None else None
+
+
+def record_sample_ready(request_id):
+    sampled = _SAMPLED.get()
+    if sampled is not None:
+        sampled[request_id] = time.perf_counter_ns()
+
+
+def record_device_forward(tp_rank, device_id, duration_ns):
+    """Record one device-wall observation for the current Worker step."""
+    _record_device_time("device.forward", tp_rank, device_id, duration_ns)
+
+
+def record_device_sampling(tp_rank, device_id, duration_ns):
+    """Record a separately timed sampling dispatch on its executing rank."""
+    _record_device_time("device.sampling", tp_rank, device_id, duration_ns)
+
+
+def _record_device_time(event, tp_rank, device_id, duration_ns):
+    state = _WORKER_STEP.get()
+    if state is None or not enabled():
+        return
+    if type(duration_ns) is not int or duration_ns < 0:
+        raise ValueError("device duration must be nonnegative integer nanoseconds")
+    step_id, request_ids = state
+    _emit({"span": event, "step_id": step_id, "request_ids": request_ids,
+           "tp_rank": tp_rank, "device_id": device_id, "duration_ns": duration_ns, "status": "ok"})
+
+
+def worker_step(function):
+    @wraps(function)
+    def measured(worker, cmd, *args, **kwargs):
+        config = getattr(worker, "config", None)
+        role = getattr(config, "executor_kwargs", {}).get("execution_role")
+        if role != "prefill" or not enabled() or not cmd.prefill_requests:
+            return function(worker, cmd, *args, **kwargs)
+        members = [request.request_id for request in cmd.prefill_requests]
+        token = _WORKER_STEP.set((cmd.step_id, members))
+        sampled = {}
+        sample_scope = _SAMPLED.set(sampled)
+        try:
+            with measure("worker.forward", step_id=cmd.step_id, request_ids=members) as bounds:
+                result = function(worker, cmd, *args, **kwargs)
+            result.worker_interval_ns = tuple(bounds)
+            result.sample_ready_ns = sampled
+            return result
+        finally:
+            _SAMPLED.reset(sample_scope)
+            _WORKER_STEP.reset(token)
+    return measured
+
+
+def interval(name, start_ns, *, end_ns=None, rid=None, status="ok", **fields):
+    if start_ns is None:
+        return
+    end_ns = time.perf_counter_ns() if end_ns is None else end_ns
+    _emit({"span": name, "request_id": rid if rid is not None else _RID.get(),
+           "start_ns": start_ns, "end_ns": end_ns, "duration_ns": end_ns - start_ns,
+           "status": status, **fields})
+
+
+
+@contextmanager
+def measure(name, *, rid=None, active=True, **fields):
+    start = now_ns() if active else None
+    bounds = [start, None] if start is not None else None
+    status = "ok"
+    try:
+        yield bounds
+    except BaseException as exc:
+        status = "cancelled" if type(exc).__name__ == "CancelledError" else "error"
+        raise
+    finally:
+        if bounds is not None:
+            bounds[1] = time.perf_counter_ns()
+            interval(name, start, end_ns=bounds[1], rid=rid, status=status, **fields)
+
+
+@contextmanager
+def schedule_parts(active):
+    parts = [] if active else None
+    token = _PARTS.set(parts)
+    try:
+        yield parts
+    finally:
+        _PARTS.reset(token)
+
+
+def record_schedule_other(start_ns, end_ns, parts, **fields):
+    covered = 0
+    right = start_ns
+    for _, start, end in sorted(parts, key=lambda part: part[1]):
+        covered += max(0, end - max(start, right))
+        right = max(right, end)
+    _emit({"span": "schedule.other", "duration_ns": max(0, end_ns - start_ns - covered),
+           "status": "ok", **fields})
+
+
+def schedule_part(name):
+    def decorate(function):
+        @wraps(function)
+        def measured(*args, **kwargs):
+            parts = _PARTS.get()
+            if parts is None:
+                return function(*args, **kwargs)
+            start = time.perf_counter_ns()
+            result = function(*args, **kwargs)
+            parts.append((name, start, time.perf_counter_ns()))
+            return result
+        return measured
+    return decorate

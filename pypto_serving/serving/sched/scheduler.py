@@ -19,6 +19,7 @@ from enum import Enum, auto
 
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.serving.constraints import ConstraintSpec
+from pypto_serving.observability import pd_diag
 from pypto_serving.serving.memory.kv_cache import GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager
 
 logger = logging.getLogger(__name__)
@@ -165,6 +166,7 @@ class Request:
     # prefill chunk. Keep this across decode so partial pages stay unpublished.
     group_cache_valid_from: dict[str, int] = field(default_factory=dict)
     prefix_cache_metrics_recorded: bool = False
+    diag_queue_enter_ns: int | None = field(default=None, init=False, repr=False, compare=False)
     # Async scheduling: tokens scheduled optimistically but not yet sampled.
     # Stands in for output tokens still in flight so the next schedule() advances
     # correctly; decremented as real tokens are applied in update_from_output.
@@ -240,6 +242,11 @@ class SchedulerOutput:
     prefix_cache_queries: int = 0
     prefix_cache_hits: int = 0
     prefix_cache_query_tokens: int = 0
+    diag_step_id: int | None = field(default=None, init=False, repr=False, compare=False)
+    diag_submit_ns: int | None = field(default=None, init=False, repr=False, compare=False)
+    diag_worker_end_ns: int | None = field(default=None, init=False, repr=False, compare=False)
+    diag_result_ns: int | None = field(default=None, init=False, repr=False, compare=False)
+    diag_sample_ready_ns: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def is_empty(self) -> bool:
@@ -311,22 +318,33 @@ class Scheduler:
             rejection = self._single_prefill_rejection(request)
             if rejection is not None:
                 raise ValueError(rejection)
+        start = pd_diag.admission_start(request.request_id)
+        hash_started = None
+        hash_finished = None
         if self.config.enable_prefix_cache:
-            if self.kv_cache_manager.has_groups:
-                request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
-                    request.num_prompt_tokens,
-                    replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
-                )
-                request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
-                    request.prompt_token_ids
-                )
-            else:
-                request.block_hashes = self.kv_cache_manager.compute_block_hashes(
-                    request.prompt_token_ids
-                )
+            with pd_diag.measure("hash", active=start is not None, rid=request.request_id) as bounds:
+                if self.kv_cache_manager.has_groups:
+                    request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
+                        request.num_prompt_tokens,
+                        replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
+                    )
+                    request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
+                        request.prompt_token_ids
+                    )
+                else:
+                    request.block_hashes = self.kv_cache_manager.compute_block_hashes(request.prompt_token_ids)
+            if bounds is not None:
+                hash_started, hash_finished = bounds
         request.status = RequestStatus.WAITING
         self.waiting.append(request)
         self.requests[request.request_id] = request
+        if start is not None:
+            request.diag_queue_enter_ns = pd_diag.now_ns()
+            pd_diag.interval("other", start, end_ns=hash_started or request.diag_queue_enter_ns,
+                             rid=request.request_id)
+            if hash_finished is not None:
+                pd_diag.interval("other", hash_finished, end_ns=request.diag_queue_enter_ns,
+                                 rid=request.request_id)
 
     def admit_prefilled(
         self,
@@ -426,6 +444,8 @@ class Scheduler:
         if request.prefill_complete:
             raise RuntimeError("completed Prefill must be explicitly finished")
         request.scheduling_held = False
+        if self.config.stop_after_prefill:
+            request.diag_queue_enter_ns = pd_diag.now_ns()
 
     def abort_request(self, request_id: str) -> None:
         request = self.requests.get(request_id)
@@ -1248,6 +1268,7 @@ class Scheduler:
         request.allocated_block_ids.extend(block_ids)
         return True
 
+    @pd_diag.schedule_part("alloc")
     def _try_allocate_request_blocks(
         self, request: Request, num_new_tokens: int, *, scheduled: ScheduledRequest | None = None,
     ) -> bool:
@@ -1349,6 +1370,8 @@ class Scheduler:
         victim.num_output_placeholders = 0
         victim.terminal_prefill_in_flight = False
         self.running = [r for r in self.running if r.request_id != victim.request_id]
+        if self.config.stop_after_prefill:
+            victim.diag_queue_enter_ns = pd_diag.now_ns()
         self.waiting.appendleft(victim)
         return {"request": victim, "returned_tokens": returned_tokens}
 

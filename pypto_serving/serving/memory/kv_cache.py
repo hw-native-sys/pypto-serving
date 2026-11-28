@@ -21,6 +21,7 @@ from pypto_serving.config.types import KVCacheGroupSpec, KvAllocation, ModelConf
 from pypto_serving.tools.profile import profile_span
 from .checkpoint import GroupCheckpointWriter, GroupPrefixCheckpoints
 from .reservation import GroupCacheReservation, GroupedCacheReservations
+from pypto_serving.observability import pd_diag
 
 
 NONE_HASH = hashlib.sha256(b"pypto-serving-prefix-root/v1").digest()
@@ -35,6 +36,7 @@ class KVCacheCapacityError(RuntimeError):
     """Raised when a cache allocation cannot fit in the physical pools."""
 
 
+@pd_diag.schedule_part("hash")
 def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
     """Return a stable chained digest suitable for cross-process identity."""
     digest = hashlib.sha256()
@@ -369,6 +371,7 @@ class KvCacheManager:
         for block in blocks:
             self.release(block)
 
+    @pd_diag.schedule_part("lookup")
     def get_cached_block(self, block_hash: bytes) -> KVCacheBlock | None:
         """Return and reference a cached block for one block hash."""
         if not self.enable_prefix_cache:
@@ -808,6 +811,7 @@ class KvCacheManager:
             ]
         return hashes
 
+    @pd_diag.schedule_part("lookup")
     def group_history_prefix_hit(self, block_hashes, max_tokens):
         """Find a shared full-history boundary for sparse state publication."""
         if not self.enable_prefix_cache:
@@ -828,6 +832,7 @@ class KvCacheManager:
             best = max(best, candidate)
         return best // self.group_prefix_cache_alignment * self.group_prefix_cache_alignment
 
+    @pd_diag.schedule_part("lookup")
     def acquire_group_prefix_blocks(
         self,
         request_id: str,

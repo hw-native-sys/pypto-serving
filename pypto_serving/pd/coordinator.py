@@ -18,6 +18,7 @@ import httpx
 import msgspec
 from pydantic import TypeAdapter
 
+from pypto_serving.observability import pd_diag
 from pypto_serving.tools.observe import record
 from .protocol import Binding, MAX_FRAME, Node, VERSION, decode
 from pypto_serving.router.http import (
@@ -120,6 +121,7 @@ class PDCoordinator:
         await close_requests(self.active, self.config.handoff_timeout)
 
     async def forward(self, request: Request, path: str):
+        diag_start = pd_diag.now_ns()
         owner = asyncio.current_task()
         self.active[owner] = None
         session_id = resolve_session_id(request.headers, b"")
@@ -132,7 +134,7 @@ class PDCoordinator:
             if not isinstance(payload, dict):
                 raise ValueError("request must be a JSON object")
             payload["stream"] = _STREAM.validate_python(payload.get("stream", False))
-            return await self._forward(request, path, owner, payload, session_id)
+            return await self._forward(request, path, owner, payload, session_id, diag_start=diag_start)
         except (RouterError, ValueError, RuntimeError, asyncio.TimeoutError, OSError, httpx.HTTPError) as exc:
             error = failure(exc, timeout_code="pd_operation_timeout", protocol_code="pd_protocol_error")
             record(logger, "route.reject", session=session_id, reason=error.code, status=error.status,
@@ -154,7 +156,7 @@ class PDCoordinator:
             if isinstance(result, BaseException) or result.status_code != 200:
                 logger.warning("HTTP abort not confirmed node=%s result=%s", endpoint.name, result)
 
-    async def _forward(self, request, path, owner, payload, session_id):
+    async def _forward(self, request, path, owner, payload, session_id, *, diag_start=None):
         p, d, binding, endpoints, release = self._admit(payload)
         p_task = d_task = response = None
         finished = False
@@ -199,6 +201,7 @@ class PDCoordinator:
                            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
+            pd_diag.interval("router", diag_start, rid=binding.request, role="router")
             p_task.add_done_callback(lambda _: release(endpoints[0].name))
             d_task = asyncio.create_task(send(self.client, self.registry, endpoints[1], path,
                 json=payload, headers=headers(p), timeout=self._timeout(self.config.request_timeout)))
@@ -234,6 +237,7 @@ class PDCoordinator:
                 frame = []
                 size = 0
                 upstream_failed = False
+                first_output_pending = diag_start is not None
                 try:
                     retirement.begin()
                     async for line in response.aiter_lines():
@@ -258,6 +262,11 @@ class PDCoordinator:
                                 await ready()
                             if terminal:
                                 finished = not upstream_failed
+                            if first_output_pending and not upstream_failed and value and (
+                                pd_diag.has_generated_content(value)
+                            ):
+                                pd_diag.interval("end_to_end_ttft", diag_start, rid=binding.request, role="router")
+                                first_output_pending = False
                             yield text + "\n\n"
                             if terminal:
                                 return

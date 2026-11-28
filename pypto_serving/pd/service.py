@@ -17,6 +17,7 @@ import logging
 import msgspec
 
 from pypto_serving.config.types import GenerateConfig
+from pypto_serving.observability import pd_diag
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
@@ -68,6 +69,12 @@ class Request:
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
+    diag_request_start_ns: int | None = None
+    diag_tokenizer_end_ns: int | None = None
+    diag_resolve_end_ns: int | None = None
+    diag_prepared_ns: int | None = None
+    diag_transferred_ns: int | None = None
+    diag_admission_ns: int | None = None
 
 
 class Service:
@@ -351,6 +358,9 @@ class Service:
                 entry.state_slots = await asyncio.shield(entry.state_task)
                 if entry.cancelled:
                     raise ValueError("request cancelled during state reservation")
+                entry.diag_prepared_ns = pd_diag.now_ns()
+                pd_diag.interval("prepare", entry.diag_resolve_end_ns, end_ns=entry.diag_prepared_ns,
+                                 rid=request, role="decode")
                 entry.prepared.set()
                 self.observe("reservation", entry, state=reservation.state.value,
                              partition=reservation.partition, d_hit=reservation.prefix_hit_tokens)
@@ -410,6 +420,9 @@ class Service:
                         await self.preflight(ConstraintSpec.from_wire(entry.continuation.constraint),
                                              (plan.first_token,))
                     entry.first_token = plan.first_token
+                    entry.diag_transferred_ns = pd_diag.now_ns()
+                    pd_diag.interval("wait_for_kv", entry.diag_prepared_ns, end_ns=entry.diag_transferred_ns,
+                                     rid=request, role="decode")
                     entry.transferred.set()
                 except Exception as exc:
                     self.fail(entry, exc)
@@ -578,19 +591,26 @@ class Service:
         self.adapter.validate(config)
         queue = self.chunks[request] = asyncio.Queue(maxsize=2)
         async def consume():
-            async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
-                                                  constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
-                                                                   if continuation.constraint else None)):
-                pass
+            with pd_diag.request_scope(request, admission_ns=entry.diag_admission_ns):
+                async for _ in self.core.add_request(
+                    request, "", config, prompt_token_ids=continuation.tokens,
+                    constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
+                                     if continuation.constraint else None),
+                ):
+                    pass
         drain = None
         inflight = None
         submitted = False
+        prepare_start = pd_diag.now_ns()
+        pd_diag.interval("other", entry.diag_tokenizer_end_ns, end_ns=prepare_start, rid=request)
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             async def call(op, **payload):
                 return await asyncio.wait_for(session.call(op, dict(binding=entry.binding, **payload)),
                                               self.config.handoff_timeout)
             try:
                 placement = decode(await call("begin", continuation=continuation), Placement)
+                entry.diag_admission_ns = pd_diag.now_ns()
+                pd_diag.interval("pd_prepare_wait", prepare_start, end_ns=entry.diag_admission_ns, rid=request)
                 peer_geometry = session.geometry
                 drain = asyncio.create_task(consume())
                 p_hit = None
@@ -636,11 +656,14 @@ class Service:
                     submitted = False
                     if await call("plan", plan=plan, p_hit=p_hit) != plan_digest:
                         raise ValueError("destination acknowledged a different plan")
+                    phase = {"rid": request, "chunk": chunk.chunk, "step_id": chunk.diag_step_id}
                     job = None
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.
                         job = await self.worker("submit", plan)
-                    async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing):
+                    put_submitted = pd_diag.now_ns() if job is not None else None
+                    async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing,
+                                     phase=phase, put_submitted=put_submitted):
                         try:
                             completion = (await self.progress.wait(job) if job is not None
                                           else Completion(plan_digest, plan.units))
@@ -648,6 +671,7 @@ class Service:
                             if not exc.uncertain:
                                 self.pins.release(request)
                             raise
+                        pd_diag.interval("kv_transfer_wait", put_submitted, **phase)
                         completion.check(plan_digest, plan.units)
                         entry.chunk, entry.end = plan.chunk + 1, plan.end
                         entry.completion_source = "owner_completion" if job is not None else "empty_plan"
@@ -670,6 +694,9 @@ class Service:
                         await inflight
                         break
                     self.core.scheduler.resume_request(request)
+                    if chunk.diag_ready_ns is not None:
+                        queued = self.core.scheduler.requests[request].diag_queue_enter_ns
+                        pd_diag.interval("kv_handoff_wait", chunk.diag_ready_ns, end_ns=queued, **phase)
                 self.core.finish_prefilled_request(request)
                 await drain
                 await call("source_done")
@@ -727,7 +754,8 @@ class Service:
                                                          if continuation.parser else None),
                 constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
                                  if continuation.constraint else None),
-                worker_release_ack=entry.worker_release_ack)
+                worker_release_ack=entry.worker_release_ack,
+                diag_request_start_ns=entry.diag_request_start_ns, diag_kv_ready_ns=entry.diag_transferred_ns)
             async with aclosing(outputs):
                 async for output in outputs:
                     if output.finished:
