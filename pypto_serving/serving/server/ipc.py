@@ -157,7 +157,7 @@ Command = Union[StepCommand, ShutdownCommand, ProfileCommand, ControlCommand]
 # Step result (worker → engine)
 # ---------------------------------------------------------------------------
 
-class StepResult(msgspec.Struct, omit_defaults=True):
+class StepResult(msgspec.Struct):
     """Sampled tokens returned after executing one step.
 
     Values are always ``list[int]``:

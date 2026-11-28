@@ -95,6 +95,23 @@ class TestDiagnosticContext(unittest.TestCase):
         self.assertTrue(diag.has_generated_content({"choices": [{"text": "hello"}]}))
         self.assertTrue(diag.has_generated_content({"choices": [{"delta": {"content": "hello"}}]}))
 
+    def test_decode_timing_keeps_first_token_and_first_three_steps(self):
+        timing = diag.DecodeTiming("request-1", 0)
+        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
+            with timing.detokenizer(True):
+                pass
+            for step in range(1, 5):
+                timing.record_step(SimpleNamespace(
+                    step_id=step, decode_forward_ns=(1, 2), decode_sampling_fused=False,
+                    decode_sampling_ns={"request-1": (2, 3)},
+                ))
+                with timing.detokenizer(True):
+                    pass
+        events = [call.args[0] for call in emit.call_args_list]
+        self.assertEqual([row["step_id"] for row in events if row["span"] == "forward"], [1, 2, 3])
+        self.assertEqual([row["decode_step"] for row in events if row["span"] == "detokenizer"], [0, 1, 2, 3])
+        self.assertEqual(sum(row["span"] == "decode_ttft" for row in events), 1)
+
     def test_prefill_intervals_render_step_and_transfer_rows(self):
         workspace = Path(__file__).resolve().parents[3]
         request = "req-<test>"

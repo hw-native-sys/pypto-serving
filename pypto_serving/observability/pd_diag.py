@@ -11,6 +11,7 @@
 
 import contextvars
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import wraps
 import json
 import logging
@@ -43,6 +44,37 @@ def has_generated_content(value):
                                   for key in ("content", "reasoning", "reasoning_content", "tool_calls"))
         for choice in (value.get("choices") or ())
     )
+
+
+@dataclass
+class DecodeTiming:
+    request_id: str
+    start_ns: int
+    step: int = 0
+    step_id: int | None = None
+
+    def record_step(self, result):
+        self.step += 1
+        self.step_id = result.step_id
+        if self.step > 3:
+            return
+        fields = self._fields()
+        start, end = result.decode_forward_ns
+        interval("forward", start, end_ns=end, sampling_included=result.decode_sampling_fused,
+                 scope="executor_wall", **fields)
+        if self.request_id in result.decode_sampling_ns:
+            start, end = result.decode_sampling_ns[self.request_id]
+            interval("sampling", start, end_ns=end, **fields)
+
+    @contextmanager
+    def detokenizer(self, has_new_token):
+        with measure("detokenizer", active=self.step <= 3 and has_new_token, **self._fields()) as bounds:
+            yield
+        if bounds is not None and self.step == 0:
+            interval("decode_ttft", self.start_ns, end_ns=bounds[1], rid=self.request_id, role="decode")
+
+    def _fields(self):
+        return dict(rid=self.request_id, role="decode", step_id=self.step_id, decode_step=self.step)
 
 
 def rid_value():
@@ -171,14 +203,24 @@ def schedule_parts(active):
         _PARTS.reset(token)
 
 
-def record_schedule_other(start_ns, end_ns, parts, **fields):
+def record_schedule(output, start_ns, end_ns, parts, *, engine_index):
+    requests = [row.request for row in output.scheduled_requests]
+    fields = dict(step_id=output.diag_step_id, engine_index=engine_index,
+                  request_ids=[request.request_id for request in requests])
+    interval("schedule", start_ns, end_ns=end_ns, **fields)
     covered = 0
     right = start_ns
-    for _, start, end in sorted(parts, key=lambda part: part[1]):
+    for name, start, end in sorted(parts, key=lambda part: part[1]):
+        interval(f"schedule.{name}", start, end_ns=end, **fields)
         covered += max(0, end - max(start, right))
         right = max(right, end)
     _emit({"span": "schedule.other", "duration_ns": max(0, end_ns - start_ns - covered),
            "status": "ok", **fields})
+    for request in requests:
+        queued = request.diag_queue_enter_ns
+        if queued is not None and queued <= start_ns:
+            interval("schedule.queue_time", queued, end_ns=start_ns, rid=request.request_id, **fields)
+            request.diag_queue_enter_ns = None
 
 
 def schedule_part(name):

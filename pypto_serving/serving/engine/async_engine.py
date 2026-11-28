@@ -191,9 +191,7 @@ class _RequestContext:
     # request instead of one per token. Stop-string detection still runs every
     # step; only publishing is deferred (cf. vLLM's FINAL_ONLY output kind).
     stream: bool = True
-    diag_request_start_ns: int | None = None
-    diag_decode_step: int = 0
-    diag_step_id: int | None = None
+    decode_timing: pd_diag.DecodeTiming | None = None
     # Incremental-detokenization state (avoids re-decoding the full output each
     # step, which would be O(N^2) over a generation). detok_text is the running
     # cumulative text; the offsets bound the per-step decode window.
@@ -783,7 +781,8 @@ class ReplicaEngineCore:
             stream=stream,
             output_parser=parser,
             worker_release_ack=worker_release_ack,
-            diag_request_start_ns=diag_request_start_ns,
+            decode_timing=(pd_diag.DecodeTiming(request_id, diag_request_start_ns)
+                           if diag_request_start_ns is not None else None),
         )
         self._request_contexts[request_id] = ctx
         pd_diag.interval("add_request", diag_kv_ready_ns, rid=request_id, role="decode")
@@ -917,18 +916,10 @@ class ReplicaEngineCore:
         if schedule_end is not None:
             scheduler_output.diag_step_id = self._step_counter
             scheduler_output.diag_submit_ns = schedule_end
-            step = {"step_id": self._step_counter, "engine_index": getattr(self, "_engine_index", 0),
-                    "request_ids": [row.request.request_id for row in scheduler_output.scheduled_requests]}
-            pd_diag.interval("schedule", schedule_start, end_ns=schedule_end, **step)
-            for name, start, end in parts:
-                pd_diag.interval(f"schedule.{name}", start, end_ns=end, **step)
-            pd_diag.record_schedule_other(schedule_start, schedule_end, parts, **step)
-            for row in scheduler_output.scheduled_requests:
-                queued = row.request.diag_queue_enter_ns
-                if queued is not None and queued <= schedule_start:
-                    pd_diag.interval("schedule.queue_time", queued, end_ns=schedule_start,
-                                     rid=row.request.request_id, **step)
-                    row.request.diag_queue_enter_ns = None
+            pd_diag.record_schedule(
+                scheduler_output, schedule_start, schedule_end, parts,
+                engine_index=getattr(self, "_engine_index", 0),
+            )
         reregistered_ids = {
             request.request_id for request in step_cmd.new_requests
         }
@@ -1037,19 +1028,8 @@ class ReplicaEngineCore:
         for scheduled in scheduler_output.scheduled_requests:
             rid = scheduled.request.request_id
             ctx = self._request_contexts.get(rid)
-            if ctx is None or ctx.diag_request_start_ns is None or scheduled.is_prefill:
-                continue
-            ctx.diag_decode_step += 1
-            ctx.diag_step_id = result.step_id
-            if ctx.diag_decode_step > 3:
-                continue
-            fields = dict(rid=rid, role="decode", step_id=result.step_id, decode_step=ctx.diag_decode_step)
-            start, end = result.decode_forward_ns
-            pd_diag.interval("forward", start, end_ns=end, sampling_included=result.decode_sampling_fused,
-                             scope="executor_wall", **fields)
-            if rid in result.decode_sampling_ns:
-                start, end = result.decode_sampling_ns[rid]
-                pd_diag.interval("sampling", start, end_ns=end, **fields)
+            if ctx is not None and ctx.decode_timing is not None and not scheduled.is_prefill:
+                ctx.decode_timing.record_step(result)
 
     async def _get_live_result(self) -> bytes:
         """Return the next non-discarded StepResult, draining stale ones.
@@ -1362,16 +1342,12 @@ class ReplicaEngineCore:
             else:
                 output_count = len(ctx.request.output_token_ids)
             previous_text = ctx.detok_text
-            diag_start = (pd_diag.now_ns() if ctx.diag_request_start_ns is not None
-                          and ctx.diag_decode_step <= 3 and req_output.new_token_id is not None else None)
-            text = self._detokenize_incrementally(ctx, end_offset=output_count)
-            if diag_start is not None:
-                diag_end = pd_diag.now_ns()
-                pd_diag.interval("detokenizer", diag_start, end_ns=diag_end, rid=req_output.request_id, role="decode",
-                                 step_id=ctx.diag_step_id, decode_step=ctx.diag_decode_step)
-                if ctx.diag_decode_step == 0:
-                    pd_diag.interval("decode_ttft", ctx.diag_request_start_ns, end_ns=diag_end,
-                                     rid=req_output.request_id, role="decode")
+            timing = ctx.decode_timing
+            if timing is None:
+                text = self._detokenize_incrementally(ctx, end_offset=output_count)
+            else:
+                with timing.detokenizer(req_output.new_token_id is not None):
+                    text = self._detokenize_incrementally(ctx, end_offset=output_count)
             text_delta = (
                 text[len(previous_text) :]
                 if text.startswith(previous_text)
