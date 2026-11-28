@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 from pypto_serving.config.parallel import ParallelConfig, parse_device_ids
 from pypto_serving.config.types import (
     PREFILL_CHUNK_SIZE_CHOICES,
+    EPLB_INTERNAL_FIELDS,
+    EPLB_PUBLIC_FIELDS,
     EplbConfig,
     GenerateConfig,
     RuntimeConfig,
@@ -107,7 +109,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-eplb", action="store_true",
                         help="Enable DSpark expert load balancing on TP4/EP8 or TP4/EP16, including PD nodes.")
     parser.add_argument("--eplb-config", default=None,
-                        help="EPLB JSON options; requires --enable-eplb and a positive max_migration_bytes.")
+                        help="EPLB operator options; requires --enable-eplb and a positive max_migration_bytes.")
+    # Experimental maintenance overrides for validation harnesses. Internal
+    # tuning fields are deliberately kept out of the operator surface.
+    parser.add_argument("--eplb-tuning", default=None, help=argparse.SUPPRESS)
     # Dtype
     parser.add_argument("--dtype", default="bfloat16", help="Weight data type (default: bfloat16).")
     parser.add_argument("--kv-cache-dtype", default="bfloat16", help="KV cache data type. 'auto' follows --dtype (default: bfloat16).")
@@ -393,9 +398,12 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
 def _resolve_eplb_config(args, model_family, model_config_data) -> EplbConfig | None:
     enabled = bool(getattr(args, "enable_eplb", False))
     raw = getattr(args, "eplb_config", None)
+    tuning_raw = getattr(args, "eplb_tuning", None)
     if not enabled:
         if raw is not None:
             raise ValueError("--eplb-config requires --enable-eplb")
+        if tuning_raw is not None:
+            raise ValueError("--eplb-tuning requires --enable-eplb")
         return None
     if model_family != "deepseek_v4" or _resolve_model_variant(args) != "dspark":
         raise ValueError("--enable-eplb requires the DeepSeek V4 DSpark model variant")
@@ -403,9 +411,21 @@ def _resolve_eplb_config(args, model_family, model_config_data) -> EplbConfig | 
         values = {} if raw is None else json.loads(raw)
     except json.JSONDecodeError as error:
         raise ValueError("--eplb-config must be a JSON object") from error
-    allowed = {field.name for field in dataclasses.fields(EplbConfig)} - {"enabled"}
-    if not isinstance(values, dict) or set(values) - allowed:
-        raise ValueError("--eplb-config contains unknown fields or is not a JSON object")
+    if not isinstance(values, dict) or set(values) - EPLB_PUBLIC_FIELDS:
+        raise ValueError(
+            "--eplb-config accepts only the operator fields: "
+            + ", ".join(sorted(EPLB_PUBLIC_FIELDS))
+            + "; other EPLB tuning fields are internal")
+    if tuning_raw is not None:
+        try:
+            tuning = json.loads(tuning_raw)
+        except json.JSONDecodeError as error:
+            raise ValueError("--eplb-tuning must be a JSON object") from error
+        if not isinstance(tuning, dict) or set(tuning) - EPLB_INTERNAL_FIELDS:
+            raise ValueError(
+                "--eplb-tuning accepts only internal EPLB tuning fields: "
+                + ", ".join(sorted(EPLB_INTERNAL_FIELDS)))
+        values.update(tuning)
     config = EplbConfig(enabled=True, **values)
     config.validate_topology(
         logical_experts=int(model_config_data.get("n_routed_experts", 256)),

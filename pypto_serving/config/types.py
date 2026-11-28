@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import math
 from typing import Literal
 
@@ -131,6 +131,21 @@ class EplbConfig:
         if logical_experts <= 0 or physical % ranks or physical // ranks > logical_experts:
             raise ValueError("Invalid EPLB physical expert capacity")
         return physical // ranks
+
+
+# Operator-facing EPLB JSON fields. The remaining EplbConfig fields are internal
+# maintenance tuning with validated defaults: validation harnesses opt in with
+# --eplb-tuning, while tests and experiments construct EplbConfig directly.
+EPLB_PUBLIC_FIELDS = frozenset({
+    "load_collection_phase",
+    "max_migration_bytes",
+    "min_relative_gain",
+    "num_redundant_experts",
+    "policy",
+    "step_interval",
+    "window_size",
+})
+EPLB_INTERNAL_FIELDS = frozenset(f.name for f in fields(EplbConfig)) - {"enabled"} - EPLB_PUBLIC_FIELDS
 
 
 @dataclass(frozen=True)

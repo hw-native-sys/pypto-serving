@@ -79,12 +79,38 @@ def test_pd_decode_tp1_preserves_independent_head_and_expert_capacity():
         _resolve_eplb_config(args, "deepseek_v4", {})
 
 
-def test_eplb_accepts_workspace_reserve_and_rate_ceiling():
+def test_eplb_config_accepts_only_the_operator_surface():
     args = arguments("--enable-eplb", "--eplb-config", json.dumps({
-        "max_migration_bytes": 1 << 30,
-        "maintenance_workspace_bytes": 4 << 30,
-        "max_maintenances_per_minute": 6,
+        "num_redundant_experts": 16, "window_size": 8, "step_interval": 16,
+        "max_migration_bytes": 1 << 30, "load_collection_phase": "decode",
+        "min_relative_gain": 0.01, "policy": "cumulative_greedy",
     }))
     config = _resolve_eplb_config(args, "deepseek_v4", {})
-    assert config.maintenance_workspace_bytes == 4 << 30
-    assert config.max_maintenances_per_minute == 6
+    assert config.window_size == 8 and config.step_interval == 16
+    assert config.load_collection_phase == "decode"
+    assert config.min_relative_gain == 0.01
+    assert config.policy == "cumulative_greedy"
+
+
+@pytest.mark.parametrize("field", [
+    "maintenance_workspace_bytes", "max_maintenances_per_minute",
+    "cooldown_seconds", "max_layers_per_rebalance",
+])
+def test_eplb_config_rejects_internal_tuning_fields(field):
+    value = json.dumps({field: 1, "max_migration_bytes": 1024})
+    with pytest.raises(ValueError, match="internal"):
+        _resolve_eplb_config(arguments("--enable-eplb", "--eplb-config", value), "deepseek_v4", {})
+
+
+def test_eplb_tuning_accepts_internal_overrides_for_experiments():
+    args = arguments("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
+                     "--eplb-tuning", json.dumps({"cooldown_seconds": 0, "max_rebalances": 1}))
+    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    assert config.cooldown_seconds == 0 and config.max_rebalances == 1
+
+
+def test_eplb_tuning_rejects_operator_fields():
+    args = arguments("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
+                     "--eplb-tuning", '{"window_size": 2}')
+    with pytest.raises(ValueError, match="internal EPLB tuning fields"):
+        _resolve_eplb_config(args, "deepseek_v4", {})

@@ -176,11 +176,13 @@ def run_mode(args, devices, mode, reference):
             if (p_enabled, d_enabled)[index]:
                 options = dict(num_redundant_experts=args.ep_size if index == 0 else 0,
                     max_migration_bytes=1 << 34, window_size=2, step_interval=2,
-                    min_relative_gain=0, cooldown_seconds=0, max_sample_age_seconds=300,
+                    min_relative_gain=0)
+                tuning = dict(cooldown_seconds=0, max_sample_age_seconds=300,
                     maintenance_timeout_seconds=1, amortization_steps=1000000)
                 if mode == "frozen":
-                    options["max_rebalances"] = 1
-                command.extend(("--enable-eplb", "--eplb-config", json.dumps(options)))
+                    tuning["max_rebalances"] = 1
+                command.extend(("--enable-eplb", "--eplb-config", json.dumps(options),
+                                "--eplb-tuning", json.dumps(tuning)))
             log = (directory / (role + ".log")).open("w")
             files.append(log)
             processes.append(subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
