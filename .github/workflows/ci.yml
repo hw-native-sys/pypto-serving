@@ -245,7 +245,7 @@ jobs:
     if: inputs.platform == '' || inputs.platform == 'a5'
     # The A5 runner must provide PYPTO_DSV41_MODEL_DIR.
     # It may also provide PYPTO_V41_PREPACKED_WEIGHTS for the same DP4 checkpoint.
-    runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5"]') }}
+    runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}
     timeout-minutes: 180
     env:
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
@@ -291,7 +291,7 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || '707d1c35f5ef24801a73ccdc6b42be7416ea998d' }}
+          pypto-revision: ${{ inputs.pypto-revision || 'cb8de0ecc7bc2175e00150d577924cc469f1aba8' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
