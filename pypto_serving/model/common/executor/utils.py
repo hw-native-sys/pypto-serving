@@ -24,7 +24,7 @@ def backend_type_for_platform(platform: str):
 
     if platform.startswith("a5"):
         return BackendType.Ascend950
-    return BackendType.Ascend910B
+    return BackendType.Ascend910 if hasattr(BackendType, "Ascend910") else BackendType.Ascend910B
 
 
 def build_pypto_run_config(
