@@ -16,6 +16,7 @@ and returns a ``spec``-typed stand-in for ``DistributedCompiledProgram``.
 
 from __future__ import annotations
 
+from enum import Enum
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,7 +26,7 @@ from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 from pypto.runtime import RunConfig
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
 from pypto_serving.model.common.compiler.l3_callable import L3Callable
-from pypto_serving.model.common.executor.utils import build_pypto_run_config
+from pypto_serving.model.common.executor.utils import backend_type_for_platform, build_pypto_run_config
 
 
 def _base_run_config() -> RunConfig:
@@ -230,3 +231,15 @@ def test_chip_runtime_default_and_invalid_value():
     assert _base_run_config().distributed_config.runtime == "tensormap_and_ringbuffer"
     with pytest.raises(ValueError, match="Unsupported chip runtime"):
         build_pypto_run_config(platform="a2a3", device_ids=(0,), runtime="unknown")
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
+@pytest.mark.parametrize("member", ["Ascend910", "Ascend910B"])
+def test_backend_mapping_accepts_current_and_pinned_pypto_enum(monkeypatch, platform, member):
+    import pypto.backend
+
+    backend = Enum("BackendType", {member: 1, "Ascend950": 2})
+    monkeypatch.setattr(pypto.backend, "BackendType", backend)
+    assert backend_type_for_platform(platform) is backend[member]
+    assert backend_type_for_platform("a5") is backend.Ascend950
+    assert backend_type_for_platform("a5sim") is backend.Ascend950

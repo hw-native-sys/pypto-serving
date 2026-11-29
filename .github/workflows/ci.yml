@@ -317,9 +317,23 @@ jobs:
             printf -v sidecar '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
             run_cmd="$run_cmd PYPTO_V41_PREPACKED_WEIGHTS=$sidecar"
           fi
-          run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s"
+          diagnostics="$GITHUB_WORKSPACE/dist-checkout/a5-diagnostics"
+          mkdir -p "$diagnostics/ascend"
+          printf -v process_logs '%q' "$diagnostics/ascend"
+          printf -v pytest_tmp '%q' "$diagnostics/pytest"
+          run_cmd="$run_cmd ASCEND_PROCESS_LOG_PATH=$process_logs"
+          run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s --basetemp=$pytest_tmp"
           task-submit --device auto --device-num 4 \
             --timeout 4500 --max-time 4500 --run "$run_cmd"
+
+      - name: Preserve A5 failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v41-a5-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist-checkout/a5-diagnostics
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Kill orphaned task-submit tasks
         if: always()
