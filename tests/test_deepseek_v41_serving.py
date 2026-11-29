@@ -66,6 +66,7 @@ def _stop_server(process, log_path):
     except subprocess.TimeoutExpired:
         forced = True
 
+    pg_alive = False
     deadline = time.monotonic() + 5
     while True:
         try:
@@ -76,7 +77,18 @@ def _stop_server(process, log_path):
             forced = True
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=10)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+            kill_deadline = time.monotonic() + 10
+            while True:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= kill_deadline:
+                    pg_alive = True
+                    break
+                time.sleep(0.2)
             break
         time.sleep(0.2)
 
@@ -85,12 +97,12 @@ def _stop_server(process, log_path):
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
     escalated = "Worker shutdown escalated to SIG" in log_text
     print(f"V4.1 shutdown exit={process.returncode} forced={forced} "
-          f"escalated={escalated} shm_residuals={sorted(residuals)}",
+          f"escalated={escalated} pg_alive={pg_alive} shm_residuals={sorted(residuals)}",
           flush=True)
-    if forced or escalated or residuals:
+    if forced or escalated or pg_alive or residuals:
         raise RuntimeError(
             f"V4.1 shutdown incomplete: forced={forced}, escalated={escalated}, "
-            f"shm_residuals={sorted(residuals)}"
+            f"pg_alive={pg_alive}, shm_residuals={sorted(residuals)}"
         )
 
 
