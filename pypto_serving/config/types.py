@@ -376,9 +376,6 @@ class PrefillBatch:
     # Opaque request-local generation constraints, interpreted only by capable runners.
     constraint_states: dict[str, object] = field(default_factory=dict)
     stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
-    # Optional serving-owned DSpark stage arguments.  The V4.1 adapter accepts
-    # only already-bound lib composite arguments; it never rebuilds operators.
-    dspark_stages: object | None = None
     sampling_params: dict[str, SamplingParams] = field(default_factory=dict)
 
     @property

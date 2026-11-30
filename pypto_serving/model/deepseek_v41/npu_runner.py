@@ -31,6 +31,7 @@ from types import MappingProxyType
 from typing import Callable
 
 import torch
+from pypto.runtime import StackedDeviceTensor
 
 from pypto_serving.tools.profile import profile_span
 
@@ -46,16 +47,20 @@ from .task_args import (
     validate_cache_groups,
 )
 from .engram import EngramWindowSources, HostEngram
-from .dspark_resources import DSPARK_MAX_BATCH_PER_DP, DSPARK_WINDOW
+from .dspark_resources import (
+    DSPARK_DRAFT_LAYERS,
+    DSPARK_ENGRAM_HISTORY,
+    DSPARK_MAIN_HIDDEN_SIZE,
+    DSPARK_MAX_BATCH_PER_DP,
+    DSPARK_WINDOW,
+)
 from .dspark_runtime import (
     DECODE_STAGE_ORDER,
-    PREFILL_STAGE_ORDER,
     DSPARK_ROWS_PER_REQUEST,
     DSPARK_SPECULATIVE_TOKENS,
     DSparkDecodeDispatch,
     DSparkLoweredInputs,
     DSparkLoweringProvider,
-    DSparkPrefillDispatch,
     V41DSparkRuntime,
 )
 from .weight_loader import (
@@ -1207,34 +1212,55 @@ def compile_decode_fwd(compiler, entry, topology):
 
 
 def compile_decode_fwd_dspark(compiler, lib_root, topology):
-    """Compile the recurrent decode entry and the prefill bootstrap programs."""
-    import pypto.language as pl
-
+    """Compile the proposal-first DSpark decode entry."""
     if topology.tp != 1:
         raise MissingCompositeInterface("V4.1 DSpark currently requires TP1")
     load_segment_modules(lib_root, topology)
     module = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd_dspark")
-    entries = {"decode": module.l3_decode_fwd_dspark}
-    state = importlib.import_module("models.deepseek_v4_1_flash.dspark_init")
-    entries.update({name.removeprefix("l3_"): getattr(state, name) for name in (
-        "l3_bootstrap_inputs", "l3_publish_bootstrap",
-        "l3_prepare_prefill_drafter_geometry")})
-    entries["dspark_drafter"] = importlib.import_module(
-        "models.deepseek_v4_1_flash.dspark_drafter").l3_dspark_drafter
-    entries["markov_sample"] = importlib.import_module(
-        "models.deepseek_v4_1_flash.markov").l3_markov_output
-    programs = {}
-    param_names = {}
-    for name, entry in entries.items():
-        kwargs = {}
-        params = set(entry.param_names)
-        if "moe_epoch" in params:
-            kwargs["moe_epoch"] = pl.RUNTIME
-        if "logits_epoch" in params:
-            kwargs["logits_epoch"] = pl.RUNTIME
-        programs[name] = compiler.compile("v41_dspark_" + name, entry, **kwargs)
-        param_names[name] = tuple(entry.param_names)
-    return programs, param_names
+    entry = module.l3_decode_fwd_dspark_propose_first
+    program = compiler.compile("v41_dspark_decode_propose_first", entry)
+    return {"decode": program}, {"decode": tuple(entry.param_names)}
+
+
+_ENGRAM_WINDOW_PARAMS = frozenset(("engram_scales", "engram_payload"))
+
+
+def _uses_external_engram_windows(*param_name_sets):
+    """Return whether Engram-enabled HOST programs share external Host windows."""
+    modes = set()
+    for names in param_name_sets:
+        if not names:
+            continue
+        name_set = set(names)
+        window_params = _ENGRAM_WINDOW_PARAMS & name_set
+        if window_params and window_params != _ENGRAM_WINDOW_PARAMS:
+            raise MissingCompositeInterface(
+                "V4.1 Engram external window ABI must declare both engram_scales and engram_payload"
+            )
+        if window_params or "engram_ids" in name_set:
+            modes.add(bool(window_params))
+    if len(modes) > 1:
+        raise MissingCompositeInterface(
+            "V4.1 prefill and decode Engram window ABIs disagree; "
+            "all Engram programs must use shared external windows or internal windows"
+        )
+    return modes == {True}
+
+
+def _bind_engram_window_arguments(arguments, param_names, engram, *, phase):
+    """Bind shared external Engram DomainTensors when declared by the program ABI."""
+    window_params = _ENGRAM_WINDOW_PARAMS & set(param_names)
+    if not window_params:
+        return
+    if window_params != _ENGRAM_WINDOW_PARAMS:
+        raise MissingCompositeInterface(
+            f"V4.1 {phase} Engram ABI must declare both engram_scales and engram_payload"
+        )
+    if engram is None or engram.scales is None or engram.payload is None:
+        raise MissingCompositeInterface(
+            f"V4.1 {phase} requires shared external Engram Host windows"
+        )
+    arguments.update(engram_scales=engram.scales, engram_payload=engram.payload)
 
 
 class DecodeForwardSegment:
@@ -1278,6 +1304,7 @@ class DecodeForwardSegment:
                             engram_wkv=engram.wkv,
                             engram_wkv_scale=engram.wkv_scale,
                             engram_weight=engram.weight)
+        _bind_engram_window_arguments(arguments, param_names, engram, phase="decode")
         arguments["moe_num_tokens"] = metadata.fields["moe_counts"]
         if counts_are_tensor:
             if metadata.topology.tp != 1:
@@ -1542,80 +1569,62 @@ class V41ModelRunner:
                     self.bindings.wait(self.resources)
                 self.ledger.release(request_ids, self._reset_request)
 
-    def run_dspark_prefill(self, request_id, *, slot, generation, prompt_length,
-                           anchor, stages, lowered=None):
-        """Publish the first five drafts after a completed V4.1 prefill.
-
-        The scheduler/device adapter supplies already-bound stage arguments;
-        this method only owns request state and invokes the lib composites in
-        their documented order.
-        """
+    def finalize_prefill(self, request_ids, sampled_token_ids, sampling_params=None):
+        """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
+        if self.runtime.num_speculative_tokens == 0:
+            return
         if self.runtime.num_speculative_tokens != 5:
             raise ValueError("V4.1 DSpark requires num_speculative_tokens=5")
-        if not hasattr(self.resources, "run_dspark_prefill"):
-            raise MissingCompositeInterface("V4.1 resources do not expose DSpark stage dispatch")
-        return self.resources.run_dspark_prefill(
-            request_id, slot=slot, generation=generation,
-            prompt_length=prompt_length, anchor=anchor, stages=stages,
-            lowered=lowered,
-        )
-
-    def lower_dspark_prefill_batch(self, model, batch, *, request_ids, sampled_token_ids):
-        """Lower a terminal prefill batch through the resident provider."""
-        if self.resources is None:
-            raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
-        return self.resources.lower_dspark_prefill(
-            model=model, batch=batch, request_ids=request_ids,
-            sampled_token_ids=sampled_token_ids,
-        )
+        if len(request_ids) != len(sampled_token_ids):
+            raise ValueError("DSpark prefill finalization request and token counts must match")
+        with self._lock:
+            if self.resources is None or not hasattr(self.resources, "initialize_dspark_prefill"):
+                raise MissingCompositeInterface("V4.1 resources do not expose DSpark prefill initialization")
+            ledger = self._request_ledger()
+            self.resources.initialize_dspark_prefill(
+                ledger,
+                tuple(request_ids),
+                tuple(int(token) for token in sampled_token_ids),
+            )
 
     def run_dspark_decode(self, request_ids, *, stages, accepted_counts=None,
-                          last_sampled=None, draft_ids=None, lowered=None,
+                          last_sampled=None, lowered=None,
                           request_ranks=None):
-        """Run one target-accept-drafter-Markov-commit verification round."""
+        """Run one proposal-first DSpark decode round."""
         if self.runtime.num_speculative_tokens != 5:
             raise ValueError("V4.1 DSpark requires num_speculative_tokens=5")
         if not hasattr(self.resources, "run_dspark_decode"):
             raise MissingCompositeInterface("V4.1 resources do not expose DSpark stage dispatch")
         return self.resources.run_dspark_decode(
             request_ids, stages=stages, accepted_counts=accepted_counts,
-            last_sampled=last_sampled, draft_ids=draft_ids,
-            lowered=lowered, request_ranks=request_ranks,
+            last_sampled=last_sampled, lowered=lowered, request_ranks=request_ranks,
         )
 
     def lower_dspark_decode_batch(self, model, batch):
-        """Lower one decode batch through the resident provider."""
+        """Lower one proposal-first decode batch through the resident provider."""
         if self.resources is None:
             raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
         with self._lock:
             ledger = self._request_ledger()
             requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
-            drafts = {key: self.resources.dspark.states.get(key).draft_ids for key in batch.request_ids}
+            planned_drafts = {}
+            for key, _, start, _, _ in requests:
+                state = self.resources.dspark.states.get(key)
+                count = (DSPARK_SPECULATIVE_TOKENS
+                         if start + DSPARK_SPECULATIVE_TOKENS < state.position_limit else 0)
+                planned_drafts[key] = (0,) * count
             validate_page_tables(
                 batch.block_ids_by_group, batch.cache_partitions,
-                [start + 1 + len(drafts[key]) for key, _, start, _, _ in requests],
+                [start + 1 + len(planned_drafts[key]) for key, _, start, _, _ in requests],
                 self.bindings.cache_groups,
                 defer_ownership=True,
             )
-            step = ledger.begin_decode(requests, drafts=drafts)
+            step = ledger.begin_decode(requests, drafts=planned_drafts)
             try:
                 return self.resources.lower_dspark_decode(model=model, batch=batch)
             except Exception:
                 ledger.abort(step, self._reset_request)
                 raise
-
-    def run_dspark_prefill_batch(self, batch):
-        """Consume the typed DSpark prefill payload from a serving batch."""
-        dispatch = DSparkPrefillDispatch.from_batch(batch)
-        return self.run_dspark_prefill(
-            dispatch.request_id,
-            slot=dispatch.slot,
-            generation=dispatch.generation,
-            prompt_length=dispatch.prompt_length,
-            anchor=dispatch.anchor,
-            stages=dispatch.stages,
-            lowered=dispatch.lowered,
-        )
 
     def run_dspark_decode_batch(self, batch):
         """Consume the typed DSpark decode payload from a serving batch."""
@@ -1631,7 +1640,6 @@ class V41ModelRunner:
                     stages=dispatch.stages,
                     accepted_counts=dispatch.accepted_counts,
                     last_sampled=dispatch.last_sampled,
-                    draft_ids=dispatch.draft_ids,
                     lowered=dispatch.lowered,
                     request_ranks=dispatch.request_ranks,
                 )
@@ -1649,7 +1657,7 @@ class V41ModelRunner:
                 ledger.abort(step, self._reset_request)
                 raise
 
-def compile_prefill_fwd(compiler, lib_root, topology):
+def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
     decode_topology = SegmentTopology.for_decode(tp=topology.tp, dp=topology.dp)
     load_segment_modules(lib_root, decode_topology)
@@ -1659,14 +1667,17 @@ def compile_prefill_fwd(compiler, lib_root, topology):
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
                     "--moe-tokens", str(decode_topology.local_capacity)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
+        entry_module = (importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd_dspark")
+                        if dspark else module)
     finally:
         sys.argv = previous_argv
     if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
         raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
     if module.MOE_TOKENS != decode_topology.local_capacity:
         raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
-    entry = module.l3_prefill_fwd
-    return compiler.compile("v41_prefill_fwd", entry), tuple(entry.param_names)
+    entry = entry_module.l3_prefill_fwd_dspark if dspark else entry_module.l3_prefill_fwd
+    name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
+    return compiler.compile(name, entry), tuple(entry.param_names)
 
 
 # segment_inputs
@@ -1799,10 +1810,17 @@ class HostEngramResources:
         # be handled by the same stack operation.
         self.wkv_scale = shared(torch.cat(scale_values, dim=0))
         self.weight = shared(torch.stack(gate_values))
+        self.token_map = self.host.token_map.to(torch.int32).contiguous().share_memory_()
+        self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
+        self.primes = self.host.primes.reshape(len(layers), -1).to(torch.int32).contiguous().share_memory_()
+        self.offsets = self.host.offsets.to(torch.int32).contiguous().share_memory_()
 
     @property
     def inherited_host_tensors(self):
-        return self.wkv, self.wkv_scale, self.weight
+        return (
+            self.wkv, self.wkv_scale, self.weight,
+            self.token_map, self.multipliers, self.primes, self.offsets,
+        )
 
     def release_request(self, request_id):
         self.host.release_request(request_id)
@@ -1831,11 +1849,30 @@ class HostEngramResources:
 
 
 class ResidentEngramWeights:
-    def __init__(self, worker, host):
+    def __init__(self, worker, host, *, external_domain=False):
         self.worker = worker
         self.host = host
-        self._owned = [worker.alloc_stacked_tensor(value) for value in (
-            host.wkv, host.wkv_scale, host.weight)]
+        self._owned = []
+        self._domain = None
+        self.scales = None
+        self.payload = None
+        try:
+            for value in (host.wkv, host.wkv_scale, host.weight):
+                self._owned.append(worker.alloc_stacked_tensor(value))
+            if external_domain:
+                with host.window_sources.open() as sources:
+                    self._domain = worker.create_comm_domain(
+                        members=tuple(range(host.window_sources.ranks)),
+                        buffers=host.window_sources.domain_buffer_specs(),
+                        memory_source="host",
+                        workspace_engines=(),
+                        window_sources=sources,
+                    )
+                self.scales = self._domain.tensor("engram_scale")
+                self.payload = self._domain.tensor("engram_payload")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def wkv(self):
@@ -1850,9 +1887,25 @@ class ResidentEngramWeights:
         return self._owned[2]
 
     def close(self):
+        first_error = None
+        if self._domain is not None:
+            domain = self._domain
+            self._domain = None
+            self.scales = None
+            self.payload = None
+            try:
+                domain.release()
+            except BaseException as exc:
+                first_error = exc
         for value in reversed(self._owned):
-            self.worker.free_stacked_tensor(value)
+            try:
+                self.worker.free_stacked_tensor(value)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         self._owned.clear()
+        if first_error is not None:
+            raise first_error
 
 
 def gather_swa_rope_rows(
@@ -2147,7 +2200,8 @@ class PrefillMetadataResources:
 
     def __init__(self, topology, *, max_seq_len, max_requests, window_pages,
                  c2a_pages, c1a_pages, rope_tables, compressed_rope_tables,
-                 full_hidden_size=None, dspark_hidden_size=None, engram_k=6144):
+                 full_hidden_size=None, dspark_hidden_size=None, engram_k=6144,
+                 dspark_prefill=False):
         if any(type(value) is not int or value <= 0 for value in
                (max_seq_len, max_requests, window_pages, c2a_pages, c1a_pages)):
             raise ValueError("prefill metadata capacities must be positive integers")
@@ -2164,6 +2218,7 @@ class PrefillMetadataResources:
         self.compressed_pages = {"c2a": c2a_pages, "c1a": c1a_pages}
         self.fields = {}
         self.full_hidden_size = full_hidden_size
+        self.dspark_prefill = bool(dspark_prefill)
         if full_hidden_size is not None and (type(full_hidden_size) is not int or full_hidden_size <= 0):
             raise ValueError("full prefill hidden size must be positive")
         if dspark_hidden_size is not None and (
@@ -2232,9 +2287,12 @@ class PrefillMetadataResources:
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
             shared("full_logit_rows", (world, 16), torch.int32, -1)
         if dspark_hidden_size is not None:
-            # The target hidden is an output of the complete backbone and is
-            # retained for the following DSpark drafter dispatch.
             shared("dspark_target_hidden", (world, tokens, dspark_hidden_size), torch.bfloat16)
+        if self.dspark_prefill:
+            shared("draft_num_tokens", (world, 1), torch.int32, 0)
+            shared("draft_context_slots", (world, DSPARK_DRAFT_LAYERS, tokens), torch.int64, -1)
+            shared("draft_context_rope_cos", (world, tokens, width), torch.float32, 0)
+            shared("draft_context_rope_sin", (world, tokens, width), torch.float32, 0)
 
     @property
     def inherited_host_tensors(self):
@@ -2326,14 +2384,44 @@ class PrefillMetadataResources:
                 f["full_token_requests"][:, stage].copy_(f[family + "_request_ids"])
                 f["full_query_starts"][:, stage].copy_(f[family + "_query_start_loc"])
             f["full_logit_rows"].fill_(-1)
+            stage_draft = "draft_context_slots" in f
+            if stage_draft:
+                f["draft_num_tokens"].zero_()
+                f["draft_context_slots"].fill_(-1)
+                f["draft_context_rope_cos"].zero_()
+                f["draft_context_rope_sin"].zero_()
             per_rank = [0] * self.topology.world
             rows_per_rank = [0] * self.topology.world
+            cos_table, sin_table = self.tables[""]
             for request in step.requests:
                 rank = request.partition
                 slot = per_rank[rank]
                 if slot >= 16:
                     raise ValueError("full prefill supports at most 16 output requests per rank")
-                f["full_logit_rows"][rank, slot] = rows_per_rank[rank] + len(request.token_ids) - 1
+                row_offset = rows_per_rank[rank]
+                f["full_logit_rows"][rank, slot] = row_offset + len(request.token_ids) - 1
+                if stage_draft:
+                    if self.topology.tp != 1:
+                        raise ValueError("DSpark prefill draft context KV requires TP1")
+                    state_slot = request.state_slot
+                    if not 0 <= state_slot < DSPARK_MAX_BATCH_PER_DP:
+                        raise ValueError("DSpark prefill state slot exceeds draft cache capacity")
+                    window_start = max(0, request.prompt_length - DSPARK_WINDOW)
+                    keep_start = max(request.start, window_start)
+                    keep_end = request.end
+                    if keep_start < keep_end:
+                        local_start = keep_start - request.start
+                        local_end = keep_end - request.start
+                        row_slice = slice(row_offset + local_start, row_offset + local_end)
+                        positions = torch.arange(keep_start, keep_end, dtype=torch.int64)
+                        draft_slots = (
+                            (state_slot * 3 + (positions // DSPARK_WINDOW) % 3) * DSPARK_WINDOW
+                            + (positions % DSPARK_WINDOW)
+                        )
+                        f["draft_context_slots"][rank, :, row_slice] = draft_slots.unsqueeze(0)
+                        f["draft_context_rope_cos"][rank, row_slice].copy_(cos_table[positions])
+                        f["draft_context_rope_sin"][rank, row_slice].copy_(sin_table[positions])
+                        f["draft_num_tokens"][rank, 0] += keep_end - keep_start
                 rows_per_rank[rank] += len(request.token_ids)
                 per_rank[rank] += 1
             return counts
@@ -2359,7 +2447,10 @@ class PrefillMetadataResources:
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
         }
-        for name in ("engram_ids", "dspark_target_hidden"):
+        for name in (
+            "engram_ids", "dspark_target_hidden", "draft_num_tokens",
+            "draft_context_slots", "draft_context_rope_cos", "draft_context_rope_sin",
+        ):
             if name in f:
                 names[name] = name
         return {name: f[source] for name, source in names.items()}
@@ -2519,7 +2610,8 @@ class PrefillForwardSegment:
     """Run the lib's complete 40-layer prefill using resident decode weights."""
 
     def __init__(self, worker, program, param_names, run_config, topology,
-                 weights, metadata, cache, final, engram=None):
+                 weights, metadata, cache, final, engram=None, *,
+                 dspark_weights=None, dspark_cache=None):
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
@@ -2542,6 +2634,29 @@ class PrefillForwardSegment:
                 x_hc_out=self.residual, pre_mix_out=self.pre_mix,
                 logits=final.host.logits, sampled_ids=final.host.sampled_ids,
             )
+            if ("dspark_target_hidden" in self.param_names
+                    and "dspark_target_hidden" not in self.arguments):
+                self.dspark_target_hidden = alloc_device_buffer(
+                    worker, (topology.world, topology.local_capacity, DSPARK_MAIN_HIDDEN_SIZE),
+                    torch.bfloat16, stacked=True)
+                self._owned.append(self.dspark_target_hidden)
+                self.arguments["dspark_target_hidden"] = self.dspark_target_hidden
+            else:
+                self.dspark_target_hidden = None
+            if "draft_window_cache" in self.param_names:
+                if dspark_weights is None or dspark_cache is None:
+                    raise MissingCompositeInterface(
+                        "V4.1 DSpark prefill requires resident draft weights and cache"
+                    )
+                self.arguments.update(
+                    draft_main_proj_weight=dspark_weights.full("main_proj_weight"),
+                    draft_main_proj_scale=dspark_weights.full("main_proj_scale"),
+                    draft_main_norm_weight=dspark_weights.full("main_norm_weight"),
+                    draft_wkv=dspark_weights.full("wkv"),
+                    draft_wkv_scale=dspark_weights.full("wkv_scale"),
+                    draft_kv_norm_weight=dspark_weights.full("kv_norm_weight"),
+                    draft_window_cache=dspark_cache.window_cache,
+                )
             # Keep the binding readable against one older cached prefill
             # artifact while the source tree tracks the current lib ABI.
             for name in _SAMPLING_INPUTS:
@@ -2554,8 +2669,14 @@ class PrefillForwardSegment:
                                       engram_weight=engram.weight)
             elif "engram_ids" not in param_names:
                 self.arguments.pop("engram_ids", None)
+            _bind_engram_window_arguments(self.arguments, self.param_names, engram, phase="prefill")
             if len(self.param_names) != len(set(self.param_names)) or set(self.param_names) != set(self.arguments):
-                raise ValueError("lib full prefill ABI differs from the serving binding")
+                missing = sorted(set(self.param_names) - set(self.arguments))
+                extra = sorted(set(self.arguments) - set(self.param_names))
+                raise ValueError(
+                    f"lib full prefill ABI differs from the serving binding: "
+                    f"missing={missing} extra={extra}"
+                )
         except BaseException:
             self.close()
             raise
@@ -2589,6 +2710,31 @@ class PrefillForwardSegment:
         self._owned.clear()
 
 
+class _DSparkProjectionWeights(StackedDeviceTensor):
+    """Resolve the compiler's singleton rank slice to one resident NZ shard."""
+
+    def __init__(self, worker, shards, shape, worker_ids):
+        from pypto.ir.param_info import block_nz_shape
+
+        super().__init__(shards, shape, worker_ids)
+        blocked_shape = tuple(block_nz_shape(shape[1:], self.dtype))
+        self._blocked_views = tuple(
+            worker.view_tensor(shard, blocked_shape, worker_id=rank)
+            for shard, rank in zip(self.shards, self.worker_ids, strict=True)
+        )
+
+    def __getitem__(self, index):
+        if isinstance(index, tuple) and index and isinstance(index[0], slice):
+            rank = index[0]
+            if (type(rank.start) is int and 0 <= rank.start < len(self.shards)
+                    and rank.stop == rank.start + 1 and rank.step in (None, 1)):
+                view = self._blocked_views[rank.start]
+                full_axes = tuple(slice(0, size) for size in view.shape[1:])
+                if index[1:] == full_axes:
+                    return view
+        return super().__getitem__(index)
+
+
 class ResidentDSparkWeights:
     """Upload deferred DSpark weights one EP rank and layer at a time.
 
@@ -2598,8 +2744,6 @@ class ResidentDSparkWeights:
     """
 
     def __init__(self, worker, model_dir, world, *, native_moe=False):
-        from pypto.runtime import StackedDeviceTensor
-
         from .dspark_weights import V41DSparkWeightContract
         from .weight_loader import V41WeightLoader
 
@@ -2623,8 +2767,11 @@ class ResidentDSparkWeights:
                     self._owned.append((rank, shard))
                     self._copy(worker, shard, value, rank)
                     shards.append(shard)
-                self.tensors[name] = StackedDeviceTensor(
-                    tuple(shards), (world, *value.shape), tuple(range(world)))
+                shape, worker_ids = (world, *value.shape), tuple(range(world))
+                if name == "main_proj_weight":
+                    self.tensors[name] = _DSparkProjectionWeights(worker, shards, shape, worker_ids)
+                else:
+                    self.tensors[name] = StackedDeviceTensor(shards, shape, worker_ids)
 
             layer_shapes = {}
             layer_handles = {}
@@ -2757,7 +2904,7 @@ class _DSparkDeviceState:
 
 
 class ResidentDSparkBuffers:
-    """Persistent device state and scratch buffers for the DSpark composites."""
+    """Persistent device state, scratch, and RoPE buffers for proposal-first DSpark decode."""
 
     def __init__(self, worker, host_resources):
         from .dspark_resources import DSparkHostState
@@ -2766,34 +2913,25 @@ class ResidentDSparkBuffers:
         self.host = host_resources
         self._owned = []
         try:
-            self.state = DSparkHostState(*(
-                self._alloc(value) for value in host_resources.state.values()
-            ))
+            self.state = DSparkHostState(
+                slot_ids=host_resources.state.slot_ids,
+                generations=host_resources.state.generations,
+                tokens=self._alloc(host_resources.state.tokens),
+                meta=self._alloc(host_resources.state.meta),
+            )
             self.decode_workspace = {
-                name: self._alloc(value) for name, value in host_resources.decode_workspace.items()
+                name: self._alloc(host_resources.decode_workspace[name])
+                for name in _DSPARK_RESIDENT_DECODE_SCRATCH
             }
-            self.prefill_workspace = {}
-            for name, value in host_resources.prefill_workspace.items():
-                # Common buffers are intentionally shared between the two
-                # phases; dynamic prompt-axis buffers have distinct shapes.
-                common = host_resources.decode_workspace.get(name)
-                if common is value:
-                    self.prefill_workspace[name] = self.decode_workspace[name]
-                else:
-                    self.prefill_workspace[name] = self._alloc(value)
-            self.cache_tables = {name: self._alloc(value)
-                                 for name, value in host_resources.cache_tables.items()}
-            self.rope_tables = {name: self._alloc(value)
-                                for name, value in host_resources.rope_tables.items()}
+            self.rope_tables = {
+                name: self._alloc(value)
+                for name, value in host_resources.rope_tables.items()
+            }
         except BaseException:
             self.close()
             raise
 
     def _alloc(self, host):
-        # Counts have the public Tensor[EP] ABI, without a leading shard axis.
-        # Their pre-fork shared storage is replicated by the runtime at dispatch.
-        if host.ndim == 1:
-            return host
         value = alloc_device_buffer(self.worker, tuple(host.shape), host.dtype, stacked=True)
         self._owned.append(value)
         self._copy(host, value)
@@ -2808,31 +2946,45 @@ class ResidentDSparkBuffers:
                 destination = destination()
             self.worker.copy_to(
                 destination, host[rank].data_ptr(),
-                host[rank].numel() * host.element_size(), dst_offset=0, worker_id=rank,
+                host[rank].numel() * host.element_size(), dst_offset=0,
+                worker_id=device.worker_ids[rank],
             )
 
-    def sync(self, name, *, phase="decode"):
-        host = self.host.for_phase(phase).get(name)
-        device = (self.prefill_workspace if phase == "prefill" else self.decode_workspace).get(name)
-        if host is None or device is None:
-            raise ValueError(f"unknown DSpark {phase} workspace field: {name}")
-        self._copy(host, device)
+    def _copy_slot_header(self, rank: int, slot: int) -> None:
+        from .dspark_resources import _STATE_HEADER_WIDTH
 
-    def sync_state(self):
-        for host, device in zip(self.host.state.values(), self.state.values(), strict=True):
-            self._copy(host, device)
-
-    def sync_cache_tables(self):
-        for name, device in self.cache_tables.items():
-            self._copy(self.host.cache_tables[name], device)
-
-    def reset_slot(self, rank, slot, generation):
         host = self.host.state
-        host.tokens[rank, slot].zero_()
-        host.meta[rank, slot].zero_()
-        host.meta[rank, slot, 1] = generation
-        self._copy(host.tokens, self.state.tokens)
-        self._copy(host.meta, self.state.meta)
+        tokens_row = host.tokens[rank, slot]
+        tokens_bytes = tokens_row.numel() * tokens_row.element_size()
+        tokens_shard = self.state.tokens.shards[rank]
+        tokens_dst = tokens_shard.data_ptr() if callable(tokens_shard.data_ptr) else tokens_shard.data_ptr
+        self.worker.copy_to(
+            tokens_dst, tokens_row.data_ptr(), tokens_bytes,
+            dst_offset=slot * tokens_bytes, worker_id=self.state.tokens.worker_ids[rank],
+        )
+        meta_row_bytes = host.meta.shape[2] * host.meta.element_size()
+        meta_header = host.meta[rank, slot, :_STATE_HEADER_WIDTH]
+        meta_shard = self.state.meta.shards[rank]
+        meta_dst = meta_shard.data_ptr() if callable(meta_shard.data_ptr) else meta_shard.data_ptr
+        self.worker.copy_to(
+            meta_dst, meta_header.data_ptr(),
+            meta_header.numel() * meta_header.element_size(),
+            dst_offset=slot * meta_row_bytes, worker_id=self.state.meta.worker_ids[rank],
+        )
+
+    def initialize_slot(
+        self, rank: int, slot: int, *, generation: int, prompt_length: int,
+        anchor_token: int, position_limit: int,
+    ) -> None:
+        self.host.state.initialize_slot(
+            rank, slot, generation=generation, prompt_length=prompt_length,
+            anchor_token=anchor_token, position_limit=position_limit,
+        )
+        self._copy_slot_header(rank, slot)
+
+    def reset_slot(self, rank: int, slot: int, generation: int) -> None:
+        self.host.state.reset_slot(rank, slot, generation=generation)
+        self._copy_slot_header(rank, slot)
 
     def close(self):
         for tensor in reversed(self._owned):
@@ -2841,28 +2993,25 @@ class ResidentDSparkBuffers:
 
 
 # resident_resources
-# Names the Lib's DSpark decode program must expose as resident device buffers.
-# The refactored Lib decode ABI (b127ab43 onward, merged as eac6fb1f) no longer
-# carries "target_hidden", "context_valid", or "context_positions" as decode
-# program parameters: the drafter derives its context extent from target_hidden,
-# and the decode program publishes target_hidden_padded instead. The serving
-# still allocates those workspace buffers for the drafter stage, so only the
-# decode-side contract drops them.
+# Names the Lib's proposal-first DSpark decode program exposes as resident
+# device scratch. Only the tiny acceptance/width outputs return to the host.
 _DSPARK_RESIDENT_DECODE_SCRATCH = frozenset((
     "x_hc", "pre_mix", "position_ids", "request_ids", "window_slots", "window_indices",
     "c2a_slots", "c1a_slots", "query_starts", "target_hidden_padded",
-    "num_sampled", "anchor_ids", "first_query_positions",
+    "target_sampled_ids", "num_sampled", "anchor_ids", "first_query_positions",
     "context_slots", "context_rope_cos", "context_rope_sin", "query_rope_cos", "query_rope_sin",
-    "draft_head_hidden", "committed",
+    "draft_head_hidden", "draft_ids", "confidences", "committed",
 ))
 
 
 class _DSparkOrchestratorRunner:
     """Adapt the lib's callable stage runner to resident serving resources."""
 
-    def __init__(self, resources, phase):
+    def __init__(self, resources, phase="decode"):
+        if phase != "decode":
+            raise ValueError("DSpark proposal-first orchestrator only supports 'decode'")
         self.resources = resources
-        self.expected = PREFILL_STAGE_ORDER if phase == "prefill" else DECODE_STAGE_ORDER
+        self.expected = DECODE_STAGE_ORDER
         self.index = 0
 
     def __call__(self, _entry, arguments):
@@ -2909,7 +3058,6 @@ class V41ResidentResources:
                      + (() if dspark_host_resources is None
                         else tuple(dspark_host_resources.state.values())
                         + tuple(dspark_host_resources.decode_workspace.values())
-                        + tuple(dspark_host_resources.prefill_workspace.values())
                         + tuple(dspark_host_resources.cache_tables.values())
                         + tuple(dspark_host_resources.rope_tables.values()))
                      + (state_reset, *page_resets.values()))
@@ -2918,9 +3066,17 @@ class V41ResidentResources:
         if weight_bank is not None:
             weight_bank.finish(weight_param_names)
             inherited = tuple(weight_bank.tensors.values()) + inherited
+        use_external_engram = (
+            engram_host is not None
+            and _uses_external_engram_windows(
+                prefill_param_names,
+                weight_param_names,
+                (dspark_param_names or {}).get("decode"),
+            )
+        )
         with ExitStack() as sources:
             worker_kwargs = {}
-            if engram_host is not None:
+            if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
@@ -2937,7 +3093,6 @@ class V41ResidentResources:
         self.dspark_buffers = None
         self.ledger = None
         self._dspark_generations = {}
-        self._dspark_drafter_epochs = {}
         self._owned = []
         self._step = None
         self._inputs = None
@@ -2962,11 +3117,10 @@ class V41ResidentResources:
             self.dspark = None
         self.weights = None
         self.dspark_weight_contract = dspark_weight_contract
-        if dspark_lowering_provider is not None and not (
-                hasattr(dspark_lowering_provider, "lower_prefill")
-                and hasattr(dspark_lowering_provider, "lower_decode")):
+        if dspark_lowering_provider is not None and not hasattr(
+                dspark_lowering_provider, "lower_decode"):
             raise TypeError(
-                "V4.1 DSpark lowering provider must expose lower_prefill and lower_decode"
+                "V4.1 DSpark lowering provider must expose lower_decode"
             )
         self.dspark_lowering_provider: DSparkLoweringProvider | None = dspark_lowering_provider
         self.failed = False
@@ -3006,7 +3160,9 @@ class V41ResidentResources:
                     f"(declared={self._decode_head_param_names}, missing={missing}, extra={extra})"
                 )
             self.engram = (None if engram_host is None else self._own(
-                ResidentEngramWeights(self.worker, engram_host)))
+                ResidentEngramWeights(self.worker, engram_host, external_domain=use_external_engram)))
+            if use_external_engram:
+                _log_host_memory("engram host domain")
             if callable(cache_plan):
                 slots, plan_for_slots = cache_plan(self.worker)
                 cache = allocate_cache_with_retry(
@@ -3080,10 +3236,17 @@ class V41ResidentResources:
                   if name not in _TARGET_DYNAMIC_KEYS}
         target["embedding_weight"] = self.dspark_embedding.tensor
         target.update(final_norm_weight=self.final.norm_weight, lm_head_weight=self.final.head_weight)
-        for name in ("logit_row_indices", "attention_num_tokens", "moe_num_tokens", "state_block_table"):
+        for name in ("attention_num_tokens", "moe_num_tokens", "state_block_table"):
             target[name] = resources.decode_workspace[name]
         target["c2a_index_block_table"] = resources.cache_tables["target_c2a"]
         target["c1a_index_block_table"] = resources.cache_tables["target_c1a"]
+        if self.engram_host is not None:
+            target.update(
+                engram_token_map=self.engram_host.token_map,
+                engram_multipliers=self.engram_host.multipliers,
+                engram_primes=self.engram_host.primes,
+                engram_offsets=self.engram_host.offsets,
+            )
         return target
 
     def _resolve_dspark_state(self, request_id):
@@ -3156,27 +3319,26 @@ class V41ResidentResources:
                 rows_by_rank[rank] = row + 1
                 request_rows.append(row)
             workspace = resources.decode_workspace
-            for value in workspace.values():
-                if isinstance(value, torch.Tensor):
-                    value.zero_()
+            for name in (
+                "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
+                "attention_num_tokens", "moe_num_tokens", "sampling_temperatures",
+                "sampling_seeds", "sampling_positions",
+            ):
+                workspace[name].zero_()
             sampling_params = batch.sampling_params
             if sampling_params and len(sampling_params) != len(request_ids):
                 raise ValueError("DSpark decode sampling parameters must match request order")
             workspace["sampling_top_ks"].fill_(resources.layout.vocab_size)
             workspace["sampling_top_ps"].fill_(1.0)
-            workspace["input_ids"].zero_()
-            workspace["target_positions"].fill_(-1)
-            workspace["active_widths"].zero_()
-            workspace["logit_row_indices"].fill_(-1)
             workspace["state_block_table"].fill_(-1)
+            workspace["engram_history"].fill_(-1)
             tokens = self._host_tensor(batch.token_ids).reshape(-1).tolist()
             # DecodeBatch.seq_lens includes the sampled anchor token, as in
-            # decode_requests; Engram resumes at the preceding committed length.
+            # decode_requests; the anchor sits at seq_len - 1.
             positions = [int(end) - 1 for end in self._host_tensor(batch.seq_lens).reshape(-1).tolist()]
             if len(tokens) != len(request_ids) or len(positions) != len(request_ids):
                 raise ValueError("DSpark decode token and position rows must match requests")
             state = resources.state
-            engram_requests = []
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
                 if not 0 <= rank < resources.layout.dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
@@ -3186,20 +3348,12 @@ class V41ResidentResources:
                     raise ValueError("DSpark scheduler position disagrees with the committed anchor")
                 if request_state.anchor_token is not None and int(tokens[index]) != request_state.anchor_token:
                     raise ValueError("DSpark scheduler token disagrees with the committed anchor")
-                if len(request_state.draft_ids) not in (0, DSPARK_SPECULATIVE_TOKENS):
-                    raise MissingCompositeInterface(
-                        f"DSpark request {request_id!r} has invalid draft state")
-                active_tokens = (int(tokens[index]), *request_state.draft_ids)
-                width = len(active_tokens)
+                width = 1 + request_state.planned_draft_count
                 if not 0 <= positions[index] < positions[index] + width <= request_state.position_limit:
                     raise ValueError("DSpark active target rows exceed the request position limit")
                 slot, generation = self._resolve_dspark_state(request_id)
                 state.slot_ids[rank, row] = slot
                 state.generations[rank, row] = generation
-                workspace["input_ids"][rank, row, :width] = torch.tensor(active_tokens, dtype=torch.int64)
-                workspace["target_positions"][rank, row, :width] = torch.arange(
-                    int(positions[index]), int(positions[index]) + width,
-                    dtype=torch.int32)
                 if sampling_params:
                     start = row * DSPARK_ROWS_PER_REQUEST
                     # Key each draw by the predicted token position, including
@@ -3208,108 +3362,61 @@ class V41ResidentResources:
                         workspace, rank, slice(start, start + width), request_id, sampling_params[index],
                         position=positions[index] + 1, width=width, vocab_size=resources.layout.vocab_size,
                     )
-                workspace["active_widths"][rank, row] = width
-                workspace["zero_prefill_tokens"][rank, row] = 0
                 workspace["state_block_table"][rank, row, 0] = slot
-                workspace["logit_row_indices"][rank, row] = row * DSPARK_ROWS_PER_REQUEST + width - 1
                 workspace["attention_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
                 workspace["moe_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
-                engram_requests.append(RequestSlice(
-                    request_id, rank, slot, int(positions[index]),
-                    active_tokens, request_state.prompt_length,
-                    batch.block_ids_by_group[index],
-                ))
+                if self.engram_host is not None:
+                    history = self.engram_host.host.engram_history_row(request_id, positions[index])
+                    workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
             self._stage_dspark_tables(resources, batch, partitions, request_rows)
-            if self.engram_host is not None:
-                self.engram_host.stage_ids(
-                    self.decode_host.fields["engram_ids"],
-                    ForwardStep("decode", tuple(engram_requests), 0), self.decode_host.topology,
-                    row_stride=DSPARK_ROWS_PER_REQUEST)
             return tuple(partitions), tuple(request_rows)
 
-    def _retain_dspark_prefill(self, step):
-        """Keep only the drafter's visible target taps across prefill chunks."""
-        resources = self.dspark_host_resources
-        if resources is None:
-            return
-        source = self.prefill_host.fields.get("dspark_target_hidden")
-        if source is None:
-            raise MissingCompositeInterface("target prefill did not expose dspark_target_hidden")
-        retained = resources.prefill_workspace["prefill_target_hidden"]
-        capacity = min(DSPARK_WINDOW, retained.shape[1])
-        progress = getattr(self, "_dspark_prefill_progress", {})
-        offsets = [0] * resources.layout.dp_size
-        for request in step.requests:
-            rank = request.partition
-            offset = offsets[rank]
-            size = len(request.token_ids)
-            offsets[rank] += size
-            previous_progress = progress.get(rank)
-            if previous_progress is None or previous_progress[0] != request.request_id:
-                if request.start != max(0, request.shared_prefix_tokens - 128):
-                    raise ValueError("DSpark prefill taps must start at the replay origin")
-                retained_count = 0
-            else:
-                if previous_progress[1] != request.start:
-                    raise ValueError("DSpark prefill taps must continue the same request")
-                retained_count = previous_progress[2]
-            if size >= capacity:
-                retained[rank, :capacity].copy_(source[rank, offset + size - capacity:offset + size])
-                retained_count = capacity
-            else:
-                previous = min(retained_count, capacity - size)
-                if previous:
-                    retained[rank, :previous].copy_(
-                        retained[rank, retained_count - previous:retained_count].clone())
-                retained[rank, previous:previous + size].copy_(source[rank, offset:offset + size])
-                retained_count = previous + size
-            progress[rank] = (request.request_id, request.end, retained_count)
-        self._dspark_prefill_progress = progress
-
-    def _stage_dspark_prefill(self, resources, batch, request_ids, sampled_token_ids):
-        with profile_span('v41.V41ResidentResources._stage_dspark_prefill', cat='v41.host', level='verbose'):
-            if len(request_ids) != 1:
-                raise ValueError("V4.1 DSpark bootstrap currently accepts one terminal request")
-            request_id = str(request_ids[0])
-            partitions = tuple(int(value) for value in getattr(batch, "cache_partitions", (0,)))
-            rank = partitions[0] if partitions else 0
-            slot, generation = self._resolve_dspark_state(request_id)
-            workspace = resources.prefill_workspace
-            for name, value in workspace.items():
-                if name != "prefill_target_hidden" and isinstance(value, torch.Tensor):
-                    value.zero_()
-            workspace["sampled_rows"].fill_(-1)
-            workspace["prefill_positions"].fill_(-1)
-            workspace["prefill_request_ids"].fill_(-1)
-            prompt_length = int(batch.prompt_lens[0])
-            if not 0 < prompt_length <= resources.layout.max_seq_len:
-                raise ValueError("DSpark prefill prompt exceeds the configured context capacity")
-            progress = getattr(self, "_dspark_prefill_progress", {}).get(rank)
-            if progress is None or progress[:2] != (request_id, prompt_length):
-                raise ValueError("DSpark bootstrap requires all target prefill chunks to complete")
-            retained_count = progress[2]
-            if retained_count < min(prompt_length, DSPARK_WINDOW):
-                raise ValueError("DSpark prefill buffer cannot retain the visible draft context")
-            prefix_start = prompt_length - retained_count
-            workspace["prompt_lengths"][rank, 0] = prompt_length
-            workspace["position_limits"][rank, 0] = resources.layout.max_seq_len
-            workspace["sampled_rows"][rank, 0] = 0
-            workspace["next_prefill_tokens"][rank, 0] = int(sampled_token_ids[0])
-            workspace["prefill_counts"][rank, 0] = retained_count
-            workspace["first_query_positions"][rank, 0] = prompt_length
-            workspace["prefill_positions"][rank, :retained_count] = torch.arange(
-                prefix_start, prompt_length, dtype=torch.int32)
-            workspace["prefill_request_ids"][rank, :retained_count] = 0
-            workspace["prefill_sampled_ids"][rank, 0, 0] = int(sampled_token_ids[0])
-            groups = getattr(batch, "block_ids_by_group", ())
-            if len(groups) != 1:
-                raise ValueError("DSpark bootstrap requires one cache allocation")
-            self._stage_dspark_tables(resources, batch, (rank,), (0,))
-            return request_id, slot, generation
+    def initialize_dspark_prefill(self, ledger, request_ids, sampled_token_ids):
+        """Initialize proposal-first slot state directly after prefill sampling."""
+        with profile_span("v41.V41ResidentResources.initialize_dspark_prefill", cat="v41.host", level="verbose"):
+            if self.dspark is None:
+                raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
+            if self.dspark_host_resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark host resources are not initialized")
+            position_limit = self.dspark.states.position_limit
+            for request_id, token_id in zip(request_ids, sampled_token_ids, strict=True):
+                owner = ledger.owners.get(request_id)
+                if owner is None:
+                    raise MissingCompositeInterface(
+                        f"V4.1 DSpark request {request_id!r} has no scheduler state"
+                    )
+                if owner.length != owner.prompt_length:
+                    raise ValueError(
+                        f"DSpark prefill initialization requires a completed prompt for {request_id!r}"
+                    )
+                rank, slot = owner.partition, owner.slot
+                generation = self._dspark_generations.setdefault((rank, slot), 1)
+                if self.dspark_buffers is not None:
+                    self.dspark_buffers.initialize_slot(
+                        rank, slot, generation=generation,
+                        prompt_length=owner.prompt_length,
+                        anchor_token=int(token_id),
+                        position_limit=position_limit,
+                    )
+                else:
+                    self.dspark_host_resources.state.initialize_slot(
+                        rank, slot, generation=generation,
+                        prompt_length=owner.prompt_length,
+                        anchor_token=int(token_id),
+                        position_limit=position_limit,
+                    )
+                self.dspark.record_prefill(
+                    request_id, slot=slot, generation=generation,
+                    prompt_length=owner.prompt_length,
+                    anchor=owner.prompt_length,
+                    anchor_token=int(token_id),
+                )
 
     def _dspark_payload(self, *, model, batch, phase, resources, **extra):
         from .dspark_resources import _DRAFT_MODEL_KEYS, _MARKOV_MODEL_KEYS
 
+        if phase != "decode":
+            raise ValueError("DSpark proposal-first payload builder only supports 'decode'")
         if resources is not self.dspark_host_resources:
             raise ValueError("DSpark payload resources do not belong to this resident worker")
         if self.dspark_weights is None or self.dspark_embedding is None or self.dspark_cache is None:
@@ -3322,54 +3429,18 @@ class V41ResidentResources:
         markov = {name: heads.full(name) for name in _MARKOV_MODEL_KEYS
                   if name in heads.tensors}
         markov["lm_head_weight"] = self.final.head_weight
-        if phase == "decode":
-            ranks, rows = self._stage_dspark_decode(resources, batch)
-            workspace = resources.decode_workspace
-            target = self._build_dspark_target_model(resources)
-            outputs = {name: workspace[name] for name in (
-                "accepted_counts", "accepted_ids", "last_sampled", "draft_ids", "confidences")}
-            outputs["request_rows"] = rows
-            return DSparkLoweredInputs(
-                state=resources.state, workspace=workspace, target_model=target,
-                draft_model=draft, markov_model=markov,
-                cache_tables=resources.cache_tables, rope_tables=resources.rope_tables,
-                outputs=outputs, request_ranks=ranks,
-            )
-        request_id, slot, generation = self._stage_dspark_prefill(
-            resources, batch, extra["request_ids"], extra["sampled_token_ids"])
-        workspace = resources.prefill_workspace
-        outputs = {"draft_ids": workspace["draft_ids"], "request_rows": (0,)}
+        ranks, rows = self._stage_dspark_decode(resources, batch)
+        workspace = resources.decode_workspace
+        target = self._build_dspark_target_model(resources)
+        outputs = {name: workspace[name] for name in (
+            "accepted_counts", "accepted_ids", "last_sampled", "active_widths")}
+        outputs["request_rows"] = rows
         return DSparkLoweredInputs(
-            state=resources.state, workspace=workspace, draft_model=draft,
-            markov_model=markov, cache_tables=resources.cache_tables,
-            rope_tables=resources.rope_tables, outputs=outputs,
-            request_ranks=(int(getattr(batch, "cache_partitions", [0])[0] or 0),),
+            state=resources.state, workspace=workspace, target_model=target,
+            draft_model=draft, markov_model=markov,
+            cache_tables=resources.cache_tables, rope_tables=resources.rope_tables,
+            outputs=outputs, request_ranks=ranks,
         )
-
-    def lower_dspark_prefill(self, *, model, batch, request_ids, sampled_token_ids):
-        """Lower a terminal prefill batch through the serving-owned provider."""
-        provider = self.dspark_lowering_provider
-        if provider is None:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark prefill lowering provider is not configured; "
-                "serving must bind target hidden, state, cache, workspace and outputs"
-            )
-        dispatch = provider.lower_prefill(
-            model=model, batch=batch, request_ids=tuple(request_ids),
-            sampled_token_ids=tuple(int(token) for token in sampled_token_ids),
-        )
-        if not isinstance(dispatch, DSparkPrefillDispatch):
-            if isinstance(dispatch, Mapping):
-                dispatch = DSparkPrefillDispatch.from_batch(
-                    type("DSparkBatch", (), {"dspark_stages": dispatch})()
-                )
-            else:
-                raise TypeError("DSpark prefill lowering provider must return DSparkPrefillDispatch")
-        if dispatch.lowered is None:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark prefill lowering provider returned no complete lowered inputs"
-            )
-        return dispatch
 
     def lower_dspark_decode(self, *, model, batch):
         """Lower one decode batch through the serving-owned provider."""
@@ -3402,7 +3473,8 @@ class V41ResidentResources:
                 raise RuntimeError("full prefill was not registered")
             self._prefill_fwd = PrefillForwardSegment(
                 self.worker, program, names, run_config, topology,
-                self.weights, self.prefill_host, self.cache, self.final, self.engram)
+                self.weights, self.prefill_host, self.cache, self.final, self.engram,
+                dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache)
 
     def _activate_decode(self):
         with profile_span('v41.V41ResidentResources._activate_decode', cat='v41.host', level='verbose'):
@@ -3565,44 +3637,21 @@ class V41ResidentResources:
                 )
             bound = arguments
             if stage == "decode" and self.dspark_buffers is not None:
-                # The composite produces and consumes these intermediates on device.
-                # Retain their existing allocations across calls and return only the
-                # small sampling outputs through the host-backed arguments.
+                # Keep state, RoPE tables, and decode scratch resident on device.
+                # Only the small acceptance/width outputs return to the host.
                 bound = dict(arguments)
+                bound["state_tokens"] = self.dspark_buffers.state.tokens
+                bound["state_meta"] = self.dspark_buffers.state.meta
+                bound["draft_cos"] = self.dspark_buffers.rope_tables["draft_cos"]
+                bound["draft_sin"] = self.dspark_buffers.rope_tables["draft_sin"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
-            reset_windows = False
-            if stage in ("dspark_drafter", "decode"):
-                module = importlib.import_module("models.deepseek_v4_1_flash.dspark_drafter")
-                stride = module.DSPARK_DRAFT_LAYERS
-                key = id(program.compiled)
-                epoch = self._dspark_drafter_epochs.get(key, 1)
-                # The pinned A5 int32 AtomicAdd signal stops advancing at 2048.
-                # Reuse the prefill epoch bound before a three-layer call crosses it.
-                reset_windows = epoch + stride - 1 > 512
-                if reset_windows:
-                    epoch = 1
-                if epoch + stride - 1 > (2**31 - 1) // 2:
-                    raise OverflowError("DSpark communication epoch exhausted; recreate worker")
-                # These windows persist across both bootstrap and decode. Allocate
-                # epochs at dispatch, so repeated lowering cannot consume them and
-                # replaying an already lowered payload cannot reuse old signals.
-                bound = dict(bound, moe_epoch=epoch)
-            if reset_windows:
-                previous_reset = self.worker._reset_persistent_windows
-                self.worker._reset_persistent_windows = True
-            try:
-                with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
-                    self.worker.run(program.compiled,
-                                    *(bound[name] for name in param_names), config=self.run_config)
-            finally:
-                if reset_windows:
-                    self.worker._reset_persistent_windows = previous_reset
-            if stage in ("dspark_drafter", "decode"):
-                self._dspark_drafter_epochs[key] = epoch + stride
+            with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+                self.worker.run(program.compiled,
+                                *(bound[name] for name in param_names), config=self.run_config)
 
-    def _run_dspark_orchestrator(self, lowered: DSparkLoweredInputs, *, phase: str) -> None:
-        """Run the lib-owned orchestration against resident compiled stages."""
+    def _run_dspark_orchestrator(self, lowered: DSparkLoweredInputs, *, phase: str = "decode") -> None:
+        """Run the proposal-first DSpark decode entry against resident stages."""
         with profile_span('v41.V41ResidentResources._run_dspark_orchestrator', cat='v41.host', level='verbose'):
             if not isinstance(lowered, DSparkLoweredInputs):
                 raise TypeError("DSpark orchestration requires lowered serving inputs")
@@ -3611,6 +3660,7 @@ class V41ResidentResources:
             except (TypeError, ValueError) as exc:
                 raise MissingCompositeInterface(str(exc)) from exc
             required_mappings = (
+                ("target_model", lowered.target_model),
                 ("draft_model", lowered.draft_model),
                 ("markov_model", lowered.markov_model),
                 ("cache_tables", lowered.cache_tables),
@@ -3623,19 +3673,7 @@ class V41ResidentResources:
                 )
             runner = _DSparkOrchestratorRunner(self, phase)
             try:
-                kwargs = dict(
-                    moe_epoch=lowered.moe_epoch,
-                    logits_epoch=lowered.logits_epoch,
-                )
-                if phase == "prefill":
-                    module = importlib.import_module("models.deepseek_v4_1_flash.dspark_init")
-                    module.dspark_init(
-                        runner, lowered.state, lowered.workspace, lowered.draft_model,
-                        lowered.markov_model, lowered.cache_tables, lowered.rope_tables,
-                        **kwargs,
-                    )
-                else:
-                    runner(None, self._dspark_decode_arguments(lowered))
+                runner(None, self._dspark_decode_arguments(lowered))
                 runner.finish()
             except MissingCompositeInterface:
                 raise
@@ -3644,11 +3682,11 @@ class V41ResidentResources:
                 raise RuntimeError(f"V4.1 DSpark {phase} orchestration failed") from exc
 
     def _dspark_decode_arguments(self, lowered):
-        """Bind the Lib recurrent composite without rebuilding its device graph."""
+        """Bind the Lib proposal-first decode composite without rebuilding its device graph."""
         target = lowered.target_model
         arguments = dict(lowered.workspace)
         arguments.update({name: value for name, value in target.items() if name not in (
-            "embedding_weight", "logit_row_indices", "attention_num_tokens", "moe_num_tokens",
+            "embedding_weight", "attention_num_tokens", "moe_num_tokens",
         )})
         arguments.update(
             slot_ids=lowered.state.slot_ids, generations=lowered.state.generations,
@@ -3662,7 +3700,6 @@ class V41ResidentResources:
             draft_table=lowered.cache_tables["draft"],
             draft_cos=lowered.rope_tables["draft_cos"], draft_sin=lowered.rope_tables["draft_sin"],
             attention_num_tokens=target["attention_num_tokens"], moe_num_tokens=target["moe_num_tokens"],
-            moe_epoch=lowered.moe_epoch, logits_epoch=lowered.logits_epoch,
         )
         arguments.update({"draft_" + name: value for name, value in lowered.draft_model.items()})
         arguments.update({"markov_" + name: value for name, value in lowered.markov_model.items()})
@@ -3709,7 +3746,7 @@ class V41ResidentResources:
 
     @staticmethod
     def _dspark_output_row(value, *, rank, row, kind):
-        vector_output = kind in ("accepted_ids", "draft_ids")
+        vector_output = kind in ("accepted_ids",)
         if value.ndim == 1:
             # Single-request lowering may expose a token vector directly.
             if vector_output:
@@ -3761,40 +3798,8 @@ class V41ResidentResources:
             rows = tuple(rows)
         return tuple(ranks), rows
 
-    def run_dspark_prefill(self, request_id, *, slot, generation, prompt_length,
-                           anchor, stages, lowered=None):
-        if self.dspark is None:
-            raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
-        if lowered is None:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark prefill output lowering is not implemented: "
-                "serving must bind target hidden/sample outputs and publish draft state"
-            )
-        try:
-            self._run_dspark_orchestrator(lowered, phase="prefill")
-            draft_ids = self._read_dspark_output(lowered, "draft_ids")
-            rank, row = self._dspark_request_rows(lowered, 1)
-            draft_ids = self._dspark_output_row(
-                draft_ids, rank=rank[0], row=row[0], kind="draft_ids")
-            drafts = []
-            if anchor + DSPARK_SPECULATIVE_TOKENS < self.dspark.states.position_limit:
-                self._validate_dspark_token_row(
-                    draft_ids, kind="draft_ids", minimum=DSPARK_SPECULATIVE_TOKENS)
-                drafts = [int(token) for token in draft_ids.tolist()]
-            state = self.dspark.record_bootstrap(
-                request_id, slot=slot, generation=generation,
-                prompt_length=prompt_length, anchor=anchor,
-                draft_ids=drafts,
-                anchor_token=int(lowered.workspace["next_prefill_tokens"][rank[0], row[0]]),
-            )
-            return state
-        except BaseException:
-            self.failed = True
-            raise
-
     def run_dspark_decode(self, request_ids, *, stages, accepted_counts=None,
-                          last_sampled=None, draft_ids=None, lowered=None,
-                          request_ranks=None):
+                          last_sampled=None, lowered=None, request_ranks=None):
         if self.dspark is None:
             raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
         if lowered is None:
@@ -3813,14 +3818,22 @@ class V41ResidentResources:
             counts_tensor = self._read_dspark_output(lowered, "accepted_counts")
             accepted_tensor = self._read_dspark_output(lowered, "accepted_ids")
             sampled_tensor = self._read_dspark_output(lowered, "last_sampled")
-            drafts_tensor = self._read_dspark_output(lowered, "draft_ids")
+            widths_tensor = self._read_dspark_output(lowered, "active_widths")
             ranks, rows = self._dspark_request_rows(lowered, len(request_ids))
-            accepted, counts, sampled, drafts, proposed_counts = [], [], [], [], []
+            accepted, counts, sampled, proposed_counts, raw_updates = [], [], [], [], []
             for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
                 count = int(self._dspark_output_row(
                     counts_tensor, rank=rank, row=row, kind="accepted_counts"))
-                if not 1 <= count <= 6:
+                if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
                     raise ValueError(f"DSpark accepted count for {request_id!r} is outside [1, 6]")
+                width = int(self._dspark_output_row(
+                    widths_tensor, rank=rank, row=row, kind="active_widths"))
+                if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                    raise ValueError(f"DSpark active width for {request_id!r} is outside [1, 6]")
+                if count > width:
+                    raise ValueError(
+                        f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
+                    )
                 ids = self._dspark_output_row(
                     accepted_tensor, rank=rank, row=row, kind="accepted_ids")
                 self._validate_dspark_token_row(
@@ -3829,34 +3842,23 @@ class V41ResidentResources:
                 sampled_token = int(self._dspark_output_row(
                     sampled_tensor, rank=rank, row=row, kind="last_sampled"))
                 state = self.dspark.states.get(request_id)
-                proposed_counts.append(len(state.draft_ids))
                 state.validate_accept(count, sampled_token)
-                draft = []
-                if state.anchor + count + DSPARK_SPECULATIVE_TOKENS < state.position_limit:
-                    draft_row = self._dspark_output_row(
-                        drafts_tensor, rank=rank, row=row, kind="draft_ids")
-                    self._validate_dspark_token_row(
-                        draft_row, kind="draft_ids", minimum=DSPARK_SPECULATIVE_TOKENS)
-                    draft = [int(token) for token in draft_row[:DSPARK_SPECULATIVE_TOKENS].tolist()]
+                proposed_counts.append(width - 1)
+                if state.anchor_token is not None:
+                    raw_updates.append((request_id, state.anchor, (state.anchor_token, *token_ids[:-1])))
                 accepted.append(token_ids)
                 counts.append(count)
                 sampled.append(sampled_token)
-                drafts.append(draft)
             self.dspark.apply_decode_outputs(
-                request_ids, accepted_counts=counts, last_sampled=sampled, draft_ids=drafts,
+                request_ids, accepted_counts=counts, last_sampled=sampled,
             )
-            draft_counts = lowered.outputs.get("draft_counts", lowered.workspace.get("draft_counts"))
-            if draft_counts is None:
-                draft_count_values = proposed_counts
-            else:
-                draft_counts_tensor = self._read_dspark_output(lowered, "draft_counts")
-                draft_count_values = [int(self._dspark_output_row(
-                    draft_counts_tensor, rank=rank, row=row, kind="draft_counts"))
-                    for rank, row in zip(ranks, rows, strict=True)]
+            if self.engram_host is not None:
+                for request_id, start_pos, raw_tokens in raw_updates:
+                    self.engram_host.host.append_raw_tokens(request_id, start_pos, raw_tokens)
             return DecodeResult(
                 hidden_states=None, logits=None,
                 accepted_token_ids=accepted,
-                num_draft_tokens=draft_count_values,
+                num_draft_tokens=proposed_counts,
             )
         except BaseException:
             self.failed = True
@@ -3867,8 +3869,6 @@ class V41ResidentResources:
             if self.closed or step is not self._step:
                 raise ValueError("final output must use the active request step")
             try:
-                if step.phase == "prefill" and self.dspark_host_resources is not None:
-                    self._retain_dspark_prefill(step)
                 if step.sampling_params:
                     sampled = torch.stack([
                         self.final.host.sampled_ids[rank, row, 0]
@@ -3894,16 +3894,18 @@ class V41ResidentResources:
                 rank, slot = owner.partition, owner.slot
                 generation = self.dspark_state_generation(rank, slot) + 1
                 self._dspark_generations[rank, slot] = generation
-                self.dspark_buffers.reset_slot(rank, slot, generation)
+                if self.dspark_buffers is not None:
+                    self.dspark_buffers.reset_slot(rank, slot, generation)
+                else:
+                    self.dspark_host_resources.state.reset_slot(rank, slot, generation=generation)
                 host = self.dspark_host_resources
                 released = host.state.slot_ids[rank] == slot
                 host.state.slot_ids[rank, released] = -1
                 host.state.generations[rank, released] = 0
                 host.cache_tables["draft"][rank, :, released] = -1
-                getattr(self, "_dspark_prefill_progress", {}).pop(rank, None)
                 # Slot-owned pages can be reused after this synchronous reset:
-                # bootstrap overwrites the visible prefix before publishing
-                # the new generation, so stale KV rows remain unreachable.
+                # prefill overwrites the visible draft window before decode
+                # activates the new generation, so stale KV rows stay unreachable.
 
     def release_request(self, request_id):
         if self.engram_host is not None:
@@ -4149,14 +4151,17 @@ def make_production_bindings(
         DecodeWeightBank.validate_abi(decode_names)
 
         startup_started = time.perf_counter()
-        if runtime.num_speculative_tokens:
+        use_dspark = bool(runtime.num_speculative_tokens)
+        if use_dspark:
             decode = None
             decode_counts_are_tensor = False
             dspark_programs, dspark_param_names = compile_decode_fwd_dspark(compiler, root, topology)
         else:
             decode, decode_counts_are_tensor = compile_decode_fwd(compiler, decode_entry, topology)
             dspark_programs, dspark_param_names = {}, {}
-        prefill, prefill_names = compile_prefill_fwd(compiler, root, prefill_topology)
+        prefill, prefill_names = compile_prefill_fwd(
+            compiler, root, prefill_topology, dspark=use_dspark,
+        )
         head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
         decode_head_param_names = tuple(head_entry.param_names)
         decode_head = compiler.compile("v41_generation_head", head_entry)
@@ -4192,8 +4197,12 @@ def make_production_bindings(
         input_host = make_input_host_resources(prefill_topology, plan.weights.config.hidden_size)
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
         final_host = load_final_output_host_resources(model_dir, topology)
+        prefill_host_kwargs = dict(host_kwargs, dspark_hidden_size=None)
         prefill_host = PrefillMetadataResources(
-            prefill_topology, **host_kwargs, full_hidden_size=plan.weights.config.hidden_size)
+            prefill_topology, **prefill_host_kwargs,
+            full_hidden_size=plan.weights.config.hidden_size,
+            dspark_prefill=use_dspark,
+        )
         engram_host = None
         if "engram_ids" in set(decode_names) | set(prefill_names):
             tokenizer_adapter = tokenizer
@@ -4208,13 +4217,17 @@ def make_production_bindings(
                 compiled_rows=abi.ENGRAM_ROWS,
             )
         dspark_host = None
-        if runtime.num_speculative_tokens:
+        if use_dspark:
             from .dspark_resources import DSparkResourceLayout, allocate_dspark_host_resources
 
+            engram_history = (
+                engram_host.host.layout.max_ngram_size - 1
+                if engram_host is not None else DSPARK_ENGRAM_HISTORY
+            )
             dspark_host = allocate_dspark_host_resources(DSparkResourceLayout(
                 dp_size=topology.dp, max_seq_len=max_seq_len,
                 vocab_size=plan.weights.config.vocab_size,
-                max_prefill_tokens=min(max_seq_len, DSPARK_WINDOW),
+                engram_history=engram_history,
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
             # uses the same 32-wide adjacent-pair table as the target.
@@ -4260,8 +4273,7 @@ def make_production_bindings(
                     dspark_host, payload_builder=resident._dspark_payload,
                     state_resolver=resident._resolve_dspark_state,
                     target_param_names=decode_names,
-                    draft_param_names=dspark_param_names["dspark_drafter"],
-                    markov_param_names=dspark_param_names["markov_sample"],
+                    decode_param_names=dspark_param_names["decode"],
                 )
         except BaseException:
             resident.close()

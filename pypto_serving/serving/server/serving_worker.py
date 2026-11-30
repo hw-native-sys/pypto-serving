@@ -945,18 +945,19 @@ class WorkerProcess:
                 if prepared_decode is not None and prepared_decode.error is not None:
                     raise RuntimeError(prepared_decode.error)
                 max_prefill_batch = self.executor.max_prefill_batch_size
+                max_prefill_tokens = getattr(self.executor, "max_prefill_tokens", None)
                 if prepared_decode is not None and prepared_decode.prefill_prepared is not None:
                     # One already packed terminal (possibly mixed-length) prefill.
                     self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
                                         prefill_slot=prepared_decode.buffer_slot, prepared=prepared_decode)
-                elif max_prefill_batch is None:
+                elif max_prefill_batch is None and max_prefill_tokens is None:
                     if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
                         self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
                                             prefill_slot=prepared_decode.buffer_slot)
                     else:
                         self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens)
                 else:
-                    if max_prefill_batch <= 0:
+                    if max_prefill_batch is not None and max_prefill_batch <= 0:
                         raise ValueError("executor max_prefill_batch_size must be positive")
                     for chunk in self._partitioned_prefill_chunks(
                         cmd.prefill_requests,
@@ -967,6 +968,7 @@ class WorkerProcess:
                         max_tokens_per_partition=getattr(
                             self.executor, "max_prefill_tokens_per_partition", None
                         ),
+                        max_tokens=max_prefill_tokens,
                     ):
                         if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
                             self._batch_prefill(chunk, runtime_model, new_tokens,
@@ -1000,14 +1002,20 @@ class WorkerProcess:
     @staticmethod
     def _partitioned_prefill_chunks(
         scheduled: list,
-        max_batch: int,
+        max_batch: int | None,
         *,
         max_requests_per_partition: int = 1,
         max_tokens_per_partition: int | None = None,
+        max_tokens: int | None = None,
     ) -> list[list]:
-        """Pack requests within the executor's per-partition request/token budgets."""
-        if max_batch <= 0 or max_requests_per_partition <= 0:
+        """Pack requests within the executor's batch and per-partition budgets."""
+        if (max_batch is not None and max_batch <= 0) or max_requests_per_partition <= 0:
             raise ValueError("prefill batch and partition request limits must be positive")
+        if max_tokens is not None:
+            if max_tokens <= 0:
+                raise ValueError("prefill total token limit must be positive")
+            if any(len(item.chunk_tokens) > max_tokens for item in scheduled):
+                raise ValueError("prefill request chunk exceeds the total token budget")
         if max_tokens_per_partition is not None:
             if max_tokens_per_partition <= 0:
                 raise ValueError("prefill partition token limit must be positive")
@@ -1018,26 +1026,33 @@ class WorkerProcess:
         while pending:
             chunk = []
             deferred = []
+            chunk_tokens = 0
             partition_counts: dict[int, int] = {}
             partition_tokens: dict[int, int] = {}
             for item in pending:
                 partition = item.cache_partition
-                can_add = len(chunk) < max_batch and (
-                    partition is None or (
-                        partition_counts.get(partition, 0) < max_requests_per_partition
-                        and (
-                            max_tokens_per_partition is None
-                            or partition_tokens.get(partition, 0) + len(item.chunk_tokens)
-                            <= max_tokens_per_partition
+                item_tokens = len(item.chunk_tokens)
+                can_add = (
+                    (max_batch is None or len(chunk) < max_batch)
+                    and (max_tokens is None or chunk_tokens + item_tokens <= max_tokens)
+                    and (
+                        partition is None or (
+                            partition_counts.get(partition, 0) < max_requests_per_partition
+                            and (
+                                max_tokens_per_partition is None
+                                or partition_tokens.get(partition, 0) + item_tokens
+                                <= max_tokens_per_partition
+                            )
                         )
                     )
                 )
                 if can_add:
                     chunk.append(item)
+                    chunk_tokens += item_tokens
                     if partition is not None:
                         partition_counts[partition] = partition_counts.get(partition, 0) + 1
                         partition_tokens[partition] = (
-                            partition_tokens.get(partition, 0) + len(item.chunk_tokens)
+                            partition_tokens.get(partition, 0) + item_tokens
                         )
                 else:
                     deferred.append(item)
@@ -1167,9 +1182,9 @@ class WorkerProcess:
                     completed_token_ids.append(token_id)
                     completed_sampling_params.append(params)
 
-            # MTP prefill needs the first sampled output token to build its
-            # shifted input. Keep that work in the terminal-prefill command so
-            # the first decode only consumes already-initialized device state.
+            # MTP and V4.1 DSpark prefill need the first sampled output token
+            # to seed decode state without blocking first-token delivery on a
+            # separate draft proposal pass.
             if completed_request_ids:
                 self.executor.finalize_prefill(
                     runtime_model,
@@ -1177,24 +1192,6 @@ class WorkerProcess:
                     completed_token_ids,
                     completed_sampling_params,
                 )
-                if (isinstance(getattr(runtime_model, "extra", None), dict)
-                        and runtime_model.extra.get("family") == "deepseek_v41"
-                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                    lower = getattr(self.executor, "lower_dspark_prefill_batch", None)
-                    if not callable(lower):
-                        self._require_v41_dspark_stages(runtime_model, batch, phase="prefill")
-                    for request_id, token_id in zip(
-                        completed_request_ids, completed_token_ids, strict=True
-                    ):
-                        dispatch = lower(
-                            runtime_model,
-                            batch,
-                            request_ids=(request_id,),
-                            sampled_token_ids=(token_id,),
-                        )
-                        self.executor.run_dspark_prefill_batch(
-                            replace(batch, dspark_stages=dispatch)
-                        )
 
     def _resolve_decode_token(self, dr: DecodeRequest) -> int:
         """Return the decode input token, substituting from cache on placeholder.
@@ -1225,11 +1222,13 @@ class WorkerProcess:
                     buffer_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
                 scheduled = cmd.prefill_requests
                 max_batch = self.executor.max_prefill_batch_size
-                if max_batch is not None:
+                max_tokens = getattr(self.executor, "max_prefill_tokens", None)
+                if max_batch is not None or max_tokens is not None:
                     chunks = self._partitioned_prefill_chunks(
                         scheduled, max_batch,
                         max_requests_per_partition=getattr(self.executor, "max_prefill_requests_per_partition", 1),
                         max_tokens_per_partition=getattr(self.executor, "max_prefill_tokens_per_partition", None),
+                        max_tokens=max_tokens,
                     )
                     if len(chunks) != 1:
                         return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)

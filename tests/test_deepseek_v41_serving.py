@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Four-device V4.1 HTTP answer smoke test."""
 
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -51,15 +52,58 @@ def _prompt(tokenizer, question, max_tokens=1024):
     return content
 
 
-def _stop_server(process):
-    if process.poll() is not None:
-        return
-    process.send_signal(signal.SIGINT)
+def _stop_server(process, log_path):
+    """Wait for Simpler teardown and flag forced shutdown or leaked windows."""
+    host_pattern = f"sp-*-h-{process.pid:x}-*"
+    shm_dir = Path("/dev/shm")
+    namespaces = {path.name.split("-", 2)[1] for path in shm_dir.glob(host_pattern)}
+    forced = False
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.send_signal(signal.SIGINT)
     try:
-        process.wait(timeout=30)
+        process.wait(timeout=120)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=10)
+        forced = True
+
+    pg_alive = False
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        if forced or time.monotonic() >= deadline:
+            forced = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+            kill_deadline = time.monotonic() + 10
+            while True:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= kill_deadline:
+                    pg_alive = True
+                    break
+                time.sleep(0.2)
+            break
+        time.sleep(0.2)
+
+    residuals = {path.name for path in shm_dir.glob(host_pattern)}
+    residuals.update(path.name for token in namespaces for path in shm_dir.glob(f"sp-{token}-*"))
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    escalated = "Worker shutdown escalated to SIG" in log_text
+    print(f"V4.1 shutdown exit={process.returncode} forced={forced} "
+          f"escalated={escalated} pg_alive={pg_alive} shm_residuals={sorted(residuals)}",
+          flush=True)
+    if forced or escalated or pg_alive or residuals:
+        raise RuntimeError(
+            f"V4.1 shutdown incomplete: forced={forced}, escalated={escalated}, "
+            f"pg_alive={pg_alive}, shm_residuals={sorted(residuals)}"
+        )
 
 
 @pytest.mark.parametrize("num_speculative_tokens", [0, 5], ids=["k0", "k5"])
@@ -241,9 +285,11 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
             assert any(record["kind"] == "reset" for record in records), records
             print("PREFIX_PAGE_GUARD", json.dumps(records), flush=True)
         finally:
-            _stop_server(process)
-            print("\n--- V4.1 server log (tail) ---", flush=True)
-            print(log_path.read_text(encoding="utf-8", errors="replace")[-20000:], flush=True)
+            try:
+                _stop_server(process, log_path)
+            finally:
+                print("\n--- V4.1 server log (tail) ---", flush=True)
+                print(log_path.read_text(encoding="utf-8", errors="replace")[-20000:], flush=True)
 
     if num_speculative_tokens:
         assert any(
