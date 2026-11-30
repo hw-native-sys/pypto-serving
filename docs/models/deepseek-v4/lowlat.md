@@ -335,8 +335,11 @@ The updated lib prefill ABI has 100 parameters; target-only and native ABIs
 retain 81 and 153. Default projection, causal and ECHO controls are initialized
 explicitly. Experimental prefill mechanisms retain the lib defaults.
 
-A pre-fork registered HC input buffer broadcasts one physical FP32 copy across
-rank views. Typed metadata arenas from lib separate stable page tables from
+A pre-fork registered input buffer shares one BF16 embedding copy across rank
+views. The compact payload is uploaded to each rank and expanded into the
+existing FP32 HC allocation before prefill. The runner uses the packed host
+embeddings already produced by the serving batch builder. Typed metadata
+arenas from lib separate stable page tables from
 per-chunk IDs, positions, RoPE and slot mappings. Stable tables are uploaded
 only when the request generation or source-table revision changes. Device roots
 own their borrowed field views; allocation accounting includes alignment.

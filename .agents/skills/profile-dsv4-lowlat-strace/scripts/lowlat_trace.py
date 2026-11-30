@@ -193,14 +193,18 @@ def _analyze(directory):
     spans = [e for e in events if e.get("ph") == "X"]
     require(REQUIRED_CATEGORIES <= {e.get("cat") for e in spans}, "missing serving trace categories")
     parents, peak = native_parents(events, run)
-    submits = [e for e in spans if e["name"] in ("lowlat.native.submit", "lowlat.prefill.submit")]
+    submits = [
+        e for e in spans if e["name"] in (
+            "lowlat.native.submit", "lowlat.prefill.submit", "lowlat.prefill.expand.submit"
+        )
+    ]
     by_run = {}
     for event in submits:
         identity = event["args"].get("runtime_run_id")
         require(type(identity) is int and identity > 0 and identity not in by_run,
                 "missing or duplicate runtime submit identity")
         by_run[identity] = event
-    require(len(submits) > len(parents), "missing formal prefill submission")
+    require(any(e["name"] == "lowlat.prefill.submit" for e in submits), "missing formal prefill submission")
     text = (directory/"server.log").read_text(errors="replace")
     pid_to_device = {int(p): int(d) for p, d in re.findall(r"\[chip_process pid=(\d+) dev=(\d+)\] ready", text)}
     require(len(pid_to_device) == 8 and set(pid_to_device.values()) == set(run["devices"]),
@@ -236,7 +240,12 @@ def _analyze(directory):
                     f"expected one completed rank invocation: run={identity} device={device}")
     labels, hid_labels = {}, {}
     for identity, event in by_run.items():
-        label = "prefill.cp8" if event["name"] == "lowlat.prefill.submit" else "native."+str(event["args"]["cycles"])+"cycle"
+        if event["name"] == "lowlat.prefill.submit":
+            label = "prefill.cp8"
+        elif event["name"] == "lowlat.prefill.expand.submit":
+            label = "prefill.expand"
+        else:
+            label = "native." + str(event["args"]["cycles"]) + "cycle"
         labels[identity] = label
         for device in run["devices"]:
             inv = executions[identity, device][0]

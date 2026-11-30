@@ -359,8 +359,8 @@ def test_admission_skips_borrowed_weights_but_retains_real_projection_workspace(
         row("o_proj_wo_a_full", [8, 16, 4], "float32", "Out")]}
     config = build_pypto_run_config(platform="a2a3",device_ids=tuple(range(8)))
     program = SimpleNamespace(compiled=SimpleNamespace(prepare=Mock(return_value=object())))
-    programs = SimpleNamespace(single=program,prefill=program,single_metadata=single,prefill_metadata=prefill,
-                               run_config=config,model=object(),context=nullcontext)
+    programs = SimpleNamespace(single=program,prefill=program,prefill_expand=program,single_metadata=single,
+                               prefill_metadata=prefill,run_config=config,model=object(),context=nullcontext)
     pool = SimpleNamespace(prepare_host_templates=lambda size:[],bytes_per_rank=lambda:0)
     monkeypatch.setattr(npu_runner,"LowlatCachePool",lambda *args:pool)
     monkeypatch.setattr(npu_runner,"DecodeTransferSlots",lambda *args:SimpleNamespace(inherited=[]))
@@ -372,9 +372,9 @@ def test_admission_skips_borrowed_weights_but_retains_real_projection_workspace(
         ring_task_window=131072,ring_dep_pool=131072)
     with pytest.raises(BudgetObserved):
         instance.init_kv_cache("m",None,runtime)
-    # 500 resident bytes +4 decode state +256 real scratch.
+    # 500 resident bytes +4 decode state +256 real scratch + compact BF16 input.
     # The541065216byte view extent is already paid by resident weights.
-    instance._check_budget.assert_called_once_with(runtime,760)
+    instance._check_budget.assert_called_once_with(runtime, 760 + 64 * 4096 * 2)
 
 
 # Cache storage and initialization.
@@ -863,6 +863,7 @@ def test_native_bank_uploads_use_prefork_backings_and_request_extent(native_inpu
 def prefill_runner(monkeypatch, phase=None):
     programs = SimpleNamespace(single=SimpleNamespace(compiled=object()), single_metadata={},
                                prefill=SimpleNamespace(compiled=object()), prefill_metadata={},
+                               prefill_expand=SimpleNamespace(compiled=object()),
                                context=nullcontext)
     instance = LowlatModelRunner(programs, None)
     instance.state = LowlatRequestState("r", 1, 8)
@@ -872,16 +873,19 @@ def prefill_runner(monkeypatch, phase=None):
     instance.cache = SimpleNamespace(tables_for=Mock(return_value=({}, object())), release=Mock(), owners={})
     instance.worker = Mock()
     handle = Mock()
-    instance.worker.submit.return_value = handle
+    expansion = Mock()
+    instance.worker.submit.side_effect = (
+        lambda program, *args, **kwargs: expansion if program is programs.prefill_expand.compiled else handle
+    )
     instance.transfers = Mock(poisoned=False)
     instance.transfers.poison.side_effect = lambda: setattr(instance.transfers, "poisoned", True)
     instance.prefill_bindings = {name: SimpleNamespace(shape=(8, 1)) for name in
-        ("sampled_ids", "attn_stage", "x_out", "dspark_target_hidden", "input_ids")}
+        ("sampled_ids", "attn_stage", "x_hc", "x_out", "dspark_target_hidden", "input_ids")}
     instance.weights = SimpleNamespace(lookup_embeddings=Mock(), prefill_bindings=Mock(return_value={}))
     instance.prefill_input = Mock()
-    instance.prefill_input.fill.return_value = torch.zeros((8, 8, 4, 4096), dtype=torch.float32)
+    instance.prefill_input.fill.return_value = torch.zeros((8, 8, 4096), dtype=torch.bfloat16)
     instance.arena = Mock()
-    instance._stage = Mock(return_value={"input_ids": object()})
+    instance._stage = Mock(return_value={"input_ids": object(), "prefill_embedding": object()})
     instance._read_sample = Mock(return_value=42)
     helper = SimpleNamespace(prepare_prefill_metadata=lambda *a, **k: {
         "input_ids_full": torch.zeros((8, 8), dtype=torch.int64),
@@ -912,6 +916,7 @@ def prefill_runner(monkeypatch, phase=None):
 
 def test_prefill_publishes_and_captures_before_committing_cursor_and_releasing_handle(monkeypatch):
     instance, batch, handle = prefill_runner(monkeypatch)
+    batch.input_embeddings = torch.zeros((8, 4096), dtype=torch.bfloat16)
     def complete():
         assert instance.state.pending_handles == [handle]
         assert instance.state.prefilled_tokens == 0
@@ -930,9 +935,61 @@ def test_prefill_publishes_and_captures_before_committing_cursor_and_releasing_h
     instance.prefill_input.end_copy.assert_called_once()
     staged = instance._stage.call_args.args[1]
     assert staged["input_ids"].shape == (8, 8)
+    assert staged["prefill_embedding"].dtype == torch.bfloat16
+    assert "x_hc" not in staged
     assert "input_ids_full" not in staged
     instance.arena.copy.assert_not_called()
+    instance.weights.lookup_embeddings.assert_not_called()
     instance.weights.prefill_bindings.assert_not_called()
+
+
+def test_prefill_expansion_failure_retains_handle_and_blocks_forward(monkeypatch):
+    instance, batch, _ = prefill_runner(monkeypatch)
+    expansion = Mock()
+    expansion.result.side_effect = RuntimeError("expansion failed")
+    instance.worker.submit.side_effect = None
+    instance.worker.submit.return_value = expansion
+    with pytest.raises(RuntimeError, match="expansion failed"):
+        instance.run_prefill(None, batch)
+    assert instance.state.pending_handles == [expansion]
+    assert instance.state.prefilled_tokens == 0
+    instance.transfers.poison.assert_called_once()
+    assert instance.worker.submit.call_count == 1
+
+
+def test_native_start_reuses_validated_frames_and_seeds_rank_zero_once(monkeypatch):
+    from pypto_serving.model.deepseek_lowlat import native_runtime
+
+    runtime = native_runtime.NativeRuntime.__new__(native_runtime.NativeRuntime)
+    runtime.state, runtime.frames, runtime._frame_anchor_count = None, None, None
+    runtime.next_epoch = 1
+    runtime.worker, runtime.arena, runtime.config = Mock(), Mock(), object()
+    runtime.outputs, runtime.hosts = [{}], [{}]
+    runtime.programs = SimpleNamespace(native={1: SimpleNamespace(compiled=object())}, native_metadata={})
+    draft = SimpleNamespace(shards=[SimpleNamespace(data_ptr=16)])
+    history = SimpleNamespace(shards=[SimpleNamespace(data_ptr=32), SimpleNamespace(data_ptr=48)])
+    runtime.common = {"d_kv_caches": draft, "s_history_ring": history, "s_request_state": object()}
+    seed = torch.full((2, 2), 3, dtype=torch.bfloat16)
+    runtime.history = Mock()
+    runtime.history.ready.return_value = seed
+    runtime.inputs = SimpleNamespace(
+        state=torch.zeros((8, 4), dtype=torch.int64),
+        prepare_banks=lambda **args: args["max_output_tokens"] - 1,
+        upload_banks=Mock(side_effect=lambda _arena, _owners, n: {"bank": n}),
+        zero_draft_cache=torch.zeros(2, dtype=torch.bfloat16),
+        zero_history=torch.zeros_like(seed),
+    )
+    validated_frames = Mock(side_effect=lambda *args: SimpleNamespace(idle=lambda: True))
+    monkeypatch.setattr(native_runtime, "NativeFrames", validated_frames)
+    for generation, outputs in enumerate((4, 4, 7), 1):
+        runtime.start(context=SimpleNamespace(prompt_tokens=8, max_output_tokens=outputs),
+                      generation=generation, token=42, rope_cos=None, rope_sin=None)
+        rank_zero = [call.args for call in runtime.worker.copy_to.call_args_list if call.args[0] == 32]
+        assert rank_zero == [(32, seed.data_ptr(), seed.numel() * seed.element_size())]
+        runtime.worker.copy_to.reset_mock()
+        runtime.release()
+    assert runtime.inputs.upload_banks.call_count == 3
+    assert [call.args[3]["bank"] for call in validated_frames.call_args_list] == [3, 6]
 
 
 @pytest.mark.parametrize("phase", ["cache_init", "copy", "submit", "result", "capture", "no_submit", "no_wait"])

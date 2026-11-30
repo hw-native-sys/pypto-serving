@@ -36,6 +36,7 @@ class NativeRuntime:
         self.hosts = allocate_native_hosts(frame_count)
         self.common, self.outputs = {}, [{} for _ in range(frame_count)]
         self.frames = None
+        self._frame_anchor_count = None
         self.state = None
         self.next_epoch = 1
         self.static = {}
@@ -74,6 +75,10 @@ class NativeRuntime:
         return result
 
     def allocate(self, runner):
+        if self.state is not None or (self.frames is not None and not self.frames.idle()):
+            raise RuntimeError("cannot replace native bindings while a request or frame is active")
+        self.frames = None
+        self._frame_anchor_count = None
         self.arena, self.worker, self.config = runner.arena, runner.worker, runner.run_config
         self.common = self.programs.draft_weights.upload(self.arena)
         aliases = {**runner.weights.owners, **runner.cache.owners, **runner.decode_bindings}
@@ -113,24 +118,28 @@ class NativeRuntime:
         count = self.inputs.prepare_banks(prompt_tokens=context.prompt_tokens,
                                           max_output_tokens=context.max_output_tokens,
                                           rope_cos=rope_cos, rope_sin=rope_sin)
-        common = dict(self.common)
-        common.update(self.inputs.upload_banks(self.arena, self.common, count))
+        banks = self.inputs.upload_banks(self.arena, self.common, count)
         for rank, shard in enumerate(self.common["d_kv_caches"].shards):
             host = self.inputs.zero_draft_cache
             self.worker.copy_to(shard.data_ptr, host.data_ptr(), host.numel()*host.element_size(), worker_id=rank)
-        for rank, shard in enumerate(self.common["s_history_ring"].shards):
-            host = self.inputs.zero_history
-            self.worker.copy_to(shard.data_ptr, host.data_ptr(), host.numel()*host.element_size(), worker_id=rank)
+        # The complete seed includes the unused zero rows of the rank-zero ring.
         seed = self.history.ready(prompt_length=context.prompt_tokens, generation=generation)
-        self.worker.copy_to(self.common["s_history_ring"].shards[0].data_ptr, seed.data_ptr(), seed.numel()*2,
-                            worker_id=0)
+        for rank, shard in enumerate(self.common["s_history_ring"].shards):
+            host = seed if rank == 0 else self.inputs.zero_history
+            self.worker.copy_to(shard.data_ptr, host.data_ptr(), host.numel()*host.element_size(), worker_id=rank)
         state = NativeState(self.next_epoch, context.prompt_tokens-1, context.max_output_tokens-1, token)
         for rank in range(8):
             self.inputs.state[rank] = torch.tensor(tuple(vars(state).values()), dtype=torch.int64)
         self.arena.copy(self.common["s_request_state"], self.inputs.state)
-        self.frames = NativeFrames(self.worker, {c: p.compiled for c, p in self.programs.native.items()},
-                                   self.programs.native_metadata, common, self.outputs, self.hosts,
-                                   self.config)
+        # All owners and programs are fixed at allocation. Only the bank view
+        # extent can change between requests, and the idle check above fences
+        # all previous output and metadata leases.
+        if self.frames is None or self._frame_anchor_count != count:
+            self.frames = NativeFrames(
+                self.worker, {c: p.compiled for c, p in self.programs.native.items()},
+                self.programs.native_metadata, {**self.common, **banks}, self.outputs, self.hosts, self.config,
+            )
+            self._frame_anchor_count = count
         self.state = state
 
     def commit(self, packet):

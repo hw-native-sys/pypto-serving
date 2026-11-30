@@ -49,6 +49,12 @@ class PrefillSubmissions:
         self.handles.append(published)
         return published
 
+    @operation("lowlat.prefill.expand.submit", category="kernel")
+    def submit_expansion(self, program, embedding, hidden, *, config):
+        handle = self.worker.submit(program, embedding, hidden, config=config)
+        self.state.pending_handles.append(handle)
+        return handle
+
     def ensure_published(self):
         if len(self.handles) != 1 or not all(handle.published for handle in self.handles):
             raise RuntimeError("prefill requires one successful whole-chunk publication")

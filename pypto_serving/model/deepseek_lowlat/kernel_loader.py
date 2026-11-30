@@ -99,6 +99,7 @@ class LowlatPrograms:
     draft_weights: object = None
     context_capacity: int = 16384
     prefix_namespace: str = ""
+    prefill_expand: object = None
 
     @contextlib.contextmanager
     def context(self):
@@ -120,8 +121,13 @@ def compile_programs(model, run_config):
     with isolated_profile(context_capacity=plan.compiled_context) as captured:
         single_module = importlib.import_module(_PREFIX + ".native_single")
         prefill_module = importlib.import_module(_PREFIX + ".prefill_fwd")
+        input_module = importlib.import_module(_PREFIX + ".prefill_input_ops")
         single = compiler.compile("lowlat_single", single_module.l3_decode_fwd)
         prefill = compiler.compile("lowlat_prefill", prefill_module.load_prefill_programs()["chunk"])
+        expand = compiler.compile("lowlat_prefill_expand", input_module.l3_expand_compact_input)
+        expand_rows = json.loads((Path(expand.compiled.output_dir) / "distributed_meta.json").read_text())
+        if list(parameter_rows(expand_rows)) != ["embedding", "x_hc"]:
+            raise ValueError("lowlat compact input ABI drift")
         metadata = []
         for program, expected in ((single, 81), (prefill, 100)):
             rows = json.loads((Path(program.compiled.output_dir) / "distributed_meta.json").read_text())
@@ -141,7 +147,7 @@ def compile_programs(model, run_config):
         + "\n"
     )
     return LowlatPrograms(single, prefill, *metadata, captured, directory, model, run_config,
-                          context_capacity=plan.compiled_context)
+                          context_capacity=plan.compiled_context, prefill_expand=expand)
 
 
 def validate_shared_rope(target_config, draft_config, context_capacity):

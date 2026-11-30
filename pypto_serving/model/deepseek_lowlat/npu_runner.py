@@ -39,6 +39,7 @@ from .weight_spec import WEIGHT_NAMES
 
 logger = logging.getLogger(__name__)
 _PREFIX = "models.deepseek_v4_flash_lowlat"
+_EMBEDDING_WIDTH = 4096
 
 
 class LowlatModelRunner(ModelRunner):
@@ -74,8 +75,8 @@ class LowlatModelRunner(ModelRunner):
         )
         self.host_slots = {"num_tokens_per_owner": torch.ones((8,), dtype=torch.int32).share_memory_()}
         with self.programs.context():
-            shared_input = importlib.import_module(_PREFIX + ".prefill_host_inputs").SharedInput
-            self.prefill_input = shared_input(self.chunk_capacity)
+            compact_input = importlib.import_module(_PREFIX + ".prefill_host_inputs").CompactInput
+            self.prefill_input = compact_input(self.chunk_capacity)
         self.transfers = DecodeTransferSlots(self.programs.single_metadata)
         self.prefill_transfers = PrefillTransferSlots(self.programs, self.chunk_capacity)
         self.cache = LowlatCachePool(self.programs, None, runtime.kv_cache_groups)
@@ -99,7 +100,10 @@ class LowlatModelRunner(ModelRunner):
         with self._worker_factory_context():
             self.worker = self.programs.single.compiled.prepare(
                 self.run_config,
-                extra_compiled=[self.programs.prefill.compiled, *self._additional_compiled()],
+                extra_compiled=[
+                    self.programs.prefill.compiled, self.programs.prefill_expand.compiled,
+                    *self._additional_compiled(),
+                ],
                 persistent=True,
                 reset_persistent_windows=False,
                 inherited_host_tensors=[*self.host_slots.values(), self.prefill_input.storage,
@@ -125,6 +129,7 @@ class LowlatModelRunner(ModelRunner):
         )
         frames += self._additional_bytes_per_rank()
         frames += self.prefill_transfers.bytes_per_rank
+        frames += self.chunk_capacity * _EMBEDDING_WIDTH * torch.bfloat16.itemsize
         self._check_budget(
             runtime, self.weights.planned_bytes_per_rank() + self.cache.bytes_per_rank() + frames
         )
@@ -204,6 +209,9 @@ class LowlatModelRunner(ModelRunner):
                 )
 
     def _allocate_frames(self, runtime):
+        self.prefill_bindings["prefill_embedding"] = self.arena.allocate(
+            (8, self.chunk_capacity, _EMBEDDING_WIDTH), torch.bfloat16,
+        )
         for profile, metadata, destination in (
             ("single", self.programs.single_metadata, self.decode_bindings),
             ("prefill", self.programs.prefill_metadata, self.prefill_bindings),
@@ -397,10 +405,16 @@ class LowlatModelRunner(ModelRunner):
                     terminal=terminal,
                     block_counts=counts,
                 )
-                hidden = self.prefill_input.fill(self.weights.lookup_embeddings(tokens))
-                inputs["x_hc"] = hidden
+                embeddings = batch.input_embeddings
+                if embeddings is None:
+                    embeddings = self.weights.lookup_embeddings(tokens)
+                else:
+                    embeddings = embeddings[offset : offset + length]
+                compact = self.prefill_input.fill(embeddings)
+                inputs["prefill_embedding"] = compact
                 inputs["input_ids"] = inputs.pop("input_ids_full")
-                padded = hidden.shape[1]
+                padded = compact.shape[1]
+                hidden_shape = (8, padded, 4, _EMBEDDING_WIDTH)
                 self.prefill_input.begin_copy()
                 copy_active = True
                 try:
@@ -416,11 +430,18 @@ class LowlatModelRunner(ModelRunner):
                     if copy_active:
                         self.prefill_input.end_copy()
                 for name, shape in (
-                    ("attn_stage", hidden.shape),
+                    ("x_hc", hidden_shape),
+                    ("attn_stage", hidden_shape),
                     ("x_out", (8, padded, 4096)),
                     ("dspark_target_hidden", (8, padded // 8, 12288)),
                 ):
                     scratch[name] = borrow_view(self.worker, self.prefill_bindings[name], shape)
+                input_handle = submissions.submit_expansion(
+                    self.programs.prefill_expand.compiled, scratch.pop("prefill_embedding"), scratch["x_hc"],
+                    config=self.run_config,
+                )
+                input_handle.result()
+                state.pending_handles.remove(input_handle)
                 scratch["input_ids_full"] = scratch["input_ids"]
                 # The chunk adapter checks this host layout but does not dispatch it.
                 scratch["local_request_ids"] = inputs["local_request_ids"]
