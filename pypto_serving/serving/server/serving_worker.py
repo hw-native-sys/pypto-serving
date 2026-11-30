@@ -1167,9 +1167,9 @@ class WorkerProcess:
                     completed_token_ids.append(token_id)
                     completed_sampling_params.append(params)
 
-            # MTP prefill needs the first sampled output token to build its
-            # shifted input. Keep that work in the terminal-prefill command so
-            # the first decode only consumes already-initialized device state.
+            # MTP and V4.1 DSpark prefill need the first sampled output token
+            # to seed decode state without blocking first-token delivery on a
+            # separate draft proposal pass.
             if completed_request_ids:
                 self.executor.finalize_prefill(
                     runtime_model,
@@ -1177,24 +1177,6 @@ class WorkerProcess:
                     completed_token_ids,
                     completed_sampling_params,
                 )
-                if (isinstance(getattr(runtime_model, "extra", None), dict)
-                        and runtime_model.extra.get("family") == "deepseek_v41"
-                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                    lower = getattr(self.executor, "lower_dspark_prefill_batch", None)
-                    if not callable(lower):
-                        self._require_v41_dspark_stages(runtime_model, batch, phase="prefill")
-                    for request_id, token_id in zip(
-                        completed_request_ids, completed_token_ids, strict=True
-                    ):
-                        dispatch = lower(
-                            runtime_model,
-                            batch,
-                            request_ids=(request_id,),
-                            sampled_token_ids=(token_id,),
-                        )
-                        self.executor.run_dspark_prefill_batch(
-                            replace(batch, dspark_stages=dispatch)
-                        )
 
     def _resolve_decode_token(self, dr: DecodeRequest) -> int:
         """Return the decode input token, substituting from cache on placeholder.

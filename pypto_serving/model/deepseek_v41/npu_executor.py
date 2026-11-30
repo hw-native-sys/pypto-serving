@@ -22,7 +22,6 @@ from pypto_serving.config.types import (
     DecodeResult,
     LoadedModel,
     ModelConfig,
-    PrefillBatch,
     RuntimeConfig,
     RuntimeModel,
 )
@@ -217,37 +216,19 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def supports_device_sampling(self) -> bool:
         return True
 
-    @property
-    def max_prefill_batch_size(self) -> int | None:
-        if any(runner.runtime.num_speculative_tokens == 5 for runner in self.runners.values()):
-            return 1
-        return None
+    def finalize_prefill(
+        self,
+        model: RuntimeModel,
+        request_ids,
+        sampled_token_ids,
+        sampling_params=None,
+    ) -> None:
+        self.runners[model.config.model_id].finalize_prefill(
+            request_ids, sampled_token_ids, sampling_params,
+        )
 
     def run_decode(self, model, batch):
         return self.runners[model.config.model_id].run_decode(model, batch)
-
-    def run_dspark_prefill_batch(self, batch: PrefillBatch):
-        """Dispatch serving-owned, already-lowered DSpark bootstrap stages."""
-        if not self.runners:
-            raise RuntimeError("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise RuntimeError("V4.1 DSpark batch dispatch requires one registered model")
-        return next(iter(self.runners.values())).run_dspark_prefill_batch(batch)
-
-    def lower_dspark_prefill_batch(
-        self, model: RuntimeModel, batch: PrefillBatch, *,
-        request_ids, sampled_token_ids,
-    ):
-        """Create a complete DSpark prefill payload through the resident provider."""
-        if not self.runners:
-            raise MissingCompositeInterface("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark lowering requires one registered model"
-            )
-        return next(iter(self.runners.values())).lower_dspark_prefill_batch(
-            model, batch, request_ids=request_ids, sampled_token_ids=sampled_token_ids,
-        )
 
     def run_dspark_decode_batch(self, batch: DecodeBatch) -> DecodeResult:
         """Dispatch one serving-owned DSpark verification round."""
