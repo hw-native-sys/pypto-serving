@@ -376,13 +376,7 @@ class PrefillBatch:
     # Opaque request-local generation constraints, interpreted only by capable runners.
     constraint_states: dict[str, object] = field(default_factory=dict)
     stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
-    sampling_params: dict[str, SamplingParams] = field(default_factory=dict)
-
-    @property
-    def has_terminal_chunk(self) -> bool:
-        return not self.prompt_lens or any(
-            end >= prompt for end, prompt in zip(self.seq_lens, self.prompt_lens, strict=True)
-        )
+    model_extensions: dict[str, bytes] = field(default_factory=dict)
 
 
 @dataclass
@@ -390,7 +384,7 @@ class PrefillResult:
     """Outputs from prompt prefill."""
 
     last_hidden: torch.Tensor | None
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     sampled_token_ids: torch.Tensor | None = None
     sampling_candidates: SamplingCandidates | None = None
     next_hidden_states: torch.Tensor | None = None
@@ -425,9 +419,7 @@ class DecodeBatch:
     # its embedding (shape ``[B, hidden]``). Left ``None`` for single-token decoders.
     prev_token_ids: torch.Tensor | None = None
     prev_hidden_states: torch.Tensor | None = None
-    # Optional serving-owned DSpark stage arguments for one complete target ->
-    # accept -> drafter -> Markov -> commit round.
-    dspark_stages: object | None = None
+    model_extensions: tuple[bytes | None, ...] = ()
 
 
 @dataclass
@@ -445,6 +437,7 @@ class DecodeResult:
     # Actual verified drafts per request, before scheduler output truncation.
     # None disables speculation metrics; zero denotes a target-only fallback.
     num_draft_tokens: list[int] | None = None
+    model_extension: bytes = b""
 
 
 @dataclass
