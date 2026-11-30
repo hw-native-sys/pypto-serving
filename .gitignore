@@ -31,7 +31,6 @@ artifacts/
 # Local editor and agent metadata
 .vscode/
 .idea/
-.codex/
 .agents/*
 !.agents/skills/
 !.agents/skills/**
