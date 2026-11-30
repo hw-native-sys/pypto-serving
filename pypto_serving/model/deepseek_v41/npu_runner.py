@@ -1238,6 +1238,47 @@ def compile_decode_fwd_dspark(compiler, lib_root, topology):
     return programs, param_names
 
 
+_ENGRAM_WINDOW_PARAMS = frozenset(("engram_scales", "engram_payload"))
+
+
+def _uses_external_engram_windows(*param_name_sets):
+    """Return whether Engram-enabled HOST programs share external Host windows."""
+    modes = set()
+    for names in param_name_sets:
+        if not names:
+            continue
+        name_set = set(names)
+        window_params = _ENGRAM_WINDOW_PARAMS & name_set
+        if window_params and window_params != _ENGRAM_WINDOW_PARAMS:
+            raise MissingCompositeInterface(
+                "V4.1 Engram external window ABI must declare both engram_scales and engram_payload"
+            )
+        if window_params or "engram_ids" in name_set:
+            modes.add(bool(window_params))
+    if len(modes) > 1:
+        raise MissingCompositeInterface(
+            "V4.1 prefill and decode Engram window ABIs disagree; "
+            "all Engram programs must use shared external windows or internal windows"
+        )
+    return modes == {True}
+
+
+def _bind_engram_window_arguments(arguments, param_names, engram, *, phase):
+    """Bind shared external Engram DomainTensors when declared by the program ABI."""
+    window_params = _ENGRAM_WINDOW_PARAMS & set(param_names)
+    if not window_params:
+        return
+    if window_params != _ENGRAM_WINDOW_PARAMS:
+        raise MissingCompositeInterface(
+            f"V4.1 {phase} Engram ABI must declare both engram_scales and engram_payload"
+        )
+    if engram is None or engram.scales is None or engram.payload is None:
+        raise MissingCompositeInterface(
+            f"V4.1 {phase} requires shared external Engram Host windows"
+        )
+    arguments.update(engram_scales=engram.scales, engram_payload=engram.payload)
+
+
 class DecodeForwardSegment:
     """Bind one full-backbone dispatch to resident weights, caches and metadata."""
 
@@ -1279,6 +1320,7 @@ class DecodeForwardSegment:
                             engram_wkv=engram.wkv,
                             engram_wkv_scale=engram.wkv_scale,
                             engram_weight=engram.weight)
+        _bind_engram_window_arguments(arguments, param_names, engram, phase="decode")
         arguments["moe_num_tokens"] = metadata.fields["moe_counts"]
         if counts_are_tensor:
             if metadata.topology.tp != 1:
@@ -1832,11 +1874,30 @@ class HostEngramResources:
 
 
 class ResidentEngramWeights:
-    def __init__(self, worker, host):
+    def __init__(self, worker, host, *, external_domain=False):
         self.worker = worker
         self.host = host
-        self._owned = [worker.alloc_stacked_tensor(value) for value in (
-            host.wkv, host.wkv_scale, host.weight)]
+        self._owned = []
+        self._domain = None
+        self.scales = None
+        self.payload = None
+        try:
+            for value in (host.wkv, host.wkv_scale, host.weight):
+                self._owned.append(worker.alloc_stacked_tensor(value))
+            if external_domain:
+                with host.window_sources.open() as sources:
+                    self._domain = worker.create_comm_domain(
+                        members=tuple(range(host.window_sources.ranks)),
+                        buffers=host.window_sources.domain_buffer_specs(),
+                        memory_source="host",
+                        workspace_engines=(),
+                        window_sources=sources,
+                    )
+                self.scales = self._domain.tensor("engram_scale")
+                self.payload = self._domain.tensor("engram_payload")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def wkv(self):
@@ -1851,9 +1912,25 @@ class ResidentEngramWeights:
         return self._owned[2]
 
     def close(self):
+        first_error = None
+        if self._domain is not None:
+            domain = self._domain
+            self._domain = None
+            self.scales = None
+            self.payload = None
+            try:
+                domain.release()
+            except BaseException as exc:
+                first_error = exc
         for value in reversed(self._owned):
-            self.worker.free_stacked_tensor(value)
+            try:
+                self.worker.free_stacked_tensor(value)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         self._owned.clear()
+        if first_error is not None:
+            raise first_error
 
 
 def gather_swa_rope_rows(
@@ -2555,6 +2632,7 @@ class PrefillForwardSegment:
                                       engram_weight=engram.weight)
             elif "engram_ids" not in param_names:
                 self.arguments.pop("engram_ids", None)
+            _bind_engram_window_arguments(self.arguments, self.param_names, engram, phase="prefill")
             if len(self.param_names) != len(set(self.param_names)) or set(self.param_names) != set(self.arguments):
                 raise ValueError("lib full prefill ABI differs from the serving binding")
         except BaseException:
@@ -2945,9 +3023,17 @@ class V41ResidentResources:
         if weight_bank is not None:
             weight_bank.finish(weight_param_names)
             inherited = tuple(weight_bank.tensors.values()) + inherited
+        use_external_engram = (
+            engram_host is not None
+            and _uses_external_engram_windows(
+                prefill_param_names,
+                weight_param_names,
+                (dspark_param_names or {}).get("decode"),
+            )
+        )
         with ExitStack() as sources:
             worker_kwargs = {}
-            if engram_host is not None:
+            if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
@@ -3033,7 +3119,9 @@ class V41ResidentResources:
                     f"(declared={self._decode_head_param_names}, missing={missing}, extra={extra})"
                 )
             self.engram = (None if engram_host is None else self._own(
-                ResidentEngramWeights(self.worker, engram_host)))
+                ResidentEngramWeights(self.worker, engram_host, external_domain=use_external_engram)))
+            if use_external_engram:
+                _log_host_memory("engram host domain")
             if callable(cache_plan):
                 slots, plan_for_slots = cache_plan(self.worker)
                 cache = allocate_cache_with_retry(

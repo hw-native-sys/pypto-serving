@@ -226,10 +226,12 @@ class EngramWindowSources:
 
     def __init__(self, store, layout, ranks, *, compiled_rows):
         self.ranks = ranks
+        self.num_layers = len(layout.layer_ids)
+        self.head_dim = layout.head_dim
         self.shard_rows = (max(layout.num_embeddings) + ranks - 1) // ranks
         if compiled_rows != self.shard_rows * ranks:
             raise ValueError("Engram table shape must match the forward compilation")
-        if len(layout.layer_ids) != len(layout.num_embeddings):
+        if self.num_layers != len(layout.num_embeddings):
             raise ValueError("Engram requires a table size for each layer")
         self._bindings = {}
         for key, field, row_bytes, dtype in (
@@ -244,6 +246,17 @@ class EngramWindowSources:
                     raise ValueError(f"unsupported Engram checkpoint layout: {name}")
                 spans.append(span)
             self._bindings[key] = (spans, row_bytes)
+
+    def domain_buffer_specs(self):
+        """Return Host CommDomain buffer specs matching ``open()`` keys."""
+        from pypto import DataType
+        from pypto.runtime import DomainBufferSpec
+
+        rows = self.num_layers * self.shard_rows
+        return (
+            DomainBufferSpec("engram_scale", (rows, self.head_dim // 32), DataType.UINT8),
+            DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
+        )
 
     @contextmanager
     def open(self):
