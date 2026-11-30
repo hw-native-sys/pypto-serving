@@ -1810,15 +1810,7 @@ class HostEngramResources:
         # be handled by the same stack operation.
         self.wkv_scale = shared(torch.cat(scale_values, dim=0))
         self.weight = shared(torch.stack(gate_values))
-        vocab_size = int(config["vocab_size"])
-        raw_map = self.host.token_map
-        if raw_map.numel() > vocab_size:
-            raise ValueError(
-                f"Engram tokenizer map ({raw_map.numel()}) exceeds model vocab_size ({vocab_size})"
-            )
-        token_map = torch.full((vocab_size,), int(self.host.pad_id), dtype=torch.int32).share_memory_()
-        token_map[:raw_map.numel()].copy_(raw_map.to(torch.int32))
-        self.token_map = token_map
+        self.token_map = self.host.token_map.to(torch.int32).contiguous().share_memory_()
         self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
         self.primes = self.host.primes.reshape(len(layers), -1).to(torch.int32).contiguous().share_memory_()
         self.offsets = self.host.offsets.to(torch.int32).contiguous().share_memory_()

@@ -84,6 +84,11 @@ class ModelExecutor(ABC):
         return None
 
     @property
+    def max_prefill_tokens(self) -> int | None:
+        """Return the total packed token budget across one prefill dispatch, if any."""
+        return None
+
+    @property
     def supports_async_decode_prepare(self) -> bool:
         """Return whether decode metadata can be prepared ahead of execution.
 

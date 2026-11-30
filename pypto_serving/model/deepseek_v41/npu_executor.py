@@ -216,6 +216,29 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def supports_device_sampling(self) -> bool:
         return True
 
+    @property
+    def max_prefill_batch_size(self) -> int | None:
+        if not self.runners:
+            return None
+        return min(runner.runtime.max_batch_size for runner in self.runners.values())
+
+    @property
+    def max_prefill_requests_per_partition(self) -> int:
+        return 16
+
+    @property
+    def max_prefill_tokens(self) -> int:
+        if not self.runners:
+            return MAX_PREFILL_TOKENS_PER_DP
+        return min(
+            min(runner.runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP)
+            for runner in self.runners.values()
+        )
+
+    @property
+    def max_prefill_tokens_per_partition(self) -> int:
+        return self.max_prefill_tokens
+
     def finalize_prefill(
         self,
         model: RuntimeModel,

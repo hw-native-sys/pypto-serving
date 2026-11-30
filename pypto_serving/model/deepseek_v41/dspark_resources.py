@@ -77,6 +77,10 @@ _TARGET_DYNAMIC_KEYS = frozenset({
     "token_to_req_indices", "window_slots", "window_indices", "c2a_compressed_slots",
     "c1a_compressed_slots", "query_start_loc", "engram_ids",
 })
+# Fields that _dspark_decode_arguments always reads from lowered.target_model.
+_TARGET_REQUIRED_KEYS = frozenset({
+    "embedding_weight", "attention_num_tokens", "moe_num_tokens",
+})
 
 
 def _missing(message: str) -> NotImplementedError:
@@ -446,7 +450,7 @@ class V41DSparkLoweringProvider:
 
     def _validate_compiled_abis(self, lowered: DSparkLoweredInputs) -> None:
         """Cross-check payload mappings against the compiled lib parameter lists."""
-        required_target = self._target_param_names - _TARGET_DYNAMIC_KEYS
+        required_target = (self._target_param_names - _TARGET_DYNAMIC_KEYS) | _TARGET_REQUIRED_KEYS
         absent_target = sorted(required_target - set(lowered.target_model))
         if absent_target:
             raise _missing(

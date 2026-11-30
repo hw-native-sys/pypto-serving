@@ -285,15 +285,22 @@ class HostEngram:
         if vocab_size != expected_vocab:
             raise ValueError(f"Engram compressed vocabulary has {vocab_size} entries, expected {expected_vocab}")
         pad_token_id = config.get("engram_pad_id", config.get("engram_pad_token_id", 2))
-        self.token_map = torch.tensor(token_map, dtype=torch.int64)
         self.pad_id = token_map[pad_token_id]
+        model_vocab_size = int(config.get("vocab_size", len(token_map)))
+        if len(token_map) > model_vocab_size:
+            raise ValueError(
+                f"Engram tokenizer map ({len(token_map)}) exceeds model vocab_size ({model_vocab_size})"
+            )
+        padded_map = torch.full((model_vocab_size,), int(self.pad_id), dtype=torch.int64)
+        padded_map[:len(token_map)] = torch.tensor(token_map, dtype=torch.int64)
+        self.token_map = padded_map
         flat = [[prime for per_ngram in layer for prime in per_ngram] for layer in self.layout.primes]
         offsets = [np.cumsum([0, *sizes[:-1]]) for sizes in flat]
         self.primes = torch.tensor(self.layout.primes, dtype=torch.int64)
         self.offsets = torch.tensor(np.array(offsets), dtype=torch.int64)
         self.multipliers = compute_hash_multipliers(self.layout.layer_ids, self.layout.max_ngram_size, vocab_size)
         self.history: dict[object, torch.Tensor] = {}
-        self.raw_history: dict[object, torch.Tensor] = {}
+        self.raw_history: dict[object, list[int]] = {}
         self.history_offsets: dict[object, int] = {}
         self.kv_out = (config["hc_mult"] + 1) * config["hidden_size"]
 
@@ -307,7 +314,7 @@ class HostEngram:
         if type(start_pos) is not int or start_pos < 0 or request_id in self.history:
             raise ValueError("Engram replay requires a fresh request and a nonnegative position")
         self.history[request_id] = torch.empty(0, dtype=torch.int64)
-        self.raw_history[request_id] = torch.empty(0, dtype=torch.int64)
+        self.raw_history[request_id] = []
         self.history_offsets[request_id] = start_pos
 
     def append_raw_tokens(self, request_id, start_pos: int, token_ids) -> None:
@@ -315,12 +322,18 @@ class HostEngram:
         ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
         if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
             raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
-        raw = self.raw_history.get(request_id, torch.empty(0, dtype=torch.int64))
+        raw = self.raw_history.get(request_id)
         offset = self.history_offsets.get(request_id, 0)
-        if type(start_pos) is not int or not offset <= start_pos <= offset + raw.numel():
+        length = 0 if raw is None else len(raw)
+        if type(start_pos) is not int or not offset <= start_pos <= offset + length:
             raise ValueError("Engram continuation requires all preceding token history")
         local_start = start_pos - offset
-        self.raw_history[request_id] = torch.cat((raw[:local_start], ids))
+        if raw is None:
+            raw = []
+            self.raw_history[request_id] = raw
+        elif local_start < len(raw):
+            del raw[local_start:]
+        raw.extend(ids.tolist())
 
     def engram_history_row(self, request_id, anchor_pos: int) -> list[int]:
         """Return the raw tokens immediately preceding ``anchor_pos``, newest first."""
@@ -329,11 +342,11 @@ class HostEngram:
         if raw is None:
             raise KeyError(f"Engram raw history is missing for request {request_id!r}")
         offset = self.history_offsets.get(request_id, 0)
-        if type(anchor_pos) is not int or not offset <= anchor_pos <= offset + raw.numel():
+        if type(anchor_pos) is not int or not offset <= anchor_pos <= offset + len(raw):
             raise ValueError("Engram history anchor is outside the recorded token stream")
         local_end = anchor_pos - offset
         return [
-            int(raw[local_end - shift]) if local_end - shift >= 0 else -1
+            raw[local_end - shift] if local_end - shift >= 0 else -1
             for shift in range(1, width + 1)
         ]
 
@@ -343,13 +356,12 @@ class HostEngram:
             if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
                 raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
             history = self.history.get(request_id, torch.empty(0, dtype=torch.int64))
-            raw = self.raw_history.get(request_id, torch.empty(0, dtype=torch.int64))
+            raw = self.raw_history.get(request_id)
             offset = self.history_offsets.get(request_id, 0)
             if (type(start_pos) is not int or not offset <= start_pos <= offset + history.numel()):
                 raise ValueError("Engram continuation requires all preceding token history")
             start_pos -= offset
             compressed = torch.cat((history[:start_pos], self.token_map[ids]))
-            raw_seq = torch.cat((raw[:start_pos], ids))
             positions = torch.arange(start_pos, compressed.numel(), dtype=torch.int64)
             lookback = []
             for shift in range(self.layout.max_ngram_size):
@@ -363,7 +375,12 @@ class HostEngram:
                 rolling = torch.bitwise_xor(rolling, products[..., shift])
                 hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
             self.history[request_id] = compressed
-            self.raw_history[request_id] = raw_seq
+            if raw is None:
+                raw = []
+                self.raw_history[request_id] = raw
+            elif start_pos < len(raw):
+                del raw[start_pos:]
+            raw.extend(ids.tolist())
             return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
 
     def lookup(self, token_ids, capacity: int | None = None, start_pos: int = 0, *, request_id=0) -> torch.Tensor:

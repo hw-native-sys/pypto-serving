@@ -139,17 +139,32 @@ class EngineConfig:
         if runtime.chip_runtime != "tensormap_and_ringbuffer" and self.executor_cls != "PyptoQwen14BExecutor":
             raise ValueError("host_build_graph serving currently requires PyptoQwen14BExecutor")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
+        is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
         homogeneous_prefill_decode = (
-            runtime.requires_homogeneous_prefill_decode or is_deepseek_v4
+            runtime.requires_homogeneous_prefill_decode or is_deepseek_v4 or is_deepseek_v41
         )
         retention_interval = runtime.prefix_cache_retention_interval if self.enable_prefix_cache else 0
+        max_num_batched_tokens = runtime.max_num_batched_tokens
+        max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
+        if is_deepseek_v41:
+            # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
+            v41_capacity = 4096
+            max_num_batched_tokens = min(max_num_batched_tokens, v41_capacity)
+            max_prefill_tokens_per_request = min(
+                max_prefill_tokens_per_request or max_num_batched_tokens,
+                max_num_batched_tokens,
+            )
         if (runtime.requires_homogeneous_prefill_decode == homogeneous_prefill_decode
-                and runtime.prefix_cache_retention_interval == retention_interval):
+                and runtime.prefix_cache_retention_interval == retention_interval
+                and runtime.max_num_batched_tokens == max_num_batched_tokens
+                and runtime.max_prefill_tokens_per_request == max_prefill_tokens_per_request):
             return runtime
         return replace(
             runtime,
             requires_homogeneous_prefill_decode=homogeneous_prefill_decode,
             prefix_cache_retention_interval=retention_interval,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_prefill_tokens_per_request=max_prefill_tokens_per_request,
         )
 
     def worker_device_ids(self) -> tuple[int, ...]:
@@ -265,9 +280,12 @@ class ReplicaEngineCore:
             self._cache_tiering = Session(self)
             self.config = self._cache_tiering.configure(self.config)
         self._async_scheduling = self.config.resolve_async_scheduling()
+        max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
+        if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+            max_num_scheduled_tokens = min(max_num_scheduled_tokens, runtime.max_num_batched_tokens)
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,
-            max_num_scheduled_tokens=self.config.max_num_scheduled_tokens,
+            max_num_scheduled_tokens=max_num_scheduled_tokens,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
