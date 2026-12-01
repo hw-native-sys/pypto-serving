@@ -1112,6 +1112,7 @@ class ReplicaEngineCore:
                     initial_output_tokens=len(req.output_token_ids),
                     constraint_spec=req.constraint_spec.to_wire() if req.constraint_spec else None,
                     initialize_from_cache=req.requires_initial_step,
+                    allow_token_feedback=req.ignore_eos and not req.stop_strings,
                     initial_output_token_ids=(
                         (int(req.output_token_ids[0]),) if req.requires_initial_step else ()
                     ),

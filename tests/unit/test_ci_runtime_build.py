@@ -240,3 +240,23 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
     assert "tests/test_qwen3_accuracy.py" in args
     assert f"--basetemp={diagnostics}/pytest" in args
     assert (diagnostics / "ascend").is_dir()
+
+
+@pytest.mark.parametrize("ci_job,guard_name", [
+    ("unit-tests", "Run DSpark HTTP guard (K=7, one 8-card server)"),
+    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=5, one 4-card server)"),
+])
+def test_dspark_guards_use_the_validated_model_abi(ci_job, guard_name):
+    # A Qwen dependency roll must not silently replace either DSpark model ABI.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"][ci_job]["steps"]
+    checkout = next(step for step in steps if step["name"] == "Checkout validated DSpark kernels")
+    assert checkout["with"]["ref"] == "37cfe40d7f6490081f02ea0dec24b6e660e5d013"
+    assert checkout["with"]["path"] == "dspark-lib"
+    guard = next(step for step in steps if step["name"] == guard_name)
+    assert steps.index(checkout) < steps.index(guard)
+    assert '"$GITHUB_WORKSPACE/dspark-lib"' in guard["run"]
+    assert "PYPTO_LIB_ROOT=$dspark_lib_root" in guard["run"]
+    for step in steps:
+        if step.get("name", "").startswith("Run Qwen3"):
+            assert "dspark-lib" not in step["run"]
