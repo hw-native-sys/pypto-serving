@@ -456,10 +456,12 @@ class ModelLoader:
 
     def __init__(self, format_loaders: list[ModelFormatLoader] | None = None) -> None:
         """Create a loader registry with optional custom format loaders."""
+        from .deepseek_v41_a3.npu_executor import DeepSeekV41A3DirectoryLoader
         from .deepseek_v41.npu_executor import DeepSeekV41DirectoryLoader
 
         self._format_loaders = format_loaders or [
             Glm53W8A8DirectoryLoader(),
+            DeepSeekV41A3DirectoryLoader(),
             DeepSeekV41DirectoryLoader(), DeepSeekV4W8A8DirectoryLoader(), HuggingFaceDirectoryLoader(),
         ]
 

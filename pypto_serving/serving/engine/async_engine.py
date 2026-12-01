@@ -139,7 +139,9 @@ class EngineConfig:
         if runtime.chip_runtime != "tensormap_and_ringbuffer" and self.executor_cls != "PyptoQwen14BExecutor":
             raise ValueError("host_build_graph serving currently requires PyptoQwen14BExecutor")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
-        is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
+        is_deepseek_v41 = self.executor_cls in (
+            "PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor",
+        )
         homogeneous_prefill_decode = (
             runtime.requires_homogeneous_prefill_decode or is_deepseek_v4 or is_deepseek_v41
         )

@@ -308,6 +308,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     if args.max_num_batched_tokens is None:
         args.max_num_batched_tokens = 1024 if model_family == "deepseek_v41" else 4096
     if model_family == "deepseek_v41":
+        if args.platform == "a3":
+            return _build_v41_a3_engine_config(args, model_dir, model_config_data, devices)
         return _build_v41_engine_config(args, model_dir, model_config_data, devices)
     model_variant = _resolve_model_variant(args)
     _validate_prefill_chunk_size(
@@ -788,6 +790,73 @@ def _executor_cls_for_model_family(model_family: str, *, variant: str = "") -> s
             return "PyptoDeepSeekV4DSparkExecutor"
         return "PyptoDeepSeekV4Executor"
     return "PyptoQwen14BExecutor"
+
+
+def _build_v41_a3_engine_config(args, model_dir, raw, devices):
+    """Build the first single-request A3 serving configuration."""
+    from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+    from pypto_serving.serving.engine.async_engine import EngineConfig
+
+    if len(devices) != 16 or args.tensor_parallel_size != 4 or args.data_parallel_size != 4 \
+            or args.expert_parallel_size != 16:
+        raise ValueError("DeepSeek V4.1 A3 serving requires --tp 4 --dp 4 --ep 16 on 16 devices")
+    if args.block_size != 128 or not 1 <= args.max_num_seqs <= 48:
+        raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128 and 1 to 48 requests")
+    text = raw.get("text_config", raw)
+    layers = tuple(range(int(text["num_hidden_layers"])))
+    c2a = tuple(int(x) for x in text.get("kv_source_layer_ids", ()))
+    c1a = tuple(int(x) for x in text.get("index_source_layer_ids", ()))
+    blocks = (args.max_model_len + 127) // 128
+    groups = tuple(
+        KVCacheGroupSpec(
+            name=name,
+            layer_indices=owner,
+            spec=KVCacheSpec(128, 16, ratio),
+            max_blocks_per_seq=blocks,
+            num_blocks=blocks,
+            num_partitions=4,
+            max_requests_per_partition=12,
+            sliding_window=128 if name == "window" else None,
+            prefix_cacheable=name != "window",
+        )
+        for name, owner, ratio in (("window", layers, 1), ("c2a", c2a, 2), ("c1a", c1a, 1))
+    )
+    runtime = _build_runtime_config(args, model_family="qwen", config_data=raw, num_speculative_tokens=0)
+    runtime = dataclasses.replace(
+        runtime,
+        page_size=128,
+        max_num_batched_tokens=min(args.max_num_batched_tokens, 128),
+        max_prefill_tokens_per_request=min(args.max_num_batched_tokens, 128),
+        requires_homogeneous_prefill_decode=True,
+        kv_cache_groups=groups,
+        num_speculative_tokens=0,
+    )
+    parallel = ParallelConfig(
+        data_parallel_size=1,
+        tensor_parallel_size=1,
+        expert_parallel_size=16,
+        enable_expert_parallel=True,
+        placement_mode="overlapped",
+        devices=devices,
+        data_parallel_routing=args.data_parallel_routing,
+    )
+    return EngineConfig(
+        model_id=args.served_model_name or Path(model_dir).name,
+        model_dir=model_dir,
+        platform="a3",
+        device_id=devices[0],
+        device_ids=devices,
+        parallel_config=parallel,
+        executor_cls="PyptoDeepSeekV41A3Executor",
+        runtime_config=runtime,
+        profile_config=_build_profile_config(args),
+        max_num_running_reqs=args.max_num_seqs,
+        max_num_scheduled_tokens=runtime.max_num_batched_tokens,
+        long_prefill_token_threshold=runtime.max_num_batched_tokens,
+        enable_prefix_cache=False,
+        enable_chunk_prefill=True,
+        async_scheduling=False,
+    )
 
 
 def _validate_prefill_chunk_size(
