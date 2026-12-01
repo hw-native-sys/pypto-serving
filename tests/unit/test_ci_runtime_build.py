@@ -44,7 +44,7 @@ CALLERS = {
 }
 
 
-def run_build(tmp_path, caller, *, retry=False):
+def run_build(tmp_path, caller, *, retry=False, tools_failures=0):
     """Resolve actual input expressions, then execute the unmodified YAML run body."""
     inputs = {key: value.get("default", "") for key, value in ACTION["inputs"].items()}
     inputs.update(caller["with"])
@@ -62,6 +62,12 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ["CALLS"], "a") as stream:
     stream.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
+if name == "pip" and "scikit-build-core>=0.10" in sys.argv:
+    marker = Path(os.environ["CALLS"] + ".tools")
+    count = int(marker.read_text()) if marker.exists() else 0
+    marker.write_text(str(count + 1))
+    if count < int(os.environ["TOOLS_FAILURES"]):
+        sys.exit(1)
 if name == "pip" and os.environ["PYPTO_SRC"] + "/runtime" in sys.argv[1:]:
     marker = Path(os.environ["CALLS"] + ".retried")
     if os.environ["FAIL_RUNTIME_ONCE"] == "1" and not marker.exists():
@@ -78,6 +84,7 @@ if name == "pip" and os.environ["PYPTO_SRC"] + "/runtime" in sys.argv[1:]:
         "CALLS": str(calls),
         "PYPTO_SRC": str(tmp_path / "pypto"),
         "FAIL_RUNTIME_ONCE": "1" if retry else "0",
+        "TOOLS_FAILURES": str(tools_failures),
         **{key: resolve(value) for key, value in BUILD.get("env", {}).items()},
     }
     result = subprocess.run(
@@ -193,3 +200,43 @@ def test_invalid_runtime_platform_fails_before_install(tmp_path, platform):
     )
     assert result.returncode != 0
     assert "runtime-platform" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_build_tools_retry_is_bounded(tmp_path, failures):
+    result, calls, source = run_build(tmp_path, CALLERS[("ci.yml", "v41-a5-smoke")],
+                                      tools_failures=failures)
+    installs = [call for call in calls if "scikit-build-core>=0.10" in call]
+    assert len(installs) == min(failures + 1, 3)
+    assert (result.returncode == 0) == (failures < 3), result.stdout + result.stderr
+    if failures == 3:
+        assert not any(source in call for call in calls)
+        assert "build dependencies failed after 3 attempts" in result.stdout
+
+
+@pytest.mark.parametrize(("test_status", "snapshot_status"), [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snapshot_status):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "npu-smi").write_text(
+        f"#!/bin/sh\necho memory-snapshot\nexit {snapshot_status}\n"
+    )
+    (tools / "python").write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CALLS\"\nexit {test_status}\n"
+    )
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    diagnostics = tmp_path / "diagnostics with spaces"
+    calls = tmp_path / "calls"
+    result = subprocess.run(
+        ["bash", str(ROOT / ".github/scripts/qwen-accuracy-guard.sh"), str(diagnostics)],
+        env={"PATH": str(tools) + os.pathsep + os.defpath, "CALLS": str(calls)},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == test_status, result.stdout + result.stderr
+    for phase in ("before", "after"):
+        assert "memory-snapshot" in (diagnostics / f"npu-{phase}.txt").read_text()
+    args = calls.read_text().splitlines()
+    assert "tests/test_qwen3_accuracy.py" in args
+    assert f"--basetemp={diagnostics}/pytest" in args
+    assert (diagnostics / "ascend").is_dir()
