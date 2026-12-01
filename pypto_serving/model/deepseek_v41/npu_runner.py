@@ -646,6 +646,7 @@ def load_composite_bindings(
     tokenizer=None,
     *,
     dp_size=None,
+    lm_head_tp=None,
     dspark_lowering_provider=None,
     request_slots=1,
 ) -> CompositeBindings:
@@ -657,6 +658,7 @@ def load_composite_bindings(
         max_seq_len,
         tokenizer=tokenizer,
         dp_size=dp_size,
+        lm_head_tp=lm_head_tp,
         dspark_lowering_provider=dspark_lowering_provider,
         request_slots=request_slots,
     )
@@ -939,30 +941,70 @@ def decode_requests(batch, config, runtime, groups):
                 batch.request_ids, batch.cache_partitions, ends, ids, pages)]
 
 
+_SUPPORTED_LM_HEAD_TP_SIZES = (1, 2, 4, 8)
+
+
+def _resolve_lm_head_tp(dp_size: int, lm_head_tp: int | None = None, *, world: int | None = None) -> int:
+    """Resolve and validate V4.1 LM-head TP, defaulting to DP size."""
+    if lm_head_tp is None:
+        env_value = os.environ.get("PYPTO_DSV41_LM_HEAD_TP")
+        if env_value not in (None, ""):
+            try:
+                lm_head_tp = int(env_value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"PYPTO_DSV41_LM_HEAD_TP must be one of {_SUPPORTED_LM_HEAD_TP_SIZES}"
+                ) from exc
+        else:
+            lm_head_tp = dp_size
+    target_world = dp_size if world is None else world
+    if (type(lm_head_tp) is not int
+            or lm_head_tp not in _SUPPORTED_LM_HEAD_TP_SIZES
+            or target_world % lm_head_tp):
+        raise ValueError(
+            f"V4.1 LM-head TP must be in {_SUPPORTED_LM_HEAD_TP_SIZES} and divide world size "
+            f"{target_world}, got {lm_head_tp}"
+        )
+    return lm_head_tp
+
+
 @dataclass(frozen=True)
 class SegmentTopology:
     tp: int = 1
     dp: int = 8
     local_capacity: int = 16
+    lm_head_tp: int | None = None
 
     @classmethod
-    def for_prefill(cls, *, dp: int, max_tokens: int):
+    def for_prefill(cls, *, dp: int, max_tokens: int, lm_head_tp: int | None = None):
         """Keep prefill rows independent of the fixed decode ABI."""
         if type(max_tokens) is not int or not 0 < max_tokens <= MAX_PREFILL_TOKENS_PER_DP:
             raise ValueError("V4.1 prefill capacity must be between 1 and 4096 tokens")
         # Shared MoE kernels retain decode's extent even for a smaller token budget.
-        return cls(tp=1, dp=dp, local_capacity=max(
-            cls.for_decode(dp=dp).local_capacity, (max_tokens + 15) // 16 * 16))
+        return cls(
+            tp=1,
+            dp=dp,
+            local_capacity=max(
+                cls.for_decode(dp=dp, lm_head_tp=lm_head_tp).local_capacity,
+                (max_tokens + 15) // 16 * 16,
+            ),
+            lm_head_tp=lm_head_tp,
+        )
 
     @classmethod
-    def for_decode(cls, *, tp: int = 1, dp: int = 8):
+    def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
         """Match the current lib's 12-request, six-row decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
         decode_tokens = 12 * 6
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
-        return cls(tp=tp, dp=dp, local_capacity=(local_rows + row_tile - 1) // row_tile * row_tile)
+        return cls(
+            tp=tp,
+            dp=dp,
+            local_capacity=(local_rows + row_tile - 1) // row_tile * row_tile,
+            lm_head_tp=lm_head_tp,
+        )
 
     def __post_init__(self):
         if self.tp not in (1, 2, 4, 8) or type(self.tp) is not int:
@@ -971,6 +1013,15 @@ class SegmentTopology:
             raise ValueError("TP * DP must be a supported EP size")
         if type(self.local_capacity) is not int or self.local_capacity <= 0:
             raise ValueError("local capacity must be positive")
+        resolved_lm_head_tp = self.dp if self.lm_head_tp is None else self.lm_head_tp
+        if (type(resolved_lm_head_tp) is not int
+                or resolved_lm_head_tp not in _SUPPORTED_LM_HEAD_TP_SIZES
+                or self.world % resolved_lm_head_tp):
+            raise ValueError(
+                f"V4.1 LM-head TP must be in {_SUPPORTED_LM_HEAD_TP_SIZES} and divide world size "
+                f"{self.world}, got {resolved_lm_head_tp}"
+            )
+        object.__setattr__(self, "lm_head_tp", resolved_lm_head_tp)
 
     @property
     def world(self):
@@ -1014,7 +1065,7 @@ def load_segment_modules(lib_root, topology):
         for path in (root, root / "models/deepseek_v4_1_flash"):
             if str(path) not in sys.path:
                 sys.path.insert(0, str(path))
-        sys.argv = [old_argv[0], "--cp", "1", "--lm-head-tp", str(topology.tp),
+        sys.argv = [old_argv[0], "--cp", "1", "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world)]
         config = existing or importlib.import_module("config")
         if Path(config.__file__).resolve() != expected:
@@ -1023,7 +1074,7 @@ def load_segment_modules(lib_root, topology):
         # object. Prefill and Decode freeze their own, different MoE extents.
         sys.modules["config"] = sys.modules[package + ".config"] = config
         if (config.CP_SIZE, config.LM_HEAD_TP_SIZE, config.EP_SIZE, config.DP_SIZE) != (
-            1, topology.tp, topology.world, topology.dp
+            1, topology.lm_head_tp, topology.world, topology.dp
         ):
             raise ValueError("lib CP/LM-head/EP/DP topology disagrees with the serving topology")
         if (root / "models/deepseek_v4_1_flash/engram.py").is_file():
@@ -1659,11 +1710,15 @@ class V41ModelRunner:
 
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
-    decode_topology = SegmentTopology.for_decode(tp=topology.tp, dp=topology.dp)
+    decode_topology = SegmentTopology.for_decode(
+        tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
+    )
     load_segment_modules(lib_root, decode_topology)
     previous_argv = sys.argv[:]
     try:
-        sys.argv = [previous_argv[0], "--tp", str(topology.tp), "--ep", str(topology.world),
+        sys.argv = [previous_argv[0], "--tp", str(topology.tp),
+                    "--lm-head-tp", str(topology.lm_head_tp),
+                    "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
                     "--moe-tokens", str(decode_topology.local_capacity)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
@@ -2484,19 +2539,20 @@ class FinalOutputHostResources:
 def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
                                      max_logit_rows: int = 16, chunk_rows: int = 64,
                                      max_host_bytes: int = 16 << 30) -> FinalOutputHostResources:
-    """Load one TP vocabulary shard at a time before the worker forks."""
+    """Load one LM-head TP vocabulary shard at a time before the worker forks."""
     if (not isinstance(topology, SegmentTopology) or topology.tp != 1
             or topology.dp not in (4, 8)):
         raise ValueError("V4.1 final output requires TP1/DP4 or TP1/DP8 placement")
     if any(type(value) is not int or value <= 0 for value in
            (max_logit_rows, chunk_rows, max_host_bytes)):
         raise ValueError("final output capacities and memory budget must be positive")
-    loader = V41WeightLoader(model_dir, tp_size=topology.tp, tp_rank=0,
+    lm_head_tp = topology.lm_head_tp
+    loader = V41WeightLoader(model_dir, tp_size=lm_head_tp, tp_rank=0,
                              ep_size=topology.world, ep_rank=0)
     vocab, hidden = loader.config.vocab_size, loader.config.hidden_size
-    if vocab % topology.tp:
-        raise ValueError("LM-head vocabulary must divide TP size")
-    shard_rows = vocab // topology.tp
+    if vocab % lm_head_tp:
+        raise ValueError("LM-head vocabulary must divide LM-head TP size")
+    shard_rows = vocab // lm_head_tp
     sampled_pad = 8
     required_bytes = (topology.world * shard_rows * hidden * 2
                       + topology.world * hidden * 2
@@ -2525,9 +2581,9 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
     norm.copy_(norm_value.expand_as(norm))
     from models.deepseek_v4_1_flash.quant import pack_bf16_nz
 
-    for tp_rank in range(topology.tp):
+    for tp_rank in range(lm_head_tp):
         rank_loader = (loader if tp_rank == 0 else V41WeightLoader(
-            model_dir, tp_size=topology.tp, tp_rank=tp_rank,
+            model_dir, tp_size=lm_head_tp, tp_rank=tp_rank,
             ep_size=topology.world, ep_rank=tp_rank))
         for start in range(0, shard_rows, chunk_rows):
             stop = min(start + chunk_rows, shard_rows)
@@ -2536,9 +2592,9 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
                 raise ValueError("checkpoint LM-head shard disagrees with the lib output ABI")
             head[tp_rank, :, start:stop].copy_(value.t())
         head[tp_rank].copy_(pack_bf16_nz(head[tp_rank]))
-    for dp_rank in range(1, topology.dp):
-        for tp_rank in range(topology.tp):
-            head[dp_rank * topology.tp + tp_rank].copy_(head[tp_rank])
+    for group in range(1, topology.world // lm_head_tp):
+        for tp_rank in range(lm_head_tp):
+            head[group * lm_head_tp + tp_rank].copy_(head[tp_rank])
     return FinalOutputHostResources(
         norm, head, indices, logits, sampled, sampling_temperatures,
         sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
@@ -2562,7 +2618,7 @@ class FinalOutputWeights:
                 or host.head_weight.dtype != torch.bfloat16 or host.head_weight.shape[0] != world
                 or host.logit_row_indices.dtype != torch.int32 or host.logit_row_indices.shape != (world, 16)
                 or host.logits.dtype != torch.float32
-                or host.logits.shape != (world, 16, host.head_weight.shape[-1] * topology.tp)
+                or host.logits.shape != (world, 16, host.head_weight.shape[-1] * topology.lm_head_tp)
                 or host.sampled_ids.dtype != torch.int32 or host.sampled_ids.shape != (world, 16, 8)
                 or host.sampling_temperatures.dtype != torch.float32
                 or host.sampling_temperatures.shape != (world, 16)
@@ -3968,7 +4024,7 @@ def _lib_root():
     return root
 
 
-def selected_decode_topology(lib_root=None, *, dp_size=None):
+def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
     """Reject a lib whose import-time decode extent differs from this adapter."""
     root = _lib_root() if lib_root is None else Path(lib_root).resolve()
     config = root / "models/deepseek_v4_1_flash/config.py"
@@ -4010,7 +4066,8 @@ def selected_decode_topology(lib_root=None, *, dp_size=None):
         dp_size = int(os.environ.get("PYPTO_DSV41_DP_SIZE", "8"))
     if dp_size not in (4, 8):
         raise ValueError("V4.1 DSpark serving supports DP4/EP4 or DP8/EP8")
-    return SegmentTopology.for_decode(tp=1, dp=dp_size)
+    resolved_lm_head_tp = _resolve_lm_head_tp(dp_size, lm_head_tp)
+    return SegmentTopology.for_decode(tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp)
 
 
 def _revision(root):
@@ -4083,6 +4140,7 @@ def make_production_bindings(
     *,
     tokenizer=None,
     dp_size=None,
+    lm_head_tp=None,
     dspark_lowering_provider=None,
     request_slots=1,
 ):
@@ -4096,7 +4154,7 @@ def make_production_bindings(
     groups = build_cache_groups(layers, max_seq_len, dp_size=dp_size, request_slots=request_slots)
     root = _lib_root()
     revision = _revision(root)
-    topology = selected_decode_topology(root, dp_size=dp_size)
+    topology = selected_decode_topology(root, dp_size=dp_size, lm_head_tp=lm_head_tp)
 
     def allocate(plan, device_ids, runtime, options):
         from pypto_serving.model.common.compiler.compiler import KernelCompiler
@@ -4123,7 +4181,10 @@ def make_production_bindings(
             # the stage-argument provider and is never materialized here.
             dspark_weight_contract.validate_index()
         prefill_topology = SegmentTopology.for_prefill(
-            dp=topology.dp, max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP))
+            dp=topology.dp,
+            max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+            lm_head_tp=topology.lm_head_tp,
+        )
         run_config = replace(
             build_pypto_run_config(
                 platform=options.platform,

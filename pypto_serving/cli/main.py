@@ -103,8 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Data-parallel request routing policy.",
     )
     parser.add_argument(
-        "--lm-head-tp", type=int, default=4,
-        help="DSpark vocabulary head TP, independent of attention TP (default: 4).",
+        "--lm-head-tp", type=int, default=None,
+        help="Vocabulary head TP, independent of attention TP (default: DP size for V4.1, 4 for V4 DSpark).",
     )
     parser.add_argument("--enable-eplb", action="store_true",
                         help="Enable DSpark expert load balancing on TP4/EP8 or TP4/EP16, including PD nodes.")
@@ -343,7 +343,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         # partitions, packed-prefill capacity) from it.
         executor_kwargs["cache_ranks"] = args.expert_parallel_size
         executor_kwargs["tp_size"] = args.tensor_parallel_size
-        executor_kwargs["lm_head_tp_size"] = args.lm_head_tp
+        executor_kwargs["lm_head_tp_size"] = 4 if args.lm_head_tp is None else args.lm_head_tp
         if eplb_config is not None:
             executor_kwargs["eplb_config"] = eplb_config
     parallel_config = ParallelConfig(
@@ -470,6 +470,15 @@ def _build_v41_engine_config(args, model_dir, raw, devices):
             or len(devices) != args.data_parallel_size):
         raise ValueError("V4.1 serving requires TP1 with matching DP/EP size 4 or 8")
     dp_size = args.data_parallel_size
+    lm_head_tp = dp_size if getattr(args, "lm_head_tp", None) is None else args.lm_head_tp
+    if type(lm_head_tp) is not int or lm_head_tp not in (1, 2, 4, 8) or dp_size % lm_head_tp:
+        raise ValueError(
+            f"V4.1 --lm-head-tp must be in (1, 2, 4, 8) and divide DP size {dp_size}, got {lm_head_tp}"
+        )
+    if text.vocab_size % lm_head_tp:
+        raise ValueError(
+            f"V4.1 --lm-head-tp {lm_head_tp} must divide vocab_size {text.vocab_size}"
+        )
     if args.block_size != 128:
         raise ValueError("V4.1 serving requires --block-size 128")
     if not 0 < args.max_model_len <= text.max_position_embeddings:
@@ -488,12 +497,16 @@ def _build_v41_engine_config(args, model_dir, raw, devices):
         raise ValueError("V4.1 supports at most 12 requests per DP partition")
     request_slots = (args.max_num_seqs + dp_size - 1) // dp_size
     bindings = load_composite_bindings(
-        model_dir, args.max_model_len, dp_size=dp_size, request_slots=request_slots)
+        model_dir, args.max_model_len, dp_size=dp_size, lm_head_tp=lm_head_tp,
+        request_slots=request_slots)
     bindings.require(plan_layers(raw), RankPlacement(0, tp_size=1, dp_size=dp_size, ep_size=dp_size))
     if bindings.segment_topology is None:
         raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
     prefill_topology = SegmentTopology.for_prefill(
-        dp=topology[1], max_tokens=min(args.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP))
+        dp=topology[1],
+        max_tokens=min(args.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+        lm_head_tp=lm_head_tp,
+    )
     step_tokens = min(args.max_num_batched_tokens, prefill_topology.capacity)
     groups = tuple(bindings.cache_groups)
     if not groups or any(not isinstance(group, KVCacheGroupSpec) for group in groups):
@@ -521,6 +534,7 @@ def _build_v41_engine_config(args, model_dir, raw, devices):
         device_ids=devices,
         parallel_config=parallel,
         executor_cls=_executor_cls_for_model_family("deepseek_v41"),
+        executor_kwargs={"lm_head_tp_size": lm_head_tp},
         runtime_config=runtime,
         profile_config=_build_profile_config(args),
         max_num_running_reqs=args.max_num_seqs,
@@ -936,8 +950,9 @@ def _validate_dspark_topology(args: argparse.Namespace) -> None:
     )
 
     ranks = args.expert_parallel_size
+    lm_head_tp = 4 if args.lm_head_tp is None else args.lm_head_tp
     layout = DSparkCacheLayout.for_ranks(
-        ranks, tp_size=args.tensor_parallel_size, lm_head_tp_size=args.lm_head_tp,
+        ranks, tp_size=args.tensor_parallel_size, lm_head_tp_size=lm_head_tp,
     )
     partitions = layout.partitions
     if args.data_parallel_size != partitions:

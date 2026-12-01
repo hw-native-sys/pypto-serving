@@ -146,12 +146,14 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     """Shared worker interface with a synchronous, collective V4.1 runner."""
     def __init__(self, kv_cache_manager=None, *, platform="a5", device_ids=tuple(range(8)),
                  pypto_build_dir=None, bindings=None,
+                 lm_head_tp_size: int | None = None,
                  dspark_lowering_provider: DSparkLoweringProvider | None = None):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
         self.device_ids = tuple(device_ids)
         self.bindings = bindings
+        self.lm_head_tp_size = lm_head_tp_size
         self.runners = {}
         self._failed_runners = []
         self.platform = platform
@@ -171,6 +173,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         bindings = self.bindings or load_composite_bindings(
             record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
             tokenizer=record.tokenizer, dp_size=dp_size,
+            lm_head_tp=self.lm_head_tp_size,
             dspark_lowering_provider=self.dspark_lowering_provider,
             request_slots=request_slots)
         if not bindings.cache_groups:
@@ -184,6 +187,12 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             raise ValueError(
                 "V4.1 DSpark topology mismatch: set PYPTO_DSV41_DP_SIZE "
                 f"to {rank_count} before creating bindings"
+            )
+        if (self.lm_head_tp_size is not None
+                and bindings.segment_topology.lm_head_tp != self.lm_head_tp_size):
+            raise ValueError(
+                f"V4.1 LM-head TP mismatch: expected {self.lm_head_tp_size}, "
+                f"got {bindings.segment_topology.lm_head_tp}"
             )
         plan = V41ExecutionPlan(
             record.runtime_model.extra["model_dir"],
