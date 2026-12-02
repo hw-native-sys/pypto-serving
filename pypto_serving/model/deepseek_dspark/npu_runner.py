@@ -1924,6 +1924,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             compress_ratios=compress_ratios,
             num_hash_layers=self._compiled.num_hash_layers,
             expert_placement=self._compiled.eplb_placement,
+            prepacked_path=os.environ.get("PYPTO_DSPARK_PREPACKED_WEIGHTS", "").strip() or None,
+            shared_expert_weights=os.environ.get("PYPTO_DSPARK_SHARED_EXPERT_WEIGHTS") == "1",
         )
 
     @property

@@ -54,7 +54,7 @@ class StackGroup:
 
 
 def resolve_members(
-    groups: Sequence[StackGroup], template: Mapping[str, torch.Tensor]
+    groups: Sequence[StackGroup], template: Mapping[str, object]
 ) -> tuple[StackGroup, ...]:
     """Fill in the one group declared with ``members=None`` from what the others do not claim.
 
@@ -90,6 +90,7 @@ def allocate_slabs(
     stack_axis: int = 1,
     new_axis_members: frozenset[str] = frozenset(),
     allocate: Callable[[tuple[int, ...], torch.dtype], torch.Tensor] | None = None,
+    allocators: Mapping[str, Callable[[tuple[int, ...], torch.dtype], torch.Tensor]] | None = None,
     rank_error: str = "packed weight {name} must have rank >= 2, got {ndim}",
 ) -> dict[str, torch.Tensor]:
     """Allocate one whole-model slab per weight, sized from *template* and the group's layers.
@@ -110,12 +111,14 @@ def allocate_slabs(
 
     ``allocate`` builds each slab, defaulting to plain host memory. A family whose upload reads
     the slab from a forked child passes one that returns shared memory instead.
+    ``allocators`` overrides that choice for particular weight names.
     """
     build = (
         allocate
         if allocate is not None
         else (lambda shape, dtype: torch.empty(shape, dtype=dtype, device="cpu"))
     )
+    by_name = allocators or {}
     slabs: dict[str, torch.Tensor] = {}
     for group in groups:
         count = len(group.layer_ids)
@@ -135,7 +138,7 @@ def allocate_slabs(
                 shape.insert(axis, count)
             else:
                 shape[stack_axis] *= count
-            slabs[name] = build(tuple(shape), source.dtype)
+            slabs[name] = by_name.get(name, build)(tuple(shape), source.dtype)
     return slabs
 
 
@@ -206,6 +209,7 @@ def stack_layers(
     stack_axis: int = 1,
     new_axis_members: frozenset[str] = frozenset(),
     allocate: Callable[[tuple[int, ...], torch.dtype], torch.Tensor] | None = None,
+    allocators: Mapping[str, Callable[[tuple[int, ...], torch.dtype], torch.Tensor]] | None = None,
     rank_error: str = "packed weight {name} must have rank >= 2, got {ndim}",
     mismatch_error: str = (
         "packed weight {name} shape/dtype mismatch: source={source}, destination={destination}"
@@ -239,6 +243,7 @@ def stack_layers(
         stack_axis=stack_axis,
         new_axis_members=new_axis_members,
         allocate=allocate,
+        allocators=allocators,
         rank_error=rank_error,
     )
 
