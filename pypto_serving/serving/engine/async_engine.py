@@ -1002,8 +1002,8 @@ class ReplicaEngineCore:
             )
             self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
             return False
-        if step_result.error:
-            logger.error(f"Worker returned error: {step_result.error}")
+        if step_result.error or step_result.executor_fatal:
+            logger.error("Worker returned error: %s", step_result.error or "Executor failed irrecoverably")
             # This step's result was just consumed; only in-flight steps pend.
             self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
             if step_result.executor_fatal:
@@ -1023,9 +1023,9 @@ class ReplicaEngineCore:
             self._process_step_output(scheduler_output, new_tokens, step_result.num_draft_tokens)
         return True
 
-    def _handle_executor_fatal(self, error: str) -> None:
+    def _handle_executor_fatal(self, error: str | None) -> None:
         """Retain executor failure and terminate all requests on this replica."""
-        self._executor_fatal_error = error
+        self._executor_fatal_error = error or "Executor failed irrecoverably"
         for request_id in tuple(self.scheduler.requests):
             ctx = self._request_contexts.get(request_id)
             if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
@@ -1054,7 +1054,7 @@ class ReplicaEngineCore:
             if sid in self._discard_result_step_ids:
                 self._discard_result_step_ids.discard(sid)
                 if result.executor_fatal:
-                    self._handle_executor_fatal(result.error or "Executor failed irrecoverably")
+                    self._handle_executor_fatal(result.error)
                 logger.info("Drained stale result for discarded step_id=%d", sid)
                 continue
             return raw

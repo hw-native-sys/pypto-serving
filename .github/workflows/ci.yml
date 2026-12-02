@@ -144,7 +144,8 @@ jobs:
             tests/unit/test_ci_runtime_build.py \
             tests/unit/model/common/test_kernel_compiler.py \
             tests/unit/model/common/test_kernel_compiler_codegen.py \
-            tests/unit/model/qwen/test_npu_executor.py
+            tests/unit/model/qwen/test_npu_executor.py \
+            tests/unit/model/qwen/test_npu_runner_inputs.py
 
       - name: Run Serving scheduler and worker CPU guards
         env:

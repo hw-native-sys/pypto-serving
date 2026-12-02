@@ -634,7 +634,8 @@ def test_async_pipeline_drains_stale_result_after_error(monkeypatch):
     assert core._discard_result_step_ids == set()
 
 
-def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack():
+@pytest.mark.parametrize("error", ["EPLB installation failed", "", None])
+def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack(error):
     core, dispatched = _async_pipeline_core()
     core._running = True
     request = _running_decode_request()
@@ -644,7 +645,7 @@ def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack():
                           worker_release_done=asyncio.Event())
     core._request_contexts[request.request_id] = ctx
     assert core._try_dispatch_step()
-    results = deque([encode_result(StepResult(new_tokens={}, error="EPLB installation failed",
+    results = deque([encode_result(StepResult(new_tokens={}, error=error,
         executor_fatal=True, step_id=dispatched[0].step_id))])
     core._output_queue = SimpleNamespace(get=lambda timeout=None: results.popleft())
     assert asyncio.run(core._await_and_apply_oldest()) is False
@@ -663,7 +664,7 @@ def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack():
     asyncio.run(core._flush_pending_frees())
     assert ctx.worker_release_done.is_set() and not core._pending_free_ids
     async def rejected():
-        with pytest.raises(RuntimeError, match="EPLB installation"):
+        with pytest.raises(RuntimeError, match=error or "Executor failed irrecoverably"):
             await anext(core.add_request("later", "hello", GenerateConfig()))
     asyncio.run(rejected())
 
