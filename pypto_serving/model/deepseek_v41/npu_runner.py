@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from types import MappingProxyType
 from typing import Callable
 
@@ -1403,6 +1403,29 @@ class DecodeForwardSegment:
 
 
 # npu_runner
+@dataclass(frozen=True)
+class V41PreparedDecode:
+    """Prepared V4.1 DSpark decode plan owning one ping-pong Host buffer slot."""
+
+    buffer_slot: int
+    request_ids: tuple[str, ...]
+    requests: tuple[tuple[str, int, int, int, Mapping[str, tuple[int, ...]]], ...]
+    planned_drafts: Mapping[str, tuple[int, ...]]
+    request_ranks: tuple[int, ...]
+    request_rows: tuple[int, ...]
+    bound_args: tuple[object, ...]
+    optimistic: bool = True
+
+
+@dataclass(frozen=True)
+class V41PendingDecode:
+    """In-flight async V4.1 DSpark decode handle handed to the reclaim lane."""
+
+    prepared: V41PreparedDecode
+    step: ForwardStep
+    handle: object
+
+
 class V41ModelRunner:
     """Own one collective session; missing entries fail before resource creation.
 
@@ -1432,6 +1455,9 @@ class V41ModelRunner:
         self.failed = False
         self.ledger = None
         self._lock = RLock()
+        self._decode_cond = Condition(self._lock)
+        self._in_flight_decodes = 0
+        self._in_flight_decode_slots: set[int] = set()
         self._plans = None
 
     def preflight(self):
@@ -1456,7 +1482,36 @@ class V41ModelRunner:
             raise
         return self.num_pages
 
+    def _wait_for_in_flight_decodes(self) -> None:
+        with self._decode_cond:
+            while self._in_flight_decodes > 0:
+                self._decode_cond.wait()
+
+    @property
+    def supports_device_decode_embedding(self) -> bool:
+        return self.runtime.num_speculative_tokens == 5
+
+    @property
+    def supports_async_decode_prepare(self) -> bool:
+        return (
+            self.runtime.num_speculative_tokens == 5
+            and self.resources is not None
+            and bool(getattr(self.resources, "supports_async_dspark_prepare", False))
+        )
+
+    @property
+    def supports_async_decode_reclaim(self) -> bool:
+        return (
+            self.runtime.num_speculative_tokens == 5
+            and self.resources is not None
+            and bool(getattr(self.resources, "supports_async_dspark_reclaim", False))
+        )
+
+    def prepared_decode_requires_token(self, prepared) -> bool:
+        return not isinstance(prepared, V41PreparedDecode)
+
     def close(self):
+        self._wait_for_in_flight_decodes()
         if self.closed:
             return
         if self.resources is not None:
@@ -1489,6 +1544,7 @@ class V41ModelRunner:
 
     def run_prefill(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
+            self._wait_for_in_flight_decodes()
             with self._lock:
                 ledger = self._request_ledger()
                 requests = prefill_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
@@ -1608,6 +1664,7 @@ class V41ModelRunner:
 
     def run_decode(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_decode', cat='v41.host', level='verbose'):
+            self._wait_for_in_flight_decodes()
             with self._lock:
                 ledger = self._request_ledger()
                 requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
@@ -1620,11 +1677,17 @@ class V41ModelRunner:
                 return self._run_transaction(step, batch.hidden_states)
 
     def release_finished_requests(self, request_ids):
-        with self._lock:
-            if self.ledger is not None:
-                with profile_span("v41.wait", cat="v41.host", level="verbose"):
-                    self.bindings.wait(self.resources)
-                self.ledger.release(request_ids, self._reset_request)
+        with self._decode_cond:
+            if self.ledger is None:
+                return
+            live_targets = [rid for rid in dict.fromkeys(request_ids) if rid in self.ledger.owners]
+            if not live_targets:
+                return
+            while self._in_flight_decodes > 0:
+                self._decode_cond.wait()
+            with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                self.bindings.wait(self.resources)
+            self.ledger.release(live_targets, self._reset_request)
 
     def finalize_prefill(self, request_ids, sampled_token_ids, sampling_params=None):
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
@@ -1656,6 +1719,172 @@ class V41ModelRunner:
             request_ids, stages=stages, accepted_counts=accepted_counts,
             last_sampled=last_sampled, lowered=lowered, request_ranks=request_ranks,
         )
+
+    def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
+        """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
+        with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
+            if self.runtime.num_speculative_tokens != 5:
+                raise ValueError("V4.1 prepared decode requires num_speculative_tokens=5")
+            if self.resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
+            with self._lock:
+                if buffer_slot in self._in_flight_decode_slots:
+                    raise RuntimeError(
+                        f"DSpark decode buffer_slot {buffer_slot} is still in flight"
+                    )
+                ledger = self._request_ledger()
+                requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
+                planned_drafts = {}
+                for key, _, start, _, _ in requests:
+                    if key not in ledger.owners:
+                        raise ValueError("decode requires a completed prefill for the same request")
+                    state = self.resources.dspark.states.get(key)
+                    count = (DSPARK_SPECULATIVE_TOKENS
+                             if start + DSPARK_SPECULATIVE_TOKENS < state.position_limit else 0)
+                    planned_drafts[key] = (0,) * count
+                validate_page_tables(
+                    batch.block_ids_by_group, batch.cache_partitions,
+                    [start + 1 + len(planned_drafts[key]) for key, _, start, _, _ in requests],
+                    self.bindings.cache_groups,
+                    defer_ownership=True,
+                )
+                ranks, rows, bound_args = self.resources.prepare_dspark_decode(
+                    model=model, batch=batch, buffer_slot=buffer_slot, async_mode=True,
+                )
+                return V41PreparedDecode(
+                    buffer_slot=buffer_slot,
+                    request_ids=tuple(batch.request_ids),
+                    requests=tuple(requests),
+                    planned_drafts=MappingProxyType(planned_drafts),
+                    request_ranks=ranks,
+                    request_rows=rows,
+                    bound_args=bound_args,
+                    optimistic=True,
+                )
+
+    def dispatch_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> V41PendingDecode:
+        """Submit a prepared V4.1 DSpark decode step asynchronously without blocking."""
+        with profile_span("v41.V41ModelRunner.dispatch_prepared_decode", cat="v41.host", level="verbose"):
+            if not isinstance(prepared, V41PreparedDecode):
+                raise TypeError("dispatch_prepared_decode requires a V41PreparedDecode plan")
+            if self.resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
+            with self._lock:
+                if self.failed or self.closed:
+                    raise RuntimeError("cannot dispatch decode on a closed or failed runner")
+                if prepared.buffer_slot in self._in_flight_decode_slots:
+                    raise RuntimeError(
+                        f"DSpark decode buffer_slot {prepared.buffer_slot} is already in flight"
+                    )
+                ledger = self._request_ledger()
+                max_in_flight = len(self.resources.dspark_host_resources.decode_slots)
+                step = ledger.begin_decode(
+                    prepared.requests,
+                    drafts=prepared.planned_drafts,
+                    max_in_flight=max_in_flight,
+                    optimistic=prepared.optimistic,
+                )
+                self._in_flight_decode_slots.add(prepared.buffer_slot)
+                self._in_flight_decodes += 1
+            try:
+                handle = self.resources.submit_dspark_decode(prepared.bound_args)
+            except BaseException:
+                with self._decode_cond:
+                    self._in_flight_decode_slots.discard(prepared.buffer_slot)
+                    self._in_flight_decodes -= 1
+                    self._decode_cond.notify_all()
+                    self.failed = True
+                    try:
+                        ledger.abort(step, self._reset_request)
+                    except Exception:
+                        ledger.poisoned = True
+                raise
+            return V41PendingDecode(prepared=prepared, step=step, handle=handle)
+
+    def reclaim_prepared_decode(self, pending: V41PendingDecode) -> DecodeResult:
+        """Wait for an in-flight V4.1 DSpark decode handle, consume outputs, and commit."""
+        with profile_span("v41.V41ModelRunner.reclaim_prepared_decode", cat="v41.host", level="verbose"):
+            if not isinstance(pending, V41PendingDecode):
+                raise TypeError("reclaim_prepared_decode requires a V41PendingDecode handle")
+            prepared = pending.prepared
+            result_error: BaseException | None = None
+            try:
+                with profile_span("v41.handle.result", cat="v41.host", level="verbose"):
+                    pending.handle.result()
+            except BaseException as exc:
+                result_error = exc
+            with self._decode_cond:
+                try:
+                    if result_error is not None:
+                        raise result_error
+                    if self.failed or self.resources is None or self.resources.failed:
+                        raise RuntimeError("V4.1 runner failed before reclaim")
+                    result = self.resources.consume_dspark_decode_outputs(
+                        prepared.request_ids,
+                        prepared.request_ranks,
+                        prepared.request_rows,
+                        buffer_slot=prepared.buffer_slot,
+                    )
+                    self.ledger.commit(
+                        pending.step,
+                        accepted_counts=[len(tokens) for tokens in result.accepted_token_ids],
+                    )
+                    return result
+                except BaseException:
+                    self.failed = True
+                    if self.resources is not None:
+                        self.resources.failed = True
+                    if self.ledger is not None:
+                        try:
+                            self.ledger.abort(pending.step, self._reset_request)
+                        except Exception:
+                            self.ledger.poisoned = True
+                    raise
+                finally:
+                    self._in_flight_decode_slots.discard(prepared.buffer_slot)
+                    self._in_flight_decodes -= 1
+                    self._decode_cond.notify_all()
+
+    def run_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> DecodeResult:
+        """Synchronous fallback for executing a prepared V4.1 DSpark decode step."""
+        with profile_span("v41.V41ModelRunner.run_prepared_decode", cat="v41.host", level="verbose"):
+            if not isinstance(prepared, V41PreparedDecode):
+                raise TypeError("run_prepared_decode requires a V41PreparedDecode plan")
+            if self.resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
+            self._wait_for_in_flight_decodes()
+            with self._lock:
+                ledger = self._request_ledger()
+                step = ledger.begin_decode(
+                    prepared.requests,
+                    drafts=prepared.planned_drafts,
+                    max_in_flight=1,
+                    optimistic=False,
+                )
+                try:
+                    self.resources.run_dspark_decode_bound(prepared.bound_args)
+                    result = self.resources.consume_dspark_decode_outputs(
+                        prepared.request_ids,
+                        prepared.request_ranks,
+                        prepared.request_rows,
+                        buffer_slot=prepared.buffer_slot,
+                    )
+                    with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                        self.bindings.wait(self.resources)
+                    ledger.commit(
+                        step,
+                        accepted_counts=[len(tokens) for tokens in result.accepted_token_ids],
+                    )
+                    return result
+                except Exception:
+                    try:
+                        with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                            self.bindings.wait(self.resources)
+                    except Exception:
+                        self.failed = ledger.poisoned = True
+                        raise
+                    ledger.abort(step, self._reset_request)
+                    raise
 
     def lower_dspark_decode_batch(self, model, batch):
         """Lower one proposal-first decode batch through the resident provider."""
@@ -2113,7 +2342,8 @@ _SAMPLING_INPUTS = (
 )
 
 
-def _stage_sampling(inputs, rank, rows, request_id, params, *, position, width, vocab_size):
+def _stage_sampling(inputs, rank, rows, request_id, params, *, position, width, vocab_size,
+                    include_positions: bool = True):
     """Bind the same policy and position-keyed draws for prefill and decode."""
     if params.temperature <= 0.0:
         return
@@ -2123,7 +2353,8 @@ def _stage_sampling(inputs, rank, rows, request_id, params, *, position, width, 
     inputs["sampling_top_ks"][rank, rows].fill_(min(top_k, vocab_size))
     inputs["sampling_top_ps"][rank, rows].fill_(params.top_p)
     inputs["sampling_seeds"][rank, rows].fill_(int(seed) & 0x3FFFFFFF)
-    inputs["sampling_positions"][rank, rows] = torch.arange(position, position + width, dtype=torch.int32)
+    if include_positions:
+        inputs["sampling_positions"][rank, rows] = torch.arange(position, position + width, dtype=torch.int32)
 
 
 @dataclass(frozen=True)
@@ -3175,11 +3406,12 @@ class ResidentDSparkBuffers:
 
     def initialize_slot(
         self, rank: int, slot: int, *, generation: int, prompt_length: int,
-        anchor_token: int, position_limit: int,
+        anchor_token: int, position_limit: int, engram_history=None,
     ) -> None:
         self.host.state.initialize_slot(
             rank, slot, generation=generation, prompt_length=prompt_length,
             anchor_token=anchor_token, position_limit=position_limit,
+            engram_history=engram_history,
         )
         self._copy_slot_header(rank, slot)
 
@@ -3257,10 +3489,7 @@ class V41ResidentResources:
                      + (() if engram_host is None else engram_host.inherited_host_tensors)
                      + final_host.all_host_tensors
                      + (() if dspark_host_resources is None
-                        else tuple(dspark_host_resources.state.values())
-                        + tuple(dspark_host_resources.decode_workspace.values())
-                        + tuple(dspark_host_resources.cache_tables.values())
-                        + tuple(dspark_host_resources.rope_tables.values()))
+                        else dspark_host_resources.inherited_host_tensors())
                      + (state_reset, *page_resets.values()))
         if any(not tensor.is_shared() for tensor in inherited):
             raise ValueError("all inherited V4.1 host buffers must be shared before worker creation")
@@ -3296,6 +3525,8 @@ class V41ResidentResources:
         self.dspark_buffers = None
         self.ledger = None
         self._dspark_generations = {}
+        self._dspark_decode_arg_cache = {}
+        self._dspark_decode_arg_cache_key = None
         self._owned = []
         self._step = None
         self._inputs = None
@@ -3433,7 +3664,29 @@ class V41ResidentResources:
         """Return the generation currently reserved for one local state slot."""
         return self._dspark_generations.get((rank, slot), 1)
 
-    def _build_dspark_target_model(self, resources):
+    @property
+    def supports_device_dspark_state(self) -> bool:
+        params = self.dspark_param_names.get("decode")
+        if not params:
+            return False
+        param_set = set(params)
+        return "engram_history" not in param_set and "sampling_positions" not in param_set
+
+    @property
+    def supports_async_dspark_prepare(self) -> bool:
+        return (
+            self.dspark is not None
+            and self.dspark_host_resources is not None
+            and len(self.dspark_host_resources.decode_slots) >= 2
+            and "decode" in self.dspark_programs
+            and self.supports_device_dspark_state
+        )
+
+    @property
+    def supports_async_dspark_reclaim(self) -> bool:
+        return self.supports_async_dspark_prepare and callable(getattr(self.worker, "submit", None))
+
+    def _build_dspark_target_model(self, resources, *, slot_buffers=None):
         from .dspark_resources import _TARGET_DYNAMIC_KEYS
 
         arguments = DecodeForwardSegment.bind_arguments(
@@ -3443,10 +3696,12 @@ class V41ResidentResources:
                   if name not in _TARGET_DYNAMIC_KEYS}
         target["embedding_weight"] = self.dspark_embedding.tensor
         target.update(final_norm_weight=self.final.norm_weight, lm_head_weight=self.final.head_weight)
+        workspace = slot_buffers.workspace if slot_buffers is not None else resources.decode_workspace
+        tables = slot_buffers.cache_tables if slot_buffers is not None else resources.cache_tables
         for name in ("attention_num_tokens", "moe_num_tokens", "state_block_table"):
-            target[name] = resources.decode_workspace[name]
-        target["c2a_index_block_table"] = resources.cache_tables["target_c2a"]
-        target["c1a_index_block_table"] = resources.cache_tables["target_c1a"]
+            target[name] = workspace[name]
+        target["c2a_index_block_table"] = tables["target_c2a"]
+        target["c1a_index_block_table"] = tables["target_c1a"]
         if self.engram_host is not None:
             target.update(
                 engram_token_map=self.engram_host.token_map,
@@ -3475,8 +3730,8 @@ class V41ResidentResources:
             return value.detach().cpu()
         return torch.as_tensor(value)
 
-    def _stage_dspark_tables(self, resources, batch, request_ranks, request_rows):
-        tables = resources.cache_tables
+    def _stage_dspark_tables(self, resources, batch, request_ranks, request_rows, *, slot_buffers=None):
+        tables = slot_buffers.cache_tables if slot_buffers is not None else resources.cache_tables
         for value in tables.values():
             value.fill_(-1)
         if not getattr(batch, "block_ids_by_group", None):
@@ -3513,7 +3768,7 @@ class V41ResidentResources:
             draft[rank, :, row] = torch.arange(
                 slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=torch.int32)
 
-    def _stage_dspark_decode(self, resources, batch):
+    def _stage_dspark_decode(self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False):
         with profile_span('v41.V41ResidentResources._stage_dspark_decode', cat='v41.host', level='verbose'):
             request_ids = tuple(batch.request_ids)
             partitions = tuple(int(value) for value in batch.cache_partitions)
@@ -3525,12 +3780,17 @@ class V41ResidentResources:
                 row = rows_by_rank.get(rank, 0)
                 rows_by_rank[rank] = row + 1
                 request_rows.append(row)
-            workspace = resources.decode_workspace
-            for name in (
+            slot_buffers = resources.decode_slot(buffer_slot)
+            workspace = slot_buffers.workspace
+            device_state = self.supports_device_dspark_state
+            zero_names = (
                 "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
                 "attention_num_tokens", "moe_num_tokens", "sampling_temperatures",
-                "sampling_seeds", "sampling_positions",
-            ):
+                "sampling_seeds",
+            )
+            if not device_state:
+                zero_names = (*zero_names, "sampling_positions")
+            for name in zero_names:
                 workspace[name].zero_()
             sampling_params = batch.sampling_params
             if sampling_params and len(sampling_params) != len(request_ids):
@@ -3538,44 +3798,55 @@ class V41ResidentResources:
             workspace["sampling_top_ks"].fill_(resources.layout.vocab_size)
             workspace["sampling_top_ps"].fill_(1.0)
             workspace["state_block_table"].fill_(-1)
-            workspace["engram_history"].fill_(-1)
+            if not device_state:
+                workspace["engram_history"].fill_(-1)
+            slot_buffers.slot_ids.fill_(-1)
+            slot_buffers.generations.zero_()
             tokens = self._host_tensor(batch.token_ids).reshape(-1).tolist()
             # DecodeBatch.seq_lens includes the sampled anchor token, as in
             # decode_requests; the anchor sits at seq_len - 1.
             positions = [int(end) - 1 for end in self._host_tensor(batch.seq_lens).reshape(-1).tolist()]
             if len(tokens) != len(request_ids) or len(positions) != len(request_ids):
                 raise ValueError("DSpark decode token and position rows must match requests")
-            state = resources.state
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
                 if not 0 <= rank < resources.layout.dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
                 request_state = self.dspark.states.get(request_id)
-                if positions[index] != request_state.anchor:
-                    raise ValueError("DSpark scheduler position disagrees with the committed anchor")
-                if request_state.anchor_token is not None and int(tokens[index]) != request_state.anchor_token:
-                    raise ValueError("DSpark scheduler token disagrees with the committed anchor")
-                width = 1 + request_state.planned_draft_count
-                if not 0 <= positions[index] < positions[index] + width <= request_state.position_limit:
-                    raise ValueError("DSpark active target rows exceed the request position limit")
+                if async_mode:
+                    if not 0 <= positions[index] < request_state.position_limit:
+                        raise ValueError("DSpark active target rows exceed the request position limit")
+                    sampling_width = DSPARK_ROWS_PER_REQUEST
+                else:
+                    if positions[index] != request_state.anchor:
+                        raise ValueError("DSpark scheduler position disagrees with the committed anchor")
+                    if request_state.anchor_token is not None and int(tokens[index]) != request_state.anchor_token:
+                        raise ValueError("DSpark scheduler token disagrees with the committed anchor")
+                    width = 1 + request_state.planned_draft_count
+                    if not 0 <= positions[index] < positions[index] + width <= request_state.position_limit:
+                        raise ValueError("DSpark active target rows exceed the request position limit")
+                    sampling_width = width
                 slot, generation = self._resolve_dspark_state(request_id)
-                state.slot_ids[rank, row] = slot
-                state.generations[rank, row] = generation
+                slot_buffers.slot_ids[rank, row] = slot
+                slot_buffers.generations[rank, row] = generation
                 if sampling_params:
                     start = row * DSPARK_ROWS_PER_REQUEST
                     # Key each draw by the predicted token position, including
                     # positions that the verifier may revisit after a mismatch.
                     _stage_sampling(
-                        workspace, rank, slice(start, start + width), request_id, sampling_params[index],
-                        position=positions[index] + 1, width=width, vocab_size=resources.layout.vocab_size,
+                        workspace, rank, slice(start, start + sampling_width), request_id,
+                        sampling_params[index],
+                        position=positions[index] + 1, width=sampling_width,
+                        vocab_size=resources.layout.vocab_size,
+                        include_positions=not device_state,
                     )
                 workspace["state_block_table"][rank, row, 0] = slot
                 workspace["attention_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
                 workspace["moe_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
-                if self.engram_host is not None:
+                if not device_state and self.engram_host is not None:
                     history = self.engram_host.host.engram_history_row(request_id, positions[index])
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
-            self._stage_dspark_tables(resources, batch, partitions, request_rows)
+            self._stage_dspark_tables(resources, batch, partitions, request_rows, slot_buffers=slot_buffers)
             return tuple(partitions), tuple(request_rows)
 
     def initialize_dspark_prefill(self, ledger, request_ids, sampled_token_ids):
@@ -3598,12 +3869,17 @@ class V41ResidentResources:
                     )
                 rank, slot = owner.partition, owner.slot
                 generation = self._dspark_generations.setdefault((rank, slot), 1)
+                engram_history = (
+                    self.engram_host.host.engram_history_row(request_id, owner.prompt_length)
+                    if self.engram_host is not None else None
+                )
                 if self.dspark_buffers is not None:
                     self.dspark_buffers.initialize_slot(
                         rank, slot, generation=generation,
                         prompt_length=owner.prompt_length,
                         anchor_token=int(token_id),
                         position_limit=position_limit,
+                        engram_history=engram_history,
                     )
                 else:
                     self.dspark_host_resources.state.initialize_slot(
@@ -3611,6 +3887,7 @@ class V41ResidentResources:
                         prompt_length=owner.prompt_length,
                         anchor_token=int(token_id),
                         position_limit=position_limit,
+                        engram_history=engram_history,
                     )
                 self.dspark.record_prefill(
                     request_id, slot=slot, generation=generation,
@@ -3856,6 +4133,176 @@ class V41ResidentResources:
             with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                 self.worker.run(program.compiled,
                                 *(bound[name] for name in param_names), config=self.run_config)
+
+    def _dspark_decode_cache_key(self):
+        return (
+            id(self.dspark_host_resources),
+            id(self.dspark_buffers),
+            id(self.dspark_weights),
+            id(self.dspark_embedding),
+            id(self.dspark_cache),
+            id(self.dspark_programs.get("decode")),
+        )
+
+    def _get_or_build_dspark_decode_args(self, buffer_slot: int) -> tuple[object, ...]:
+        """Pre-bind invariant weights, caches, resident state/scratch, and slot buffers."""
+        cache_key = self._dspark_decode_cache_key()
+        if self._dspark_decode_arg_cache_key != cache_key:
+            self._dspark_decode_arg_cache.clear()
+            self._dspark_decode_arg_cache_key = cache_key
+        cached = self._dspark_decode_arg_cache.get(buffer_slot)
+        if cached is not None:
+            return cached
+        from .dspark_resources import _DRAFT_MODEL_KEYS, _MARKOV_MODEL_KEYS
+
+        if self.dspark_host_resources is None:
+            raise MissingCompositeInterface("V4.1 DSpark host resources are not initialized")
+        if self.dspark_weights is None or self.dspark_embedding is None or self.dspark_cache is None:
+            raise MissingCompositeInterface("resident DSpark weights/cache are not initialized")
+        try:
+            param_names = self.dspark_param_names["decode"]
+        except KeyError as exc:
+            raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
+        resources = self.dspark_host_resources
+        slot_buffers = resources.decode_slot(buffer_slot)
+        target = self._build_dspark_target_model(resources, slot_buffers=slot_buffers)
+        draft = {name: self.dspark_weights.full(name) for name in _DRAFT_MODEL_KEYS
+                 if name in self.dspark_weights.tensors}
+        draft["embedding_weight"] = self.dspark_embedding.tensor
+        draft["window_cache"] = self.dspark_cache.window_cache
+        markov = {name: self.dspark_weights.full(name) for name in _MARKOV_MODEL_KEYS
+                  if name in self.dspark_weights.tensors}
+        markov["lm_head_weight"] = self.final.head_weight
+        arguments = dict(slot_buffers.workspace)
+        arguments.update({name: value for name, value in target.items() if name not in (
+            "embedding_weight", "attention_num_tokens", "moe_num_tokens",
+        )})
+        arguments.update(
+            slot_ids=slot_buffers.slot_ids,
+            generations=slot_buffers.generations,
+            state_tokens=resources.state.tokens,
+            state_meta=resources.state.meta,
+            target_embedding_weight=target["embedding_weight"],
+            target_window_table=slot_buffers.cache_tables["target_window"],
+            target_c2a_table=slot_buffers.cache_tables["target_c2a"],
+            target_c1a_table=slot_buffers.cache_tables["target_c1a"],
+            c2a_index_block_table=slot_buffers.cache_tables["target_c2a"],
+            c1a_index_block_table=slot_buffers.cache_tables["target_c1a"],
+            draft_table=slot_buffers.cache_tables["draft"],
+            draft_cos=resources.rope_tables["draft_cos"],
+            draft_sin=resources.rope_tables["draft_sin"],
+            attention_num_tokens=target["attention_num_tokens"],
+            moe_num_tokens=target["moe_num_tokens"],
+        )
+        arguments.update({"draft_" + name: value for name, value in draft.items()})
+        arguments.update({"markov_" + name: value for name, value in markov.items()})
+        if self.dspark_buffers is not None:
+            arguments["state_tokens"] = self.dspark_buffers.state.tokens
+            arguments["state_meta"] = self.dspark_buffers.state.meta
+            arguments["draft_cos"] = self.dspark_buffers.rope_tables["draft_cos"]
+            arguments["draft_sin"] = self.dspark_buffers.rope_tables["draft_sin"]
+            for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
+                arguments[name] = self.dspark_buffers.decode_workspace[name]
+        missing = [name for name in param_names if name not in arguments]
+        if missing:
+            raise ValueError(f"DSpark stage decode ABI mismatch: missing={sorted(missing)}")
+        bound_tuple = tuple(arguments[name] for name in param_names)
+        self._dspark_decode_arg_cache[buffer_slot] = bound_tuple
+        return bound_tuple
+
+    def prepare_dspark_decode(self, *, model, batch, buffer_slot: int = 0, async_mode: bool = True):
+        """Stage per-step Host metadata into ``buffer_slot`` and return cached L3 args."""
+        with profile_span("v41.V41ResidentResources.prepare_dspark_decode", cat="v41.host", level="verbose"):
+            if self.dspark is None:
+                raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
+            if self.dspark_host_resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark host resources are not initialized")
+            ranks, rows = self._stage_dspark_decode(
+                self.dspark_host_resources, batch,
+                buffer_slot=buffer_slot, async_mode=async_mode,
+            )
+            bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
+            return ranks, rows, bound_args
+
+    def submit_dspark_decode(self, bound_args: tuple[object, ...]):
+        """Submit one pre-bound DSpark decode L3 run asynchronously."""
+        with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
+            if self.closed or self.failed:
+                raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
+            try:
+                program = self.dspark_programs["decode"]
+            except KeyError as exc:
+                raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
+            handle = self.worker.submit(program.compiled, *bound_args, config=self.run_config)
+            self._record_first_dispatch("DSpark decode")
+            return handle
+
+    def run_dspark_decode_bound(self, bound_args: tuple[object, ...]) -> None:
+        """Synchronously execute one pre-bound DSpark decode L3 run."""
+        with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+            if self.closed or self.failed:
+                raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
+            try:
+                program = self.dspark_programs["decode"]
+            except KeyError as exc:
+                raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
+            self.worker.run(program.compiled, *bound_args, config=self.run_config)
+            self._record_first_dispatch("DSpark decode")
+
+    def consume_dspark_decode_outputs(
+        self, request_ids, ranks, rows, *, buffer_slot: int = 0,
+    ) -> DecodeResult:
+        """Read compact Host outputs directly from ``buffer_slot`` and commit DSpark state."""
+        with profile_span("v41.V41ResidentResources.consume_dspark_decode_outputs", cat="v41.host", level="verbose"):
+            if self.dspark is None:
+                raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
+            if self.dspark_host_resources is None:
+                raise MissingCompositeInterface("V4.1 DSpark host resources are not initialized")
+            workspace = self.dspark_host_resources.decode_slot(buffer_slot).workspace
+            counts_tensor = workspace["accepted_counts"]
+            accepted_tensor = workspace["accepted_ids"]
+            sampled_tensor = workspace["last_sampled"]
+            widths_tensor = workspace["active_widths"]
+            accepted, counts, sampled, proposed_counts, raw_updates = [], [], [], [], []
+            for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
+                count = int(self._dspark_output_row(
+                    counts_tensor, rank=rank, row=row, kind="accepted_counts"))
+                if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
+                    raise ValueError(f"DSpark accepted count for {request_id!r} is outside [1, 6]")
+                width = int(self._dspark_output_row(
+                    widths_tensor, rank=rank, row=row, kind="active_widths"))
+                if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                    raise ValueError(f"DSpark active width for {request_id!r} is outside [1, 6]")
+                if count > width:
+                    raise ValueError(
+                        f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
+                    )
+                ids = self._dspark_output_row(
+                    accepted_tensor, rank=rank, row=row, kind="accepted_ids")
+                self._validate_dspark_token_row(
+                    ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
+                token_ids = [int(token) for token in ids[:count].tolist()]
+                sampled_token = int(self._dspark_output_row(
+                    sampled_tensor, rank=rank, row=row, kind="last_sampled"))
+                state = self.dspark.states.get(request_id)
+                state.validate_accept(count, sampled_token)
+                proposed_counts.append(width - 1)
+                if state.anchor_token is not None:
+                    raw_updates.append((request_id, state.anchor, (state.anchor_token, *token_ids[:-1])))
+                accepted.append(token_ids)
+                counts.append(count)
+                sampled.append(sampled_token)
+            self.dspark.apply_decode_outputs(
+                request_ids, accepted_counts=counts, last_sampled=sampled,
+            )
+            if self.engram_host is not None:
+                for request_id, start_pos, raw_tokens in raw_updates:
+                    self.engram_host.host.append_raw_tokens(request_id, start_pos, raw_tokens)
+            return DecodeResult(
+                hidden_states=None, logits=None,
+                accepted_token_ids=accepted,
+                num_draft_tokens=proposed_counts,
+            )
 
     def _run_dspark_orchestrator(self, lowered: DSparkLoweredInputs, *, phase: str = "decode") -> None:
         """Run the proposal-first DSpark decode entry against resident stages."""
