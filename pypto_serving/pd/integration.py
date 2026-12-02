@@ -237,7 +237,7 @@ class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
-        if engine_config.runtime_config.num_speculative_tokens <= 0:
+        if self.adapter.requires_speculative_pd and engine_config.runtime_config.num_speculative_tokens <= 0:
             raise ValueError("PD deployment requires speculative decoding")
         self.config = config
         progress = channel = None
@@ -253,7 +253,7 @@ class Application:
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,
                 "execution_role": role,
-                "capture_prefill_tail": role == "prefill",
+                **({"capture_prefill_tail": role == "prefill"} if self.adapter.requires_speculative_pd else {}),
                 "runner_extension_factory": partial(self.adapter.worker_factory,
                                                       settings=settings, progress_channel=channel)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(

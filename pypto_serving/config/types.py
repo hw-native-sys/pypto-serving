@@ -378,6 +378,9 @@ class PrefillBatch:
     stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
     sampling_params: dict[str, SamplingParams] = field(default_factory=dict)
 
+    # Exact token history for runners restoring a request-private prefix checkpoint.
+    prefix_token_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
     @property
     def has_terminal_chunk(self) -> bool:
         return not self.prompt_lens or any(

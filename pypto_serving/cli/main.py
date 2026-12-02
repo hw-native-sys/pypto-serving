@@ -290,7 +290,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     _validate_backend(args.backend)
-    if args.max_num_seqs is None:
+    default_seqs = args.max_num_seqs is None
+    if default_seqs:
         if args.pd_role:
             from pypto_serving.pd.config import default_max_num_seqs
 
@@ -308,7 +309,9 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     if args.max_num_batched_tokens is None:
         args.max_num_batched_tokens = 1024 if model_family == "deepseek_v41" else 4096
     if model_family == "deepseek_v41":
-        if args.platform == "a3":
+        if args.platform in ("a2a3", "a3"):
+            if default_seqs and args.pd_role == "decode":
+                args.max_num_seqs = 48
             return _build_v41_a3_engine_config(args, model_dir, model_config_data, devices)
         return _build_v41_engine_config(args, model_dir, model_config_data, devices)
     model_variant = _resolve_model_variant(args)
@@ -797,15 +800,20 @@ def _build_v41_a3_engine_config(args, model_dir, raw, devices):
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
-    if len(devices) != 16 or args.tensor_parallel_size != 4 or args.data_parallel_size != 4 \
+    if len(devices) != 16 or len(set(devices)) != 16 or args.tensor_parallel_size != 4 or args.data_parallel_size != 4 \
             or args.expert_parallel_size != 16:
         raise ValueError("DeepSeek V4.1 A3 serving requires --tp 4 --dp 4 --ep 16 on 16 devices")
     if args.block_size != 128 or not 1 <= args.max_num_seqs <= 48:
         raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128 and 1 to 48 requests")
+    if _resolve_num_speculative_tokens(args):
+        raise ValueError("A3 supports target-only generation")
     text = raw.get("text_config", raw)
     layers = tuple(range(int(text["num_hidden_layers"])))
-    c2a = tuple(int(x) for x in text.get("kv_source_layer_ids", ()))
-    c1a = tuple(int(x) for x in text.get("index_source_layer_ids", ()))
+    sources = text["kv_source_layer_ids"]
+    ratios = text["compress_ratios"]
+    c2a = tuple(layer for layer in sources if ratios[layer] == 2)
+    c1a = tuple(layer for layer in sources if ratios[layer] == 1)
+    slots = (args.max_num_seqs + 3) // 4
     blocks = (args.max_model_len + 127) // 128
     groups = tuple(
         KVCacheGroupSpec(
@@ -813,9 +821,9 @@ def _build_v41_a3_engine_config(args, model_dir, raw, devices):
             layer_indices=owner,
             spec=KVCacheSpec(128, 16, ratio),
             max_blocks_per_seq=blocks,
-            num_blocks=blocks,
+            num_blocks=blocks * slots,
             num_partitions=4,
-            max_requests_per_partition=12,
+            max_requests_per_partition=slots,
             sliding_window=128 if name == "window" else None,
             prefix_cacheable=name != "window",
         )
@@ -853,9 +861,10 @@ def _build_v41_a3_engine_config(args, model_dir, raw, devices):
         max_num_running_reqs=args.max_num_seqs,
         max_num_scheduled_tokens=runtime.max_num_batched_tokens,
         long_prefill_token_threshold=runtime.max_num_batched_tokens,
-        enable_prefix_cache=False,
+        executor_kwargs={"prefill_prefix_cache": bool(args.enable_prefix_caching and args.pd_role == "prefill")},
+        enable_prefix_cache=bool(args.enable_prefix_caching and args.pd_role),
         enable_chunk_prefill=True,
-        async_scheduling=False,
+        async_scheduling=args.async_scheduling if args.pd_role else False,
     )
 
 

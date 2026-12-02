@@ -478,11 +478,14 @@ class ModelLoader:
         **loader_options: object,
     ) -> LoadedModel:
         """Load a model directory using an explicit or inferred format."""
-        if is_deepseek_v41_config(read_model_config(model_dir)):
+        if model_format is not None and is_deepseek_v41_config(read_model_config(model_dir)):
             from .deepseek_v41.npu_executor import DeepSeekV41DirectoryLoader
+            from .deepseek_v41_a3.npu_executor import DeepSeekV41A3DirectoryLoader
 
-            if model_format is not None and not DeepSeekV41DirectoryLoader().supports_format(model_format):
-                raise ValueError("a V4.1 checkpoint requires model_format='deepseek_v41'")
+            a3 = DeepSeekV41A3DirectoryLoader()
+            expected = a3 if a3.can_load(Path(model_dir)) else DeepSeekV41DirectoryLoader()
+            if not expected.supports_format(model_format):
+                raise ValueError(f"a V4.1 checkpoint requires model_format={expected.format_names[0]!r}")
         request = ModelLoadRequest(
             model_id=model_id,
             model_dir=model_dir,

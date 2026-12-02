@@ -569,3 +569,40 @@ def test_async_pipeline_drains_stale_result_after_error(monkeypatch):
     got = decode_result(asyncio.run(core._get_live_result()))
     assert got.step_id == 99
     assert core._discard_result_step_ids == set()
+
+
+def test_arrival_fills_available_slot_before_oldest_result():
+    async def scenario():
+        core = object.__new__(ReplicaEngineCore)
+        core._running = True
+        core._max_in_flight = 2
+        core._batch_queue = deque([(1, None)])
+        queued = asyncio.Event()
+        dispatched = asyncio.Event()
+        result = asyncio.get_running_loop().create_future()
+        reads = []
+
+        async def read():
+            reads.append(1)
+            queued.set()
+            return await result
+
+        def dispatch():
+            assert list(core._batch_queue) == [(1, None)]
+            core._batch_queue.append((2, None))
+            dispatched.set()
+
+        core._get_live_result = read
+        core._try_dispatch_step = dispatch
+        pending = asyncio.create_task(core._read_while_accepting_requests())
+        await asyncio.wait_for(queued.wait(), 1)
+        core._notify_admission()
+        await asyncio.wait_for(dispatched.wait(), 1)
+        assert not pending.done()
+        assert len(core._batch_queue) == 2
+        result.set_result(b"step one")
+        assert await pending == b"step one"
+        assert reads == [1]
+        assert core._admission_waiter is None
+
+    asyncio.run(scenario())
