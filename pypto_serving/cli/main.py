@@ -283,6 +283,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable chunked prefill (default: True). Use --no-enable-chunked-prefill to disable.",
     )
+    parser.add_argument(
+        "--agent-scheduling-mode",
+        choices=("disabled", "enforce"),
+        default="disabled",
+        help="Agent Session Scheduling mode (default: disabled). Enforce enables adaptive agent admission.",
+    )
+    parser.add_argument(
+        "--agent-scheduling-config", type=json.loads, default={},
+        help=(
+            "Experimental Agent Session Scheduling policy bounds as a JSON object. "
+            "Requires --agent-scheduling-mode enforce."
+        ),
+    )
 
     # Profiling
     parser.add_argument(
