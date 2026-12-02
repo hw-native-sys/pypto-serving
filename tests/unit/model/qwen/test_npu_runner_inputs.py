@@ -625,6 +625,144 @@ def test_device_feedback_submits_before_predecessor_and_retains_both_consumers(m
     assert all(v.references == 0 for v in runner._feedback.versions)
 
 
+@pytest.mark.parametrize("crossing_rows", [16, 1, 8])
+def test_device_feedback_continues_across_append_only_page_boundary(monkeypatch, crossing_rows):
+    model, runner, batch, calls, events = _feedback_runner(monkeypatch, kernel_batch=16)
+    first = batch(64, 7)
+    first.seq_lens[crossing_rows:] = 63
+    p1 = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
+    second = batch(65, 999)
+    second.seq_lens = first.seq_lens + 1
+    second.block_ids = [
+        [row, row + 16] if row < crossing_rows else [row] for row in range(16)
+    ]
+    p2_ticket = runner.prepare_decode(model, second, buffer_slot=1)
+    assert not runner.prepared_decode_requires_token(p2_ticket)
+    p2 = runner.dispatch_prepared_decode(model, second, p2_ticket)
+    assert len(calls) == 2 and not calls[0].done
+    assert p2.source is p1.output
+    assert calls[1].args[22] is p1.output.tensor
+    # The predecessor still owns its original metadata; the successor stages
+    # the expanded page table and first offset in each new page independently.
+    first_args = runner._decode_slots[0].task_args.tensors
+    next_args = runner._decode_slots[1].task_args.tensors
+    assert first_args["block_table"].reshape(16, 2).tolist() == [[row, -1] for row in range(16)]
+    assert next_args["block_table"].reshape(16, 2).tolist() == [
+        [row, row + 16] if row < crossing_rows else [row, -1] for row in range(16)
+    ]
+    assert next_args["slot_mapping"].tolist() == [
+        (row + 16) * 64 if row < crossing_rows else row * 64 + 63 for row in range(16)
+    ]
+    events[0].set()
+    assert runner.reclaim_prepared_decode(p1).sampled_token_ids.flatten().tolist() == [8] * 16
+    assert p1.output.references == 1
+    events[1].set()
+    assert runner.reclaim_prepared_decode(p2).sampled_token_ids.flatten().tolist() == [9] * 16
+    runner._drain_feedback()
+    assert all(version.references == 0 for version in runner._feedback.versions)
+
+
+@pytest.mark.parametrize("change", [
+    "replace_old_page", "alias_old_page", "alias_new_page", "append_without_crossing",
+    "preallocated_boundary", "registration", "partition", "grouped", "negative_page",
+])
+def test_feedback_page_boundary_rejects_non_append_only_transition(monkeypatch, change):
+    model, runner, batch, _, events = _feedback_runner(monkeypatch, kernel_batch=16)
+    first = batch(64, 7)
+    second = batch(65, 999)
+    second.block_ids = [[row, row + 16] for row in range(16)]
+    if change == "replace_old_page":
+        second.block_ids[0][0] = 33
+    elif change == "alias_old_page":
+        second.block_ids[0][1] = 1
+    elif change == "alias_new_page":
+        second.block_ids[0][1] = second.block_ids[1][1]
+    elif change == "append_without_crossing":
+        first.seq_lens[0] = 63
+        second.seq_lens[0] = 64
+    elif change == "preallocated_boundary":
+        first.block_ids = [list(pages) for pages in second.block_ids]
+    elif change == "registration":
+        second.request_generations = tuple(object() for _ in range(16))
+    elif change == "partition":
+        second.cache_partitions = [1] * 16
+    elif change == "grouped":
+        second.block_ids_by_group = [{"group": [row]} for row in range(16)]
+    else:
+        second.block_ids[0][1] = -1
+
+    p1 = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
+    ticket = runner.prepare_decode(model, second, buffer_slot=1)
+    assert runner.prepared_decode_requires_token(ticket)
+    events[0].set()
+    runner.reclaim_prepared_decode(p1)
+    runner._drain_feedback()
+
+
+def test_feedback_page_boundary_rejects_mutable_allocation_growth(monkeypatch):
+    from pypto_serving.config.types import KvAllocation
+
+    model, runner, batch, _, events = _feedback_runner(monkeypatch)
+    first = batch(64, 7)
+    allocation = KvAllocation("req", "test-model", [0], 64)
+    first.kv_allocations = [allocation]
+    pending = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
+    second = batch(65, 999)
+    allocation.page_ids.append(1)
+    allocation.tokens_capacity = 128
+    second.kv_allocations = [allocation]
+    ticket = runner.prepare_decode(model, second, buffer_slot=1)
+    assert runner.prepared_decode_requires_token(ticket)
+    events[0].set()
+    runner.reclaim_prepared_decode(pending)
+    runner._drain_feedback()
+
+
+def test_feedback_page_boundary_rejects_stale_prepared_page_snapshot(monkeypatch):
+    from pypto_serving.config.types import StaleDecodeMetadata
+
+    model, runner, batch, calls, events = _feedback_runner(monkeypatch)
+    first = batch(64, 7)
+    pending = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
+    second = batch(65, 999)
+    second.block_ids = [[0, 1]]
+    ticket = runner.prepare_decode(model, second, buffer_slot=1)
+    assert not runner.prepared_decode_requires_token(ticket)
+    second.block_ids[0][1] = 2
+    assert runner.prepared_decode_requires_token(ticket)
+    with pytest.raises(StaleDecodeMetadata):
+        runner.dispatch_prepared_decode(model, second, ticket)
+    assert len(calls) == 1
+    events[0].set()
+    runner.reclaim_prepared_decode(pending)
+    runner._drain_feedback()
+
+
+def test_feedback_page_boundary_retains_token_versions_on_predecessor_failure(monkeypatch):
+    model, runner, batch, calls, events = _feedback_runner(monkeypatch)
+    first = batch(64, 7)
+    p1 = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
+    second = batch(65, 999)
+    second.block_ids = [[0, 1]]
+    p2 = runner.dispatch_prepared_decode(model, second, runner.prepare_decode(model, second, buffer_slot=1))
+    assert p2.source is p1.output
+    references = (p1.output.references, p2.output.references)
+
+    def fail():
+        raise RuntimeError("cross-page predecessor failure")
+
+    calls[0].wait = fail
+    with pytest.raises(RuntimeError, match="cross-page predecessor failure"):
+        runner.reclaim_prepared_decode(p1)
+    events[1].set()
+    with pytest.raises(RuntimeError, match="cross-page predecessor failure"):
+        runner.reclaim_prepared_decode(p2)
+    assert (p1.output.references, p2.output.references) == references
+    with pytest.raises(RuntimeError, match="Prior device feedback"):
+        runner.prepare_decode(model, batch(66, 9), buffer_slot=0)
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("change", ["registration", "position", "pages", "policy", "request"])
 def test_device_feedback_requires_host_token_after_identity_or_policy_change(monkeypatch, change):
     model, runner, batch, calls, events = _feedback_runner(monkeypatch)

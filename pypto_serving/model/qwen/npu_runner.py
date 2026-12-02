@@ -738,6 +738,41 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
                     for r in batch.request_generations)
         )
 
+    @staticmethod
+    def _feedback_pages_compatible(previous: _PreparedDecode, current: _PreparedDecode) -> bool:
+        """Accept only scheduler-owned, append-only growth at a decode page boundary.
+
+        Each prepared slot has its own immutable page-table/slot-mapping snapshot.
+        The FIFO device lane keeps the predecessor's KV writes before successor
+        reads, and the scheduler has already allocated the successor's pages.
+        Do not relax the check for mutable allocations, grouped caches, page
+        replacement, or speculative growth away from the exact boundary.
+        """
+        old_pages, new_pages = previous.snapshot.pages, current.snapshot.pages
+        positions = previous.snapshot.positions
+        page_size = current.model.runtime.page_size
+        if old_pages == new_pages:
+            return not any(position % page_size == 0 for position in positions)
+        if (previous.batch.kv_allocations or current.batch.kv_allocations
+                or any(previous.batch.block_ids_by_group) or any(current.batch.block_ids_by_group)
+                or len(old_pages) != len(new_pages) or len(old_pages) != len(positions)):
+            return False
+        occupied = {page for row in old_pages for page in row}
+        added = set()
+        for position, old, new in zip(positions, old_pages, new_pages, strict=True):
+            if position % page_size:
+                if old != new:
+                    return False
+                continue
+            if (position <= 0 or len(old) != position // page_size
+                    or len(new) != len(old) + 1 or new[:-1] != old):
+                return False
+            page = new[-1]
+            if page < 0 or page in occupied or page in added:
+                return False
+            added.add(page)
+        return bool(added)
+
     def _feedback_predecessor(self, prepared: _PreparedDecode, batch: DecodeBatch) -> PendingFeedback | None:
         tail = self._feedback.tail
         if (tail is None or self._feedback.error is not None or not batch.token_ids_from_predecessor
@@ -749,13 +784,11 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
                 or tail.prepared.model is not prepared.model or previous.request_ids != batch.request_ids
                 or any(a is not b for a, b in zip(previous.request_generations, batch.request_generations, strict=True))
                 or previous.cache_partitions != batch.cache_partitions
-                or tail.prepared.snapshot.allocation_ids != prepared.snapshot.allocation_ids
-                or tail.prepared.snapshot.pages != prepared.snapshot.pages):
+                or tail.prepared.snapshot.allocation_ids != prepared.snapshot.allocation_ids):
             return None
         if not torch.equal(batch.seq_lens, previous.seq_lens + 1):
             return None
-        page_size = prepared.model.runtime.page_size
-        if any(position % page_size == 0 for position in previous.seq_lens.tolist()):
+        if not self._feedback_pages_compatible(tail.prepared, prepared):
             return None
         return tail
 

@@ -9,11 +9,14 @@ three token versions retain producer outputs until computation, successor reads
 and required Host delivery have finished. Each metadata slot owns independent
 output scratch. The output lane reclaims Host token mirrors in FIFO order.
 
-Feedback requires ignore-EOS requests without stop strings, stable registrations,
-request order and KV pages, consecutive steps and positions, and no constrained
-sampling or minimum-token policy. Smaller batches, page boundaries, policy or
-registration changes and prefill transitions use the Host-token path after
-required predecessors are reclaimed. A changed snapshot is rebuilt in the same
+Feedback requires ignore-EOS requests without stop strings, stable registrations
+and request order, consecutive steps and positions, and no constrained sampling
+or minimum-token policy. Scheduler-owned KV pages may grow by one page per
+crossing row at the exact decode page boundary, preserving every old page prefix
+and assigning distinct new pages. Other page changes, mutable or grouped
+allocation growth, smaller batches, policy or registration changes and prefill
+transitions use the Host-token path after required predecessors are reclaimed.
+A changed snapshot is rebuilt in the same
 owned slot; stale or foreign tickets are rejected. Re-registration waits for
 older output consumers. Cancellation and shutdown drain pending work; a submit
 failure that may have published work poisons the runner and retains buffers
