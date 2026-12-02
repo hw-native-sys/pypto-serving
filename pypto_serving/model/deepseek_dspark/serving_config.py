@@ -25,8 +25,9 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     runtime = options.runtime
     tokens = runtime.num_speculative_tokens
+    lm_head_tp = 4 if options.lm_head_tp is None else options.lm_head_tp
     layout = DSparkCacheLayout.for_ranks(
-        options.ep_size, tp_size=options.tp_size, lm_head_tp_size=options.lm_head_tp,
+        options.ep_size, tp_size=options.tp_size, lm_head_tp_size=lm_head_tp,
         num_speculative_tokens=tokens,
     )
     if options.dp_size != layout.partitions:

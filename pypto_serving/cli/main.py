@@ -92,8 +92,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Data-parallel request routing policy.",
     )
     parser.add_argument(
-        "--lm-head-tp", type=int, default=4,
-        help="DSpark vocabulary head TP, independent of attention TP (default: 4).",
+        "--lm-head-tp", type=int, default=None,
+        help="Vocabulary head TP, independent of attention TP (default: DP size for V4.1, 4 for V4 DSpark).",
     )
     parser.add_argument("--enable-eplb", action="store_true",
                         help="Enable DSpark expert load balancing on TP4/EP8 or TP4/EP16, including PD nodes.")

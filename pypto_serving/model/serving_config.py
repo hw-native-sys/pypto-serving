@@ -32,7 +32,7 @@ class ServingOptions:
     tp_size: int
     ep_size: int
     data_parallel_routing: str
-    lm_head_tp: int
+    lm_head_tp: int | None
     pd_role: str | None
     enable_chunked_prefill: bool
     long_prefill_token_threshold: int

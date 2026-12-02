@@ -51,16 +51,17 @@ def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract(dspark_args):
 def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
     config = cli.build_serving_engine_config(dspark_args(ep=8, tokens=7))
     assert config.runtime_config.num_speculative_tokens == config.executor_kwargs["num_speculative_tokens"] == 7
+    assert config.executor_kwargs["lm_head_tp_size"] == 4
     with pytest.raises(ValueError, match="DSpark draft count"):
         cli.build_serving_engine_config(dspark_args(ep=8, tokens=8))
 
 
-@pytest.mark.parametrize(("flags", "tokens", "budget"), [
-    ([], 0, 1024),
+@pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
+    ([], 0, 1024, 4),
     (["--speculative-config", '{"method":"dspark","num_speculative_tokens":5}',
-      "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512"], 5, 512),
+      "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 5, 512, 2),
 ])
-def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypatch, flags, tokens, budget):
+def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypatch, flags, tokens, budget, head_tp):
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
     from pypto_serving.model.deepseek_v41 import npu_runner
 
@@ -85,9 +86,10 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     args = _parse_cli_args(["--model", str(alias), "--platform", "a5", "--devices", "4,5,6,7",
                             "--dp", "4", "--ep", "4", "--async-scheduling", *flags])
     config = cli.build_serving_engine_config(args)
-    load.assert_called_once_with(str(model), 1024, dp_size=4, request_slots=4)
+    load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=4)
     assert config.model_id == alias.name and config.model_dir == str(model)
     assert config.executor_cls == "PyptoDeepSeekV41Executor"
+    assert config.executor_kwargs["lm_head_tp_size"] == head_tp
     assert config.device_id == 4 and config.worker_device_ids() == (4, 5, 6, 7)
     assert config.runtime_config.kv_cache_groups == (group,)
     assert config.runtime_config.num_speculative_tokens == tokens

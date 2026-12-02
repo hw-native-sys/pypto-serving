@@ -49,7 +49,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         tp_size=args.tensor_parallel_size,
         ep_size=args.expert_parallel_size,
         data_parallel_routing=args.data_parallel_routing,
-        lm_head_tp=getattr(args, "lm_head_tp", 4),
+        lm_head_tp=getattr(args, "lm_head_tp", None),
         pd_role=args.pd_role,
         enable_chunked_prefill=args.enable_chunked_prefill,
         long_prefill_token_threshold=args.long_prefill_token_threshold,

@@ -43,6 +43,13 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     dp = options.dp_size
     if options.tp_size != 1 or options.ep_size != dp or dp not in (4, 8):
         raise ValueError("V4.1 serving requires TP1 with matching DP/EP size 4 or 8")
+    lm_head_tp = dp if options.lm_head_tp is None else options.lm_head_tp
+    if type(lm_head_tp) is not int or lm_head_tp not in (1, 2, 4, 8) or dp % lm_head_tp:
+        raise ValueError(
+            f"V4.1 --lm-head-tp must be in (1, 2, 4, 8) and divide DP size {dp}, got {lm_head_tp}"
+        )
+    if text.vocab_size % lm_head_tp:
+        raise ValueError(f"V4.1 --lm-head-tp {lm_head_tp} must divide vocab_size {text.vocab_size}")
     if runtime.page_size != 128:
         raise ValueError("V4.1 serving requires --block-size 128")
     if not 0 < runtime.max_seq_len <= text.max_position_embeddings:
@@ -54,7 +61,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError("V4.1 supports at most 12 requests per DP partition")
     request_slots = (runtime.max_batch_size + dp - 1) // dp
     bindings = load_composite_bindings(
-        options.model_dir, runtime.max_seq_len, dp_size=dp, request_slots=request_slots,
+        options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
     )
     bindings.require(plan_layers(options.checkpoint), RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
     if bindings.segment_topology is None:
@@ -68,11 +75,13 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError("V4.1 cache group names must be unique")
     prefill = SegmentTopology.for_prefill(
         dp=dp, max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+        lm_head_tp=lm_head_tp,
     )
     step_tokens = min(runtime.max_num_batched_tokens, prefill.capacity)
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV41Executor",
         parallel=parallel,
+        executor_kwargs={"lm_head_tp_size": lm_head_tp},
         runtime=replace(
             runtime, kv_cache_groups=groups, max_num_batched_tokens=step_tokens,
             max_prefill_tokens_per_request=step_tokens, requires_homogeneous_prefill_decode=True,
