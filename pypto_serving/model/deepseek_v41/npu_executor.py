@@ -226,6 +226,49 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return True
 
     @property
+    def supports_device_decode_embedding(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_device_decode_embedding for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_decode_prepare(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_decode_prepare for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_decode_reclaim(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_decode_reclaim for runner in self.runners.values()
+        )
+
+    def prepared_decode_requires_token(self, prepared) -> bool:
+        if not self.runners:
+            return True
+        if len(self.runners) == 1:
+            return next(iter(self.runners.values())).prepared_decode_requires_token(prepared)
+        return any(runner.prepared_decode_requires_token(prepared) for runner in self.runners.values())
+
+    def prepare_decode(self, model: RuntimeModel, batch: DecodeBatch, *, buffer_slot: int = 0):
+        return self.runners[model.config.model_id].prepare_decode(
+            model, batch, buffer_slot=buffer_slot,
+        )
+
+    def run_prepared_decode(self, model: RuntimeModel, batch: DecodeBatch, prepared) -> DecodeResult:
+        return self.runners[model.config.model_id].run_prepared_decode(model, batch, prepared)
+
+    def dispatch_prepared_decode(self, model: RuntimeModel, batch: DecodeBatch, prepared):
+        return self.runners[model.config.model_id].dispatch_prepared_decode(model, batch, prepared)
+
+    def reclaim_prepared_decode(self, pending) -> DecodeResult:
+        if not self.runners:
+            raise RuntimeError("V4.1 DSpark runner is not registered")
+        if len(self.runners) != 1:
+            raise RuntimeError("V4.1 DSpark reclaim requires one registered model")
+        return next(iter(self.runners.values())).reclaim_prepared_decode(pending)
+
+    @property
     def max_prefill_batch_size(self) -> int | None:
         if not self.runners:
             return None

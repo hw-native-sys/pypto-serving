@@ -1495,15 +1495,15 @@ class WorkerProcess:
                 allow_device_greedy_sampling=allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
-            if (isinstance(getattr(runtime_model, "extra", None), dict)
-                    and runtime_model.extra.get("family") == "deepseek_v41"
-                    and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                lower = getattr(self.executor, "lower_dspark_decode_batch", None)
-                if not callable(lower):
-                    self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
-                batch.dspark_stages = lower(runtime_model, batch)
-            self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
             if prepared_decode is None:
+                if (isinstance(getattr(runtime_model, "extra", None), dict)
+                        and runtime_model.extra.get("family") == "deepseek_v41"
+                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
+                    lower = getattr(self.executor, "lower_dspark_decode_batch", None)
+                    if not callable(lower):
+                        self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
+                    batch.dspark_stages = lower(runtime_model, batch)
+                self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
                 if batch.dspark_stages is None:
                     decode_result = self.executor.run_decode(runtime_model, batch)
@@ -1524,19 +1524,13 @@ class WorkerProcess:
                         buffer_slot=prepared_decode.buffer_slot,
                     )
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
-                if batch.dspark_stages is None:
-                    try:
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                    except StaleDecodeMetadata:
-                        prepared = self.executor.prepare_decode(
-                            runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
-                        )
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                else:
-                    raise RuntimeError(
-                        "DSpark decode batches cannot use the generic prepared-decode lane; "
-                        "provide a DSpark-specific prepared/reclaim contract"
+                try:
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
+                except StaleDecodeMetadata:
+                    prepared = self.executor.prepare_decode(
+                        runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
                     )
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
             num_draft_tokens = self._consume_decode_result(scheduled, decode_result, new_tokens, batch=batch)
             if self._decode_metrics:
                 self._decode_metrics.record(
