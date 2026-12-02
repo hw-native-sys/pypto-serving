@@ -29,10 +29,10 @@ MODEL_NAME = "deepseek-v41-st"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _prompt(tokenizer, question, max_tokens=1024):
+def _prompt(tokenizer, question, max_tokens=1024, *, tag=""):
     from pypto_serving.model.deepseek_v41.encoding import encode_messages
 
-    prefix = ("Read this context and then answer the final question.\n"
+    prefix = (f"{tag}Read this context and then answer the final question.\n"
               "The two factors for the final calculation are 17 and 19. Remember both factors.\n")
     suffix = "\nQuestion: " + question
     # Separate the initial facts from the final question across prefill chunks.
@@ -238,6 +238,24 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
             hits = re.findall(r"prefix_cache_hit_tokens=(\d+)", log_path.read_text(encoding="utf-8"))
             assert hits and max(map(int, hits)) >= 128, "repeated long prompts must reuse compressed prefix pages"
 
+            cross_payload = {
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": _prompt(
+                    tokenizer, question, prefill_tokens + 8, tag="Cross-chunk check. ")}],
+                "max_tokens": 128, "temperature": 0.0, "top_p": 1.0, "stream": False,
+            }
+            cross_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps(cross_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with OPENER.open(cross_req, timeout=400) as response:
+                cross = json.load(response)
+            cross_choice = cross["choices"][0]
+            assert cross_choice["finish_reason"] == "stop", cross
+            assert re.search(r"\b323\b", cross_choice["message"]["content"]), cross
+            assert prefill_tokens < cross["usage"]["prompt_tokens"] < prefill_tokens + 128, cross
+            print("CROSS_CHUNK", cross["id"], cross["usage"], flush=True)
+
             if num_speculative_tokens:
                 stochastic = dict(payload, temperature=0.7, top_p=0.9, top_k=32, seed=42)
                 sampled_request = urllib.request.Request(
@@ -296,6 +314,40 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                            for request in record["requests"]), records
             assert any(record["kind"] == "reset" for record in records), records
             print("PREFIX_PAGE_GUARD", json.dumps(records), flush=True)
+
+            replay_records = [json.loads(line) for path in probe_dir.glob("replay.*.jsonl")
+                              for line in path.read_text(encoding="utf-8").splitlines()]
+            assert replay_records, "bounded decoder replay probe recorded no prefill dispatches"
+            assert all(record["bounded_decoder_replay"] for record in replay_records), replay_records
+            if prompt_tokens > prefill_tokens + 128:
+                assert any(
+                    sum(record["encoder_counts"]) > 0 and sum(record["decoder_counts"]) == 0
+                    for record in replay_records
+                ), "expected intermediate chunks to skip Decoder execution"
+            assert any(
+                sum(record["encoder_counts"]) > sum(record["decoder_counts"]) > 0
+                and record["non_identity_ranks"]
+                for record in replay_records
+            ), "expected non-identity asymmetric Decoder replay rows"
+            cross_chunks = [
+                (record, req["partition"])
+                for record in replay_records
+                for req in record["requests"]
+                if req["id"] == cross["id"]
+            ]
+            assert len(cross_chunks) >= 2, cross_chunks
+            cross_decoders = [record["decoder_counts"][partition] for record, partition in cross_chunks]
+            assert sum(count > 0 for count in cross_decoders) >= 2, cross_chunks
+            assert sum(cross_decoders) == 128, cross_chunks
+            if num_speculative_tokens:
+                assert all(record["draft_counts"] is not None for record in replay_records), replay_records
+                assert any(sum(record["draft_counts"]) > 0 for record in replay_records), replay_records
+                if prompt_tokens > prefill_tokens + 128:
+                    assert any(
+                        sum(record["encoder_counts"]) > 0 and sum(record["draft_counts"]) == 0
+                        for record in replay_records
+                    ), "expected intermediate chunks with decoder_count=0 to write zero draft tokens"
+            print("BOUNDED_REPLAY_GUARD", len(replay_records), "cross_decoders=", cross_decoders, flush=True)
         finally:
             try:
                 _stop_server(process, log_path)
