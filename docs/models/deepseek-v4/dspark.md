@@ -18,6 +18,35 @@ eight-column stride. Independent LM-head TP shards the vocabulary and does
 not divide the owner capacity again.
 Target-only execution uses the eight-position target ABI.
 
+## Optional Prepacked Target Weights
+
+Build a DSpark sidecar once on the host for each checkpoint and EP/TP layout.
+Use a dedicated output directory with room for the target hidden-layer weights
+and run the tool on a host with enough memory to stage those weights.
+
+```bash
+pypto-prepack-deepseek-dspark /path/to/dsv4-flash-w8a8 \
+  --ranks 16 --tp 4 --output /path/to/packed/dspark-ep16-tp4.safetensors
+export PYPTO_DSPARK_PREPACKED_WEIGHTS=/path/to/packed/dspark-ep16-tp4.safetensors
+```
+
+Match `--ranks` and `--tp` to the Serving `--ep` and `--tp` values. The example
+matches the 16-device server below. The file includes the stacked target
+weights and the prefill-specific layouts. The embedding, LM head and drafter
+are still loaded from the checkpoint. Serving validates the sidecar and maps it
+read-only with shared pages for device upload. A missing or incompatible
+sidecar falls back to loading from the checkpoint. With EPLB enabled, Serving
+packs online using its configured expert placement. An unset
+`PYPTO_DSPARK_PREPACKED_WEIGHTS` uses the checkpoint directly. Keep the sidecar
+immutable while it is mapped by a serving process.
+
+The startup log reports sampled file-page residency. A valid cold file can be
+used, with file I/O occurring as its pages are read during upload. Kernel
+compilation follows the usual startup configuration.
+
+To use shared host allocations for the three routed expert weight matrices
+when packing online, set `PYPTO_DSPARK_SHARED_EXPERT_WEIGHTS=1` independently.
+
 ## Start the Server
 
 ```bash
