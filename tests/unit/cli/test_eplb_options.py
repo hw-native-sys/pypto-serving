@@ -13,28 +13,24 @@ import json
 
 import pytest
 
-from pypto_serving.cli.main import _resolve_eplb_config, build_parser
+from pypto_serving.cli.main import build_serving_engine_config
 
 
-def arguments(*options):
-    return build_parser().parse_args([
-        "--model", "unused", "--speculative-config", '{"method":"dspark","num_speculative_tokens":0}',
-        "--tp", "4", "--dp", "4", "--ep", "16",
-        *options,
-    ])
+def eplb_config(args):
+    return build_serving_engine_config(args).executor_kwargs.get("eplb_config")
 
 
-def test_disabled_eplb_keeps_executor_configuration_unchanged():
-    assert _resolve_eplb_config(arguments(), "deepseek_v4", {}) is None
+def test_disabled_eplb_keeps_executor_configuration_unchanged(dspark_args):
+    assert eplb_config(dspark_args()) is None
     with pytest.raises(ValueError, match="requires --enable-eplb"):
-        _resolve_eplb_config(arguments("--eplb-config", "{}"), "deepseek_v4", {})
+        eplb_config(dspark_args("--eplb-config", "{}"))
 
 
-def test_enable_eplb_freezes_the_tp4_dp4_physical_capacity():
-    args = arguments("--enable-eplb", "--eplb-config", json.dumps({
+def test_enable_eplb_freezes_the_tp4_dp4_physical_capacity(dspark_args):
+    args = dspark_args("--enable-eplb", "--eplb-config", json.dumps({
         "num_redundant_experts": 16, "max_migration_bytes": 1 << 30,
     }))
-    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    config = eplb_config(args)
     assert config.enabled
     assert config.num_redundant_experts == 16
     assert config.phase_for_role("mixed") == "decode"
@@ -42,50 +38,58 @@ def test_enable_eplb_freezes_the_tp4_dp4_physical_capacity():
 
 @pytest.mark.parametrize("value", ["[]", "null", "invalid", '{"typo": 1}', '{"enabled": true}',
                                   '{"max_migration_bytes": false}'])
-def test_eplb_rejects_invalid_json_and_unknown_fields(value):
+def test_eplb_rejects_invalid_json_and_unknown_fields(dspark_args, value):
     with pytest.raises(ValueError):
-        _resolve_eplb_config(arguments("--enable-eplb", "--eplb-config", value), "deepseek_v4", {})
+        eplb_config(dspark_args("--enable-eplb", "--eplb-config", value))
 
 
-@pytest.mark.parametrize("family,flags", [("qwen", []), ("deepseek_v41", []),
-                                         ("deepseek_v4", ["--tp", "1"])])
-def test_eplb_rejects_unsupported_model_role_or_topology(family, flags):
-    args = arguments("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}', *flags)
-    with pytest.raises(ValueError):
-        _resolve_eplb_config(args, family, {})
+@pytest.mark.parametrize("family", ["qwen", "deepseek_v41"])
+def test_eplb_rejects_unsupported_model(dspark_args, tmp_path, family):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": family}))
+    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}', tokens=5)
+    if family == "qwen":
+        args.speculative_config = None
+    with pytest.raises(ValueError, match="requires the DeepSeek V4 DSpark"):
+        eplb_config(args)
+
+
+def test_eplb_rejects_unsupported_topology(dspark_args):
+    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}', tp=1)
+    with pytest.raises(ValueError, match="TP4"):
+        eplb_config(args)
 
 
 @pytest.mark.parametrize("role,phase", [("prefill", "prefill"), ("decode", "decode")])
-def test_pd_eplb_resolves_role_and_rejects_a_conflicting_phase(role, phase):
-    args = arguments("--enable-eplb", "--pd-role", role, "--eplb-config",
+def test_pd_eplb_resolves_role_and_rejects_a_conflicting_phase(dspark_args, role, phase):
+    args = dspark_args("--enable-eplb", "--pd-role", role, "--eplb-config",
                      '{"max_migration_bytes":1024}')
-    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    config = eplb_config(args)
     assert config.load_collection_phase is None
     assert config.phase_for_role(role) == phase
     args.eplb_config = json.dumps({"max_migration_bytes": 1024,
                                   "load_collection_phase": "decode" if role == "prefill" else "prefill"})
     with pytest.raises(ValueError, match="conflicts"):
-        _resolve_eplb_config(args, "deepseek_v4", {})
+        eplb_config(args)
 
 
-def test_pd_decode_tp1_preserves_independent_head_and_expert_capacity():
-    args = arguments("--enable-eplb", "--pd-role", "decode", "--tp", "1", "--dp", "16",
+def test_pd_decode_tp1_preserves_independent_head_and_expert_capacity(dspark_args):
+    args = dspark_args("--enable-eplb", "--pd-role", "decode", "--tp", "1", "--dp", "16",
                      "--lm-head-tp", "4", "--eplb-config",
                      '{"num_redundant_experts":16,"max_migration_bytes":1024}')
-    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    config = eplb_config(args)
     assert config.validate_topology(logical_experts=256, ranks=16, tp_size=1, execution_role="decode") == 17
     args.pd_role = "prefill"
     with pytest.raises(ValueError, match="TP4"):
-        _resolve_eplb_config(args, "deepseek_v4", {})
+        eplb_config(args)
 
 
-def test_eplb_config_accepts_only_the_operator_surface():
-    args = arguments("--enable-eplb", "--eplb-config", json.dumps({
+def test_eplb_config_accepts_only_the_operator_surface(dspark_args):
+    args = dspark_args("--enable-eplb", "--eplb-config", json.dumps({
         "num_redundant_experts": 16, "window_size": 8, "step_interval": 16,
         "max_migration_bytes": 1 << 30, "load_collection_phase": "decode",
         "min_relative_gain": 0.01, "policy": "cumulative_greedy",
     }))
-    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    config = eplb_config(args)
     assert config.window_size == 8 and config.step_interval == 16
     assert config.load_collection_phase == "decode"
     assert config.min_relative_gain == 0.01
@@ -96,21 +100,21 @@ def test_eplb_config_accepts_only_the_operator_surface():
     "maintenance_workspace_bytes", "max_maintenances_per_minute",
     "cooldown_seconds", "max_layers_per_rebalance",
 ])
-def test_eplb_config_rejects_internal_tuning_fields(field):
+def test_eplb_config_rejects_internal_tuning_fields(dspark_args, field):
     value = json.dumps({field: 1, "max_migration_bytes": 1024})
     with pytest.raises(ValueError, match="internal"):
-        _resolve_eplb_config(arguments("--enable-eplb", "--eplb-config", value), "deepseek_v4", {})
+        eplb_config(dspark_args("--enable-eplb", "--eplb-config", value))
 
 
-def test_eplb_tuning_accepts_internal_overrides_for_experiments():
-    args = arguments("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
+def test_eplb_tuning_accepts_internal_overrides_for_experiments(dspark_args):
+    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
                      "--eplb-tuning", json.dumps({"cooldown_seconds": 0, "max_rebalances": 1}))
-    config = _resolve_eplb_config(args, "deepseek_v4", {})
+    config = eplb_config(args)
     assert config.cooldown_seconds == 0 and config.max_rebalances == 1
 
 
-def test_eplb_tuning_rejects_operator_fields():
-    args = arguments("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
+def test_eplb_tuning_rejects_operator_fields(dspark_args):
+    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}',
                      "--eplb-tuning", '{"window_size": 2}')
     with pytest.raises(ValueError, match="internal EPLB tuning fields"):
-        _resolve_eplb_config(args, "deepseek_v4", {})
+        eplb_config(args)
