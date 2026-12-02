@@ -666,3 +666,77 @@ def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack():
         with pytest.raises(RuntimeError, match="EPLB installation"):
             await anext(core.add_request("later", "hello", GenerateConfig()))
     asyncio.run(rejected())
+
+
+@pytest.mark.parametrize("predecessor_failure", ["timeout", "error"])
+def test_discarded_fatal_result_stops_admission_and_preserves_cleanup(monkeypatch, predecessor_failure):
+    import queue
+
+    async def run_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_inline)
+    core, dispatched = _async_pipeline_core()
+    core._running = True
+    core._loop_task = SimpleNamespace(done=lambda: False)
+    core._worker_process = SimpleNamespace(is_alive=lambda: True)
+    assert core.is_ready()
+    request = _running_decode_request()
+    core.scheduler.running.append(request)
+    core.scheduler.requests[request.request_id] = request
+    ctx = SimpleNamespace(queue=asyncio.Queue(), request=request, stream=True,
+                          worker_release_done=asyncio.Event())
+    core._request_contexts[request.request_id] = ctx
+    assert core._try_dispatch_step() and core._try_dispatch_step()
+    first, second = (cmd.step_id for cmd in dispatched)
+    results = deque([
+        encode_result(StepResult(new_tokens={}, error="predecessor failed", step_id=first)),
+        encode_result(StepResult(new_tokens={request.request_id: [123]}, error="feedback runner poisoned",
+                                 executor_fatal=True, step_id=second)),
+    ])
+    timeouts = [True] if predecessor_failure == "timeout" else []
+
+    def get(timeout=None):
+        if timeouts:
+            timeouts.pop()
+            raise queue.Empty
+        return results.popleft()
+
+    core._output_queue = SimpleNamespace(get=get)
+    assert asyncio.run(core._await_and_apply_oldest()) is False
+    assert second in core._discard_result_step_ids
+    assert core.is_ready()
+    assert ctx.queue.get_nowait().finish_reason == "error"
+
+    waiting = _running_decode_request(req_id="waiting")
+    core.scheduler.add_request(waiting)
+    waiting_ctx = SimpleNamespace(queue=asyncio.Queue(), request=waiting, stream=True,
+                                  worker_release_done=asyncio.Event())
+    core._request_contexts[waiting.request_id] = waiting_ctx
+
+    def put(raw):
+        command = decode_command(raw)
+        dispatched.append(command)
+        assert not command.decode_requests and not command.prefill_requests
+        results.append(encode_result(ReleaseResult(command.finished_request_ids, command.step_id)))
+        results.append(encode_result(StepResult(new_tokens={}, step_id=command.step_id)))
+
+    core._input_queue = SimpleNamespace(put=put)
+    # Cleanup drains the discarded fatal result before consuming its own ACK.
+    asyncio.run(core._flush_pending_frees())
+    assert core._executor_fatal_error == "feedback runner poisoned"
+    assert not core.is_ready() and not core._try_dispatch_step()
+    assert not core.scheduler.requests
+    assert waiting_ctx.queue.get_nowait().finish_reason == "error"
+    assert waiting_ctx.queue.empty() and ctx.queue.empty()
+    assert request.output_token_ids == [99]
+    assert not core._discard_result_step_ids
+    assert ctx.worker_release_done.is_set()
+    asyncio.run(core._flush_pending_frees())
+    assert waiting_ctx.worker_release_done.is_set() and not core._pending_free_ids
+
+    async def rejected():
+        with pytest.raises(RuntimeError, match="feedback runner poisoned"):
+            await anext(core.add_request("later", "hello", GenerateConfig()))
+
+    asyncio.run(rejected())

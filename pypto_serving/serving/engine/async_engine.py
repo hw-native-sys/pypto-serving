@@ -1007,14 +1007,7 @@ class ReplicaEngineCore:
             # This step's result was just consumed; only in-flight steps pend.
             self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
             if step_result.executor_fatal:
-                self._executor_fatal_error = step_result.error
-                for request_id in tuple(self.scheduler.requests):
-                    ctx = self._request_contexts.get(request_id)
-                    if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
-                        ctx.terminal_output_queued = True
-                        ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
-                    self._schedule_worker_free(request_id)
-                    self.scheduler.abort_request(request_id)
+                self._handle_executor_fatal(step_result.error)
             return False
 
         # Unwrap list[int] values back to int | list[int] for update_from_output.
@@ -1029,6 +1022,17 @@ class ReplicaEngineCore:
         ):
             self._process_step_output(scheduler_output, new_tokens, step_result.num_draft_tokens)
         return True
+
+    def _handle_executor_fatal(self, error: str) -> None:
+        """Retain executor failure and terminate all requests on this replica."""
+        self._executor_fatal_error = error
+        for request_id in tuple(self.scheduler.requests):
+            ctx = self._request_contexts.get(request_id)
+            if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
+                ctx.terminal_output_queued = True
+                ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
+            self._schedule_worker_free(request_id)
+            self.scheduler.abort_request(request_id)
 
     async def _get_live_result(self) -> bytes:
         """Return the next non-discarded StepResult, draining stale ones.
@@ -1049,6 +1053,8 @@ class ReplicaEngineCore:
             sid = result.step_id
             if sid in self._discard_result_step_ids:
                 self._discard_result_step_ids.discard(sid)
+                if result.executor_fatal:
+                    self._handle_executor_fatal(result.error or "Executor failed irrecoverably")
                 logger.info("Drained stale result for discarded step_id=%d", sid)
                 continue
             return raw
