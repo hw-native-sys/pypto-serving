@@ -85,6 +85,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         runtime=replace(
             runtime, kv_cache_groups=groups, max_num_batched_tokens=step_tokens,
             max_prefill_tokens_per_request=step_tokens, requires_homogeneous_prefill_decode=True,
+            bounded_decoder_replay=runtime.bounded_decoder_replay,
             speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
             prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,
         ),

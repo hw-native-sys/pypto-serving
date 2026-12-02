@@ -19,7 +19,7 @@ from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING
 
 from pypto_serving.cli.engine_config import build_serving_engine_config
-from pypto_serving.config.types import GenerateConfig
+from pypto_serving.config.types import GenerateConfig, RuntimeConfig
 from pypto_serving.observability.access_log import create_uvicorn_log_config
 from pypto_serving.serving.utils.env import (
     configure_runtime_logging,
@@ -206,6 +206,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    # V4.1 prefill
+    parser.add_argument(
+        "--bounded-decoder-replay",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable bounded Decoder Prefill replay for DeepSeek V4.1 (default: True).",
+    )
     # Prefill/decode disaggregated serving
     parser.add_argument("--pd-role", choices=("prefill", "decode"), default=None)
     parser.add_argument("--pd-config", default=None, help="Shared PD deployment JSON.")
@@ -337,6 +344,22 @@ def _build_generate_config(data: dict[str, object] | None) -> GenerateConfig:
     if isinstance(options.get("stop"), list):
         options["stop"] = tuple(options["stop"])
     return GenerateConfig(**options)
+
+
+def _build_runtime_config(
+    args: argparse.Namespace,
+    *,
+    model_family: str = "qwen",
+    num_speculative_tokens: int | None = None,
+) -> RuntimeConfig:
+    """Keep the runtime-only test entry point backed by the shared builder."""
+    from pypto_serving.cli.engine_config import _build_runtime_config as build_runtime_config
+    from pypto_serving.model.serving_config import SelectedModel
+
+    default_tokens = 0 if num_speculative_tokens is None else num_speculative_tokens
+    default_budget = 1024 if model_family == "deepseek_v41" else 4096
+    selected = SelectedModel(lambda _options: None, default_tokens, default_budget)
+    return build_runtime_config(args, selected)
 
 
 def _validate_generate_config_options(options: dict[str, object]) -> None:

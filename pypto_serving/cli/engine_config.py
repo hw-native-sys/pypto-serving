@@ -97,6 +97,7 @@ def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> 
         kv_offload_bytes=args.kv_offload_bytes,
         kv_offload_backend=args.kv_offload_backend,
         max_num_batched_tokens=selected.default_token_budget if token_budget is None else token_budget,
+        bounded_decoder_replay=args.bounded_decoder_replay,
         num_speculative_tokens=selected.num_speculative_tokens,
         prefix_cache_retention_interval=args.prefix_cache_retention_interval,
         ring_dep_pool=args.ring_dep_pool,
