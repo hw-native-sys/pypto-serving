@@ -132,8 +132,8 @@ class DSparkResourceLayout:
             raise ValueError("V4.1 DSpark target hidden size must be 15360")
         if type(self.vocab_size) is not int or self.vocab_size <= 0:
             raise ValueError("DSpark vocab_size must be a positive integer")
-        if type(self.engram_history) is not int or self.engram_history <= 0:
-            raise ValueError("DSpark engram_history must be a positive integer")
+        if type(self.engram_history) is not int or self.engram_history != DSPARK_ENGRAM_HISTORY:
+            raise ValueError(f"DSpark engram_history must be {DSPARK_ENGRAM_HISTORY}")
 
     @property
     def state_shapes(self) -> Mapping[str, tuple[int, ...]]:

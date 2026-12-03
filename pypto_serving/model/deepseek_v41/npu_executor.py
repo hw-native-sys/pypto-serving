@@ -264,8 +264,13 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def reclaim_prepared_decode(self, pending) -> DecodeResult:
         if not self.runners:
             raise RuntimeError("V4.1 DSpark runner is not registered")
+        model_id = getattr(pending, "model_id", None)
+        if model_id is not None and model_id in self.runners:
+            return self.runners[model_id].reclaim_prepared_decode(pending)
         if len(self.runners) != 1:
-            raise RuntimeError("V4.1 DSpark reclaim requires one registered model")
+            raise RuntimeError(
+                "V4.1 DSpark reclaim requires one registered model or a model-tagged pending handle"
+            )
         return next(iter(self.runners.values())).reclaim_prepared_decode(pending)
 
     @property

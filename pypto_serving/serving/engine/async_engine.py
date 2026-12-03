@@ -420,6 +420,20 @@ class ReplicaEngineCore:
             reported_num_blocks = cache_capacity[0]
             group_sizes = {group.name: cache_capacity[index]
                            for index, group in enumerate(self._runtime.kv_cache_groups, 1)}
+            async_cap_index = 1 + len(self._runtime.kv_cache_groups)
+            if (
+                self._async_scheduling
+                and self._runtime.num_speculative_tokens > 0
+                and len(cache_capacity) > async_cap_index
+                and not cache_capacity[async_cap_index]
+            ):
+                logger.info(
+                    "Speculative executor does not support async decode prepare; "
+                    "disabling async scheduling"
+                )
+                self._async_scheduling = False
+                self._max_in_flight = 1
+                self.scheduler.config.async_scheduling = False
             self.kv_cache_manager.initialize(
                 self._runtime,
                 num_blocks=reported_num_blocks,
