@@ -306,10 +306,6 @@ class Scheduler:
 
     def add_request(self, request: Request) -> None:
         self.validate_request(request)
-        if not self.config.enable_prefix_cache:
-            rejection = self._single_prefill_rejection(request)
-            if rejection is not None:
-                raise ValueError(rejection)
         if self.config.enable_prefix_cache:
             if self.kv_cache_manager.has_groups:
                 request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
@@ -327,8 +323,8 @@ class Scheduler:
         self.waiting.append(request)
         self.requests[request.request_id] = request
 
-    def validate_request(self, request: Request) -> None:
-        """Reject invalid lengths and cap generation before request admission."""
+    def validate_request(self, request: Request, *, check_cached_prefill: bool = False) -> None:
+        """Validate request lengths, optionally checking reusable prefixes before admission."""
         prompt_len = len(request.prompt_token_ids)
         max_seq_len = self.config.max_seq_len
         if prompt_len > max_seq_len:
@@ -363,6 +359,15 @@ class Scheduler:
                 f"Request {request.request_id} min_tokens {request.min_tokens} exceeds "
                 f"available generation tokens {request.max_new_tokens}"
             )
+        if self.config.enable_prefix_cache and not check_cached_prefill:
+            return
+        rejection = self._single_prefill_rejection(request)
+        if rejection is not None and self.config.enable_prefix_cache:
+            rejection = self._single_prefill_rejection(
+                request, computed_tokens=self._observe_prefill_start(request),
+            )
+        if rejection is not None:
+            raise ValueError(rejection)
 
     def admit_prefilled(
         self,
@@ -980,6 +985,21 @@ class Scheduler:
                 and not self.config.supports_chunked_prefill_with_speculation
             )
         )
+
+    def _observe_prefill_start(self, request: Request) -> int:
+        """Find the reusable prefix without acquiring KV references or restoring pages."""
+        manager = self.kv_cache_manager
+        if not manager.has_groups:
+            return manager.observe_prefix(request.prompt_token_ids).cached_tokens
+        hashes = manager.compute_group_block_hashes(request.prompt_token_ids)
+        boundary = manager.group_prefix_cache_boundary(
+            request.num_prompt_tokens, replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
+        )
+        if manager.tiering is not None:
+            hit = manager.tiering.observe_prefix(hashes, maximum=boundary)
+        else:
+            hit = manager.observe_group_prefix(hashes, max_cache_hit_tokens=boundary).cached_tokens
+        return self._prefill_start(request, hit)
 
     def _single_prefill_rejection(self, request: Request, *, computed_tokens: int | None = None) -> str | None:
         """Return an admission error when the uncached prompt cannot run in one step."""

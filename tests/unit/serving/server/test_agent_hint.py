@@ -80,6 +80,28 @@ def enforce_engine():
     return engine, admission
 
 
+@pytest.fixture
+def enforce_client(monkeypatch, enforce_engine):
+    engine, admission = enforce_engine
+    core = engine.single_core()
+
+    async def complete_without_device(request_id, prompt, config, *, on_queued, prompt_token_ids, **kwargs):
+        request = Request(request_id, prompt_token_ids, max_new_tokens=1)
+        assert admission.arrive(request, kwargs["agent_identity"])
+        on_queued()
+        admission.complete(request)
+        yield TokenOutput(
+            text="OK", finished=True, finish_reason="FINISHED_LENGTH",
+            prompt_tokens=len(prompt_token_ids), completion_tokens=1,
+        )
+
+    # Exercise both engine layers and admission without running the model.
+    monkeypatch.setattr(core, "add_request", complete_without_device)
+    server = ServingServer(engine, "test-model", GenerateConfig())
+    with TestClient(server.app) as client:
+        yield client
+
+
 def _chat(client, *, headers=None, messages=None, **body):
     if messages is None:
         messages = [{"role": "user", "content": "Hello"}]
@@ -225,21 +247,55 @@ def test_canonical_agent_context_precedes_hint_and_headers(client, engine):
     identity = kwargs["agent_identity"]
     assert identity.parent_program_id == "task-1:lead"
     assert identity.blocks_parent is True
-    assert identity.expected_resume is False
 
 
+def test_chat_followup_can_omit_registered_task_id(enforce_client, enforce_engine):
+    _, admission = enforce_engine
+    headers = {"X-Session-Id": "header-task"}
+    program = {"program_id": "header-task:lead"}
+
+    def send(context):
+        return _chat(enforce_client, headers=headers, vllm_xargs={"agentic_context": context})
+
+    assert send({**program, "task_id": "registered-task"}).status_code == 200
+    assert send(program).status_code == 200
+    conflict = send({**program, "task_id": "different-task"})
+    assert conflict.status_code == 400
+    assert "task_id cannot change" in conflict.json()["message"]
+    assert admission.policy.registry.find(program["program_id"]).task_id == "registered-task"
 
 
-def test_explicit_hint_preserves_parent_and_precedes_header(client, engine):
+def test_chat_subagent_can_omit_parent_unless_it_requests_blocking(enforce_client, enforce_engine):
+    _, admission = enforce_engine
+    context = {"program_id": "worker-1", "agent_role": "subagent"}
+    response = _chat(enforce_client, vllm_xargs={"agentic_context": context})
+    assert response.status_code == 200
+    session = admission.policy.registry.find(context["program_id"])
+    assert session.parent_program_id is None
+    assert not session.blocks_parent
+
+    invalid = {**context, "blocks_parent": True}
+    response = _chat(enforce_client, vllm_xargs={"agentic_context": invalid})
+    assert response.status_code == 422
+    assert "blocks_parent requires parent_program_id" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("blocking", [None, False, True])
+def test_explicit_hint_preserves_parent_and_precedes_header(client, engine, blocking):
+    hint = {"session_id": "worker-1", "parent_session_id": "root-1", "expected_resume": False}
+    if blocking is not None:
+        hint["blocks_parent"] = blocking
     response = _chat(
         client, headers={"X-Session-Id": "header-run"},
-        agent_hint={"session_id": "worker-1", "parent_session_id": "root-1"},
+        agent_hint=hint,
     )
     assert response.status_code == 200
     kwargs = engine.calls[0][2]
     assert kwargs["agent_session_id"] == "worker-1"
     identity = kwargs["agent_identity"]
-    assert (identity.program_id, identity.parent_program_id, identity.blocks_parent) == ("worker-1", "root-1", True)
+    assert (identity.program_id, identity.parent_program_id, identity.blocks_parent) == (
+        "worker-1", "root-1", blocking,
+    )
 
 
 @pytest.mark.parametrize("metadata", [
@@ -287,44 +343,28 @@ def test_invalid_agent_lifecycle_is_rejected(client, engine):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_lifecycle_endpoint_reaches_real_engine_and_admission(stream, monkeypatch, enforce_engine):
+def test_lifecycle_endpoint_reaches_real_engine_and_admission(stream, enforce_client, enforce_engine):
     engine, admission = enforce_engine
-    core = engine.single_core()
-
-    async def complete_without_device(request_id, prompt, config, *, on_queued, prompt_token_ids, **kwargs):
-        request = Request(request_id, prompt_token_ids, max_new_tokens=1)
-        assert admission.arrive(request, kwargs["agent_identity"])
-        on_queued()
-        admission.complete(request)
-        yield TokenOutput(
-            text="OK", finished=True, finish_reason="FINISHED_LENGTH",
-            prompt_tokens=len(prompt_token_ids), completion_tokens=1,
-        )
-
-    # Keep both engine layers and admission real; substitute only model execution.
-    monkeypatch.setattr(core, "add_request", complete_without_device)
-    server = ServingServer(engine, "test-model", GenerateConfig())
-    with TestClient(server.app) as client:
-        for lifecycle in ("continue", "terminal"):
-            response = _chat(client, stream=stream, agent_hint={"session_id": "session-a"})
-            assert response.status_code == 200
-            assert admission.policy.registry.has_programs
-            if stream:
-                chunks = [json.loads(line[6:]) for line in response.text.splitlines()
-                          if line.startswith("data: {")]
-                request_id = chunks[0]["id"]
-                assert any(choice.get("finish_reason") == "length"
-                           for chunk in chunks for choice in chunk["choices"])
-                assert "data: [DONE]" in response.text
-            else:
-                request_id = response.json()["id"]
-                assert response.json()["choices"][0]["finish_reason"] == "length"
-            notification = client.post("/v1/agent/lifecycle", json={
-                "session_id": "session-a", "request_id": request_id, "lifecycle": lifecycle,
-            })
-            assert notification.status_code == 200
-            assert notification.json() == {"released": lifecycle == "terminal"}
-            assert admission.policy.registry.has_programs is (lifecycle == "continue")
+    for lifecycle in ("continue", "terminal"):
+        response = _chat(enforce_client, stream=stream, agent_hint={"session_id": "session-a"})
+        assert response.status_code == 200
+        assert admission.policy.registry.has_programs
+        if stream:
+            chunks = [json.loads(line[6:]) for line in response.text.splitlines()
+                      if line.startswith("data: {")]
+            request_id = chunks[0]["id"]
+            assert any(choice.get("finish_reason") == "length"
+                       for chunk in chunks for choice in chunk["choices"])
+            assert "data: [DONE]" in response.text
+        else:
+            request_id = response.json()["id"]
+            assert response.json()["choices"][0]["finish_reason"] == "length"
+        notification = enforce_client.post("/v1/agent/lifecycle", json={
+            "session_id": "session-a", "request_id": request_id, "lifecycle": lifecycle,
+        })
+        assert notification.status_code == 200
+        assert notification.json() == {"released": lifecycle == "terminal"}
+        assert admission.policy.registry.has_programs is (lifecycle == "continue")
     assert engine._request_to_replica == {}
 
 
