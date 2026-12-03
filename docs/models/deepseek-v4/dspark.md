@@ -149,3 +149,9 @@ Prefix cache remains local to each group: the longest reusable prefix wins,
 with DPLB resolving equally long hits. This preserves zero-copy cache reuse;
 it does not implement DeepInfer's shared external KV storage, cross-group
 migration, prefill quota model or production multi-instance routing.
+
+In PD mode, `--enable-dplb` keeps Prefill continuations first and can defer a
+cold start when a busy partition can soon reuse enough prefix to finish in
+one chunk. Decode uses confirmed Prefill progress to estimate pressure from
+future receivers. Physical pages and request slots account for every reservation.
+See [PD load balancing](../../user-guide/pd-disaggregation.md#load-balancing).
