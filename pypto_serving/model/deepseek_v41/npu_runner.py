@@ -2972,9 +2972,12 @@ class ResidentDSparkWeights:
 
                     for _ in copy_pool.map(_upload_rank, by_rank):
                         pass
+                    by_rank.clear()
+                    job = None
                 else:
                     for dst, src, rank, offset in copy_jobs:
                         self._copy(worker, dst, src, rank, offset=offset)
+                packed = value = None
                 del per_rank_packed, copy_jobs
             for name, (shape, dtype) in layer_shapes.items():
                 handles = layer_handles[name]
@@ -2983,6 +2986,8 @@ class ResidentDSparkWeights:
                 self.tensors[name] = StackedDeviceTensor(
                     tuple(handles), (world, 3, *shape), tuple(range(world)))
         except BaseException:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
             self.close()
             raise
         finally:
@@ -3051,6 +3056,8 @@ class ResidentDSparkEmbedding:
                 )
                 del value
         except BaseException:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
             self.close()
             raise
         finally:

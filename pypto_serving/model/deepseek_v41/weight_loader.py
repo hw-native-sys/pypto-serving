@@ -1210,6 +1210,8 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
                 raise ValueError(f"decode weight upload is missing slots: {missing}")
             self.layout_names = tuple(self._full)
         except BaseException:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
             self.close()
             raise
         finally:
