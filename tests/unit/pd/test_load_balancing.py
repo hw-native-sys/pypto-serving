@@ -541,4 +541,4 @@ def test_decode_reservations_spread_with_uneven_runnable_load():
 def test_local_scheduler_retains_original_policy():
     manager = cache()
     Scheduler(SchedulerConfig(), manager)
-    assert manager.dplb_partition_load is None
+    assert manager.dplb_role == "local" and manager.dplb_partition_load is None

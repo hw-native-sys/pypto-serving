@@ -498,6 +498,25 @@ class StopTokenMask:
     remaining_tokens: int
 
 
+@dataclass(frozen=True)
+class DispatchInvocation:
+    """Stable identity for one serving step across worker and L3 dispatches."""
+
+    invocation_id: str
+    step_id: int
+    execution_slot: int = 0
+    pipeline_generation: int = 0
+
+    def as_profile_args(self) -> dict[str, object]:
+        """Return scalar fields suitable for host profile span arguments."""
+        return {
+            "invocation_id": self.invocation_id,
+            "step_id": self.step_id,
+            "execution_slot": self.execution_slot,
+            "pipeline_generation": self.pipeline_generation,
+        }
+
+
 @dataclass
 class PrefillBatch:
     """Packed inputs for a batched prompt prefill call."""
@@ -537,6 +556,9 @@ class PrefillBatch:
         return not self.prompt_lens or any(
             end >= prompt for end, prompt in zip(self.seq_lens, self.prompt_lens, strict=True)
         )
+
+    # Serving step identity propagated to executor, runner, and L3 spans.
+    invocation: DispatchInvocation | None = None
 
 
 @dataclass
@@ -586,6 +608,7 @@ class DecodeBatch:
     request_generations: tuple[object, ...] = ()
     prepared_step_id: int | None = None
     token_ids_from_predecessor: bool = False
+    invocation: DispatchInvocation | None = None
 
 
 class ExecutorFatalError(RuntimeError):
