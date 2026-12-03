@@ -35,7 +35,7 @@ from pypto.runtime import StackedDeviceTensor
 
 from pypto_serving.tools.profile import profile_span
 
-from pypto_serving.config.types import DecodeResult, KVCacheGroupSpec, PrefillResult, SamplingParams
+from pypto_serving.config.types import DecodeResult, ExecutorFatalError, KVCacheGroupSpec, PrefillResult, SamplingParams
 from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
 
 from .task_args import (
@@ -1432,8 +1432,8 @@ class V41ModelRunner:
         self._plans = None
 
     def preflight(self):
-        if self.failed:
-            raise RuntimeError("runner initialization failed; close the session before retrying")
+        if self.failed or getattr(self.resources, "failed", False):
+            raise ExecutorFatalError("V4.1 runner failed; close the session before retrying")
         if self.closed:
             raise RuntimeError("runner is closed")
         if self.resources is not None:
@@ -1508,7 +1508,10 @@ class V41ModelRunner:
                 self.bindings.wait(self.resources)
             self.ledger.commit(step)
             return result
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, ExecutorFatalError):
+                self.failed = self.ledger.poisoned = True
+                raise
             try:
                 with profile_span("v41.wait", cat="v41.host", level="verbose"):
                     self.bindings.wait(self.resources)
@@ -1698,7 +1701,10 @@ class V41ModelRunner:
                     self.bindings.wait(self.resources)
                 ledger.commit(step, accepted_counts=[len(tokens) for tokens in result.accepted_token_ids])
                 return result
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ExecutorFatalError):
+                    self.failed = ledger.poisoned = True
+                    raise
                 try:
                     with profile_span("v41.wait", cat="v41.host", level="verbose"):
                         self.bindings.wait(self.resources)
@@ -3735,7 +3741,7 @@ class V41ResidentResources:
                 raise
             except BaseException as exc:
                 self.failed = True
-                raise RuntimeError(f"V4.1 DSpark {phase} orchestration failed") from exc
+                raise ExecutorFatalError(f"V4.1 DSpark {phase} orchestration failed: {exc}") from exc
 
     def _dspark_decode_arguments(self, lowered):
         """Bind the Lib proposal-first decode composite without rebuilding its device graph."""

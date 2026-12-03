@@ -262,6 +262,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}
     timeout-minutes: 180
     env:
+      PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
       PTO_ISA_ROOT: ${{ github.workspace }}/dist-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
@@ -337,6 +338,8 @@ jobs:
           run_cmd="$run_cmd PYPTO_LIB_ROOT=$dspark_lib_root"
           run_cmd="$run_cmd PYPTO_DSV41_MODEL_DIR=$PYPTO_DSV41_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
+          printf -v diagnostics '%q' "$PYPTO_DSV41_DIAGNOSTICS_DIR"
+          run_cmd="$run_cmd PYPTO_DSV41_DIAGNOSTICS_DIR=$diagnostics"
           run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_dir"
           if [ -n "${PYPTO_V41_PREPACKED_WEIGHTS:-}" ]; then
             printf -v sidecar '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
@@ -345,6 +348,15 @@ jobs:
           run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s"
           task-submit --device auto --device-num 4 \
             --timeout 4500 --max-time 4500 --run "$run_cmd"
+
+      - name: Upload V4.1 failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v41-a5-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v41-ci-diagnostics/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Kill orphaned task-submit tasks
         if: always()

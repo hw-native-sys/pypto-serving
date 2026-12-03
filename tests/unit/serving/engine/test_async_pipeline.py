@@ -741,3 +741,29 @@ def test_discarded_fatal_result_stops_admission_and_preserves_cleanup(monkeypatc
             await anext(core.add_request("later", "hello", GenerateConfig()))
 
     asyncio.run(rejected())
+
+
+@pytest.mark.parametrize("error", ["domain release is unconfirmed", "", None])
+def test_fatal_cleanup_stops_retries_and_preserves_release_obligations(error):
+    core, dispatched = _async_pipeline_core()
+    core._running = True
+    core._pending_free_ids = ["retired"]
+    results = deque()
+
+    def put(raw):
+        command = decode_command(raw)
+        dispatched.append(command)
+        results.append(encode_result(StepResult(
+            new_tokens={}, error=error, executor_fatal=True, step_id=command.step_id,
+        )))
+
+    core._input_queue = SimpleNamespace(put=put)
+    core._output_queue = SimpleNamespace(get=lambda timeout=None: results.popleft())
+    asyncio.run(core._flush_pending_frees())
+    assert len(dispatched) == 1
+    assert not core.is_ready() and not core._try_dispatch_step()
+    assert core._pending_free_ids == ["retired"]
+    for _ in range(3):
+        asyncio.run(core._flush_pending_frees())
+    assert len(dispatched) == 1
+    assert core._pending_free_ids == ["retired"]

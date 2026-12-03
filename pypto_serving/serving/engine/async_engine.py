@@ -313,6 +313,7 @@ class ReplicaEngineCore:
         self._request_contexts: dict[str, _RequestContext] = {}
         self._running = False
         self._executor_fatal_error: str | None = None
+        self._worker_cleanup_fatal = False
         self._loop_task: asyncio.Task | None = None
         self._request_counter = 0
         self._pending_free_ids: list[str] = []
@@ -1193,7 +1194,7 @@ class ReplicaEngineCore:
         empty StepResult, which we drain to keep the request/response queues in
         lock-step with the normal loop.
         """
-        if not self._pending_free_ids:
+        if not self._pending_free_ids or getattr(self, "_worker_cleanup_fatal", False):
             return
         # Only safe to run its own request/response round-trip when nothing else
         # is in flight; the caller (engine loop) only invokes this with an empty
@@ -1225,6 +1226,14 @@ class ReplicaEngineCore:
             step_result = decode_result(raw_output)
             if step_result.step_id != cleanup_cmd.step_id:
                 raise RuntimeError("Worker cleanup response ordering mismatch")
+            if step_result.executor_fatal:
+                # Retain the release obligation, but never retry device control
+                # after the worker reports that reclamation is unsafe.
+                self._worker_cleanup_fatal = True
+                self._handle_executor_fatal(step_result.error)
+                for request_id in finished_ids:
+                    self._schedule_worker_free(request_id)
+                return
             if step_result.error:
                 raise RuntimeError(step_result.error)
         except queue.Empty:
