@@ -19,7 +19,9 @@ from enum import Enum, auto
 
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.serving.constraints import ConstraintSpec
-from pypto_serving.serving.memory.kv_cache import GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager
+from pypto_serving.serving.memory.kv_cache import (
+    GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager, PrefixCacheObservation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +168,8 @@ class Request:
     # prefill chunk. Keep this across decode so partial pages stay unpublished.
     group_cache_valid_from: dict[str, int] = field(default_factory=dict)
     prefix_cache_metrics_recorded: bool = False
+    observe_prefix_cache: bool = False
+    prefix_cache_observation: PrefixCacheObservation | None = None
     # Async scheduling: tokens scheduled optimistically but not yet sampled.
     # Stands in for output tokens still in flight so the next schedule() advances
     # correctly; decremented as real tokens are applied in update_from_output.
@@ -274,6 +278,26 @@ class Scheduler:
         self._next_grouped_cache_phase = "decode"
 
     def add_request(self, request: Request) -> None:
+        self.validate_request(request)
+        if self.config.enable_prefix_cache:
+            if self.kv_cache_manager.has_groups:
+                request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
+                    request.num_prompt_tokens,
+                    replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
+                )
+                request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
+                    request.prompt_token_ids
+                )
+            else:
+                request.block_hashes = self.kv_cache_manager.compute_block_hashes(
+                    request.prompt_token_ids
+                )
+        request.status = RequestStatus.WAITING
+        self.waiting.append(request)
+        self.requests[request.request_id] = request
+
+    def validate_request(self, request: Request, *, check_cached_prefill: bool = False) -> None:
+        """Validate request lengths, optionally checking reusable prefixes before admission."""
         prompt_len = len(request.prompt_token_ids)
         max_seq_len = self.config.max_seq_len
         if prompt_len > max_seq_len:
@@ -308,26 +332,15 @@ class Scheduler:
                 f"Request {request.request_id} min_tokens {request.min_tokens} exceeds "
                 f"available generation tokens {request.max_new_tokens}"
             )
-        if not self.config.enable_prefix_cache:
-            rejection = self._single_prefill_rejection(request)
-            if rejection is not None:
-                raise ValueError(rejection)
-        if self.config.enable_prefix_cache:
-            if self.kv_cache_manager.has_groups:
-                request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
-                    request.num_prompt_tokens,
-                    replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
-                )
-                request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
-                    request.prompt_token_ids
-                )
-            else:
-                request.block_hashes = self.kv_cache_manager.compute_block_hashes(
-                    request.prompt_token_ids
-                )
-        request.status = RequestStatus.WAITING
-        self.waiting.append(request)
-        self.requests[request.request_id] = request
+        if self.config.enable_prefix_cache and not check_cached_prefill:
+            return
+        rejection = self._single_prefill_rejection(request)
+        if rejection is not None and self.config.enable_prefix_cache:
+            rejection = self._single_prefill_rejection(
+                request, computed_tokens=self._observe_prefill_start(request),
+            )
+        if rejection is not None:
+            raise ValueError(rejection)
 
     def admit_prefilled(
         self,
@@ -600,6 +613,11 @@ class Scheduler:
             # Prefix cache lookup
             if self.config.enable_prefix_cache:
                 if self.kv_cache_manager.has_groups:
+                    if request.observe_prefix_cache:
+                        request.prefix_cache_observation = self.kv_cache_manager.observe_group_prefix(
+                            request.group_block_hashes,
+                            max_cache_hit_tokens=request.group_checkpoint_boundary,
+                        )
                     tiering = self.kv_cache_manager.tiering
                     if tiering is not None and not tiering.prepare(
                         request.request_id, request.group_block_hashes, request.num_prompt_tokens,
@@ -633,13 +651,13 @@ class Scheduler:
                             request.num_computed_tokens,
                         )
                         request.prefix_cache_hit_tokens = request.num_computed_tokens
-                        if self.config.prefix_cache_replay_before_hit:
-                            request.num_computed_tokens = max(
-                                0, request.num_computed_tokens
-                                - self.config.speculative_prefix_cache_replay_tokens,
-                            )
+                        request.num_computed_tokens = self._group_prefill_start(request.num_computed_tokens)
                     cached_blocks = []
                 else:
+                    if request.observe_prefix_cache:
+                        request.prefix_cache_observation = self.kv_cache_manager.observe_prefix(
+                            request.prompt_token_ids,
+                        )
                     cached_blocks = self.kv_cache_manager.get_computed_blocks(
                         request.prompt_token_ids
                     )
@@ -677,7 +695,9 @@ class Scheduler:
                 remaining_waiting.append(request)
                 continue
 
-            scheduled = ScheduledRequest(request, num_new, True)
+            scheduled = ScheduledRequest(
+                request, num_new, True, resumed_from_preemption=request.status is RequestStatus.PREEMPTED,
+            )
             allocated = num_new > 0 and self._try_allocate_request_blocks(request, num_new, scheduled=scheduled)
             if not allocated and grouped_prefix_hit:
                 # A grouped hit is rank-local. If its partition is busy or
@@ -759,6 +779,7 @@ class Scheduler:
         request.num_computed_tokens = 0
         request.num_blocks_cached = 0
         request.num_group_blocks_cached = {}
+        request.prefix_cache_observation = None
 
     def _prefill_chunk_limit(self) -> int | None:
         """Return the configured per-request prefill limit before step budget."""
@@ -786,11 +807,33 @@ class Scheduler:
             )
         )
 
-    def _single_prefill_rejection(self, request: Request) -> str | None:
+    def _group_prefill_start(self, hit_tokens: int) -> int:
+        if self.config.prefix_cache_replay_before_hit:
+            return max(0, hit_tokens - self.config.speculative_prefix_cache_replay_tokens)
+        return hit_tokens
+
+    def _observe_prefill_start(self, request: Request) -> int:
+        """Find the reusable prefix without acquiring KV references or restoring pages."""
+        manager = self.kv_cache_manager
+        if not manager.has_groups:
+            return manager.observe_prefix(request.prompt_token_ids).cached_tokens
+        hashes = manager.compute_group_block_hashes(request.prompt_token_ids)
+        boundary = manager.group_prefix_cache_boundary(
+            request.num_prompt_tokens, replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
+        )
+        if manager.tiering is not None:
+            hit = manager.tiering.observe_prefix(hashes, maximum=boundary)
+        else:
+            hit = manager.observe_group_prefix(hashes, max_cache_hit_tokens=boundary).cached_tokens
+        return self._group_prefill_start(hit)
+
+    def _single_prefill_rejection(self, request: Request, *, computed_tokens: int | None = None) -> str | None:
         """Return an admission error when the uncached prompt cannot run in one step."""
         if not self._requires_single_prefill_dispatch():
             return None
-        uncached_tokens = max(1, request.num_prefill_tokens - request.num_computed_tokens)
+        if computed_tokens is None:
+            computed_tokens = request.num_computed_tokens
+        uncached_tokens = max(1, request.num_prefill_tokens - computed_tokens)
         single_dispatch_limit = self._single_prefill_dispatch_limit()
         if uncached_tokens <= single_dispatch_limit:
             return None

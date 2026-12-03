@@ -15,6 +15,7 @@ import pytest
 
 from pypto_serving.config.types import GenerateConfig, KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
 from pypto_serving.observability import InMemoryStatLogger
+from pypto_serving.serving.agent_scheduling.admission import AgentSchedulingAdmission
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.engine.async_engine import (
     EngineConfig,
@@ -666,3 +667,39 @@ def test_fatal_executor_stops_new_admission_but_preserves_cleanup_ack():
         with pytest.raises(RuntimeError, match="EPLB installation"):
             await anext(core.add_request("later", "hello", GenerateConfig()))
     asyncio.run(rejected())
+
+
+def test_fatal_executor_wakes_retained_agent_request_without_worker_ack():
+    async def run():
+        core, dispatched = _async_pipeline_core()
+        admission = AgentSchedulingAdmission(0, core.scheduler, core.kv_cache_manager)
+        core._agent_scheduling_admission = admission
+        request = _running_decode_request()
+        core.scheduler.running.append(request)
+        core.scheduler.requests[request.request_id] = request
+
+        queued = asyncio.Event()
+        output = core.add_request(
+            "held", "", GenerateConfig(max_new_tokens=1), on_queued=queued.set,
+            prompt_token_ids=list(range(128)), agent_session_id="agent",
+        )
+        consumer = asyncio.create_task(anext(output))
+        await asyncio.wait_for(queued.wait(), timeout=1)
+        assert admission.retained_request_ids == ("held",)
+        assert "held" not in core.scheduler.requests
+        assert core._try_dispatch_step()
+        result = encode_result(StepResult(
+            new_tokens={}, error="fatal worker failure", executor_fatal=True, step_id=dispatched[0].step_id,
+        ))
+        core._output_queue = SimpleNamespace(get=lambda timeout=None: result)
+        assert not await core._await_and_apply_oldest()
+        token = await asyncio.wait_for(consumer, timeout=1)
+        assert token.finished and token.finish_reason == "error"
+        assert admission.retained_request_ids == ()
+        assert admission.poll() == []
+        assert admission.policy.registry.find("agent") is None
+        assert "held" not in core._request_contexts
+        assert core._pending_free_ids == [request.request_id]
+        await output.aclose()
+
+    asyncio.run(run())

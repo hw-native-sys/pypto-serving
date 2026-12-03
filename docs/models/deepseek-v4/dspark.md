@@ -47,6 +47,11 @@ Explicit `--ring-heap` values apply to all DSpark profiles and worker prewarm,
 including speculative bootstrap; available capacity still requires validation
 at the intended context and batch sizes.
 
+Agent Session Scheduling supports both K=0 and K=7 in a single replica. Replace
+`--no-enable-prefix-caching` in the example with `--enable-prefix-caching` and
+add `--agent-scheduling-mode enforce`. See [Agent Session Scheduling](../../user-guide/online-serving.md#agent-session-scheduling)
+for session identity and lifecycle reporting.
+
 ## Expert Load Balancing
 
 Add these options to a DSpark server using TP4/EP8 or TP4/EP16:

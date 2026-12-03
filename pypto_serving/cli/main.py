@@ -273,6 +273,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable chunked prefill (default: True). Use --no-enable-chunked-prefill to disable.",
     )
+    parser.add_argument(
+        "--agent-scheduling-mode",
+        choices=("disabled", "enforce"),
+        default="disabled",
+        help="Agent Session Scheduling mode (default: disabled). Enforce enables adaptive agent admission.",
+    )
+    parser.add_argument(
+        "--agent-scheduling-config", type=json.loads, default={},
+        help=(
+            "Experimental Agent Session Scheduling policy bounds as a JSON object. "
+            "Requires --agent-scheduling-mode enforce."
+        ),
+    )
 
     # Profiling
     parser.add_argument(
@@ -307,6 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     _validate_backend(args.backend)
+    if args.pd_role and args.agent_scheduling_mode == "enforce":
+        raise ValueError(
+            "PD deployment does not support --agent-scheduling-mode enforce. "
+            "Use --agent-scheduling-mode disabled."
+        )
     if args.max_num_seqs is None:
         if args.pd_role:
             from pypto_serving.pd.config import default_max_num_seqs
@@ -316,6 +334,11 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
             args.max_num_seqs = 16
 
     from pypto_serving.serving.engine.async_engine import EngineConfig
+    from pypto_serving.serving.agent_scheduling.admission import AgentSchedulingOptions
+
+    agent_scheduling_config = AgentSchedulingOptions.from_mapping(args.agent_scheduling_config)
+    if args.agent_scheduling_config and args.agent_scheduling_mode != "enforce":
+        raise ValueError("--agent-scheduling-config requires --agent-scheduling-mode enforce")
 
     model_dir = str(Path(args.model).resolve())
     executor_kwargs: dict[str, object] = {}
@@ -326,6 +349,11 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         args.max_num_batched_tokens = 1024 if model_family == "deepseek_v41" else 4096
     eplb_config = _resolve_eplb_config(args, model_family, model_config_data)
     if model_family == "deepseek_v41":
+        if args.agent_scheduling_mode != "disabled":
+            raise ValueError(
+                "DeepSeek V4.1 does not support Agent Session Scheduling. "
+                "Use --agent-scheduling-mode disabled."
+            )
         return _build_v41_engine_config(args, model_dir, model_config_data, devices)
     model_variant = _resolve_model_variant(args)
     _validate_prefill_chunk_size(
@@ -369,6 +397,25 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         config_data=model_config_data,
         variant=model_variant,
     )
+    if args.agent_scheduling_mode != "disabled":
+        dspark_agent_scheduling = (
+            model_family == "deepseek_v4"
+            and model_variant == "dspark"
+            and num_speculative_tokens in (0, 7)
+            and args.enable_prefix_caching
+        )
+        supported = parallel_config.num_replicas == 1 and (
+            model_family == "qwen"
+            or (model_family == "deepseek_v4" and model_variant != "dspark"
+                and num_speculative_tokens == 1 and args.enable_prefix_caching)
+            or dspark_agent_scheduling
+        )
+        if not supported:
+            raise ValueError(
+                "Agent Session Scheduling requires single-replica Qwen, standard DeepSeek V4 "
+                "with MTP K=1 and prefix caching enabled, or DSpark K=0/K=7 "
+                "with prefix caching enabled"
+            )
     first_group = parallel_config.replica_device_groups[0]
     worker_device_ids = first_group if parallel_config.num_replicas == 1 else ()
     # DSpark rebuilds its private drafter context from a prefilled suffix.
@@ -399,6 +446,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         enable_prefix_cache=enable_prefix_cache,
         enable_chunk_prefill=args.enable_chunked_prefill,
         async_scheduling=args.async_scheduling,
+        agent_scheduling_mode=args.agent_scheduling_mode,
+        agent_scheduling_config=agent_scheduling_config,
     )
 
 

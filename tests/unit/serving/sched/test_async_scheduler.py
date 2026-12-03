@@ -561,6 +561,8 @@ def test_single_dispatch_limit_counts_only_uncached_prompt_suffix():
     manager.release(cached_block)
 
     accepted = Request("accepted", [1, 2, 3, 4, 5, 6], max_new_tokens=1)
+    scheduler.validate_request(accepted, check_cached_prefill=True)
+    assert cached_block.ref_cnt == 0
     scheduler.add_request(accepted)
     accepted_output = scheduler.schedule()
 
@@ -1399,6 +1401,7 @@ def test_grouped_prefix_hit_falls_back_to_an_idle_partition_when_suffix_does_not
         request_id="fallback",
         prompt_token_ids=prompt,
         max_new_tokens=1,
+        observe_prefix_cache=True,
     )
     scheduler.add_request(request)
 
@@ -1409,6 +1412,7 @@ def test_grouped_prefix_hit_falls_back_to_an_idle_partition_when_suffix_does_not
     assert output.scheduled_requests[0].num_new_tokens == len(prompt)
     assert request.cache_partition == 1
     assert output.prefix_cache_hits == 0
+    assert request.prefix_cache_observation is None
 
 
 @pytest.mark.parametrize("busy, spare", [(False, True), (True, True), (True, False)])

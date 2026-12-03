@@ -61,8 +61,12 @@ class _FakeEngine:
 
 
 class _RejectingEngine(_FakeEngine):
+    def __init__(self, message: str = "uncached prompt length 5 exceeds the single-dispatch limit") -> None:
+        super().__init__([])
+        self.message = message
+
     async def add_request(self, request_id, prompt, config, **kwargs):
-        raise ValueError("uncached prompt length 5 exceeds the single-dispatch limit")
+        raise ValueError(self.message)
         yield  # pragma: no cover
 
 
@@ -109,7 +113,7 @@ def _parse_sse(raw: bytes) -> list[dict]:
 )
 def test_non_streaming_scheduler_rejection_reaches_http_400_handler(method_name, route_request):
     server = ServingServer(
-        async_engine=_RejectingEngine([]),
+        async_engine=_RejectingEngine(),
         model_id="test-model",
         generate_config=GenerateConfig(),
     )
@@ -123,6 +127,40 @@ def test_non_streaming_scheduler_rejection_reaches_http_400_handler(method_name,
 
     assert response.status_code == 400
     assert json.loads(response.body)["message"] == message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "uncached prompt length 5 exceeds the single-dispatch limit",
+        "task_id conflicts with an active request in the same program",
+    ],
+)
+def test_stream_completion_scheduler_rejection_is_reported_as_sse_error(message):
+    server = ServingServer(
+        async_engine=_RejectingEngine(message),
+        model_id="test-model",
+        generate_config=GenerateConfig(),
+    )
+    server.engine.config = type("Config", (), {"agent_scheduling_mode": "enforce"})()
+
+    with TestClient(server.app) as client:
+        response = client.post(
+            "/v1/completions",
+            headers={"X-Session-Id": "agent-session"},
+            json={"prompt": "cached prefix", "stream": True},
+        )
+
+    assert response.status_code == 200
+    assert "data: [DONE]" in response.text
+    events = _parse_sse(response.content)
+    assert events == [{
+        "error": {
+            "message": message,
+            "type": "invalid_model_output",
+            "code": 400,
+        },
+    }]
 
 
 def test_stream_completion_terminal_usage_chunk():
