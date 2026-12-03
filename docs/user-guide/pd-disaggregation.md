@@ -243,6 +243,8 @@ reservation failure moves that request one position closer to the front.
 At position 1 it keeps priority until reservation, cancellation or timeout.
 Set the position to 1 for immediate priority. The queue holds at most
 `pd.capacity` requests and uses one `request_timeout` for admission and retries.
+After that deadline, already-dispatched JSON requests still use their existing
+execution timeout when Decode reservation status could not be confirmed.
 
 `handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. Non-streaming JSON response headers also wait under `request_timeout`, because they follow generation; streaming setup headers retain `handoff_timeout`. Expiry still follows the normal abort and lease-retirement rules.
 

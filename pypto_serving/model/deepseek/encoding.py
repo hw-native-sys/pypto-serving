@@ -52,7 +52,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 """
 
-_MAX_REASONING_EFFORT_PROMPT = (
+_HIGH_REASONING_EFFORT_PROMPT = (
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n"
     "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve "
     "the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and "
@@ -90,8 +90,8 @@ def encode_messages(
         drop_thinking = False
 
     parts = [BOS_TOKEN]
-    if thinking and reasoning_effort in {"max", "xhigh"}:
-        parts.append(_MAX_REASONING_EFFORT_PROMPT)
+    if thinking and reasoning_effort in {"high", "xhigh", "max"}:
+        parts.append(_HIGH_REASONING_EFFORT_PROMPT)
 
     last_user_index = max(
         (

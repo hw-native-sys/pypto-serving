@@ -240,8 +240,11 @@ class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
-        if engine_config.runtime_config.num_speculative_tokens <= 0:
+        draft_tokens = engine_config.runtime_config.num_speculative_tokens
+        if draft_tokens <= 0:
             raise ValueError("PD deployment requires speculative decoding")
+        if role == "decode" and draft_tokens == 1:
+            raise ValueError("PD Decode does not support DSpark K1")
         self.config = config
         parent, channel = socket.socketpair()
         progress = Progress(parent, config.handoff_timeout, config.capacity)
@@ -249,7 +252,7 @@ class Application:
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
                                   config.handoff_timeout)
-        tokens = 0 if role == "prefill" else engine_config.runtime_config.num_speculative_tokens
+        tokens = 0 if role == "prefill" else draft_tokens
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,

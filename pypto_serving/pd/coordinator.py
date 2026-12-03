@@ -343,19 +343,29 @@ class PDCoordinator:
 
     async def _watch_reservation(self, endpoint, binding, waiter, deadline):
         # Non-streaming responses have no response headers at reservation time.
-        # Read the existing status only for a protected head or at its deadline.
+        # Probe a protected head periodically, or make a final observation
+        # before expiry. An inconclusive status cannot retire a dispatched POST.
         loop = asyncio.get_running_loop()
         url = endpoint.base_url + "/internal/pd/requests/" + binding.request
-        while True:
-            remaining = deadline - loop.time()
-            delay = min(RETRY_INTERVAL, remaining) if self.reservations.protected is waiter else remaining
-            await asyncio.sleep(max(0, delay))
+        delay = (RETRY_INTERVAL if self.reservations.protected is waiter
+                 else max(0, deadline - loop.time() - RETRY_INTERVAL))
+        while (remaining := deadline - loop.time()) > 0:
+            await asyncio.sleep(min(delay, remaining))
+            budget = min(RETRY_INTERVAL, deadline - loop.time())
+            if budget <= 0:
+                break
+            probe = asyncio.create_task(self.probe_client.get(url, timeout=self._timeout(budget, control=True)))
             try:
-                reply = await asyncio.wait_for(
-                    self.probe_client.get(url, timeout=self._timeout(RETRY_INTERVAL, control=True)), RETRY_INTERVAL)
-                value = reply.json() if reply.is_success else None
+                done, _ = await asyncio.wait((probe,), timeout=budget)
+                reply = probe.result() if done else None
+                value = reply.json() if reply is not None and reply.is_success else None
             except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError):
                 value = None
+            finally:
+                probe.cancel()
+                await asyncio.gather(probe, return_exceptions=True)
+            if loop.time() >= deadline:
+                break
             if isinstance(value, dict) and value.get("request") == binding.request:
                 node, lease, worker = (value.get(field) for field in ("node", "reservation", "worker"))
                 if (all(isinstance(part, dict) for part in (node, lease, worker))
@@ -363,9 +373,10 @@ class PDCoordinator:
                         and lease.get("state") in ("CONSTRUCTING", "READY", "IN_USE")
                         and worker.get("state_reservation_confirmed") is True):
                     self.reservations.leave(waiter)
-                    return
-            if loop.time() >= deadline:
-                raise _reservation_timeout()
+                    return True
+            delay = RETRY_INTERVAL
+        self.reservations.leave(waiter)
+        return False
 
     async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline):
         admission = self._admit(payload)
@@ -453,7 +464,7 @@ class PDCoordinator:
                 if d_task in done and not d_task.cancelled() and d_task.exception() is None:
                     response = retirement.response = d_task.result()
                     placed = placed or response.status_code == 200
-                if watch in done and watch.exception() is None:
+                if watch in done and watch.result():
                     placed = True
                 if p_task in done:
                     await ready()
@@ -463,8 +474,6 @@ class PDCoordinator:
                         watch.cancel()
                 if d_task in done and response is None:
                     d_task.result()  # Preserve the Prefill error when both peers failed.
-                if watch in done and not placed and response is None:
-                    watch.result()
             if response.status_code != 200:
                 await response.aread()
                 raise _upstream_error(response, before_placement=not placed)

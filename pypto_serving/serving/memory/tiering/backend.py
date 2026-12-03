@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Independent owner endpoints and pooled asynchronous cache transfers."""
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -120,7 +120,6 @@ class Job:
     spans: tuple
     storage: Storage
     enqueued: int
-    group: str
     request: str | None
 
 
@@ -202,7 +201,7 @@ class SimplerBackend:
                         or (operation == "load" and not storage.complete)
                         or (operation == "store" and (storage.complete or storage.active))):
                     raise ValueError("cache storage layout or generation mismatch")
-                jobs.append(Job(Future(), ranks, operation, handle, spans, storage, 0, source[0], request))
+                jobs.append(Job(Future(), ranks, operation, handle, spans, storage, 0, request))
             if jobs:
                 enqueued = time.monotonic_ns()
                 for job in jobs:
@@ -274,9 +273,7 @@ class SimplerBackend:
         if self.trace is not None:
             try:
                 ended = time.monotonic_ns()
-                groups = {}
-                for job in jobs:
-                    groups[job.group] = groups.get(job.group, 0) + 1
+                groups = Counter(job.storage.group for job in jobs)
                 common = dict(batch_id=batch_id, direction=jobs[0].operation, pages=len(jobs),
                     bytes=sum(job.storage.size for job in jobs), groups=groups,
                     requests=sorted({job.request for job in jobs if job.request is not None}),
