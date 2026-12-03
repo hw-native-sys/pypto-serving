@@ -1266,13 +1266,13 @@ def compile_decode_fwd(compiler, entry, topology):
 
 
 def compile_decode_fwd_dspark(compiler, lib_root, topology):
-    """Compile the proposal-first DSpark decode entry."""
+    """Compile the consolidated DSpark decode entry."""
     if topology.tp != 1:
         raise MissingCompositeInterface("V4.1 DSpark currently requires TP1")
     load_segment_modules(lib_root, topology)
     module = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd_dspark")
-    entry = module.l3_decode_fwd_dspark_propose_first
-    program = compiler.compile("v41_dspark_decode_propose_first", entry)
+    entry = module.l3_decode_fwd_dspark
+    program = compiler.compile("v41_decode_fwd_dspark", entry)
     return {"decode": program}, {"decode": tuple(entry.param_names)}
 
 
@@ -1960,15 +1960,13 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
                     "--moe-tokens", str(decode_topology.local_capacity)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
-        entry_module = (importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd_dspark")
-                        if dspark else module)
     finally:
         sys.argv = previous_argv
     if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
         raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
     if module.MOE_TOKENS != decode_topology.local_capacity:
         raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
-    entry = entry_module.l3_prefill_fwd_dspark if dspark else entry_module.l3_prefill_fwd
+    entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
     name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
     return compiler.compile(name, entry), tuple(entry.param_names)
 

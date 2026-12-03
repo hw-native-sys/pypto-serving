@@ -105,7 +105,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.kv_cache_groups == (group,)
     assert config.runtime_config.num_speculative_tokens == tokens
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget
-    assert config.async_scheduling is False
+    assert config.async_scheduling is (tokens == 5)
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(
