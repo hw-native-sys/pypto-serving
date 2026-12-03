@@ -20,6 +20,7 @@ from pypto_serving.config.parallel import parse_device_ids
 from pypto_serving.config.types import EPLB_INTERNAL_FIELDS, EPLB_PUBLIC_FIELDS, EplbConfig, RuntimeConfig
 from pypto_serving.model.model_family import detect_model_family, read_model_config
 from pypto_serving.model.serving_config import SelectedModel, ServingOptions, select_model
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig
 from pypto_serving.tools.profile import ProfileConfig, create_profile_config
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         executor_kwargs=model.executor_kwargs,
         runtime_config=model.runtime,
         profile_config=_build_profile_config(args),
+        dplb_dfx_config=_build_dplb_dfx_config(args),
         max_num_running_reqs=model.runtime.max_batch_size,
         max_num_scheduled_tokens=model.runtime.max_num_batched_tokens,
         long_prefill_token_threshold=options.long_prefill_token_threshold,
@@ -78,6 +80,13 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         enable_chunk_prefill=options.enable_chunked_prefill,
         async_scheduling=args.async_scheduling if model.supports_async_scheduling else False,
     )
+
+
+def _build_dplb_dfx_config(args: argparse.Namespace) -> DplbDfxConfig:
+    config = DplbDfxConfig(level=args.dplb_dfx_level, max_seconds=args.dplb_dfx_max_seconds)
+    if config.level != "off" and not args.profile:
+        raise ValueError("--dplb-dfx-level requires --profile")
+    return config
 
 
 def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> RuntimeConfig:

@@ -11,7 +11,7 @@
 from pypto_serving.serving.memory.reservation import GroupReservationState
 
 
-def decode_partition_load(cache, requests, incoming_tokens=0):
+def decode_partition_load(cache, requests, incoming_tokens=0, observation=None):
     """Separate runnable work from future receivers without ignoring capacity.
 
     READY/IN_USE leases contribute fully to compute pressure. CONSTRUCTING
@@ -41,6 +41,8 @@ def decode_partition_load(cache, requests, incoming_tokens=0):
         row[2] += 1
         row[3] += length
     short = incoming_tokens * sum(row[0] for row in loads) <= sum(row[1] for row in loads)
+    if observation is not None:
+        observation["short_sequence"] = short
     return {
         p: (*((row[0], -row[1]) if short else (row[1], row[0])), row[2], row[3])
         for p, row in enumerate(loads)

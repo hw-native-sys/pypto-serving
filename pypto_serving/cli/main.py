@@ -295,6 +295,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated profile levels: e2e, kernel, or verbose (default: e2e,kernel).",
     )
 
+    parser.add_argument(
+        "--dplb-dfx-level", choices=("off", "load", "timing"), default="off",
+        help="DPLB placement diagnostics (default: off); load requires --profile; timing is unavailable.",
+    )
+    parser.add_argument(
+        "--dplb-dfx-max-seconds", type=float, default=60.0,
+        help="Maximum Host DPLB capture duration in seconds (default: 60).",
+    )
+
     # Misc
     parser.add_argument(
         "--show-startup-logs",

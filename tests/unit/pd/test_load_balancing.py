@@ -336,4 +336,4 @@ def test_future_arrivals_spread_even_when_none_are_runnable():
 def test_local_scheduler_retains_original_policy():
     manager = cache()
     Scheduler(SchedulerConfig(), manager)
-    assert manager.dplb_partition_load is None
+    assert manager.dplb_role == "local" and manager.dplb_partition_load is None

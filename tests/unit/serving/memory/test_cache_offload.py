@@ -16,12 +16,14 @@ import pytest
 import msgspec
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.memory.tiering.manager import CacheTier
 from pypto_serving.serving.memory.tiering.integration import Session
 from pypto_serving.serving.sched.scheduler import Request
 from tests.unit.serving.test_dplb import cache as dplb_cache
+from tests.unit.serving.test_dplb_dfx import records
 from tests.unit.serving.test_grouped_prefix_cache import _finish_prefill, _prefill_scheduler, manager, prompt
 
 
@@ -196,6 +198,44 @@ def test_dplb_prefill_skips_ddr_restore_when_equal_prefix_is_resident():
     assert step.num_computed_tokens == 32
 
 
+def test_dfx_links_ddr_restore_and_later_hbm_placement(tmp_path):
+    cache, tier, backend, scheduler = dplb_offload_fixture((0, 1))
+    recorder = DplbDfxRecorder(DplbDfxConfig(level='load'), tmp_path)
+    assert recorder.start('restore')
+    cache.dplb_dfx = recorder
+    request = Request('incoming', list(range(33)), max_new_tokens=1)
+    scheduler.add_request(request)
+
+    assert not scheduler.schedule().scheduled_requests
+    assert not scheduler.schedule().scheduled_requests
+    assert tier.pending['incoming'].partition == 1
+    assert len(backend.waiting) == 2
+
+    cache.release_all_group_requests('heavy')
+    cache.release_all_group_requests('light')
+    cache.ensure_group_blocks('new-light', 16, partition=0)
+    cache.ensure_group_blocks('new-heavy', 48, partition=1)
+    publish_prefix(cache, request.group_block_hashes, 0)
+    for future in backend.waiting:
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    step, = scheduler.schedule().scheduled_requests
+    assert (step.cache_partition, step.num_computed_tokens) == (1, 32)
+
+    events = [event for event in records(recorder) if event.get('request_id') == 'incoming']
+    restore, = [event for event in events if event['event'] == 'prefix_restore']
+    assert restore['selected_group'] == 1
+    assert restore['hit_tokens'] == 32
+    assert restore['incoming_logical_tokens'] == 33
+    assert restore['candidates'] == [0, 1]
+    assert restore['ranked'] == [1, 0]
+    assert set(restore['scores']) == {'0', '1'}
+    assert restore['restore_pages'] == restore['new_pages'] == restore['restore_bytes'] == 2
+    lookup, = [event for event in events if event['event'] == 'prefix_lookup']
+    assert lookup['selected_group'] == 1
+    assert lookup['request_uid'] == restore['request_uid']
+    assert lookup['decision_id'] > restore['decision_id']
+
 
 def test_dplb_prefill_prefers_fewer_restore_bytes_for_equal_hits():
     cache, tier, backend, scheduler = dplb_offload_fixture((1,))
@@ -290,7 +330,7 @@ def test_async_shared_restore_cancel_and_unknown(outcome):
 
 
 @pytest.mark.parametrize('cancelled', [False, True])
-def test_d_reserves_only_after_its_independent_history_restore(cancelled):
+def test_d_reserves_only_after_its_independent_history_restore(cancelled, tmp_path):
     from pypto_serving.pd.adapter import DeepSeekDSpark
     from pypto_serving.pd.protocol import Binding, Continuation
     from tests.unit.pd.test_service import service
@@ -301,6 +341,9 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled):
         evict(cache)
         backend.hold = True
         session = attach(tier)
+        recorder = DplbDfxRecorder(DplbDfxConfig(level='load'), tmp_path)
+        assert recorder.start('decode-restore')
+        cache.dplb_dfx = recorder
         node, source, destination = service()
         node.cache = node.core.kv_cache_manager = cache
         node.core.config = SimpleNamespace(max_num_running_reqs=8, runtime_config=SimpleNamespace(max_seq_len=655360))
@@ -328,6 +371,10 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled):
             await node.abort(entry, stopped=True)
         node.finish(entry)
         await session.close()
+        events = records(recorder)
+        restore, = [event for event in events if event['event'] == 'prefix_restore']
+        terminal, = [event for event in events if event['event'] == 'request_terminal']
+        assert terminal['request_uid'] == restore['request_uid']
     asyncio.run(run())
 
 

@@ -86,8 +86,9 @@ class Service:
         self.admission = DFirst()
         self.requests, self.terminal = {}, OrderedDict()
         if role == "decode":
-            self.cache.dplb_partition_load = lambda tokens=0: decode_partition_load(
-                self.cache, self.requests, tokens)
+            self.cache.dplb_role = "decode"
+            self.cache.dplb_partition_load = lambda tokens=0, observation=None: decode_partition_load(
+                self.cache, self.requests, tokens, observation)
         self.peers = PeerPool(len(config.prefill) + len(config.decode))
         self.pins = SourcePins(self.cache)
         self.chunks = {}
@@ -229,6 +230,8 @@ class Service:
         if self.requests.pop(entry.binding.request, None) is None:
             return
         self.chunks.pop(entry.binding.request, None)
+        if self.role == "decode" and entry.reservation is None:
+            self.cache.dfx_terminal(entry.binding.request, "pd_cancelled" if entry.cancelled else "pd_finished")
         self.remember_terminal(entry.binding)
         self.observe("finished", entry, cancelled=entry.cancelled, error=entry.error,
                      p_hit=entry.p_hit, d_hit=entry.reservation.prefix_hit_tokens

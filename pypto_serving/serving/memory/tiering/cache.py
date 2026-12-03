@@ -233,7 +233,7 @@ class TieredCache:
         return remaining
 
     def _select(self, hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                load_tokens, prefill_target, probe_slot_blocked_prefixes):
+                load_tokens, prefill_target, probe_slot_blocked_prefixes, observation):
         pressure = Counter(self.cache._group_request_partitions.values())
         pressure.update(value.partition for value in self.pending.values())
         capacity_checked = prefill_target is not None or token_count is not None
@@ -260,14 +260,24 @@ class TieredCache:
             return self._restore_score(selected, tables, pressure, shared_cost,
                                        boundary=boundary, capacity_checked=capacity_checked, ranks=ranks)
 
-        return self.cache.select_group_prefix_blocks(
+        match = self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, shared_checkpoint_boundaries=boundaries, score=score,
             equivalent_partitions=ddr_only, partitions=partitions, load_tokens=load_tokens,
             allocation_tokens=token_count, prefill_target=prefill_target,
             page_needs_block=self._page_needs_block,
             probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
+            observation=observation, restore_bytes=self._restore_bytes if observation is not None else None,
         )
+        if observation is not None and ranks is not None:
+            observation["ranked"] = sorted(observation.get("candidates", ()), key=ranks.__getitem__)
+            if observation["ranked"] and "scores" not in observation:
+                observation["scores"] = {owner: (ranks[owner],) for owner in observation["ranked"]}
+        return match
+
+    @staticmethod
+    def _restore_bytes(tables):
+        return sum(page.size for values in tables.values() for page in values if isinstance(page, Page))
 
     def _page_needs_block(self, partition, page):
         return (partition, *page.key) not in self.loads if isinstance(page, Page) else not page.ref_cnt
@@ -285,12 +295,15 @@ class TieredCache:
                 return False, None
             self._complete_restore(request, pending)
             return True, pending.partition
+        target = tokens if partitions is not None else allocation_tokens
+        observation = self.cache._dfx_prefix_observation(maximum, tokens, partition, target,
+                                                         prefill_target=prefill_target)
         match = self.match_prefix(hashes, maximum, groups=groups, partition=partition,
                                   partitions=partitions, load_tokens=tokens,
-                                  token_count=tokens if partitions is not None else allocation_tokens,
+                                  token_count=target, observation=observation,
                                   prefill_target=prefill_target,
                                   probe_slot_blocked_prefixes=probe_slot_blocked_prefixes)
-        if self.start_restore(request, hashes, tokens, match, started_ns=started_ns,
+        if self.start_restore(request, hashes, tokens, match, started_ns=started_ns, observation=observation,
                               headroom=int(partitions is None and prefill_target is None and allocation_tokens is None)):
             return False, None
         return True, match[2]
@@ -306,7 +319,7 @@ class TieredCache:
 
     def match_prefix(self, hashes, maximum, *, groups=None, partition=None, score=True,
                      partitions=None, token_count=None, checkpoint_boundaries=None,
-                     load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False):
+                     load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False, observation=None):
         """Read a candidate, reusing DDR boundaries only within the same selection pass."""
         if maximum <= 0 or not self.tier.pages:
             return {}, 0, None
@@ -314,7 +327,7 @@ class TieredCache:
                       if checkpoint_boundaries is None else checkpoint_boundaries)
         if score:
             return self._select(hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                                load_tokens, prefill_target, probe_slot_blocked_prefixes)
+                                load_tokens, prefill_target, probe_slot_blocked_prefixes, observation)
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, shared_checkpoint_boundaries=boundaries, partitions=partitions,
@@ -346,7 +359,7 @@ class TieredCache:
         )
 
     def start_restore(self, request, hashes, tokens, match, *, reserve_step=None, started_ns=0, headroom=1,
-                      on_ready=None):
+                      on_ready=None, observation=None):
         """Take destination/step pages before making a LOAD visible to the backend."""
         tables, boundary, selected = match
         if not boundary:
@@ -418,6 +431,15 @@ class TieredCache:
             pending = self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
                 tuple(missing), started_ns=started_ns,
                 remaining=sum(not self.loads[key].ready for key in missing), on_ready=on_ready)
+            if self.cache._dfx_active():
+                dfx = self.cache.dplb_dfx
+                if observation is None:
+                    observation = self.cache._dfx_prefix_observation(boundary, tokens, selected, None)
+                if "decision_id" not in observation:
+                    observation.update(dfx.begin_decision(request))
+                dfx.emit("prefix_restore", **dict(observation, selected_group=selected, hit_tokens=boundary),
+                         restore_pages=len(missing), new_pages=len(fresh),
+                         restore_bytes=sum(page.size for page in missing.values()))
             if self.trace is not None:
                 counts = {}
                 for key in missing:
