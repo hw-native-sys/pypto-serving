@@ -329,8 +329,16 @@ jobs:
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
           # Keep kernels from different compiler revisions in separate caches.
           pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
-          printf -v cache_dir '%q' "$CI_CACHE_ROOT/jit-pypto-serving-v41-$RUNNER_NAME/$pypto_commit"
+          cache_dir_raw="$CI_CACHE_ROOT/jit-pypto-serving-v41-$RUNNER_NAME/$pypto_commit"
+          printf -v cache_dir '%q' "$cache_dir_raw"
           printf -v dspark_lib_root '%q' "$GITHUB_WORKSPACE/dspark-lib"
+          # Precompile V4.1 programs on CPU into the shared JIT cache before
+          # acquiring 4 A5 NPU cards so cold builds do not hold devices idle.
+          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
+            PYPTO_LIB_ROOT="$GITHUB_WORKSPACE/dspark-lib" \
+            PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
+            python -m pypto_serving.model.deepseek_v41.precompile \
+            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 5
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
