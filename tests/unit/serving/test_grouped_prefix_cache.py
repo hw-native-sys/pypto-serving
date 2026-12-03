@@ -8,11 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Real DSpark page/window geometry; metadata-only, no SDK/device allocation."""
 
+import json
 import pytest
 from dataclasses import replace
 
 from pypto_serving.serving.sched.scheduler import ScheduledRequest, SchedulerOutput, RequestStatus
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
 
@@ -339,13 +341,13 @@ def test_unavailable_optional_checkpoints_do_not_block_a_long_chunk(enabled):
     assert all(b.ref_cnt == 0 for p in cache._group_pools.values() for b in p.blocks)
 
 
-def test_checkpoint_prepare_rejects_one_request_and_preserves_the_queue(monkeypatch):
+def test_checkpoint_prepare_rejects_one_request_and_preserves_the_queue(tmp_path, monkeypatch):
     cache = manager(slots=4, partitions=1, checkpoint_state=True)
     scheduler = _prefill_scheduler(cache)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level='load'), tmp_path)
+    cache.dplb_dfx = recorder
     requests = [Request(name, prompt(i, 513), max_new_tokens=16)
                 for i, name in enumerate(('deferred', 'bad', 'good'))]
-    for request in requests:
-        scheduler.add_request(request)
     limit, prepare = scheduler._limit_scheduled_tokens, cache.checkpoint_writer.prepare
     monkeypatch.setattr(scheduler, '_limit_scheduled_tokens', lambda r, b: 0 if r.request_id == 'deferred' else limit(r, b))
     def fail(request, *args):
@@ -353,12 +355,27 @@ def test_checkpoint_prepare_rejects_one_request_and_preserves_the_queue(monkeypa
             raise RuntimeError('injected checkpoint failure')
         return prepare(request, *args)
     monkeypatch.setattr(cache.checkpoint_writer, 'prepare', fail)
-    output = scheduler.schedule()
-    assert list(output.rejected_requests) == ['bad'] and requests[1].status is RequestStatus.FINISHED_ABORTED
-    assert [s.request.request_id for s in output.scheduled_requests] == ['good']
-    assert [r.request_id for r in scheduler.waiting] == ['deferred'] and 'bad' not in scheduler.requests
-    assert all('bad' not in p.request_blocks for p in cache._group_pools.values())
-    scheduler.abort_request('good')
+    try:
+        assert recorder.start('checkpoint-rejection')
+        for request in requests:
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert list(output.rejected_requests) == ['bad'] and requests[1].status is RequestStatus.FINISHED_ABORTED
+        assert [s.request.request_id for s in output.scheduled_requests] == ['good']
+        assert [r.request_id for r in scheduler.waiting] == ['deferred'] and 'bad' not in scheduler.requests
+        assert all('bad' not in p.request_blocks for p in cache._group_pools.values())
+        scheduler.abort_request('good')
+        scheduler.abort_request('deferred')
+    finally:
+        assert recorder.close()
+
+    events = [json.loads(line) for line in recorder.sink.path.read_text().splitlines()]
+    arrivals = {event['request_id']: event['request_uid'] for event in events if event['event'] == 'request_arrived'}
+    terminals = {event['request_id']: event for event in events if event['event'] == 'request_terminal'}
+    for name, reason in (('bad', 'checkpoint_prepare_failed'), ('good', 'finished_aborted')):
+        assert (terminals[name]['reason'], terminals[name]['request_uid']) == (reason, arrivals[name])
+    status = json.loads(recorder.sink.path.with_suffix('.manifest.json').read_text())
+    assert status['complete'] and status['open_request_count'] == 0
 
 
 def test_failed_output_releases_the_entire_batch_without_freeing_owned_pages():

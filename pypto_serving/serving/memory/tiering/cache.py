@@ -196,11 +196,14 @@ class TieredCache:
         checkpoints = self.cache._group_checkpoints
         candidates = set(checkpoints.checkpoints if checkpoints is not None else ())
         candidates.update(self.tier.units)
+        observation = self.cache._dfx_prefix_observation(
+            maximum, tokens, partition, allocation_tokens, prefill_target=prefill_target,
+        )
         tables, boundary, selected = self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, checkpoint_keys=candidates, load_tokens=tokens,
             allocation_tokens=allocation_tokens, prefill_target=prefill_target, restore_bytes=self._restore_bytes,
-            page_needs_block=self._page_needs_block,
+            page_needs_block=self._page_needs_block, observation=observation,
             probe_slot_blocked_prefixes=probe_slot_blocked_prefixes)
         if not boundary:
             return True
@@ -243,6 +246,11 @@ class TieredCache:
             self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
                 tuple(missing), started_ns=started_ns,
                 remaining=sum(not self.loads[key].ready for key in missing))
+            if observation is not None:
+                dfx = self.cache.dplb_dfx
+                dfx.emit("prefix_restore", **dfx.begin_decision(request), **observation,
+                         restore_pages=len(missing), new_pages=len(fresh),
+                         restore_bytes=observation["groups"][selected]["restore_bytes"])
             if self.trace is not None:
                 counts = {}
                 for key in missing:

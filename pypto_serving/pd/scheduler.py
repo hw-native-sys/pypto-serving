@@ -15,6 +15,7 @@ from pypto_serving.serving.sched.scheduler import RequestStatus, Scheduler
 
 class PrefillScheduler(Scheduler):
     def __init__(self, *, config, kv_cache_manager):
+        kv_cache_manager.dplb_role = "prefill"
         self.held_with_inflight_chunk: set[str] = set()
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
 
