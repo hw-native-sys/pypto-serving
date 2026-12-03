@@ -706,7 +706,7 @@ class ReplicaEngineCore:
             try:
                 identity = agent_identity or agent_session_id
                 if admission is not None and identity is not None:
-                    self.scheduler.validate_request(request)
+                    self.scheduler.validate_request(request, check_cached_prefill=True)
                 admitted = admission.arrive(request, identity) if (
                     admission is not None and identity is not None
                 ) else True

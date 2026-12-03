@@ -83,6 +83,9 @@ class AgentSessionRegistry:
     def find(self, program_id: str) -> AgentSession | None:
         return self._by_id.get(program_id)
 
+    def is_blocked_on_child(self, program_id: str) -> bool:
+        return program_id in self._blockers
+
     def get(self, ref: ProgramRef) -> AgentSession | None:
         session = self.find(ref.program_id)
         if session is None or session.ref != ref:
@@ -109,6 +112,23 @@ class AgentSessionRegistry:
     def materialize(self, identity: AgentIdentity) -> tuple[AgentSession, bool]:
         session = self.find(identity.program_id)
         created = session is None
+        if (
+            session is not None
+            and identity.task_id is not None
+            and not identity.task_id_is_inferred
+            and session.task_id not in (None, identity.task_id)
+        ):
+            raise ValueError("task_id cannot change within one Program generation")
+        parent = identity.parent_program_id
+        # Header defaults fill in missing lineage without replacing a live link.
+        update_parent = parent is not None and (
+            not identity.parent_is_inferred or session is None or session.parent_program_id in (None, parent)
+        )
+        blocks_parent = identity.blocks_parent
+        if blocks_parent is None:
+            blocks_parent = session is not None and session.parent_program_id == parent and session.blocks_parent
+        if update_parent and blocks_parent:
+            self._check_blocking_cycle(identity.program_id, parent)
         if session is None:
             session = AgentSession(
                 ref=ProgramRef(identity.program_id, next(self._generation)),
@@ -116,12 +136,18 @@ class AgentSessionRegistry:
             )
             self._by_id[identity.program_id] = session
             self._sync_blockers(identity.program_id)
-        if identity.task_id is not None:
-            if session.task_id is not None and session.task_id != identity.task_id:
-                raise ValueError("task_id cannot change within one Program generation")
+        if session.task_id is None:
             session.task_id = identity.task_id
-        self._set_parent(session, identity.parent_program_id, identity.blocks_parent)
+        if update_parent:
+            self._set_parent(session, parent, blocks_parent)
         return session, created
+
+    def _check_blocking_cycle(self, program_id: str, parent: str | None) -> None:
+        while parent is not None:
+            if parent == program_id:
+                raise ValueError("blocking parent relationships cannot form a cycle")
+            ancestor = self.find(parent)
+            parent = ancestor.parent_program_id if ancestor is not None and ancestor.blocks_parent else None
 
     def release(self, ref: ProgramRef) -> AgentSession | None:
         session = self.get(ref)
@@ -161,4 +187,4 @@ class AgentSessionRegistry:
     def _sync_blockers(self, parent: str) -> None:
         session = self._by_id.get(parent)
         if session is not None:
-            session.blocked_on_child = parent in self._blockers
+            session.blocked_on_child = self.is_blocked_on_child(parent)

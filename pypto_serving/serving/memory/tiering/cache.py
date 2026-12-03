@@ -170,6 +170,19 @@ class TieredCache:
         resident = pool.hash_to_block.get((partition, value))
         return resident if resident is not None else self.tier.lookup((partition, pool.spec.name, value))
 
+    def _select_prefix(self, hashes, *, maximum, groups=None, partition=None):
+        checkpoints = self.cache._group_checkpoints
+        candidates = set(checkpoints.checkpoints if checkpoints is not None else ())
+        candidates.update(self.tier.units)
+        return self.cache.select_group_prefix_blocks(
+            hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
+            lookup=self._lookup, checkpoint_keys=candidates)
+
+    def observe_prefix(self, hashes, *, maximum):
+        """Return reusable prefix tokens across device and offloaded cache pages."""
+        _, boundary, _ = self._select_prefix(hashes, maximum=maximum)
+        return boundary
+
     def prepare(self, request, hashes, tokens, *, maximum, groups=None, partition=None):
         started_ns = time.monotonic_ns() if self.trace is not None else 0
         if self.tier.error:
@@ -184,12 +197,8 @@ class TieredCache:
             return True
         if not self.tier.pages:
             return True
-        checkpoints = self.cache._group_checkpoints
-        candidates = set(checkpoints.checkpoints if checkpoints is not None else ())
-        candidates.update(self.tier.units)
-        tables, boundary, selected = self.cache.select_group_prefix_blocks(
-            hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
-            lookup=self._lookup, checkpoint_keys=candidates)
+        tables, boundary, selected = self._select_prefix(
+            hashes, maximum=maximum, groups=groups, partition=partition)
         if not boundary:
             return True
         # Selection returns physical ring slots. Freeze logical page order for

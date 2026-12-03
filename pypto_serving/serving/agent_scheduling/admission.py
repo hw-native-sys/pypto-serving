@@ -248,10 +248,6 @@ class AgentSchedulingAdmission:
         if request.request_id in self._sessions:
             raise ValueError(f"duplicate Agent Session Scheduling request: {request.request_id}")
         native_fallback = len(self._retained) >= MAX_RETAINED_REQUESTS
-        if native_fallback:
-            logger.warning(
-                "Agent Session Scheduling admission queue full. Using native queue for %s", request.request_id
-            )
         metadata = (
             identity if isinstance(identity, AgentIdentity)
             else AgentIdentity(program_id=identity)
@@ -274,6 +270,10 @@ class AgentSchedulingAdmission:
             raise
         if not admitted:
             self._retained[request.request_id] = _Retained(request, time.monotonic())
+        elif native_fallback:
+            logger.warning(
+                "Agent Session Scheduling admission queue full. Using native queue for %s", request.request_id
+            )
         return admitted
 
     def poll(self) -> list[Request]:

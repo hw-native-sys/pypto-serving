@@ -135,6 +135,8 @@ def test_joint_checkpoint_restore_preserves_content_and_alignment(length):
     assert cache.acquire_group_prefix_blocks('miss', hashes, max_cache_hit_tokens=boundary)[1] == 0
     if not boundary:
         return
+    assert tier.observe_prefix(hashes, maximum=boundary) == boundary
+    assert not tier.pending and not tier.loads
     assert not tier.prepare('restore', hashes, length, maximum=boundary)
     tier.progress()
     assert tier.prepare('restore', hashes, length, maximum=boundary)

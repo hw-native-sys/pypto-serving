@@ -561,6 +561,8 @@ def test_single_dispatch_limit_counts_only_uncached_prompt_suffix():
     manager.release(cached_block)
 
     accepted = Request("accepted", [1, 2, 3, 4, 5, 6], max_new_tokens=1)
+    scheduler.validate_request(accepted, check_cached_prefill=True)
+    assert cached_block.ref_cnt == 0
     scheduler.add_request(accepted)
     accepted_output = scheduler.schedule()
 

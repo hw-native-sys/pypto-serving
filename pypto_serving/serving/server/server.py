@@ -151,7 +151,7 @@ class AgentHint(AgentSession):
         pattern=AGENT_SESSION_ID_PATTERN, strict=True,
     )
     blocks_parent: bool | None = None
-    expected_resume: bool | None = None
+    expected_resume: bool | None = Field(default=None, deprecated=True, description="Ignored by scheduling.")
 
 
 class AgentLifecycleRequest(AgentSession):
@@ -618,8 +618,7 @@ class ServingServer:
             return None
         hint = None
         if agent_hint is not None:
-            hint = agent_hint.model_dump(exclude_none=True, exclude={"lifecycle_mode"})
-            hint.setdefault("blocks_parent", agent_hint.parent_session_id is not None)
+            hint = agent_hint.model_dump(exclude_none=True, exclude={"lifecycle_mode", "expected_resume"})
         try:
             identity = parse_agent_identity(
                 vllm_xargs=chat_request.vllm_xargs if chat_request is not None else None,
@@ -632,6 +631,17 @@ class ServingServer:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     async def _stream_completion(
+        self, request_id: str, prompt: str, config: GenerateConfig, model: str,
+        *, agent_identity: AgentIdentity | None = None,
+    ):
+        chunks = self._stream_completion_chunks(
+            request_id, prompt, config, model, agent_identity=agent_identity,
+        )
+        async with contextlib.aclosing(chunks):
+            async for chunk in self._stream_sse_with_error_handling(chunks):
+                yield chunk
+
+    async def _stream_completion_chunks(
         self, request_id: str, prompt: str, config: GenerateConfig, model: str,
         *, agent_identity: AgentIdentity | None = None,
     ):
@@ -678,6 +688,15 @@ class ServingServer:
                     yield "data: [DONE]\n\n"
                     break
 
+    async def _stream_sse_with_error_handling(self, chunks):
+        try:
+            async for chunk in chunks:
+                yield chunk
+        except ValueError as exc:
+            error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
+            yield f"data: {json.dumps(error)}\n\n"
+            yield "data: [DONE]\n\n"
+
     async def _stream_chat_completion(
         self,
         request_id: str,
@@ -692,8 +711,6 @@ class ServingServer:
         agent_identity: AgentIdentity | None = None,
         agent_lifecycle_mode: str = "explicit",
     ):
-        # Once SSE headers have been sent, request-local parser failures must be
-        # reported in the stream. Cancellation still propagates to engine cleanup.
         chunks = self._stream_chat_chunks(
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
@@ -701,14 +718,9 @@ class ServingServer:
             agent_identity=agent_identity,
             agent_lifecycle_mode=agent_lifecycle_mode,
         )
-        try:
-            async with contextlib.aclosing(chunks):
-                async for chunk in chunks:
-                    yield chunk
-        except ValueError as exc:
-            error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
-            yield f"data: {json.dumps(error)}\n\n"
-            yield "data: [DONE]\n\n"
+        async with contextlib.aclosing(chunks):
+            async for chunk in self._stream_sse_with_error_handling(chunks):
+                yield chunk
 
     async def _stream_chat_chunks(
         self,

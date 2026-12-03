@@ -60,9 +60,11 @@ pypto-serving --model /path/to/Qwen3-14B --agent-scheduling-mode enforce \
   --agent-scheduling-config '{"resume_capacity_ratio":0.85,"force_resume_timeout_min_seconds":15,"force_resume_timeout_max_seconds":15}'
 ```
 
-The force-resume bounds must satisfy `0 <= min <= max <= 300` seconds. A request
-still held by Agent Session Scheduling after 300 seconds moves to the native scheduler, where
-it may wait for capacity before generation starts.
+The force-resume bounds must satisfy `0 <= min <= max <= 300` seconds. An
+eligible request still held 300 seconds after arrival moves to the native
+scheduler, where it may wait for capacity before generation starts. Requests
+waiting on a child Program stay in Agent admission until the blocking
+relationship ends.
 
 Requests with a stable agent identity share a Program across model calls.
 Requests without an identity use native admission. Completions and Chat can use
@@ -85,7 +87,16 @@ over headers. For example, `X-Session-Id: run-123` identifies Program
 When a session or thread ID contains a colon, the generated Program ID uses
 `~` between the two components. For example, `Session-Id: run:task` and
 `Thread-Id: item` generate `run:task~item`.
-These mappings apply to the supported OpenAI-compatible endpoints.
+These mappings apply to the supported OpenAI-compatible endpoints. Follow-up
+requests that omit `task_id` keep the task registered for the Program.
+
+Parent metadata alone records lineage. When a child explicitly sets
+`blocks_parent` to `true`, new requests for its parent wait until all blocking
+children are released or their relationships are explicitly changed. Follow-up
+requests can omit parent metadata or `blocks_parent` to keep the established
+relationship. To keep the lineage and remove the block, send the parent ID
+again with `blocks_parent: false`. The legacy `expected_resume` field is
+deprecated and has no effect on scheduling.
 
 Text-action clients explicitly confirm task completion after verifying it.
 Send the Program ID and the Chat response `id` to `POST /v1/agent/lifecycle`:

@@ -103,6 +103,10 @@ class ProgressTTLStrategy:
         session = snapshot.program(candidate)
         if session is None:
             raise ValueError("missing session in admission snapshot")
+        if session.blocked_on_child:
+            if session.state is ProgramState.PAUSED:
+                self.queue_pending_request(snapshot, factors, changes, candidate, "blocked_on_child")
+            return False
         self._reconcile_privileges(snapshot, factors)
         active = tuple(self._active_programs(snapshot))
         if session in active:
@@ -401,13 +405,15 @@ class ProgressTTLStrategy:
                 TransitionKind.PAUSE, completed, reason="progress_ttl_max_round_queue_pressure"
             ).ensure_applied()
 
-    def next_deadlines(self, state: ProgressTTLFactors) -> tuple[float | None, float | None]:
+    def next_deadlines(
+        self, state: ProgressTTLFactors, is_blocked_on_child: Callable[[str], bool],
+    ) -> tuple[float | None, float | None]:
         """Return the next scheduling and privilege checks respectively."""
         schedule_at = privilege_at = None
-        for _, profile in state.program_factors:
+        for ref, profile in state.program_factors:
             started = profile.acting_since_monotonic_s
             for at in (
-                profile.release_deadline_monotonic_s,
+                None if is_blocked_on_child(ref.program_id) else profile.release_deadline_monotonic_s,
                 None if started is None else started + self._ttl_bounds.maximum_seconds,
                 profile.ttl_deadline_monotonic_s,
             ):
@@ -457,7 +463,11 @@ class ProgressTTLStrategy:
             if successor is not None:
                 successors.add(successor)
         for waiting in snapshot.programs:
-            if waiting.state is ProgramState.PAUSED and waiting.status is ProgramStatus.ACTING:
+            if (
+                waiting.state is ProgramState.PAUSED
+                and waiting.status is ProgramStatus.ACTING
+                and not waiting.blocked_on_child
+            ):
                 release_at = self._program_factors(state, waiting.ref).release_deadline_monotonic_s
                 if release_at is not None and release_at <= now:
                     actions.apply(
@@ -704,6 +714,7 @@ class ProgressTTLStrategy:
             view
             for view in ordered
             if view is not None
+            and not view.blocked_on_child
             and view.status is ProgramStatus.REASONING
             and view.state is ProgramState.PAUSED
         )
@@ -900,7 +911,12 @@ class ProgressTTLStrategy:
         peers = []
         for session in snapshot.programs:
             rank = priorities.get((session.state, session.status))
-            if rank is not None and session.ref != source.ref and session.task_id == source.task_id:
+            if (
+                rank is not None
+                and not session.blocked_on_child
+                and session.ref != source.ref
+                and session.task_id == source.task_id
+            ):
                 started = session.wait_started_at_monotonic_s
                 peers.append(
                     (rank, started is None, math.inf if started is None else started, session.ref, session)

@@ -21,7 +21,7 @@ from pypto_serving.serving.agent_scheduling.admission import (
     MAX_ADMISSION_WAIT_SECONDS, AgentSchedulingAdmission, AgentSchedulingOptions,
 )
 from pypto_serving.serving.agent_scheduling.agent_policy_state import ProgramState, ProgramStatus
-from pypto_serving.serving.agent_scheduling.agent_identity import AgentIdentity
+from pypto_serving.serving.agent_scheduling.agent_identity import AgentIdentity, parse_agent_identity
 from pypto_serving.serving.agent_scheduling.agent_ttl import AgentTTLStatistics
 from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityObservation, KvCacheManager
@@ -129,11 +129,137 @@ def test_admission_receives_full_agent_lineage() -> None:
     admission.policy.on_request_arrival = record_arrival
     identity = AgentIdentity(
         program_id="run-a:worker", task_id="run-a", parent_program_id="run-a:lead", blocks_parent=True,
-        expected_resume=False,
     )
     assert admission.arrive(Request("child", [1, 2], max_new_tokens=1), identity)
     assert observed == [identity]
     assert admission._sessions == {"child": "run-a:worker"}
+
+
+@pytest.mark.parametrize("parent_inflight", [False, True], ids=["idle-parent", "running-parent"])
+def test_parent_waits_for_all_blocking_children_even_after_timeouts(clock, monkeypatch, parent_inflight):
+    admission = _admission(options=AgentSchedulingOptions(
+        force_resume_timeout_min_seconds=1, force_resume_timeout_max_seconds=1,
+    ))
+    original = Request("original", [1, 2], max_new_tokens=1)
+    assert admission.arrive(original, "parent")
+    if not parent_inflight:
+        admission.complete(original)
+
+    child_requests = [Request(name, [1, 2], max_new_tokens=1) for name in ("child-a", "child-b")]
+    for child in child_requests:
+        identity = AgentIdentity(child.request_id, parent_program_id="parent", blocks_parent=True)
+        assert admission.arrive(child, identity)
+
+    parent = admission.policy.registry.find("parent")
+    waiting = Request("parent-next", [3, 4], max_new_tokens=1)
+    assert parent.blocked_on_child
+    assert not admission.arrive(waiting, "parent")
+    if parent_inflight:
+        assert parent.state is ProgramState.ACTIVE
+        admission.complete(original)
+    assert parent.state is ProgramState.PAUSED
+
+    unrelated = Request("unrelated", [5, 6], max_new_tokens=1)
+    assert admission.arrive(unrelated, "unrelated")
+    for delay in (2, MAX_ADMISSION_WAIT_SECONDS):
+        clock.now += delay
+        assert admission.poll() == []
+        assert parent.state is ProgramState.PAUSED
+
+    monkeypatch.setattr("pypto_serving.serving.agent_scheduling.admission.MAX_RETAINED_REQUESTS", 1)
+    overflow = Request("overflow", [7, 8], max_new_tokens=1)
+    with pytest.raises(ValueError, match="queue is full for a Program blocked on a child"):
+        admission.arrive(overflow, "parent")
+    assert admission.retained_request_ids == (waiting.request_id,)
+
+    first, last = child_requests
+    admission.complete(first)
+    assert not admission.observe_lifecycle("child-a", first.request_id, "continue")
+    assert parent.blocked_on_child
+    assert admission.observe_lifecycle("child-a", first.request_id, "terminal")
+    assert parent.blocked_on_child
+    assert admission.poll() == []
+    admission.cancel(last.request_id)
+    assert not parent.blocked_on_child
+    clock.now += 1
+    assert admission.poll() == [waiting]
+    assert parent.state is ProgramState.ACTIVE
+
+
+def test_followup_without_explicit_parent_preserves_blocking_relationship():
+    admission = _admission()
+    assert admission.arrive(Request("parent", [1], max_new_tokens=1), "run-a:alternate")
+    child = AgentIdentity("run-a:worker", task_id="run-a", parent_program_id="run-a:alternate", blocks_parent=True)
+    assert admission.arrive(Request("child", [2], max_new_tokens=1), child)
+    parent = admission.policy.registry.find("run-a:alternate")
+    assert parent.blocked_on_child
+
+    assert admission.arrive(Request("no-parent", [3], max_new_tokens=1), AgentIdentity("run-a:worker"))
+    inferred = parse_agent_identity(headers={"Session-ID": "run-a", "Thread-ID": "worker"})
+    assert inferred.parent_program_id == "run-a:lead"
+    assert admission.arrive(Request("inferred-parent", [4], max_new_tokens=1), inferred)
+    assert parent.blocked_on_child
+    assert admission.policy.registry.find("run-a:worker").parent_program_id == "run-a:alternate"
+
+    repeated = parse_agent_identity(headers={
+        "Session-ID": "run-a", "Thread-ID": "worker", "X-Codex-Parent-Thread-ID": "alternate",
+    })
+    assert admission.arrive(Request("same-parent", [5], max_new_tokens=1), repeated)
+    assert parent.blocked_on_child
+
+    nonblocking = AgentIdentity("run-a:worker", parent_program_id="run-a:alternate", blocks_parent=False)
+    assert admission.arrive(Request("nonblocking", [6], max_new_tokens=1), nonblocking)
+    assert not parent.blocked_on_child
+
+
+@pytest.mark.parametrize("child_headers", [
+    {"X-Claude-Code-Session-Id": "run-a", "X-Claude-Code-Agent-Id": "child"},
+    {"Session-ID": "run-a", "Thread-ID": "child", "X-Codex-Parent-Thread-ID": "lead"},
+])
+def test_header_only_child_does_not_require_terminal_before_parent_can_continue(child_headers):
+    admission = _admission()
+    parent_id = "run-a:lead"
+    child = parse_agent_identity(headers=child_headers)
+    assert child.parent_program_id == parent_id
+    request = Request("child", [1, 2], max_new_tokens=1)
+    assert admission.arrive(request, child)
+    admission.complete(request)
+    assert admission.policy.registry.find(child.program_id) is not None
+
+    assert admission.arrive(Request("parent", [3, 4], max_new_tokens=1), parent_id)
+    assert admission.retained_request_ids == ()
+
+
+def test_omitting_task_id_preserves_the_registered_task():
+    admission = _admission()
+    headers = {"X-Session-Id": "header-task"}
+
+    def arrive(request_id, context):
+        identity = parse_agent_identity(headers=headers, vllm_xargs={"agentic_context": context})
+        return admission.arrive(Request(request_id, [1, 2], max_new_tokens=1), identity)
+
+    program = {"program_id": "header-task:lead"}
+    assert arrive("first", {**program, "task_id": "explicit-task"})
+    assert arrive("omitted", program)
+    assert arrive("null", {**program, "task_id": None})
+    assert arrive("headers-only", None)
+    session = admission.policy.registry.find(program["program_id"])
+    assert session.task_id == "explicit-task"
+    with pytest.raises(ValueError, match="task_id cannot change"):
+        arrive("conflicting", {**program, "task_id": "different-task"})
+    assert session.task_id == "explicit-task"
+
+
+def test_blocking_parent_cycle_is_rejected_without_changing_live_relationships():
+    admission = _admission()
+    child = AgentIdentity("child", parent_program_id="parent", blocks_parent=True)
+    assert admission.arrive(Request("child-a", [1], max_new_tokens=1), child)
+    cycle = AgentIdentity("parent", parent_program_id="child", blocks_parent=True)
+    with pytest.raises(ValueError, match="blocking parent relationships cannot form a cycle"):
+        admission.arrive(Request("cycle", [2], max_new_tokens=1), cycle)
+    assert admission.policy.registry.find("parent") is None
+    assert not admission.policy.registry.find("child").blocked_on_child
+    assert admission.policy.registry.is_blocked_on_child("parent")
 
 
 def test_retained_request_is_released_once_by_policy_cycle() -> None:
@@ -1063,6 +1189,33 @@ def test_invalid_agent_request_is_rejected_before_admission(
     asyncio.run(run())
 
 
+def test_agent_rejects_uncached_single_dispatch_prefill_before_admission() -> None:
+    async def run() -> None:
+        runtime = RuntimeConfig(page_size=64, max_seq_len=512)
+        core = ReplicaEngineCore(
+            EngineConfig(runtime_config=runtime, max_num_scheduled_tokens=128,
+                         enable_chunk_prefill=False, agent_scheduling_mode="enforce"),
+            SimpleNamespace(eos_token_id=0),
+        )
+        core.kv_cache_manager.initialize(runtime, num_blocks=8)
+        assert core.kv_cache_manager.allocate_blocks(6) is not None
+        admission = AgentSchedulingAdmission(0, core.scheduler, core.kv_cache_manager)
+        core._agent_scheduling_admission = admission
+
+        with pytest.raises(ValueError, match="single-dispatch prefill limit 128"):
+            await anext(core.add_request(
+                "invalid", "prompt", GenerateConfig(max_new_tokens=1),
+                prompt_token_ids=list(range(256)), agent_session_id="session-a",
+                on_queued=lambda: pytest.fail("invalid request was queued"),
+            ))
+
+        assert not admission.retained_request_ids
+        assert not core.scheduler.waiting
+        assert core._request_contexts == core.scheduler.requests == {}
+
+    asyncio.run(run())
+
+
 def test_released_request_validation_failure_does_not_stop_engine_loop() -> None:
     async def run() -> None:
         core = ReplicaEngineCore.__new__(ReplicaEngineCore)
@@ -1115,7 +1268,7 @@ def test_core_abort_of_retained_request_never_releases_worker() -> None:
         native_aborts: list[str] = []
         core.scheduler = SimpleNamespace(
             add_request=lambda request: native_adds.append(request.request_id),
-            validate_request=lambda request: None,
+            validate_request=lambda request, *, check_cached_prefill: None,
             abort_request=native_aborts.append,
         )
         cancelled: list[str] = []
@@ -1136,7 +1289,7 @@ def test_core_abort_of_retained_request_never_releases_worker() -> None:
             )]
 
         task = asyncio.create_task(collect())
-        await queued.wait()
+        await asyncio.wait_for(queued.wait(), timeout=1)
         await core.abort_request("held")
         outputs = await task
         assert len(outputs) == 1
