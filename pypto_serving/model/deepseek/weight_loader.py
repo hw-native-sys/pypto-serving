@@ -809,6 +809,7 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
         compress_ratios: Sequence[int],
         num_hash_layers: int,
         path: str | Path | None = None,
+        allow_cold: bool = False,
     ) -> DeepSeekV4StackedLayerWeights | None:
         """Map a valid prepacked sidecar, or return ``None`` when none is usable."""
         packed_path = (
@@ -823,16 +824,17 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
         # descriptor, so it is closed as soon as the tensors exist.
         fd = os.open(packed_path, os.O_RDONLY)
         try:
-            cache_residency = _sample_file_page_cache_residency(fd, packed_path)
-            if cache_residency is None or cache_residency < _PREPACKED_MIN_CACHE_RESIDENCY:
-                logger.info(
-                    "Skipping cold DeepSeekV4 packed weights sidecar %s "
-                    "(sampled page-cache residency %.1f%%; requires %.1f%%)",
-                    packed_path,
-                    0.0 if cache_residency is None else 100.0 * cache_residency,
-                    100.0 * _PREPACKED_MIN_CACHE_RESIDENCY,
-                )
-                return None
+            if not allow_cold:
+                cache_residency = _sample_file_page_cache_residency(fd, packed_path)
+                if cache_residency is None or cache_residency < _PREPACKED_MIN_CACHE_RESIDENCY:
+                    logger.info(
+                        "Skipping cold DeepSeekV4 packed weights sidecar %s "
+                        "(sampled page-cache residency %.1f%%; requires %.1f%%)",
+                        packed_path,
+                        0.0 if cache_residency is None else 100.0 * cache_residency,
+                        100.0 * _PREPACKED_MIN_CACHE_RESIDENCY,
+                    )
+                    return None
             try:
                 from safetensors import safe_open
             except ImportError as exc:

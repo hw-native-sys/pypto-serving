@@ -13,7 +13,7 @@ import logging
 import math
 import threading
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -38,6 +38,7 @@ from pypto_serving.config.types import (
     RuntimeModel,
     SamplingParams,
 )
+from pypto_serving.model.common.moe_offload import ROUTED_FIELDS, ExpertPool
 from pypto_serving.model.common.runner.buffer_set import (
     copy_shared,
     share_cpu_tensor,
@@ -930,6 +931,10 @@ class DeepSeekV4CompiledKernels:
     num_hash_layers: int = 3
     embedding_weight: torch.Tensor | None = None
     num_speculative_tokens: int = 0
+    offload_slots: int = 0
+    prefill_offload_resource_index: int | None = None
+    decode_offload_resource_index: int | None = None
+    initial_expert_cache: Callable[[int, int, int], torch.Tensor] | None = None
 
     def l3_callables(self) -> tuple[DeepSeekV4L3Callable, ...]:
         """Return every compiled L3 program that the shared worker may run."""
@@ -1201,6 +1206,13 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
     ) -> None:
         super().__init__()
         self._compiled = compiled
+        self._expert_pool: ExpertPool | None = None
+        self._expert_dispatch_lock = None
+        if compiled.offload_slots:
+            self._expert_dispatch_lock = threading.Lock()
+            self._prefill_fwd_args = self._offload_prefill_fwd_args
+            self._decode_fwd_args = self._offload_decode_fwd_args
+            self._run_l3 = self._run_offload_l3
         self.cache_metadata = DeepSeekV4CacheMetadataBuilder(layout=compiled.layout)
         self.input_builder: DeepSeekV4InputBuilder | None = None
         self._init_l3_dispatch(stacked=True)
@@ -1313,6 +1325,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             enable_mtp=self._compiled.num_speculative_tokens == 1,
             max_seq_len=runtime.max_seq_len,
         )
+        if not runtime.kv_cache_groups and self._compiled.offload_slots:
+            specs = tuple(replace(spec, num_partitions=self._compiled.layout.ranks) for spec in specs)
         names = tuple(spec.name for spec in specs)
         if names != DEEPSEEK_V4_CACHE_GROUP_NAMES:
             raise ValueError(
@@ -1518,9 +1532,10 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
     def load_packed_global_weights(self) -> DeepSeekV4GlobalWeights:
         """Load global tensors and shard the device LM head across its TP ranks."""
         if self._global_weights is None:
-            loaded = self._compiled.weight_store.load_packed_global_weights(
-                ranks=DEEPSEEK_V4_LM_HEAD_TP_SIZE
-            )
+            tp_size = DEEPSEEK_V4_LM_HEAD_TP_SIZE
+            if getattr(self._compiled, "offload_slots", 0):
+                tp_size = min(self._compiled.layout.ranks, tp_size)
+            loaded = self._compiled.weight_store.load_packed_global_weights(ranks=tp_size)
             embed_weight = loaded.embed_weight.to(
                 device="cpu",
                 dtype=torch.bfloat16,
@@ -3395,6 +3410,35 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
         """
         return self._decode_task_args[inputs.buffer_slot].build()
 
+    def _offload_prefill_fwd_args(self, kernel_tokens: int) -> tuple[Any, ...]:
+        args = self._prefill_task_args.build_for_tokens(kernel_tokens)
+        return self._bind_expert_pool(args, self._compiled.prefill_offload_resource_index)
+
+    def _offload_decode_fwd_args(self, inputs: DeepSeekV4PreparedDecodeInputs) -> tuple[Any, ...]:
+        args = self._decode_task_args[inputs.buffer_slot].build()
+        return self._bind_expert_pool(args, self._compiled.decode_offload_resource_index)
+
+    def _bind_expert_pool(self, args: tuple[Any, ...], index: int | None) -> tuple[Any, ...]:
+        pool = self._expert_pool
+        if pool is None or index is None or not 0 <= index <= len(args):
+            raise RuntimeError("DeepSeekV4 offload arguments do not match the compiled kernel")
+        return (*args[:index], *pool.arguments, *args[index:])
+
+    def _run_offload_l3(self, callable_spec: Any, *args: Any, config: Any = None) -> None:
+        # The two synchronous MoE graphs can mutate the same expert slots.
+        with self._expert_dispatch_lock:
+            if self._expert_pool is None:
+                raise RuntimeError("DeepSeekV4 offload pool is not available for dispatch")
+            super()._run_l3(callable_spec, *args, config=config)
+
+    def expert_offload_stats(self) -> dict[str, Any]:
+        """Read slot traffic counters once outstanding model dispatches finish."""
+        lock = self._expert_dispatch_lock
+        if lock is None:
+            return {}
+        with lock:
+            return self._expert_pool.stats() if self._expert_pool is not None else {}
+
     def _device_cache_values(self) -> dict[str, StackedDeviceTensor]:
         """Return the unified worker-resident cache pools by kernel argument name."""
         cache = self._materialize_decode_device_cache()
@@ -4385,6 +4429,34 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             raise
         return device_weights
 
+    def _upload_main_weights(
+        self, worker: Any, host_weights: dict[str, torch.Tensor]
+    ) -> dict[str, StackedDeviceTensor]:
+        capacity = getattr(self._compiled, "offload_slots", 0)
+        if not capacity:
+            return self._upload_weight_group(worker, host_weights)
+        ranks = self._compiled.layout.ranks
+        initialize = self._compiled.initial_expert_cache
+        if initialize is None:
+            raise RuntimeError("DeepSeekV4 offload has no expert cache state initializer")
+        resident = {name: tensor for name, tensor in host_weights.items() if name not in ROUTED_FIELDS}
+        pool = ExpertPool(
+            worker,
+            host_weights,
+            ranks=ranks,
+            layers=len(self._compiled.layer_plan),
+            local_experts=self._compiled.n_routed_experts // ranks,
+            capacity=capacity,
+            initial_expert_cache=initialize,
+        )
+        try:
+            device_weights = self._upload_weight_group(worker, resident)
+        except BaseException:
+            pool.close()
+            raise
+        self._expert_pool = pool
+        return {**device_weights, **pool.routed_weights}
+
     def _materialize_resident_weights(self) -> None:
         """Upload inherited weights once and release their parent-process Host references."""
         worker = self._shared_l3_worker()
@@ -4410,7 +4482,7 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 raise RuntimeError("DeepSeekV4 stacked Host weights are not retained")
             parent_host_bytes = sum(tensor.numel() * tensor.element_size() for tensor in host_weights.values())
             with profile_span("DeepSeekV4ModelRunner.upload_resident_main_weights", cat="executor"):
-                self._stacked_device_weights = self._upload_weight_group(worker, host_weights)
+                self._stacked_device_weights = self._upload_main_weights(worker, host_weights)
             self._compiled.prepacked_layer_weights = None
             self._stacked_host_weights = None
             logger.info(
@@ -4474,7 +4546,11 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
         not fail loudly: copy-on-write leaves the child reading its pre-fork snapshot and the
         upload carries stale bytes.
         """
-        tensors = list(self._stacked_host_weights.values()) if self._stacked_host_weights else []
+        offload = bool(getattr(self._compiled, "offload_slots", 0))
+        tensors = [
+            tensor for name, tensor in (self._stacked_host_weights or {}).items()
+            if not offload or name not in ROUTED_FIELDS
+        ]
         global_weights = getattr(self, "_global_weights", None)
         if global_weights is not None:
             tensors.append(global_weights.embed_weight)
@@ -4772,12 +4848,26 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
         return share_cpu_tensor(tensor)
 
     def close(self) -> None:
+        lock = getattr(self, "_expert_dispatch_lock", None)
+        if lock is None:
+            self._close()
+        else:
+            with lock:
+                self._close()
+
+    def _close(self) -> None:
         worker = self._l3_worker
         try:
-            if worker is not None:
-                worker.close()
+            try:
+                pool = getattr(self, "_expert_pool", None)
+                if pool is not None:
+                    pool.close()
+            finally:
+                if worker is not None:
+                    worker.close()
         finally:
             self._l3_worker = None
+            self._expert_pool = None
             self._cache_group_num_blocks.clear()
             self._stacked_host_weights = None
             self._stacked_device_weights = None

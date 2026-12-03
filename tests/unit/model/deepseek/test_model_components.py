@@ -16,6 +16,8 @@ import json
 import os
 import stat
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -52,6 +54,7 @@ from pypto_serving.model.deepseek.npu_runner import (
     deepseek_v4_decode_layout,
 )
 from pypto_serving.model.common.runner.buffer_set import StaticDeviceTensor
+from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.common.weights.nz import pack_nz
 from pypto_serving.model.deepseek.weight_spec import DEEPSEEK_V4_NZ_ROW_STACKED_NAMES
 from pypto_serving.model.deepseek.task_args import (
@@ -174,6 +177,38 @@ def test_deepseek_kernel_import_respecializes_moe_modules(tmp_path, monkeypatch,
         assert reloaded_module.N_RANKS == 8
 
     assert sys.modules[module_name] is stale_module
+
+
+def test_deepseek_offload_config_is_set_before_forward_imports(tmp_path):
+    kernel_dir = tmp_path / "models" / "deepseek_v4_flash_mtp"
+    kernel_dir.mkdir(parents=True)
+    (kernel_dir / "config.py").write_text("EXPERT_SLOTS = EXPERT_LAYERS = 0\n")
+    (kernel_dir / "utils.py").touch()
+    (kernel_dir / "expert_cache.py").write_text("def initial_expert_cache(): pass\n")
+    phases = (("prefill", "make_prefill_moe"), ("decode", "moe"))
+    for phase, name in phases:
+        (kernel_dir / f"{phase}_moe.py").write_text(f"def {name}(): pass\noriginal = {name}\n")
+        (kernel_dir / f"{phase}_fwd.py").write_text(
+            "import sys\n"
+            "from config import EXPERT_SLOTS, EXPERT_LAYERS\n"
+            f"import {phase}_moe as leaf\n"
+            "argv = tuple(sys.argv)\n"
+        )
+
+    executor = npu_executor.DeepSeekV4PyptoExecutor.__new__(npu_executor.DeepSeekV4PyptoExecutor)
+    executor._kernel_dir = kernel_dir
+    layout = replace(deepseek_v4_decode_layout(0), ranks=4)
+    modules = executor._load_offload_modules(layout, slots=128, local_experts=64)
+    assert callable(modules["expert_cache"].initial_expert_cache)
+
+    for phase, name in phases:
+        forward = modules[f"{phase}_fwd"]
+        assert forward.EXPERT_SLOTS == 128
+        assert forward.EXPERT_LAYERS == npu_executor.DEEPSEEK_V4_FWD_NUM_LAYERS
+        assert forward.argv[forward.argv.index("--cp") + 1] == "4"
+        assert forward.argv[forward.argv.index("--experts-per-rank") + 1] == "64"
+        assert "--offload-experts-per-rank" not in forward.argv
+        assert getattr(forward.leaf, name) is forward.leaf.original
 
 
 def _pypto_lib_l3_arg_names(module_name: str, function_name: str) -> tuple[str, ...]:
@@ -3754,6 +3789,87 @@ def _task_args_alloc_worker():
         ),
         free_tensor=lambda _tensor, worker_id=0: None,
     )
+
+
+@pytest.mark.parametrize("offload_slots", [0, 128])
+def test_deepseek_expert_pool_dispatch(monkeypatch, offload_slots):
+    compiled = SimpleNamespace(
+        layout=DeepSeekV4CacheLayout(),
+        num_speculative_tokens=0,
+        offload_slots=offload_slots,
+        prefill_offload_resource_index=1 if offload_slots else None,
+        decode_offload_resource_index=0 if offload_slots else None,
+    )
+    runner = DeepSeekV4ModelRunner(compiled=compiled)
+    runner._prefill_task_args = SimpleNamespace(build_for_tokens=lambda count: ("prefill input", count))
+    runner._decode_task_args = [None, SimpleNamespace(build=lambda: ("decode input",))]
+    inputs = SimpleNamespace(buffer_slot=1)
+    calls = []
+
+    if offload_slots:
+        pool_args = tuple(object() for _ in range(7))
+        runner._expert_pool = SimpleNamespace(arguments=pool_args)
+    else:
+        pool_args = ()
+        assert runner._expert_dispatch_lock is None
+
+        def unexpected_offload_access(*args):
+            pytest.fail("resident dispatch accessed the expert pool or its lock")
+
+        monkeypatch.setattr(runner, "_bind_expert_pool", unexpected_offload_access)
+        for name in ("_expert_pool", "_expert_dispatch_lock"):
+            monkeypatch.setattr(type(runner), name, property(unexpected_offload_access), raising=False)
+
+    def record_dispatch(self, phase, *args, config=None):
+        calls.append((phase, args, config))
+
+    monkeypatch.setattr(L3DispatchMixin, "_run_l3", record_dispatch)
+    runner._run_l3("prefill", *runner._prefill_fwd_args(128), config="prefill config")
+    runner._run_l3("decode", *runner._decode_fwd_args(inputs), config="decode config")
+    assert calls == [
+        ("prefill", ("prefill input", *pool_args, 128), "prefill config"),
+        ("decode", (*pool_args, "decode input"), "decode config"),
+    ]
+
+
+def test_deepseek_expert_pool_serializes_prefill_and_decode(monkeypatch):
+    compiled = SimpleNamespace(layout=DeepSeekV4CacheLayout(), num_speculative_tokens=0, offload_slots=128)
+    runner = DeepSeekV4ModelRunner(compiled=compiled)
+    runner._expert_pool = object()
+    lock = runner._expert_dispatch_lock
+    prefill_running, release_prefill, decode_blocked = (threading.Event() for _ in range(3))
+    calls = []
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                decode_blocked.set()
+                assert lock.acquire(timeout=10)
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def worker_run(self, phase, *args, config=None):
+        calls.append((phase, "start"))
+        if phase == "prefill":
+            prefill_running.set()
+            assert release_prefill.wait(10)
+        calls.append((phase, "end"))
+
+    runner._expert_dispatch_lock = ObservedLock()
+    monkeypatch.setattr(L3DispatchMixin, "_run_l3", worker_run)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        prefill = workers.submit(runner._run_l3, "prefill")
+        try:
+            assert prefill_running.wait(10)
+            decode = workers.submit(runner._run_l3, "decode")
+            assert decode_blocked.wait(10)
+            assert calls == [("prefill", "start")]
+        finally:
+            release_prefill.set()
+        prefill.result(timeout=10)
+        decode.result(timeout=10)
+    assert calls == [("prefill", "start"), ("prefill", "end"), ("decode", "start"), ("decode", "end")]
 
 
 def test_deepseek_task_args_builders_register_kernel_order():

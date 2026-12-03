@@ -130,6 +130,34 @@ configuration precedence and cold-start costs.
 
 For MTP K greater than 1, prefix caching is disabled automatically. For routine DeepSeek V4 serving, pass `--no-enable-prefix-caching` unless you are explicitly validating prefix-cache behavior.
 
+## Expert Offload on A2/A3
+
+Use `--moe-offload-bytes` to serve a W8A8 DeepSeek V4 Flash checkpoint with grouped prefill and autoregressive decode on two or four Ascend A2/A3 devices. Set `--dp` and `--ep` to the device count, `--tp 1`, and `--block-size 128`. Expert offload supports standalone serving with speculative decoding disabled.
+
+The budget is in bytes per rank and applies to the routed expert weight and scale slots in HBM. Host memory holds the full packed routed expert weights. The budget must fit every routed expert needed by one prefill wave. Shared experts, other resident weights, KV cache, and slot metadata also consume HBM. A budget of zero selects the eight-device resident path.
+
+Prepare a [prepacked sidecar](#prepacked-weights) for the selected EP size before starting offload serving. The Host mappings hold about 258 GiB of routed weights per model instance, plus the memory needed for startup and inference.
+
+The grouped prefill allocates temporary workspaces from the Simpler rings. The EP2 example reserves 4 GiB for ring 0, which holds the workspaces for multiple request owners. The ring heaps are accounted for separately from the expert slot budget.
+
+```bash
+pypto-serving \
+  --model /path/to/dsv4-flash-w8a8 \
+  --prompt 'Huawei is' \
+  --platform a2a3 \
+  --devices 0,1 \
+  --dp 2 --ep 2 --tp 1 --block-size 128 \
+  --max-model-len 1024 --max-num-seqs 2 \
+  --moe-offload-bytes 3225419776 \
+  --ring-heap 4294967296,2147483648,1073741824,2147483648 \
+  --ring-task-window 131072 --ring-dep-pool 131072 \
+  --npu-memory-utilization 0.70 \
+  --no-enable-prefix-caching --no-async-scheduling \
+  --generate-config '{"max_new_tokens": 20}'
+```
+
+The decode limit is eight active requests per rank. Each prefill request can use up to 2048 tokens per dispatch on EP2 or 4096 on EP4, subject to the scheduler's token budget and chunk size. To reuse prepacked weights, build the optional sidecar with `--ranks 2` or `--ranks 4` for the selected deployment.
+
 ## Prepacked Weights
 
 DeepSeek V4 hidden-layer weights can be converted once into the rank-stacked host layout consumed by the serving runner. The optional sidecar reduces repeated startup work on later launches.

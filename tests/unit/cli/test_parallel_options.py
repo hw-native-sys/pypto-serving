@@ -132,6 +132,81 @@ def test_build_serving_engine_config_rejects_invalid_parallel_topology(tmp_path)
         cli.build_serving_engine_config(args)
 
 
+@pytest.fixture
+def deepseek_v4_w8a8_cli(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        '{"model_type":"deepseek_v4","quantization_config":{"quant_method":"compressed-tensors"}}'
+    )
+    return ["--model", str(model_dir)]
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_deepseek_moe_offload_uses_rank_local_layout(deepseek_v4_w8a8_cli, ranks):
+    devices = tuple(range(ranks))
+    args = _parse_cli_args(deepseek_v4_w8a8_cli + [
+        "--devices", ",".join(map(str, devices)), "--dp", str(ranks), "--ep", str(ranks),
+        "--moe-offload-bytes", "4294967296", "--max-num-seqs", str(8 * ranks),
+        "--max-num-batched-tokens", "8192",
+    ])
+    config = cli.build_serving_engine_config(args)
+
+    assert config.executor_cls == "PyptoDeepSeekV4Executor"
+    assert config.executor_kwargs["expert_cache_bytes"] == 4294967296
+    assert config.executor_kwargs["num_speculative_tokens"] == 0
+    assert config.worker_device_ids() == devices
+    assert config.max_num_running_reqs == 8 * ranks
+    assert config.max_num_scheduled_tokens == 8192
+    assert config.runtime_config.max_prefill_tokens_per_request == 1024 * ranks
+    assert all(group.num_partitions == ranks for group in config.runtime_config.kv_cache_groups)
+
+
+def test_deepseek_moe_zero_budget_keeps_resident_configuration(deepseek_v4_w8a8_cli):
+    argv = deepseek_v4_w8a8_cli + ["--devices", "0,1,2,3,4,5,6,7", "--dp", "8", "--ep", "8"]
+    default = cli.build_serving_engine_config(_parse_cli_args(argv))
+    explicit = cli.build_serving_engine_config(_parse_cli_args(argv + ["--moe-offload-bytes", "0"]))
+
+    assert default == explicit
+    assert "expert_cache_bytes" not in explicit.executor_kwargs
+    assert explicit.runtime_config.max_prefill_tokens_per_request == 8192
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+    (["--moe-offload-bytes", "-1"], "non-negative"),
+    (["--platform", "a2a3sim"], "requires --platform a2a3"),
+    (["--num-speculative-tokens", "1"], "without speculative decoding"),
+    (["--speculative-config", '{"method":"dspark","num_speculative_tokens":7}'], "without speculative decoding"),
+    (["--pd-role", "prefill"], "standalone inference"),
+    (["--dp", "1", "--ep", "1", "--devices", "0"], "matching DP and EP sizes of 2 or 4"),
+    (["--dp", "1"], "matching DP and EP sizes of 2 or 4"),
+    (["--tp", "2"], "with --tp 1"),
+    (["--devices", "0"], "number of devices"),
+    (["--block-size", "32"], "--block-size 128"),
+    (["--max-num-seqs", "17"], "--max-num-seqs 16"),
+])
+def test_deepseek_moe_offload_rejects_unsupported_options(deepseek_v4_w8a8_cli, extra, message):
+    argv = deepseek_v4_w8a8_cli + [
+        "--devices", "0,1", "--dp", "2", "--ep", "2", "--moe-offload-bytes", "4294967296",
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        cli.build_serving_engine_config(_parse_cli_args(argv + extra))
+
+
+@pytest.mark.parametrize(("config_json", "message"), [
+    ('{"model_type":"deepseek_v41"}', "requires a DeepSeek V4 Flash checkpoint"),
+    ('{"model_type":"deepseek_v4"}', "requires a W8A8 compressed-tensors checkpoint"),
+])
+def test_moe_offload_requires_a_flash_w8a8_checkpoint(tmp_path, config_json, message):
+    (tmp_path / "config.json").write_text(config_json)
+    args = _parse_cli_args([
+        "--model", str(tmp_path), "--devices", "0,1", "--dp", "2", "--ep", "2", "--moe-offload-bytes", "1",
+    ])
+    with pytest.raises(ValueError, match=message):
+        cli.build_serving_engine_config(args)
+
+
 def test_generate_config_rejects_wrong_value_types():
     for invalid in (
         {"stream": "false"},

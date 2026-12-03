@@ -13,14 +13,16 @@ import contextlib
 import importlib
 import os
 import sys
+import tempfile
 from collections.abc import Iterable, Sequence
-from functools import lru_cache
+from dataclasses import replace
+from functools import lru_cache, partial
 from pathlib import Path
 
 import torch
 
 from pypto_serving.config.types import RuntimeModel
-from pypto_serving.model.common.compiler.compiler import KernelCompiler
+from pypto_serving.model.common.compiler.compiler import KernelCompiler, _runtime_compile_config
 from pypto_serving.model.common.executor.pypto_executor import PyptoExecutor as CorePyptoExecutor
 from pypto_serving.model.common.executor.utils import build_pypto_run_config
 from pypto_serving.model.common.runner.model_runner import ModelRunner
@@ -47,6 +49,7 @@ _DEEPSEEK_V4_IMPORT_MODULES = (
     "config",
     "moe",
     "decode_moe",
+    "expert_cache",
     "prefill_moe",
     "combine",
     "decode_csa",
@@ -181,16 +184,22 @@ def _deepseek_v4_import_context(
     lm_head_tp: int | None = None,
     moe_shape: str | None = None,
     num_layers: int | None = None,
+    offload_local_experts: int | None = None,
 ):
     """Import DeepSeekV4 kernels with fixed EP and LM-head TP arguments."""
     old_argv = list(sys.argv)
     old_path = list(sys.path)
     missing = object()
+    module_names = _DEEPSEEK_V4_IMPORT_MODULES
+    if offload_local_experts is not None:
+        # Prefill's CP helpers also freeze topology at import. Restore the
+        # whole model's module set so EP2 cannot be reused by an EP4 compile.
+        module_names = tuple(sorted(set(module_names) | {path.stem for path in kernel_dir.glob("*.py")}))
     old_modules = {
         module_name: sys.modules.get(module_name, missing)
-        for module_name in _DEEPSEEK_V4_IMPORT_MODULES
+        for module_name in module_names
     }
-    for module_name in _DEEPSEEK_V4_IMPORT_MODULES:
+    for module_name in module_names:
         module = sys.modules.get(module_name)
         module_file = getattr(module, "__file__", None)
         if module_file is not None and _is_deepseek_v4_module_file(Path(module_file), kernel_dir):
@@ -202,6 +211,8 @@ def _deepseek_v4_import_context(
         sys.argv.extend(["--tp", str(int(lm_head_tp))])
     if moe_shape is not None:
         sys.argv.extend(["--moe-shape", moe_shape])
+    if offload_local_experts is not None:
+        sys.argv.extend(["--cp", str(ep), "--experts-per-rank", str(offload_local_experts)])
     if num_layers is not None:
         # prefill_fwd freezes its layer-stack span from ``--num-layers`` at import;
         # serving always packs the full 43-layer forward.
@@ -220,6 +231,209 @@ def _deepseek_v4_import_context(
                 sys.modules[module_name] = module
 
 
+def _bind_offload_resources(program, phase: str, ranks: int, slots: int, local_experts: int):
+    """Promote known MoE allocations and pass them through the original forward graph."""
+    from pypto import ir
+    from pypto.ir.op import tensor
+    from pypto.pypto_core import passes
+
+    from pypto_serving.model.common.moe_offload import SLOT_FIELDS
+
+    leaf = "moe" if phase == "decode" else "prefill_moe"
+    entry = f"l3_{phase}_fwd"
+    decode_owner = "_decode_fwd" if phase == "decode" else None
+    names = SLOT_FIELDS
+    nd, nz = ir.TensorLayout.ND, ir.TensorLayout.NZ
+    w1 = ((slots, 2048, 4096), ir.DataType.INT8, nz)
+    w1_scale = ((slots, 2048), ir.DataType.FP32, nd)
+    w2 = ((slots, 4096, 2048), ir.DataType.INT8, nz)
+    w2_scale = ((slots, 4096), ir.DataType.FP32, nd)
+    state_rows = slots + 1 + (DEEPSEEK_V4_FWD_NUM_LAYERS * local_experts + 5) // 6
+    state = ((state_rows, 6), ir.DataType.INT32, nd)
+    specs = (w1, w1_scale, w1, w1_scale, w2, w2_scale, state)
+
+    class CallsAndAllocations(ir.IRVisitor):
+        def __init__(self):
+            super().__init__()
+            self.callees = set()
+            self.allocations = {}
+            self.duplicate_allocations = set()
+
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                self.callees.add(op.op.name)
+            super().visit_call(op)
+
+        def visit_assign_stmt(self, stmt):
+            if isinstance(stmt.value, ir.Call) and stmt.value.op.name == "tensor.create":
+                if stmt.var.name_hint in self.allocations:
+                    self.duplicate_allocations.add(stmt.var.name_hint)
+                self.allocations[stmt.var.name_hint] = stmt
+            super().visit_assign_stmt(stmt)
+
+
+    class BindArguments(ir.IRMutator):
+        def __init__(self, origin, params, insert_at, host, local_count=None):
+            super().__init__()
+            self.origin = origin
+            self.params = params
+            self.insert_at = insert_at
+            self.host = host
+            self.local_count = local_count
+            self.count_rewrites = 0
+
+        def visit_assign_stmt(self, stmt):
+            if self.origin and stmt.var.name_hint in self.params:
+                key = stmt.var.name_hint
+                if stmt.same_as(self.origin[key]):
+                    return ir.AssignStmt(stmt.var, self.params[key], stmt.span)
+            return super().visit_assign_stmt(stmt)
+
+        def visit_call(self, op):
+            op = super().visit_call(op)
+            if not isinstance(op.op, ir.GlobalVar) or op.op.name not in self.insert_at:
+                return op
+            attrs = dict(op.attrs)
+            extra = []
+            for buffer in self.params.values():
+                if self.host:
+                    # The pre-existing placement on this call selects the right worker shard.
+                    rank = attrs.get("worker", attrs.get("device"))
+                    if rank is None:
+                        raise ValueError(f"missing worker placement for {op.op.name}")
+                    local_shape = buffer.type.shape[1:]
+                    shard = tensor.slice(
+                        buffer,
+                        [1, *local_shape],
+                        [rank, *([0] * len(local_shape))],
+                        drop_dims=[0],
+                        span=op.span,
+                    )
+                    extra.append(shard)
+                else:
+                    extra.append(buffer)
+            pos = self.insert_at[op.op.name]
+            args = list(op.args)
+            if self.local_count is not None:
+                target, token_arg, token_count = self.local_count
+                if op.op.name == target:
+                    args[token_arg] = token_count
+                    self.count_rewrites += 1
+            args[pos:pos] = extra
+            if "arg_directions" in attrs:
+                dirs = attrs["arg_directions"]
+                attrs["arg_directions"] = [
+                    *dirs[:pos],
+                    *([ir.ArgDirection.InOut] * len(extra)),
+                    *dirs[pos:],
+                ]
+            return ir.Call(op.op, args, dict(op.kwargs), attrs, op.type, op.span)
+
+    functions = {fn.name: fn for fn in program.functions.values()}
+    relations = {}
+    for name, fn in functions.items():
+        scan = CallsAndAllocations()
+        scan.visit_stmt(fn.body)
+        relations[name] = scan
+    scan = relations[leaf]
+    if scan.duplicate_allocations.intersection(names):
+        raise ValueError(f"ambiguous local MoE resource in {leaf}")
+    missing = set(names).difference(scan.allocations)
+    if missing:
+        raise ValueError(f"missing MoE resource allocations: {sorted(missing)}")
+    origin = {name: scan.allocations[name] for name in names}
+    for name, (shape, dtype, layout) in zip(names, specs, strict=True):
+        ty = origin[name].var.type
+        if not isinstance(ty, ir.TensorType):
+            raise TypeError(f"MoE resource {name} is not a tensor")
+        actual_shape = tuple(getattr(dim, "value", None) for dim in ty.shape)
+        actual_layout = ty.tensor_view.layout if ty.tensor_view else ir.TensorLayout.ND
+        if (actual_shape, ty.dtype, actual_layout) != (shape, dtype, layout):
+            raise TypeError(f"MoE resource {name} has unexpected type {ty}")
+    token_arg = None
+    if decode_owner is not None:
+        token_arg, = [i for i, var in enumerate(functions[leaf].params) if var.name_hint == "num_tokens"]
+        if functions[leaf].params[token_arg].type.dtype != ir.DataType.INT32:
+            raise TypeError("unexpected MoE num_tokens dtype")
+    affected = {leaf}
+    while True:
+        callers = {
+            name
+            for name, info in relations.items()
+            if info.callees.intersection(affected)
+        }
+        if callers.issubset(affected):
+            break
+        affected.update(callers)
+    # Simpler chip TaskArgs expects tensors before scalars. Preserve all prior arguments in order.
+    insert_at = {
+        name: next(
+            (
+                i
+                for i, param in enumerate(functions[name].params)
+                if isinstance(param.type, ir.ScalarType)
+            ),
+            len(functions[name].params),
+        )
+        for name in affected
+    }
+    if entry not in affected:
+        raise ValueError(f"{entry} does not call the offload MoE")
+    result = []
+    for name, fn in functions.items():
+        if name not in affected:
+            result.append(fn)
+            continue
+        host = fn.level == ir.Level.HOST
+        extra = {}
+        for key, definition in origin.items():
+            ty = definition.var.type
+            if host:
+                # Like the model's routed weights, the HOST indexes whole worker shards.
+                # Local kernels interpret the bytes using their own (possibly NZ) layout.
+                ty = ir.TensorType([ranks, *ty.shape], ty.dtype)
+            extra[key] = ir.Var(f"bound_{key}", ty, fn.span)
+        local_count = None
+        if name == decode_owner:
+            owners, = [var for var in fn.params if var.name_hint == "num_tokens_per_owner"]
+            rank, = [var for var in fn.params if var.name_hint == "my_rank"]
+            if owners.type.dtype != ir.DataType.INT32 or rank.type.dtype != ir.DataType.INT32:
+                raise TypeError("unexpected decode rank metadata types")
+            read = tensor.read(owners, [rank], span=fn.span)
+            local_count = (leaf, token_arg, ir.Var("moe_local_token_count", read.type, fn.span))
+        replace = BindArguments(origin if name == leaf else {}, extra, insert_at, host, local_count)
+        body = replace.visit_stmt(fn.body)
+        if local_count is not None:
+            if replace.count_rewrites != 5:
+                raise ValueError(f"expected 5 decode MoE calls, got {replace.count_rewrites}")
+            local_value = ir.AssignStmt(local_count[2], read, fn.span)
+            body = ir.SeqStmts([local_value, *body.stmts], body.span)
+        params = list(zip(fn.params, fn.param_directions, strict=True))
+        pos = insert_at[name]
+        params[pos:pos] = [
+            (buffer, ir.ParamDirection.InOut) for buffer in extra.values()
+        ]
+        result.append(
+            ir.Function(
+                name,
+                params,
+                fn.return_types,
+                body,
+                fn.span,
+                fn.func_type,
+                fn.level,
+                fn.role,
+                dict(fn.attrs),
+                fn.requires_runtime_binding,
+                fn.ir_stage,
+            )
+        )
+    bound = ir.Program(result, program.name, program.span)
+    # Keep the shared resources on the chip boundary and expand inline MoE
+    # calls before verifying mutable buffers reused by multiple layer calls.
+    return passes.inline_functions()(bound), insert_at[entry]
+
+
 class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
     """PyPTO executor boundary for DeepSeekV4 Flash W8A8 serving."""
 
@@ -233,6 +447,7 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         pypto_build_dir: str | None = None,
         compile_kernels: bool = False,
         num_speculative_tokens: int = 0,
+        expert_cache_bytes: int = 0,
     ) -> None:
         worker_device_ids = tuple(device_ids) if device_ids is not None else (int(device_id),)
         super().__init__(
@@ -243,7 +458,14 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         )
         self._kernel_dir = _find_pypto_lib_deepseek_v4_dir()
         self._kernel_contract = load_deepseek_v4_serving_contract()
-        self._compile_kernels = bool(compile_kernels)
+        self._expert_cache_bytes = int(expert_cache_bytes)
+        if self._expert_cache_bytes < 0:
+            raise ValueError("DeepSeek V4 expert cache budget must be non-negative")
+        if self._expert_cache_bytes and (
+            platform != "a2a3" or len(worker_device_ids) not in (2, 4) or num_speculative_tokens
+        ):
+            raise ValueError("DeepSeek V4 expert offload requires onboard A2/A3 EP2 or EP4 without MTP")
+        self._compile_kernels = bool(compile_kernels or self._expert_cache_bytes)
         self._num_speculative_tokens = int(num_speculative_tokens)
         if self._num_speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be non-negative")
@@ -264,7 +486,7 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
     def max_prefill_batch_size(self) -> int:
         """Return the global DP width: one local prefill request per EP rank."""
         return (
-            DeepSeekV4CacheLayout().ranks
+            (len(self._device_ids) if self._expert_cache_bytes else DeepSeekV4CacheLayout().ranks)
             * self._kernel_contract.max_prefill_requests_per_partition
         )
 
@@ -353,6 +575,12 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         # a 16-token specialization and the smallest power-of-two request-local
         # sequence that can cover one target-verification chunk.
         layout = deepseek_v4_decode_layout(self._num_speculative_tokens)
+        if self._expert_cache_bytes:
+            from pypto.runtime import DistributedWorker
+
+            if not callable(getattr(DistributedWorker, "mapped_host_tensor", None)):
+                raise RuntimeError("DeepSeek V4 expert offload requires a runtime with mapped_host_tensor")
+            layout = replace(layout, ranks=len(self._device_ids))
         if layout.prefill_seq != int(self._kernel_contract.prefill_tile_tokens):
             raise ValueError(
                 "DeepSeekV4 serving/kernel prefill tile mismatch: "
@@ -401,6 +629,7 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
                 n_routed_experts=n_routed_experts,
                 compress_ratios=layer_compress_ratios,
                 num_hash_layers=num_hash_layers,
+                **({"allow_cold": True} if self._expert_cache_bytes else {}),
             )
 
         prefill = None
@@ -408,7 +637,34 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         mtp_decode = None
         mtp_prefill = None
         freqs_cos = freqs_sin = None
-        if self._compile_kernels:
+        offload_slots = 0
+        prefill_offload_index = decode_offload_index = None
+        initial_expert_cache = None
+        if self._expert_cache_bytes:
+            if prepacked_layer_weights is None:
+                raise ValueError(f"DeepSeek V4 expert offload requires EP{layout.ranks} prepacked weights")
+            if n_routed_experts != 256:
+                raise ValueError("DeepSeek V4 expert offload requires the 256-expert checkpoint")
+            local_experts = n_routed_experts // layout.ranks
+            from pypto_serving.model.common.moe_offload import packed_expert_slot_bytes
+
+            slot_bytes = packed_expert_slot_bytes(prepacked_layer_weights.tensors)
+            offload_slots = min(self._expert_cache_bytes // slot_bytes, len(layer_plan) * local_experts)
+            if offload_slots < local_experts:
+                required = local_experts * slot_bytes
+                raise ValueError(
+                    f"DeepSeek V4 EP{layout.ranks} requires at least {local_experts} expert slots "
+                    f"({required} bytes per rank) for one grouped prefill wave"
+                )
+            modules = self._load_offload_modules(layout, offload_slots, local_experts)
+            prefill, prefill_offload_index = self._compile_offload_callable(
+                "prefill", modules["prefill_fwd"].l3_prefill_fwd, layout, offload_slots, local_experts,
+            )
+            decode, decode_offload_index = self._compile_offload_callable(
+                "decode", modules["decode_fwd"].l3_decode_fwd, layout, offload_slots, local_experts,
+            )
+            initial_expert_cache = modules["expert_cache"].initial_expert_cache
+        elif self._compile_kernels:
             modules = self._load_kernel_modules(layout)
             prefill = self._compile_l3_callable(
                 "deepseek_v4_prefill",
@@ -442,6 +698,7 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
                         layout=layout,
                         runtime_scalar_names=frozenset({"num_tokens"}),
                     )
+        if self._compile_kernels:
             freqs_cos, freqs_sin = self._build_rope_tables(
                 modules["utils"],
                 modules["config"],
@@ -470,6 +727,10 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             n_routed_experts=n_routed_experts,
             num_hash_layers=num_hash_layers,
             num_speculative_tokens=self._num_speculative_tokens,
+            offload_slots=offload_slots,
+            prefill_offload_resource_index=prefill_offload_index,
+            decode_offload_resource_index=decode_offload_index,
+            initial_expert_cache=initial_expert_cache,
         )
 
     def _load_kernel_modules(self, layout: DeepSeekV4CacheLayout) -> dict[str, object]:
@@ -522,6 +783,69 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         modules["prefill_fwd"] = prefill_fwd
         modules["prefill_mtp"] = prefill_mtp
         return modules
+
+    def _load_offload_modules(
+        self, layout: DeepSeekV4CacheLayout, slots: int, local_experts: int,
+    ) -> dict[str, object]:
+        ranks = layout.ranks
+        imports = partial(
+            _deepseek_v4_import_context,
+            self._kernel_dir,
+            pypto_lib_root=self._kernel_dir.parents[1],
+            ep=ranks,
+            lm_head_tp=min(ranks, DEEPSEEK_V4_LM_HEAD_TP_SIZE),
+            offload_local_experts=local_experts,
+        )
+        with imports(moe_shape="prefill", num_layers=DEEPSEEK_V4_FWD_NUM_LAYERS):
+            config = importlib.import_module("config")
+            config.EXPERT_SLOTS = slots
+            config.EXPERT_LAYERS = DEEPSEEK_V4_FWD_NUM_LAYERS
+            prefill_fwd = importlib.import_module("prefill_fwd")
+
+        with imports(moe_shape="decode"):
+            config = importlib.import_module("config")
+            config.DECODE_BATCH = layout.decode_batch
+            config.DECODE_SEQ = layout.decode_seq
+            config.DECODE_TOKENS = config.MOE_TOKENS = layout.decode_tokens
+            config.DECODE_RECV_MAX = config.RECV_MAX = ranks * layout.decode_tokens
+            config.EXPERT_SLOTS = slots
+            config.EXPERT_LAYERS = DEEPSEEK_V4_FWD_NUM_LAYERS
+            return {
+                "config": config,
+                "decode_fwd": importlib.import_module("decode_fwd"),
+                "expert_cache": importlib.import_module("expert_cache"),
+                "prefill_fwd": prefill_fwd,
+                "utils": importlib.import_module("utils"),
+            }
+
+    def _compile_offload_callable(
+        self, phase: str, jit_fn: object, layout: DeepSeekV4CacheLayout, slots: int, local_experts: int,
+    ) -> tuple[DeepSeekV4L3Callable, int]:
+        from pypto import ir
+        from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
+
+        name = f"deepseek_v4_offload_{phase}_ep{layout.ranks}_slots{slots}"
+        run_config = build_pypto_run_config(
+            platform=self._platform,
+            device_ids=self._device_ids,
+            pypto_build_dir=self._pypto_build_dir,
+        )
+        parent = Path(run_config.save_kernels_dir or os.environ.get("PYPTO_PROG_BUILD_DIR", "build_output"))
+        parent.mkdir(parents=True, exist_ok=True)
+        with profile_span(f"DeepSeekV4PyptoExecutor.compile.{name}", cat="executor"):
+            program, resource_index = _bind_offload_resources(
+                jit_fn.specialize(), phase, layout.ranks, slots, local_experts,
+            )
+            build_dir = tempfile.mkdtemp(prefix=f"{name}_", dir=parent)
+            with _runtime_compile_config(replace(run_config, save_kernels_dir=build_dir)) as config:
+                compiled = ir.compile(program, **config.compile_kwargs())
+        if not isinstance(compiled, DistributedCompiledProgram):
+            raise TypeError(f"{name} did not compile to DistributedCompiledProgram")
+        return DeepSeekV4L3Callable(
+            compiled=compiled,
+            name=name,
+            aicpu_thread_num=run_config.distributed_config.aicpu_thread_num,
+        ), resource_index
 
     def _compile_l3_callable(
         self,
