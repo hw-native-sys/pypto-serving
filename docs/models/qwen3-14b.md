@@ -2,10 +2,35 @@
 
 The Qwen runner prepares decode metadata in two independent Host input slots.
 Preparation snapshots request registrations, row order, positions, page tables,
-sampling policy and worker step identity; the FIFO execution lane binds tokens
-after predecessor output is committed. A changed snapshot is rebuilt in the
-same owned slot, while stale or foreign tickets are rejected. A slot stays
-owned until its result has been published to the worker output queue.
+sampling policy and worker step identity. With a compatible Lib feedback entry,
+full B16 device-greedy batches can consume the preceding step's device token
+buffer directly on both TMR and HBG. At most two executions are in flight;
+three token versions retain producer outputs until computation, successor reads
+and required Host delivery have finished. Each metadata slot owns independent
+output scratch. The output lane reclaims Host token mirrors in FIFO order.
+
+Feedback requires ignore-EOS requests without stop strings, stable registrations
+and request order, consecutive steps and positions, and no constrained sampling
+or minimum-token policy. Scheduler-owned KV pages may grow by one page per
+crossing row at the exact decode page boundary, preserving every old page prefix
+and assigning distinct new pages. Other page changes, mutable or grouped
+allocation growth, smaller batches, policy or registration changes and prefill
+transitions use the Host-token path after required predecessors are reclaimed.
+A changed snapshot is rebuilt in the same
+owned slot; stale or foreign tickets are rejected. Re-registration waits for
+older output consumers. Cancellation and shutdown drain pending work; a submit
+failure that may have published work poisons the runner and retains buffers
+until worker shutdown. A slot stays owned until its result has been published
+to the worker output queue.
+
+HBG selects Lib layer Graphs before compiling decode; TMR uses the ordinary
+layer body. Both use four AICPU threads. HBG requires a Lib checkout exposing
+`configure_layer_graph`; incompatible checkouts fail before weight staging.
+The feedback entry submits decode and the Host token mirror as one L2 execution.
+
+Older Lib checkouts without the feedback entry retain synchronous decode.
+Feedback changes token transport and ownership; it does not change sampling,
+model arithmetic or generation acceptance criteria.
 
 PyPTO Serving supports Qwen3-14B through the bundled Qwen model loader, NPU executor, and PyPTO kernels. Use this path for single-device validation, offline tensor-parallel runs, and HTTP serving with one or more data-parallel replicas.
 

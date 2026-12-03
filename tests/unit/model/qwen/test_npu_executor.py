@@ -145,3 +145,39 @@ def test_prefill_control_slots_follow_the_selected_lib_entry(monkeypatch, hbg):
     else:
         assert len(actual) == 25
         assert args.names[-1] == "logits"
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_model_load_selects_and_resets_decode_layer_graph(monkeypatch, runtime):
+    from pypto_serving.config.types import RuntimeConfig
+    from pypto_serving.model.qwen import npu_executor
+
+    selected = []
+    decode = SimpleNamespace(configure_layer_graph=selected.append)
+    prefill = SimpleNamespace(qwen3_prefill_host=object(), qwen3_prefill_hbg_host=object())
+    modules = {"prefill_fwd": prefill, "decode_fwd": decode, "topk_select": object()}
+    monkeypatch.setattr(npu_executor, "_find_pypto_lib_qwen14b_dir", lambda: Path("."))
+    monkeypatch.setattr(npu_executor, "_load_pypto_lib_qwen14b_module", lambda name, _: modules[name])
+
+    def before_weight_work(_model):
+        raise RuntimeError("before weight work")
+
+    executor = PyptoExecutor(device_ids=(0,))
+    monkeypatch.setattr(executor, "_validate_supported_shape", before_weight_work)
+    for backend in [runtime, "tensormap_and_ringbuffer"]:
+        with pytest.raises(RuntimeError, match="before weight work"):
+            executor._compile_model(SimpleNamespace(runtime=RuntimeConfig(chip_runtime=backend)))
+    assert selected == [runtime == "host_build_graph", False]
+
+
+def test_hbg_requires_decode_layer_graph_support_before_weight_work(monkeypatch):
+    from pypto_serving.config.types import RuntimeConfig
+    from pypto_serving.model.qwen import npu_executor
+
+    prefill = SimpleNamespace(qwen3_prefill_host=object(), qwen3_prefill_hbg_host=object())
+    monkeypatch.setattr(npu_executor, "_find_pypto_lib_qwen14b_dir", lambda: Path("."))
+    monkeypatch.setattr(npu_executor, "_load_pypto_lib_qwen14b_module",
+                        lambda name, _: prefill if name == "prefill_fwd" else object())
+    model = SimpleNamespace(runtime=RuntimeConfig(chip_runtime="host_build_graph"))
+    with pytest.raises(RuntimeError, match="HBG decode.*PYPTO_LIB_ROOT"):
+        PyptoExecutor(device_ids=(0,))._compile_model(model)

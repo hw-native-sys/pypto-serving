@@ -192,10 +192,14 @@ def decode_task_args(runner: Qwen314BModelRunner) -> TaskArgs:
     sampling is active.
     """
     slot_specs = _decode_slot_specs(runner._compiled.layout)
+    order = _DECODE_ORDER
+    if getattr(runner._compiled, "token_feedback", False):
+        slot_specs["sampled_ids_host"] = slot_specs["sampled_ids"]
+        order += ("sampled_ids_host",)
     static_weights = set(_STATIC_WEIGHT_ACCESSORS)
 
     ta = TaskArgs(stacked=False)
-    for name in _DECODE_ORDER:
+    for name in order:
         if name in slot_specs:
             dtype, shape = slot_specs[name]
             ta.add_slot(Slot(name, Placement.HOST_SHARED, dtype, lambda _, s=shape: s))

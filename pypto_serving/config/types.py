@@ -564,6 +564,11 @@ class DecodeBatch:
     # objects prevents identity reuse when a request ID is registered again.
     request_generations: tuple[object, ...] = ()
     prepared_step_id: int | None = None
+    token_ids_from_predecessor: bool = False
+
+
+class ExecutorFatalError(RuntimeError):
+    """The executor cannot safely accept new work before it is retired."""
 
 
 class StaleDecodeMetadata(ValueError):

@@ -123,9 +123,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # DeepSeek DSpark HC-pre uses the compact-accumulator lowering
-          # introduced by PyPTO PR #3489. This revision also pins PTOAS 0.74.
-          pypto-revision: ${{ inputs.pypto-revision || '707d1c35f5ef24801a73ccdc6b42be7416ea998d' }}
+          # PyPTO #3642 pins the runtime with initialized TMR arena reuse
+          # and resolves the HBG percounter binding headers.
+          pypto-revision: ${{ inputs.pypto-revision || '4cfbeb15cbdfbc66bd66d3392c1bf3c4c5020c78' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -144,7 +144,8 @@ jobs:
             tests/unit/test_ci_runtime_build.py \
             tests/unit/model/common/test_kernel_compiler.py \
             tests/unit/model/common/test_kernel_compiler_codegen.py \
-            tests/unit/model/qwen/test_npu_executor.py
+            tests/unit/model/qwen/test_npu_executor.py \
+            tests/unit/model/qwen/test_npu_runner_inputs.py
 
       - name: Run Serving scheduler and worker CPU guards
         env:
@@ -190,18 +191,10 @@ jobs:
           run_cmd="$run_cmd python -m pytest tests/test_qwen3_serving.py -q -s"
           task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
 
-      - name: Fetch Qwen HBG model kernels
-        uses: actions/checkout@v4
-        with:
-          repository: hw-native-sys/pypto-lib
-          ref: 51ef4b74e985f960b597947534af6877e8f62aac
-          path: qwen-hbg-lib
-          persist-credentials: false
-
       - name: Run Qwen3 HBG serving guard (prefix cache, chunked prefill, multi-batch)
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
-          printf -v lib_root '%q' "$GITHUB_WORKSPACE/qwen-hbg-lib"
+          printf -v lib_root '%q' "$GITHUB_WORKSPACE/dist-checkout/pypto-lib"
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
@@ -210,6 +203,15 @@ jobs:
           run_cmd="$run_cmd PYPTO_QWEN3_RUNTIME=host_build_graph PYPTO_LIB_ROOT=$lib_root"
           run_cmd="$run_cmd python -m pytest tests/test_qwen3_serving.py -q -s"
           task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
+
+      # Qwen consumes the feedback ABI submodule; DSpark retains its validated model ABI.
+      - name: Checkout validated DSpark kernels
+        uses: actions/checkout@v4
+        with:
+          repository: hw-native-sys/pypto-lib
+          ref: 37cfe40d7f6490081f02ea0dec24b6e660e5d013
+          path: dspark-lib
+          persist-credentials: false
 
       - name: Run DSpark HTTP guard (K=7, one 8-card server)
         env:
@@ -223,10 +225,12 @@ jobs:
           PYPTO_DSPARK_DRAFTER_RING_HEAP: '1073741824,1073741824,1073741824,1073741824'
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
+          printf -v dspark_lib_root '%q' "$GITHUB_WORKSPACE/dspark-lib"
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
           run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
+          run_cmd="$run_cmd PYPTO_LIB_ROOT=$dspark_lib_root"
           run_cmd="$run_cmd PYPTO_DSV4_DSPARK_MODEL_DIR=$PYPTO_DSV4_DSPARK_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
           run_cmd="$run_cmd PYPTO_DSV4_STARTUP_TIMEOUT_SECONDS=$PYPTO_DSV4_STARTUP_TIMEOUT_SECONDS"
@@ -258,6 +262,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}
     timeout-minutes: 180
     env:
+      PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
       PTO_ISA_ROOT: ${{ github.workspace }}/dist-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
@@ -307,6 +312,15 @@ jobs:
           build-namespace: pypto-serving-v41-a5
           pip-cache-name: pip-pypto-serving-v41-a5
 
+      # Qwen consumes the feedback ABI submodule; DSpark retains its validated model ABI.
+      - name: Checkout validated DSpark kernels
+        uses: actions/checkout@v4
+        with:
+          repository: hw-native-sys/pypto-lib
+          ref: 37cfe40d7f6490081f02ea0dec24b6e660e5d013
+          path: dspark-lib
+          persist-credentials: false
+
       - name: Run V4.1 DSpark HTTP guard (K=5, one 4-card server)
         env:
           # Cold K5 startup compiles the draft programs and stages real weights.
@@ -316,12 +330,16 @@ jobs:
           # Keep kernels from different compiler revisions in separate caches.
           pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
           printf -v cache_dir '%q' "$CI_CACHE_ROOT/jit-pypto-serving-v41-$RUNNER_NAME/$pypto_commit"
+          printf -v dspark_lib_root '%q' "$GITHUB_WORKSPACE/dspark-lib"
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
           run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
+          run_cmd="$run_cmd PYPTO_LIB_ROOT=$dspark_lib_root"
           run_cmd="$run_cmd PYPTO_DSV41_MODEL_DIR=$PYPTO_DSV41_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
+          printf -v diagnostics '%q' "$PYPTO_DSV41_DIAGNOSTICS_DIR"
+          run_cmd="$run_cmd PYPTO_DSV41_DIAGNOSTICS_DIR=$diagnostics"
           run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_dir"
           if [ -n "${PYPTO_V41_PREPACKED_WEIGHTS:-}" ]; then
             printf -v sidecar '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
@@ -330,6 +348,15 @@ jobs:
           run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s"
           task-submit --device auto --device-num 4 \
             --timeout 4500 --max-time 4500 --run "$run_cmd"
+
+      - name: Upload V4.1 failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v41-a5-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v41-ci-diagnostics/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Kill orphaned task-submit tasks
         if: always()

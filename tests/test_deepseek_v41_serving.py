@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -352,6 +353,13 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
             try:
                 _stop_server(process, log_path)
             finally:
+                if diagnostics := os.environ.get("PYPTO_DSV41_DIAGNOSTICS_DIR"):
+                    target = Path(diagnostics) / f"k{num_speculative_tokens}-{process.pid}"
+                    target.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(log_path, target / "server.log")
+                    for directory in (probe_dir, metrics_dir):
+                        if directory.exists():
+                            shutil.copytree(directory, target / directory.name, dirs_exist_ok=True)
                 print("\n--- V4.1 server log (tail) ---", flush=True)
                 print(log_path.read_text(encoding="utf-8", errors="replace")[-20000:], flush=True)
 

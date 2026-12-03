@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -21,6 +21,7 @@ from pypto.runtime import DeviceTensor
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     ModelConfig,
     PrefillBatch,
     PrefillResult,
@@ -34,6 +35,9 @@ from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.common.runner.task_args import TaskArgs
 from pypto_serving.tools.profile import profile_span
+
+
+from .feedback import MAX_IN_FLIGHT, TOKEN_VERSION_COUNT, FeedbackState, PendingFeedback, TokenVersion
 
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,7 @@ class _CompiledKernels:
     padded_embed_weight: torch.Tensor
     decode_weights: dict[str, torch.Tensor]
     layout: QwenLayout
+    token_feedback: bool = False
 
 
 @dataclass
@@ -113,6 +118,21 @@ class _DecodeSlot:
     task_args: TaskArgs
     row_pages: list[list[int] | None] = field(default_factory=list)
     generation: int = 0
+    device_logits: DeviceTensor | None = None
+    device_hidden: DeviceTensor | None = None
+
+
+class _DecodeSnapshot(NamedTuple):
+    step_id: int | None
+    request_ids: tuple
+    positions: tuple
+    pages: tuple
+    allocation_ids: tuple
+    registration_ids: tuple
+    cache_partitions: tuple
+    device_greedy: bool
+    device_topk: bool
+    sampling_policy: tuple
 
 
 @dataclass(frozen=True)
@@ -122,8 +142,9 @@ class _PreparedDecode:
     buffer_slot: int
     generation: int
     inputs: _DecodeKernelInputs
-    snapshot: tuple
+    snapshot: _DecodeSnapshot
     request_generations: tuple[object, ...]
+    batch: DecodeBatch
 
 
 @dataclass
@@ -156,9 +177,8 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         # Device-resident decode output scratch (greedy path): allocated directly on
         # the worker (no host copy) so the per-step memset + D2H copy-back of the
         # max-batch logits/next_hidden vanish.
-        # Only the FIFO synchronous execution lane touches this scratch or top-k
-        # buffers; metadata preparation uses its own host slots. Sampling results
-        # are cloned before this lane can start the next dispatch.
+        # Feedback dispatches own scratch per metadata slot. The defaults also
+        # serve the drained synchronous fallback and warmup paths.
         self._decode_logits_dev_tensor: DeviceTensor | None = None
         self._decode_next_hidden_dev_tensor: DeviceTensor | None = None
         self._static_args: _StaticKernelArgs | None = None
@@ -167,6 +187,7 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         # block-table buffer. A row is rewritten only when its page allocation
         # changes (or when a different row-0 value must be used for padding).
         self._decode_slots: list[_DecodeSlot] = []
+        self._feedback = FeedbackState()
         self._prefill_metadata_arrays: tuple = ()
         self._prefill_slot_mapping_array: np.ndarray | None = None
         # Per-call length-total_tokens slices over the full prefill input_ids /
@@ -194,7 +215,7 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
             topk_select_task_args,
         )
         self._prefill_task_args = prefill_task_args(self, hbg=self._hbg_prefill)
-        self._decode_slots = [_DecodeSlot(decode_task_args(self)) for _ in range(2)]
+        self._decode_slots = [_DecodeSlot(decode_task_args(self)) for _ in range(MAX_IN_FLIGHT)]
         # Keep the default slot for warmup and device-scratch shape discovery.
         self._decode_task_args = self._decode_slots[0].task_args
         self._topk_select_task_args = topk_select_task_args(self)
@@ -264,6 +285,21 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
             # first greedy step and eating into the runtime safety margin.
             self._decode_logits_device_arg()
             self._decode_next_hidden_device_arg()
+            if self.supports_async_decode_reclaim:
+                for index, slot in enumerate(self._decode_slots):
+                    slot.device_logits = (
+                        self._decode_logits_device_arg() if index == 0 else
+                        self._shared_l3_worker().alloc_tensor(slot.task_args.tensors["logits"].shape, torch.float32)
+                    )
+                    slot.device_hidden = (
+                        self._decode_next_hidden_device_arg() if index == 0 else
+                        self._shared_l3_worker().alloc_tensor(slot.task_args.tensors["next_hidden"].shape, torch.bfloat16)
+                    )
+                shape = self._decode_task_args.tensors["sampled_ids"].shape
+                self._feedback.versions = [
+                    TokenVersion(self._shared_l3_worker().alloc_tensor(shape, torch.int32))
+                    for _ in range(TOKEN_VERSION_COUNT)
+                ]
 
         # -- phase 1: profile warmup → arena allocated ----------------------
         # Uses slot_mapping=-1 so no real KV cache pages are needed; the
@@ -630,6 +666,8 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
     def run_prefill(self, model: RuntimeModel, batch: PrefillBatch) -> PrefillResult:
         """Run the JIT all-layer prefill kernel and return next-token logits."""
         compiled = self._compiled
+        self._drain_feedback()
+        self._raise_feedback_error()
         prefill_inputs = self._prepare_prefill_inputs(model, batch)
 
         logits_padded = self._prefill_task_args.tensors["logits"]
@@ -682,16 +720,92 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         prepared = self.prepare_decode(model, batch, buffer_slot=0)
         return self.run_prepared_decode(model, batch, prepared)
 
-    # The device lane commits predecessor tokens before the next synchronous run.
-    supports_async_decode_reclaim = False
+    @property
+    def supports_async_decode_reclaim(self) -> bool:
+        return bool(self._compiled is not None and getattr(self._compiled, "token_feedback", False))
 
     @staticmethod
-    def _decode_snapshot(batch: DecodeBatch) -> tuple:
+    def _feedback_eligible(batch: DecodeBatch, kernel_batch: int) -> bool:
+        return (
+            len(batch.request_ids) == len(batch.request_generations) == len(batch.sampling_params) == kernel_batch
+            and batch.allow_device_greedy_sampling
+            and not batch.allow_device_topk_sampling
+            and not batch.constraint_states
+            and not batch.stop_token_masks
+            and all(p.temperature <= 0 and not p.forbidden_token_ids for p in batch.sampling_params)
+            and all(getattr(r, "allow_token_feedback", False)
+                    and not getattr(r, "constraint_spec", None) and not getattr(r, "min_tokens", 0)
+                    for r in batch.request_generations)
+        )
+
+    @staticmethod
+    def _feedback_pages_compatible(previous: _PreparedDecode, current: _PreparedDecode) -> bool:
+        """Accept only scheduler-owned, append-only growth at a decode page boundary.
+
+        Each prepared slot has its own immutable page-table/slot-mapping snapshot.
+        The FIFO device lane keeps the predecessor's KV writes before successor
+        reads, and the scheduler has already allocated the successor's pages.
+        Do not relax the check for mutable allocations, grouped caches, page
+        replacement, or speculative growth away from the exact boundary.
+        """
+        old_pages, new_pages = previous.snapshot.pages, current.snapshot.pages
+        positions = previous.snapshot.positions
+        page_size = current.model.runtime.page_size
+        if old_pages == new_pages:
+            return not any(position % page_size == 0 for position in positions)
+        if (previous.batch.kv_allocations or current.batch.kv_allocations
+                or any(previous.batch.block_ids_by_group) or any(current.batch.block_ids_by_group)
+                or len(old_pages) != len(new_pages) or len(old_pages) != len(positions)):
+            return False
+        occupied = {page for row in old_pages for page in row}
+        added = set()
+        for position, old, new in zip(positions, old_pages, new_pages, strict=True):
+            if position % page_size:
+                if old != new:
+                    return False
+                continue
+            if (position <= 0 or len(old) != position // page_size
+                    or len(new) != len(old) + 1 or new[:-1] != old):
+                return False
+            page = new[-1]
+            if page < 0 or page in occupied or page in added:
+                return False
+            added.add(page)
+        return bool(added)
+
+    def _feedback_predecessor(self, prepared: _PreparedDecode, batch: DecodeBatch) -> PendingFeedback | None:
+        tail = self._feedback.tail
+        if (tail is None or self._feedback.error is not None or not batch.token_ids_from_predecessor
+                or not self._feedback_eligible(batch, prepared.model.runtime.max_batch_size)):
+            return None
+        previous = tail.batch
+        step = batch.prepared_step_id
+        if (step is None or previous.prepared_step_id != step - 1
+                or tail.prepared.model is not prepared.model or previous.request_ids != batch.request_ids
+                or any(a is not b for a, b in zip(previous.request_generations, batch.request_generations, strict=True))
+                or previous.cache_partitions != batch.cache_partitions
+                or tail.prepared.snapshot.allocation_ids != prepared.snapshot.allocation_ids):
+            return None
+        if not torch.equal(batch.seq_lens, previous.seq_lens + 1):
+            return None
+        if not self._feedback_pages_compatible(tail.prepared, prepared):
+            return None
+        return tail
+
+    def prepared_decode_requires_token(self, prepared: object) -> bool:
+        if not isinstance(prepared, _PreparedDecode) or prepared.owner is not self:
+            return True
+        with self._feedback.condition:
+            return (prepared.snapshot != self._decode_snapshot(prepared.batch)
+                    or self._feedback_predecessor(prepared, prepared.batch) is None)
+
+    @staticmethod
+    def _decode_snapshot(batch: DecodeBatch) -> _DecodeSnapshot:
         pages = (
             tuple(tuple(alloc.page_ids) for alloc in batch.kv_allocations)
             if batch.kv_allocations else tuple(tuple(row) for row in batch.block_ids)
         )
-        return (
+        return _DecodeSnapshot(
             batch.prepared_step_id, tuple(batch.request_ids), tuple(batch.seq_lens.reshape(-1).tolist()),
             pages, tuple(id(alloc) for alloc in batch.kv_allocations),
             tuple(id(registration) for registration in batch.request_generations),
@@ -707,6 +821,11 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         """Stage token-independent metadata in the worker-owned Serving slot."""
         if buffer_slot not in range(len(self._decode_slots)):
             raise ValueError(f"Invalid decode buffer slot {buffer_slot}")
+        if self.supports_async_decode_reclaim:
+            with self._feedback.condition:
+                self._raise_feedback_error()
+                if any(p.prepared.buffer_slot == buffer_slot for p in self._feedback.pending):
+                    raise RuntimeError("Decode metadata slot is still owned by a pending dispatch")
         slot = self._decode_slots[buffer_slot]
         slot.generation += 1
         snapshot = self._decode_snapshot(batch)
@@ -716,24 +835,99 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
                 model, batch, buffer_slot=buffer_slot, bind_tokens=False,
             )
         return _PreparedDecode(
-            self, model, buffer_slot, slot.generation, inputs, snapshot, batch.request_generations,
+            self, model, buffer_slot, slot.generation, inputs, snapshot, batch.request_generations, batch,
         )
+
+    def _raise_feedback_error(self) -> None:
+        if self._feedback.error is not None:
+            raise ExecutorFatalError("Prior device feedback dispatch failed; close the runner") from self._feedback.error
+
+    def _drain_feedback(self) -> None:
+        while True:
+            with self._feedback.condition:
+                if not self._feedback.pending:
+                    self._feedback.clear_tail()
+                    return
+                pending = self._feedback.pending[0]
+            self.reclaim_prepared_decode(pending)
+
+    def dispatch_prepared_decode(
+        self, model: RuntimeModel, batch: DecodeBatch, prepared: object,
+    ) -> object:
+        self._raise_feedback_error()
+        if not isinstance(prepared, _PreparedDecode) or prepared.owner is not self:
+            raise ValueError("Prepared decode belongs to another runner")
+        if not self._feedback_eligible(batch, model.runtime.max_batch_size):
+            self._drain_feedback()
+            return self.run_prepared_decode(model, batch, prepared)
+        slot = self._consume_prepared_decode(model, batch, prepared)
+        with self._feedback.condition:
+            self._feedback.condition.wait_for(lambda: len(self._feedback.pending) < MAX_IN_FLIGHT or self._feedback.error is not None)
+            self._raise_feedback_error()
+            predecessor = self._feedback_predecessor(prepared, batch)
+        if predecessor is None:
+            if batch.token_ids_from_predecessor:
+                raise StaleDecodeMetadata("Device token predecessor changed before dispatch")
+            self._drain_feedback()
+            self._bind_decode_tokens(model, batch, slot.task_args, prepared.inputs.actual_batch)
+        args = list(self._decode_kernel_args(device_sampling=True, task_args=slot.task_args))
+        with self._feedback.condition:
+            self._raise_feedback_error()
+            source = predecessor.output if predecessor is not None else None
+            output = self._feedback.reserve(source)
+        if source is not None:
+            args[slot.task_args.names.index("token_ids")] = source.tensor
+        args[slot.task_args.names.index("sampled_ids")] = output.tensor
+        try:
+            dispatch = self._submit_l3(self._compiled.decode, *args)
+        except BaseException as exc:
+            # submit may have published work before raising. Keep buffers retained for close.
+            with self._feedback.condition:
+                self._feedback.error = exc
+                self._feedback.condition.notify_all()
+            raise ExecutorFatalError(f"Device feedback submit failed: {exc}") from exc
+        pending = PendingFeedback(self, prepared, batch, dispatch, output, source)
+        with self._feedback.condition:
+            self._feedback.publish(pending)
+        return pending
+
+    def reclaim_prepared_decode(self, pending: object) -> DecodeResult:
+        if isinstance(pending, DecodeResult):
+            return pending
+        if not isinstance(pending, PendingFeedback) or pending.owner is not self:
+            raise ValueError("Pending decode belongs to another runner")
+        with pending.lock:
+            if not pending.terminal:
+                with self._feedback.condition:
+                    if not self._feedback.pending or self._feedback.pending[0] is not pending:
+                        raise ValueError("Feedback results must be reclaimed in FIFO order")
+                try:
+                    pending.dispatch.wait()
+                    ids = self._decode_slots[pending.prepared.buffer_slot].task_args.tensors["sampled_ids_host"]
+                    pending.result = DecodeResult(
+                        hidden_states=None, logits=None,
+                        sampled_token_ids=ids[:pending.prepared.inputs.actual_batch, :1].clone(),
+                    )
+                    for index, alloc in enumerate(pending.batch.kv_allocations):
+                        alloc.tokens_used = max(alloc.tokens_used, int(pending.batch.seq_lens[index].item()))
+                except BaseException as exc:
+                    pending.error = exc
+                    with self._feedback.condition:
+                        self._feedback.error = exc
+                finally:
+                    with self._feedback.condition:
+                        self._feedback.finish(pending)
+            if pending.error is not None:
+                raise ExecutorFatalError(f"Device feedback reclaim failed: {pending.error}") from pending.error
+            return pending.result
 
     def run_prepared_decode(
         self, model: RuntimeModel, batch: DecodeBatch, prepared: object,
     ) -> DecodeResult:
         """Bind committed tokens and execute a validated metadata snapshot."""
-        if not isinstance(prepared, _PreparedDecode) or prepared.owner is not self:
-            raise ValueError("Prepared decode belongs to another runner")
-        slot = self._decode_slots[prepared.buffer_slot]
-        if slot.generation != prepared.generation:
-            raise ValueError("Prepared decode slot generation is stale")
-        # Consume the ticket even when validation or dispatch fails.
-        slot.generation += 1
-        if prepared.model is not model:
-            raise ValueError("Prepared decode belongs to another model")
-        if prepared.snapshot != self._decode_snapshot(batch):
-            raise StaleDecodeMetadata("Prepared decode step, request, position, pages or policy changed")
+        self._raise_feedback_error()
+        self._drain_feedback()
+        slot = self._consume_prepared_decode(model, batch, prepared)
         kernel_inputs = prepared.inputs
         task_args = slot.task_args
         self._bind_decode_tokens(model, batch, task_args, kernel_inputs.actual_batch)
@@ -746,12 +940,11 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         device_sampling = (
             batch.allow_device_greedy_sampling or batch.allow_device_topk_sampling
         )
-        selector_logits = (
-            self._decode_logits_device_arg() if device_sampling else kernel_inputs.logits
-        )
+        kernel_args = self._decode_kernel_args(device_sampling=device_sampling, task_args=task_args)
+        selector_logits = kernel_args[task_args.names.index("logits")]
         self._run_l3(
             compiled.decode,
-            *self._decode_kernel_args(device_sampling=device_sampling, task_args=task_args),
+            *kernel_args,
         )
         for batch_idx, alloc in enumerate(batch.kv_allocations):
             alloc.tokens_used = max(alloc.tokens_used, int(batch.seq_lens[batch_idx].item()))
@@ -903,6 +1096,11 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         if device_sampling:
             args[task_args.names.index("logits")] = self._decode_logits_device_arg()
             args[task_args.names.index("next_hidden")] = self._decode_next_hidden_device_arg()
+            if self.supports_async_decode_reclaim:
+                slot = next(slot for slot in self._decode_slots if slot.task_args is task_args)
+                if slot.device_logits is not None:
+                    args[task_args.names.index("logits")] = slot.device_logits
+                    args[task_args.names.index("next_hidden")] = slot.device_hidden
         return tuple(args)
 
     def _shared_l3_worker(self) -> Any:
@@ -976,14 +1174,35 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
     def close(self) -> None:
         """Release shared L3 worker resources and clear static tensor caches."""
         try:
-            self.close_kv_cache()
+            try:
+                self._drain_feedback()
+            finally:
+                if self._feedback.error is None:
+                    self.close_kv_cache()
         finally:
             worker = self._l3_worker
             try:
                 if worker is not None:
                     worker.close()
+                    self._kv_caches.clear()
+                    self._feedback.versions.clear()
+                    self._feedback.tail = None
             finally:
                 self._reset_l3_dispatch()
+
+    def _consume_prepared_decode(self, model: RuntimeModel, batch: DecodeBatch, prepared: object) -> _DecodeSlot:
+        if not isinstance(prepared, _PreparedDecode) or prepared.owner is not self:
+            raise ValueError("Prepared decode belongs to another runner")
+        slot = self._decode_slots[prepared.buffer_slot]
+        if slot.generation != prepared.generation:
+            raise ValueError("Prepared decode slot generation is stale")
+        # Consume the ticket even when validation or dispatch fails.
+        slot.generation += 1
+        if prepared.model is not model:
+            raise ValueError("Prepared decode belongs to another model")
+        if prepared.snapshot != self._decode_snapshot(batch):
+            raise StaleDecodeMetadata("Prepared decode step, request, position, pages or policy changed")
+        return slot
 
     def _prepare_prefill_inputs(
         self,
