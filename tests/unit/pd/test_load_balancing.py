@@ -1,0 +1,339 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""PD placement must preserve cache value, progress, capacity and lease safety."""
+
+import asyncio
+from collections import deque
+from types import SimpleNamespace
+
+import pytest
+
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
+from pypto_serving.pd.scheduler import PrefillScheduler
+from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
+from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
+from pypto_serving.serving.memory.reservation import GroupReservationState
+from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+
+
+def cache(*, enabled=True, partitions=2, slots=8):
+    manager = KvCacheManager(block_size=32, enable_dplb=enabled)
+    manager.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(block_size=32, page_size_bytes=1), 2048,
+        num_blocks=4096, num_partitions=partitions, max_requests_per_partition=slots,
+    ),), max_batch_size=16)
+    return manager
+
+
+def scheduler(manager, *, batch_tokens=8192, **kwargs):
+    return PrefillScheduler(config=SchedulerConfig(
+        max_num_running_reqs=16, max_num_scheduled_tokens=batch_tokens,
+        max_prefill_tokens_per_request=8192, long_prefill_token_threshold=8192,
+        max_seq_len=65536, **kwargs,
+    ), kv_cache_manager=manager)
+
+
+def owner(sched, name, length, computed, partition, **kwargs):
+    request = Request(name, list(range(100000, 100000 + length)), max_new_tokens=1,
+                      status=RequestStatus.RUNNING, num_computed_tokens=computed,
+                      cache_partition=partition, **kwargs)
+    request.allocated_group_block_ids = sched.kv_cache_manager.ensure_group_blocks(
+        name, max(1, computed), partition=partition, load_tokens=length)
+    sched.requests[name] = request
+    sched.running.append(request)
+    return request
+
+
+def warm(manager, tokens, length, partition):
+    name = f"seed-{partition}"
+    manager.ensure_group_blocks(name, length, partition=partition)
+    manager.cache_group_blocks(name, manager.compute_group_block_hashes(tokens), length, {})
+    manager.release_all_group_requests(name)
+
+
+def apply(sched, output):
+    tokens = {s.request.request_id: 7 for s in output.scheduled_requests
+              if s.num_computed_tokens + s.num_new_tokens >= s.request.num_prefill_tokens}
+    sched.update_from_output(output, tokens)
+
+
+@pytest.mark.parametrize("enabled,available_hit,wait", [
+    (False, 8192, False),
+    (True, 8192, True),
+    (True, 8224, False),
+    (True, 16384, False),
+])
+def test_prefill_compares_available_prefix_with_busy_prefix(enabled, available_hit, wait):
+    manager = cache(enabled=enabled)
+    tokens = list(range(32769))
+    warm(manager, tokens, available_hit, 0)
+    warm(manager, tokens, 32736, 1)
+    sched = scheduler(manager)
+    owner(sched, "held", 129, 128, 1, scheduling_held=True)
+    sched.held_with_inflight_chunk.add("held")
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+
+    first = sched.schedule()
+    if wait:
+        assert not first.scheduled_requests
+        assert incoming.status == RequestStatus.WAITING
+        assert incoming.request_id not in manager._group_request_partitions
+        return
+    step, = first.scheduled_requests
+
+    assert step.request is incoming
+    assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, available_hit, 8192)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_prefill_preserves_busy_prefix_when_only_one_blocker_chunk_remains(enabled):
+    manager = cache(enabled=enabled)
+    tokens = list(range(32769))
+    warm(manager, tokens, 32736, 1)
+    sched = scheduler(manager, batch_tokens=16384)
+    blocker = owner(sched, "blocker", 16704, 8192, 1)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+
+    first = sched.schedule()
+    assert first.scheduled_requests[0].request is blocker
+    assert first.scheduled_requests[0].num_new_tokens == 8192
+    if not enabled:
+        cold = first.scheduled_requests[1]
+        assert cold.request is incoming
+        assert (cold.cache_partition, cold.num_computed_tokens, cold.num_new_tokens) == (0, 0, 8192)
+    else:
+        assert len(first.scheduled_requests) == 1
+        assert incoming.status == RequestStatus.WAITING
+        assert incoming.request_id not in manager._group_request_partitions
+
+    apply(sched, first)
+    final_chunk, admitted = sched.schedule().scheduled_requests
+    assert final_chunk.request is blocker and final_chunk.num_new_tokens == 320
+    assert admitted.request is incoming
+    expected = (1, 32736, 33) if enabled else (0, 8192, 8192)
+    assert (admitted.cache_partition, admitted.num_computed_tokens, admitted.num_new_tokens) == expected
+
+
+@pytest.mark.parametrize("in_flight,left,prefix_tokens,wait", [
+    (True, 8192, 32736, True),
+    (False, 8192, 32736, False),
+    (True, 8193, 32736, False),
+    (True, 8192, 24544, False),
+])
+def test_prefill_waits_for_inflight_progress_only_when_one_warm_chunk_can_finish(in_flight, left, prefix_tokens, wait):
+    manager = cache()
+    tokens = list(range(32769))
+    warm(manager, tokens, prefix_tokens, 1)
+    sched = scheduler(manager)
+    blocker = owner(sched, "blocked", 8192 + left, 8192, 1, scheduling_held=True)
+    if in_flight:
+        sched.held_with_inflight_chunk.add(blocker.request_id)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+
+    first = sched.schedule()
+    if wait:
+        assert not first.scheduled_requests
+        assert incoming.request_id not in manager._group_request_partitions
+        sched.held_with_inflight_chunk.clear()
+        first = sched.schedule()
+    step, = first.scheduled_requests
+    assert step.request is incoming
+    assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, 0, 8192)
+
+
+def test_prefill_core_reuses_busy_prefix_after_inflight_chunk_drains(monkeypatch):
+    manager = cache(partitions=4)
+    tokens = list(range(32769))
+    warm(manager, tokens, 32736, 1)
+    sched = scheduler(manager, async_scheduling=True, prefill_chunk_alignment=128)
+    owner(sched, "blocker", 16640, 8192, 1)
+    pending = sched.schedule()
+    sched.advance_after_schedule(pending)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+    cold = Request("cold", list(range(200000, 261441)), max_new_tokens=1)
+    short = Request("short", list(range(300000, 300064)), max_new_tokens=1)
+    sched.add_request(cold)
+    sched.add_request(short)
+
+    chunks = asyncio.Queue(maxsize=PREFILL_CHUNK_QUEUE_CAPACITY)
+    for _ in range(chunks.maxsize - 1):
+        chunks.put_nowait(object())
+    core = PrefillCore.__new__(PrefillCore)
+    core.scheduler = sched
+    core.service = SimpleNamespace(
+        chunks={"blocker": chunks}, requests={"blocker": SimpleNamespace(cancelled=False, error=None)},
+    )
+    core._batch_queue = deque([(1, pending)])
+    monkeypatch.setattr(ReplicaEngineCore, "_try_dispatch_step", lambda self: self.scheduler.schedule())
+
+    first = core._try_dispatch_step()
+    short_step, = first.scheduled_requests
+    assert short_step.request is short and short_step.num_new_tokens == 64
+    assert list(sched.waiting) == [incoming, cold]
+    assert not set((incoming.request_id, cold.request_id)) & manager._group_request_partitions.keys()
+    sched.advance_after_schedule(first)
+    core._batch_queue.popleft()
+    apply(sched, pending)
+    chunks.get_nowait()
+    final, warm_suffix, cold_start = core._try_dispatch_step().scheduled_requests
+
+    assert final.request.request_id == "blocker" and final.num_new_tokens == 256
+    assert warm_suffix.request is incoming
+    assert (warm_suffix.cache_partition, warm_suffix.num_computed_tokens, warm_suffix.num_new_tokens) == (1, 32736, 33)
+    assert cold_start.request is cold and cold_start.num_new_tokens > 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_prefill_long_requests_finish_in_order_within_shared_budget(enabled):
+    manager = cache(enabled=enabled, partitions=4)
+    sched = scheduler(manager)
+    for index in range(4):
+        start = index * 40000
+        sched.add_request(Request(f"cold-{index}", list(range(start, start + 32768)), max_new_tokens=1))
+
+    finished = []
+    for dispatch in range(1, 17):
+        output = sched.schedule()
+        assert sum(step.num_new_tokens for step in output.scheduled_requests) == 8192
+        apply(sched, output)
+        for request in tuple(sched.running):
+            if request.prefill_complete:
+                finished.append((request.request_id, dispatch))
+                sched.finish_prefilled_request(request.request_id)
+
+    assert finished == [("cold-0", 4), ("cold-1", 8), ("cold-2", 12), ("cold-3", 16)]
+    assert not sched.waiting and not sched.running
+    assert not manager._group_request_partitions
+
+
+def test_prefill_preserves_depth_two_pipeline_and_terminal_barriers():
+    manager = cache(partitions=4)
+    sched = scheduler(manager, async_scheduling=True, prefill_chunk_alignment=128)
+    for i, length in enumerate((32768, 24577, 16391, 65)):
+        sched.add_request(Request(str(i), list(range(i * 40000, i * 40000 + length)), max_new_tokens=1))
+    pending = []
+    depth_two = False
+    for _ in range(64):
+        output = sched.schedule()
+        if output.scheduled_requests:
+            assert sum(s.num_new_tokens for s in output.scheduled_requests) <= 8192
+            sched.advance_after_schedule(output)
+            pending.append(output)
+        if pending and (len(pending) == 2 or output.is_empty):
+            depth_two |= len(pending) == 2
+            apply(sched, pending.pop(0))
+        if all(r.prefill_complete for r in sched.running):
+            break
+    assert depth_two and not pending
+    assert all(sched.requests[str(i)].prefill_complete for i in range(4))
+    for i in range(4):
+        sched.finish_prefilled_request(str(i))
+    assert not manager._group_request_partitions
+
+
+def test_blocked_new_admission_does_not_strand_continuation():
+    manager = cache(slots=1)
+    sched = scheduler(manager)
+    sched.add_request(Request("long", list(range(32768)), max_new_tokens=1))
+    apply(sched, sched.schedule())
+    manager.ensure_group_blocks("retained", 32, partition=1)
+    sched.add_request(Request("waiting", list(range(40000, 40064)), max_new_tokens=1))
+    step, = sched.schedule().scheduled_requests
+    assert step.request.request_id == "long"
+    assert list(r.request_id for r in sched.waiting) == ["waiting"]
+    assert manager.group_request_partition("waiting") is None
+
+
+def decode_service(manager):
+    return Service(SimpleNamespace(prefill=(0,), decode=(0,), capacity=32),
+                   SimpleNamespace(node_id="d"), "decode", object(),
+                   SimpleNamespace(kv_cache_manager=manager), None)
+
+
+def ready(manager, request_id):
+    manager.authorize_group_cache_write(request_id)
+    manager.commit_group_cache(request_id)
+
+
+def test_decode_reservation_is_memory_load_before_it_is_compute_load():
+    manager = cache()
+    service = decode_service(manager)
+    manager.reserve_group_cache("future", "future", 1024, prompt_token_count=512, partition=0)
+    manager.reserve_group_cache("active", "active", 128, prompt_token_count=64, partition=1)
+    ready(manager, "active")
+    manager.adopt_group_cache("active")
+    service.requests["future"] = SimpleNamespace(end=0)
+    assert manager.select_group_partition("probe", 1024) == 0
+    assert manager._group_request_tokens["future"] == 512
+    assert manager.dplb_partition_load()[0][0] == 0
+    ready(manager, "future")
+    assert manager.select_group_partition("probe", 1024) == 1
+    assert manager.dplb_partition_load()[0][0] == 1
+
+
+@pytest.mark.parametrize("incoming,selected", [(16, 1), (1536, 0)])
+def test_decode_keeps_count_and_kv_axes_for_runnable_requests(incoming, selected):
+    manager = cache()
+    decode_service(manager)
+    for name, length, partition in (("short", 32, 0), ("long", 2048, 1)):
+        manager.reserve_group_cache(name, name, length + 1, prompt_token_count=length, partition=partition)
+        ready(manager, name)
+        manager.adopt_group_cache(name)
+    assert manager.select_group_partition("probe", incoming) == selected
+
+
+def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
+    manager = cache()
+    service = decode_service(manager)
+    for p in range(2):
+        name = f"receiving-{p}"
+        manager.reserve_group_cache(name, name, 1024, prompt_token_count=512, partition=p)
+        service.requests[name] = SimpleNamespace(end=0)
+    service.requests["receiving-0"].end = 384
+    service.requests["receiving-1"].end = 128
+    assert manager.select_group_partition("probe", 32) == 1
+    service.requests["receiving-0"].end = 0
+    assert manager.select_group_partition("probe", 32) == 0
+
+
+def test_future_decode_owners_still_enforce_capacity_and_uncertain_write_safety():
+    manager = cache(slots=1)
+    decode_service(manager)
+    for p in range(2):
+        manager.reserve_group_cache(str(p), str(p), 128, prompt_token_count=64, partition=p)
+    with pytest.raises(KVCacheCapacityError):
+        manager.reserve_group_cache("overflow", "overflow", 128, prompt_token_count=64)
+    manager.authorize_group_cache_write("0")
+    result = manager.quarantine_group_cache("0")
+    assert result.state is GroupReservationState.QUARANTINED
+    with pytest.raises(RuntimeError, match="native writer"):
+        manager.release_group_cache("0")
+    assert manager.group_request_partition("0") == 0
+    assert not manager.can_ensure_group_blocks("new", 32, partition=0)
+    manager.release_group_cache("0", confirmed_stopped=True)
+    assert manager.can_ensure_group_blocks("new", 32, partition=0)
+
+
+def test_future_arrivals_spread_even_when_none_are_runnable():
+    manager = cache(partitions=4)
+    decode_service(manager)
+    placements = [manager.reserve_group_cache(str(i), str(i), 128, prompt_token_count=64).partition
+                  for i in range(8)]
+    assert sorted(placements.count(p) for p in range(4)) == [2, 2, 2, 2]
+
+
+def test_local_scheduler_retains_original_policy():
+    manager = cache()
+    Scheduler(SchedulerConfig(), manager)
+    assert manager.dplb_partition_load is None

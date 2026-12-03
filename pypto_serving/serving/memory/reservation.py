@@ -126,6 +126,7 @@ class GroupedCacheReservations:
                     partitions=partitions,
                     token_count=prompt_tokens if partitions is not None else None,
                     load_tokens=prompt_tokens,
+                    allocation_tokens=prompt_tokens,
                 )
                 if prefix_hit_tokens:
                     # A cached page may otherwise have only this request as an
