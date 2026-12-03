@@ -222,7 +222,9 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
         )
 
     def _refresh_timers(self) -> None:
-        self._deadline, self._lightweight_at = self.strategy.next_deadlines(self.strategy_factors)
+        self._deadline, self._lightweight_at = self.strategy.next_deadlines(
+            self.strategy_factors, self.registry.is_blocked_on_child,
+        )
 
     def needs_schedule_cycle(self, now_monotonic_s: float) -> bool:
         if self._deadline is not None and self._deadline <= now_monotonic_s:
@@ -257,7 +259,7 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
                     shared_prefix_tokens=min(attempt.prompt, shared_prefixes.get(head, 0)),
                 )
                 view = replace(view, tokens=tokens)
-                if view.ref != except_waiter:
+                if view.ref != except_waiter and not view.blocked_on_child:
                     waiting.append(view.ref)
             views.append(view)
         return SchedulingSnapshot(
@@ -334,6 +336,8 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
                 if session.state is not ProgramState.PAUSED:
                     return f"{action.kind.value}_requires_paused"
                 if action.kind is not TransitionKind.QUEUE:
+                    if session.blocked_on_child:
+                        return "blocked_on_child"
                     session.set_placement(ProgramState.ACTIVE, action.backend_id)
                     head = request_id if request_id is not None else self._first_waiting_id(session.ref)
                     if head is not None:
@@ -374,6 +378,8 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
             raise ValueError(f"duplicate Agent Session Scheduling request: {request_id}")
         self._dirty = True
         self._set_load(replica_load)
+        if native_fallback and self.registry.is_blocked_on_child(metadata.program_id):
+            raise ValueError("Agent Session Scheduling queue is full for a Program blocked on a child")
         session, created = self.registry.materialize(metadata)
         already_waiting = not created and self._first_waiting_id(session.ref) is not None
         self._record_arrival(session, created, request_id, prompt_tokens, retained_request)
@@ -413,6 +419,14 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
         prompt_tokens: int,
         retained_request: RetainedRequestT,
     ) -> None:
+        if (
+            session.blocked_on_child
+            and session.state is ProgramState.ACTIVE
+            and session.status is ProgramStatus.ACTING
+        ):
+            self._transition(
+                TransitionRequest(TransitionKind.PAUSE, session.ref, "blocked_on_child")
+            ).ensure_applied()
         prior_status = session.set_status(ProgramStatus.REASONING)
         now = time.monotonic()
         if created:
@@ -436,6 +450,8 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
         if item is None:
             return False
         session = self.registry.require(item.program)
+        if session.blocked_on_child:
+            return False
         if session.state is ProgramState.PAUSED:
             result = self._transition(
                 TransitionRequest(TransitionKind.RESUME, session.ref, reason, self._replica_id),

@@ -24,8 +24,9 @@ class AgentIdentity:
     program_id: str
     task_id: str | None = None
     parent_program_id: str | None = None
-    blocks_parent: bool = False
-    expected_resume: bool = True
+    blocks_parent: bool | None = None
+    parent_is_inferred: bool = False
+    task_id_is_inferred: bool = False
 
     def __post_init__(self) -> None:
         for name in ("program_id", "task_id", "parent_program_id"):
@@ -39,7 +40,7 @@ class AgentIdentity:
             raise MetadataError("parent_program_id must differ from program_id")
 
 
-def _require_blocking_parent(parent: str | None, blocking: bool, error: str) -> None:
+def _require_blocking_parent(parent: str | None, blocking: bool | None, error: str) -> None:
     if blocking and parent is None:
         raise MetadataError(error)
 
@@ -112,13 +113,12 @@ def _from_hint(hint: dict) -> AgentIdentity:
     fields = _metadata_object(hint, "agent_hint")
     program = _identifier(fields.get("session_id"), "session_id", required_in="agent_hint")
     parent = _text(fields, "parent_session_id")
-    blocking = _flag(fields, "blocks_parent", default=True)
+    blocking = _flag(fields, "blocks_parent")
     _require_blocking_parent(parent, blocking, "blocking agent_hint requires parent_session_id")
     return AgentIdentity(
         program_id=program,
         parent_program_id=parent,
         blocks_parent=blocking,
-        expected_resume=_flag(fields, "expected_resume", default=not blocking),
     )
 
 
@@ -126,8 +126,10 @@ def _from_context(body: dict, client: dict[str, str]) -> AgentIdentity | None:
     session = _text(body, "session_id") or client.get("session_id")
     explicit_program = _text(body, "program_id")
     task = _text(body, "task_id")
+    task_id_is_inferred = False
     if task is None and (not explicit_program or "task_id" not in body):
         task = session
+        task_id_is_inferred = task is not None
 
     member = _member_name(task, _text(body, "agent_id"), "agent_id") or client.get("agent_id")
     if member is None and task is not None:
@@ -145,6 +147,7 @@ def _from_context(body: dict, client: dict[str, str]) -> AgentIdentity | None:
     parent_member = _member_name(task, _text(body, "parent_agent_id"), "parent_agent_id")
     parent_member = parent_member or client.get("parent_agent_id")
     is_subagent = role == "subagent"
+    parent_is_inferred = parent is None and parent_member is None and is_subagent
     if parent is None:
         parent_member = parent_member or ("lead" if is_subagent else None)
         if parent_member is not None:
@@ -153,13 +156,14 @@ def _from_context(body: dict, client: dict[str, str]) -> AgentIdentity | None:
                 parent = f"{namespace}:{parent_member}"
             elif task is not None:
                 parent = _in_task(task, parent_member)
-    blocking = _flag(body, "blocks_parent", "blocking_parent", default=is_subagent)
+    blocking = _flag(body, "blocks_parent", "blocking_parent")
     return AgentIdentity(
         program_id=program,
         task_id=task,
         parent_program_id=parent,
         blocks_parent=blocking,
-        expected_resume=_flag(body, "expected_resume", default=not (blocking and is_subagent)),
+        parent_is_inferred=parent_is_inferred,
+        task_id_is_inferred=task_id_is_inferred,
     )
 
 
@@ -200,11 +204,11 @@ def _identifier(value: object, name: str, *, required_in: str | None = None) -> 
     raise MetadataError(f"{name} must be a string-compatible identifier")
 
 
-def _flag(data: dict, *fields: str, default: bool) -> bool:
+def _flag(data: dict, *fields: str) -> bool | None:
     for name in fields:
         value = data.get(name)
         if value is not None:
             if not isinstance(value, bool):
                 raise MetadataError(f"{name} must be a boolean")
             return value
-    return default
+    return None
