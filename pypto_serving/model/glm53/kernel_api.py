@@ -18,6 +18,7 @@ from pathlib import Path
 import sys
 
 from pypto_serving.config.types import RuntimeConfig
+from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
 
 KERNEL_BATCH = 32
@@ -28,6 +29,19 @@ MAX_CAPACITY = 8192
 # Keep the supported budget range unchanged when reducing query padding.
 MAX_NUM_BATCHED_TOKENS = 8177
 MAX_CONTEXT = 8192
+
+
+def configure_serving(options: ServingOptions) -> ModelServingConfig:
+    parallel = options.parallel_config("overlapped")
+    validate_topology(options.tp_size, options.ep_size, options.dp_size, options.devices)
+    runtime = build_glm53_runtime_config(
+        options.runtime, tp_size=options.tp_size,
+        max_num_running_reqs=options.runtime.max_batch_size,
+        max_num_scheduled_tokens=options.runtime.max_num_batched_tokens,
+        enable_chunk_prefill=options.enable_chunked_prefill,
+        long_prefill_token_threshold=options.long_prefill_token_threshold,
+    )
+    return ModelServingConfig("PyptoGlm53Executor", parallel, runtime)
 
 
 def build_glm53_runtime_config(

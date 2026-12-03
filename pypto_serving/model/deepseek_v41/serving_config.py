@@ -1,0 +1,94 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Resolve V4.1 composite kernel and cache capacities before worker startup."""
+
+from dataclasses import replace
+
+from pypto_serving.config.types import KVCacheGroupSpec
+from pypto_serving.model.deepseek_v41.dspark_runtime import DSPARK_SPECULATIVE_TOKENS
+from pypto_serving.model.deepseek_v41.encoding import V41TextConfig
+from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
+
+
+def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | None) -> int:
+    if legacy_tokens not in (None, 0):
+        raise ValueError("V4.1 requires --speculative-config with method='dspark'")
+    if config is None:
+        return 0
+    if config.get("method") != "dspark":
+        raise ValueError("V4.1 --speculative-config requires method='dspark'")
+    tokens = config.get("num_speculative_tokens")
+    if type(tokens) is not int or tokens != DSPARK_SPECULATIVE_TOKENS:
+        raise ValueError(f"V4.1 DSpark requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}")
+    return tokens
+
+
+def configure(options: ServingOptions) -> ModelServingConfig:
+    from pypto_serving.model.deepseek_v41.npu_runner import (
+        MAX_PREFILL_TOKENS_PER_DP, MissingCompositeInterface, SegmentTopology, load_composite_bindings,
+    )
+    from pypto_serving.model.deepseek_v41.weight_loader import RankPlacement, plan_layers
+
+    runtime = options.runtime
+    text = V41TextConfig.from_dict(options.checkpoint)
+    if options.platform != "a5":
+        raise ValueError("V4.1 M0 serving requires --platform a5")
+    dp = options.dp_size
+    if options.tp_size != 1 or options.ep_size != dp or dp not in (4, 8):
+        raise ValueError("V4.1 serving requires TP1 with matching DP/EP size 4 or 8")
+    lm_head_tp = dp if options.lm_head_tp is None else options.lm_head_tp
+    if type(lm_head_tp) is not int or lm_head_tp not in (1, 2, 4, 8) or dp % lm_head_tp:
+        raise ValueError(
+            f"V4.1 --lm-head-tp must be in (1, 2, 4, 8) and divide DP size {dp}, got {lm_head_tp}"
+        )
+    if text.vocab_size % lm_head_tp:
+        raise ValueError(f"V4.1 --lm-head-tp {lm_head_tp} must divide vocab_size {text.vocab_size}")
+    if runtime.page_size != 128:
+        raise ValueError("V4.1 serving requires --block-size 128")
+    if not 0 < runtime.max_seq_len <= text.max_position_embeddings:
+        raise ValueError("V4.1 --max-model-len must fit the checkpoint position capacity")
+    if runtime.max_batch_size <= 0 or runtime.max_num_batched_tokens <= 0:
+        raise ValueError("V4.1 batch and token capacities must be positive")
+    parallel = options.parallel_config("overlapped", model_local_attention=True)
+    if runtime.max_batch_size > 12 * dp:
+        raise ValueError("V4.1 supports at most 12 requests per DP partition")
+    request_slots = (runtime.max_batch_size + dp - 1) // dp
+    bindings = load_composite_bindings(
+        options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
+    )
+    bindings.require(plan_layers(options.checkpoint), RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
+    if bindings.segment_topology is None:
+        raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
+    groups = tuple(bindings.cache_groups)
+    if not groups or any(not isinstance(group, KVCacheGroupSpec) for group in groups):
+        raise MissingCompositeInterface("V4.1 bindings must provide concrete grouped cache specifications")
+    if any(group.num_partitions != dp for group in groups):
+        raise ValueError(f"V4.1 cache groups must use {dp} logical DP partitions")
+    if len({group.name for group in groups}) != len(groups):
+        raise ValueError("V4.1 cache group names must be unique")
+    prefill = SegmentTopology.for_prefill(
+        dp=dp, max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+        lm_head_tp=lm_head_tp,
+    )
+    step_tokens = min(runtime.max_num_batched_tokens, prefill.capacity)
+    return ModelServingConfig(
+        executor_cls="PyptoDeepSeekV41Executor",
+        parallel=parallel,
+        executor_kwargs={"lm_head_tp_size": lm_head_tp},
+        runtime=replace(
+            runtime, kv_cache_groups=groups, max_num_batched_tokens=step_tokens,
+            max_prefill_tokens_per_request=step_tokens, requires_homogeneous_prefill_decode=True,
+            bounded_decoder_replay=runtime.bounded_decoder_replay,
+            speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
+            prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,
+        ),
+        # Pipelining requires independently owned mutable snapshots and tickets.
+        supports_async_scheduling=False,
+    )

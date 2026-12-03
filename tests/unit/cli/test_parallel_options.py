@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -47,26 +49,63 @@ def test_request_capacity_defaults_reach_scheduler_and_cache(tmp_path, role, spe
     assert config.runtime_config.max_batch_size == expected
 
 
-def test_cli_keeps_generic_model_chunk_sizes_unrestricted():
-    args = _parse_cli_args(
-        ["--model", "model", "--long-prefill-token-threshold", "128"]
-    )
-
-    cli._validate_prefill_chunk_size("qwen", args.long_prefill_token_threshold)
-    assert args.long_prefill_token_threshold == 128
+def test_cli_keeps_generic_model_chunk_sizes_unrestricted(tmp_path):
+    args = _parse_cli_args(["--model", str(tmp_path), "--long-prefill-token-threshold", "128"])
+    assert cli.build_serving_engine_config(args).long_prefill_token_threshold == 128
 
 
-def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract():
-    args = _parse_cli_args(
-        ["--model", "model", "--long-prefill-token-threshold", "128"]
-    )
+def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract(dspark_args):
+    config = cli.build_serving_engine_config(dspark_args("--long-prefill-token-threshold", "128"))
+    assert config.runtime_config.max_prefill_tokens_per_request == 128
 
-    cli._validate_prefill_chunk_size(
-        "deepseek_v4",
-        args.long_prefill_token_threshold,
-        variant="dspark",
-    )
-    assert args.long_prefill_token_threshold == 128
+
+def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
+    config = cli.build_serving_engine_config(dspark_args(ep=8, tokens=7))
+    assert config.runtime_config.num_speculative_tokens == config.executor_kwargs["num_speculative_tokens"] == 7
+    assert config.executor_kwargs["lm_head_tp_size"] == 4
+    with pytest.raises(ValueError, match="DSpark draft count"):
+        cli.build_serving_engine_config(dspark_args(ep=8, tokens=8))
+
+
+@pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
+    ([], 0, 1024, 4),
+    (["--speculative-config", '{"method":"dspark","num_speculative_tokens":5}',
+      "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 5, 512, 2),
+])
+def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypatch, flags, tokens, budget, head_tp):
+    from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+    from pypto_serving.model.deepseek_v41 import npu_runner
+
+    model = tmp_path / "checkpoint"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "model_type": "deepseek_v41_text", "vocab_size": 32, "hidden_size": 8,
+            "num_hidden_layers": 1, "num_attention_heads": 1, "head_dim": 8,
+            "max_position_embeddings": 2048, "hc_mult": 1, "rms_norm_eps": 1e-6,
+            "compress_ratios": [0], "kv_source_layer_ids": [], "index_source_layer_ids": [],
+        },
+    }))
+    alias = tmp_path / "served-alias"
+    alias.symlink_to(model, target_is_directory=True)
+    group = KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16), 8, num_partitions=4)
+    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology.for_decode(dp=4))
+    load = Mock(return_value=bindings)
+    monkeypatch.setattr(npu_runner, "load_composite_bindings", load)
+
+    args = _parse_cli_args(["--model", str(alias), "--platform", "a5", "--devices", "4,5,6,7",
+                            "--dp", "4", "--ep", "4", "--async-scheduling", *flags])
+    config = cli.build_serving_engine_config(args)
+    load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=4)
+    assert config.model_id == alias.name and config.model_dir == str(model)
+    assert config.executor_cls == "PyptoDeepSeekV41Executor"
+    assert config.executor_kwargs["lm_head_tp_size"] == head_tp
+    assert config.device_id == 4 and config.worker_device_ids() == (4, 5, 6, 7)
+    assert config.runtime_config.kv_cache_groups == (group,)
+    assert config.runtime_config.num_speculative_tokens == tokens
+    assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget
+    assert config.async_scheduling is False
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(
@@ -182,25 +221,14 @@ def test_generate_config_defaults_to_greedy(options):
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
-def test_dspark_topology_accepts_the_8_card_and_16_card_worlds(tp):
+def test_dspark_topology_accepts_the_8_card_and_16_card_worlds(tp, dspark_args):
     # Attention TP determines cache partitions; expert parallelism spans the world.
     for ep in (8, 16):
-        dp = ep // tp
-        devices = ",".join(str(device) for device in range(ep))
-        args = _parse_cli_args(
-            [
-                "--model", "model",
-                "--dp", str(dp),
-                "--ep", str(ep),
-                "--tp", str(tp),
-                "--devices", devices,
-                "--block-size", "32",
-                "--max-num-seqs", "8",
-                "--max-model-len", "1024",
-            ]
-        )
-
-        cli._validate_dspark_topology(args)
+        config = cli.build_serving_engine_config(dspark_args("--max-num-seqs", "8", ep=ep, tp=tp))
+        assert config.parallel_config.replica_device_groups == (tuple(range(ep)),)
+        assert {group.num_partitions for group in config.runtime_config.kv_cache_groups} == {ep // tp}
+        assert config.executor_cls == "PyptoDeepSeekV4DSparkExecutor"
+        assert config.executor_kwargs["num_speculative_tokens"] == 0
 
 
 @pytest.mark.parametrize("requested", [None, "", "diagnostic-output"])
@@ -226,33 +254,26 @@ def test_worker_only_exports_explicit_build_directory(monkeypatch, requested):
     ("prefill", 8192, 8192, (145, 517, 517)), ("decode", 2048, 128, (35, 77, 77)),
     ("decode", 16384, 8192, (35, 77, 77)), (None, 8192, 8192, (1041, 4101, 4101)),
 ])
-def test_role_specific_state_rings_do_not_change_the_chunk_contract(role, budget, threshold, pages):
-    argv = ["--model", "model", "--max-model-len", "1048576", "--max-num-batched-tokens", str(budget),
-            "--long-prefill-token-threshold", str(threshold),
-            "--speculative-config", '{"method":"dspark","num_speculative_tokens":7}']
+def test_role_specific_state_rings_do_not_change_the_chunk_contract(dspark_args, role, budget, threshold, pages):
+    argv = ["--max-model-len", "1048576", "--max-num-batched-tokens", str(budget),
+            "--long-prefill-token-threshold", str(threshold)]
     if role:
         argv += ["--pd-role", role]
-    runtime = cli._build_runtime_config(_parse_cli_args(argv), model_family="deepseek_v4",
-        config_data={"num_hidden_layers": 43, "compress_ratios": [0, 0] + [4] * 21 + [128] * 20})
+    runtime = cli.build_serving_engine_config(dspark_args(*argv, tokens=7)).runtime_config
     assert runtime.max_prefill_tokens_per_request == (min(budget, 8192) if role == "decode" else threshold)
     assert tuple(g.max_blocks_per_seq for g in runtime.kv_cache_groups if g.name.endswith("state")) == pages
 
 
 @pytest.mark.parametrize("ep,tp", [(8, 1), (8, 4), (16, 1), (16, 4)])
-def test_dspark_pd_prefix_hits_preserve_partition_request_capacity(ep, tp):
+def test_dspark_pd_prefix_hits_preserve_partition_request_capacity(dspark_args, ep, tp):
     from dataclasses import replace
     from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
 
     partitions = ep // tp
     limit = (16 + partitions - 1) // partitions
-    args = _parse_cli_args([
-        "--model", "model", "--pd-role", "decode", "--ep", str(ep), "--tp", str(tp),
-        "--dp", str(partitions), "--max-num-seqs", "16", "--max-model-len", "2048",
-        "--max-num-batched-tokens", "1024",
-        "--speculative-config", '{"method":"dspark","num_speculative_tokens":7}',
-    ])
-    runtime = cli._build_runtime_config(args, model_family="deepseek_v4",
-        config_data={"num_hidden_layers": 3, "compress_ratios": [0, 4, 128]})
+    args = dspark_args("--pd-role", "decode", "--max-num-seqs", "16", "--max-model-len", "2048",
+                       "--max-num-batched-tokens", "1024", ep=ep, tp=tp, tokens=7)
+    runtime = cli.build_serving_engine_config(args).runtime_config
     assert {g.max_requests_per_partition for g in runtime.kv_cache_groups} == {limit}
     # The physical rings fit the configured local concurrency, while history
     # pages alone could admit more owners to one hot prefix partition.
@@ -298,15 +319,12 @@ def test_dspark_pd_prefix_hits_preserve_partition_request_capacity(ep, tp):
 
 @pytest.mark.parametrize("interval", [0, 128, 2048, 8192, 16384])
 @pytest.mark.parametrize("prefix", [False, True])
-def test_retention_interval_reaches_runtime_and_scheduler(interval, prefix):
-    from pypto_serving.serving.engine.async_engine import EngineConfig
+def test_retention_interval_reaches_runtime_and_scheduler(dspark_args, interval, prefix):
     from pypto_serving.serving.sched.scheduler import SchedulerConfig
 
-    argv = ["--model", "model", "--prefix-cache-retention-interval", str(interval),
-            "--max-num-batched-tokens", "4096",
-            "--speculative-config", '{"method":"dspark","num_speculative_tokens":7}']
-    runtime = cli._build_runtime_config(_parse_cli_args(argv), model_family="deepseek_v4")
-    config = EngineConfig(runtime_config=runtime, enable_prefix_cache=prefix)
+    flag = "--enable-prefix-caching" if prefix else "--no-enable-prefix-caching"
+    config = cli.build_serving_engine_config(dspark_args("--prefix-cache-retention-interval", str(interval),
+                                                         flag, tokens=7))
     runtime = config.resolve_runtime_config()
     assert runtime.prefix_cache_retention_interval == (interval if prefix else 0)
     scheduler = SchedulerConfig(prefix_cache_retention_interval=runtime.prefix_cache_retention_interval)
