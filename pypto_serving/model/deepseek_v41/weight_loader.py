@@ -566,7 +566,7 @@ def _legacy_mxfp4_pair_lut():
 
 
 def load_prefill_layer_weights(model_dir, layer_id, topology, *, max_bundle_bytes=32 << 30,
-                               loaders=None, parallel_experts=False):
+                               loaders=None, parallel_experts=False, executor=None):
     """Load this layer's real Attention/MoE weights for the prefill SP entries.
 
     Full modes own compressor and index-key weights; Reindex owns only index
@@ -575,7 +575,8 @@ def load_prefill_layer_weights(model_dir, layer_id, topology, *, max_bundle_byte
     the loader. Index heads are replicated, matching lib's global INDEX_H.
     """
     return _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes,
-                               swa_only=False, loaders=loaders, parallel_experts=parallel_experts)
+                               swa_only=False, loaders=loaders, parallel_experts=parallel_experts,
+                               executor=executor)
 
 
 def _load_routed_projection(loader, layer_id, rank, ep_size, name):
@@ -658,7 +659,7 @@ def _routed_projection_reservation(loader, layer_id, rank, ep_size, name):
 
 
 def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_only,
-                        include_moe=True, loaders=None, parallel_experts=False):
+                        include_moe=True, loaders=None, parallel_experts=False, executor=None):
     if type(max_bundle_bytes) is not int or max_bundle_bytes <= 0:
         raise ValueError("max_bundle_bytes must be positive")
     attention, moe = [], []
@@ -703,12 +704,19 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
             finally:
                 budget.release(reservation)
 
-        with ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) as executor:
+        if executor is not None:
             for rank, name, weight, scale, held in executor.map(load_routed, jobs):
                 fields, prior = routed[rank]
                 fields["routed_" + name] = weight
                 fields["routed_" + name + "_scale"] = scale
                 routed[rank] = fields, prior + held
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) as pool:
+                for rank, name, weight, scale, held in pool.map(load_routed, jobs):
+                    fields, prior = routed[rank]
+                    fields["routed_" + name] = weight
+                    fields["routed_" + name + "_scale"] = scale
+                    routed[rank] = fields, prior + held
     for rank, loader in enumerate(loaders):
         prefix = f"layers.{layer_id}."
         a, m = {}, {}
@@ -875,17 +883,22 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
         ep_size=topology.world, ep_rank=rank, max_load_bytes=512 << 20,
         native_moe=native_moe,
     ) for rank in range(topology.world))
-    for layer in layers:
-        attention, moe = load_prefill_layer_weights(
-            model_dir, layer.layer_id, topology, max_bundle_bytes=max_bundle_bytes,
-            loaders=loaders, parallel_experts=parallel_experts,
-        )
-        slices = bind_decode_layer_weights(
-            layer, attention, moe, kv_sources=kv_sources, index_sources=index_sources,
-            c2a_sources=c2a_sources,
-        )
-        yield from slices
-        del attention, moe, slices
+    pool = ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) if parallel_experts else None
+    try:
+        for layer in layers:
+            attention, moe = load_prefill_layer_weights(
+                model_dir, layer.layer_id, topology, max_bundle_bytes=max_bundle_bytes,
+                loaders=loaders, parallel_experts=parallel_experts, executor=pool,
+            )
+            slices = bind_decode_layer_weights(
+                layer, attention, moe, kv_sources=kv_sources, index_sources=index_sources,
+                c2a_sources=c2a_sources,
+            )
+            yield from slices
+            del attention, moe, slices
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     # decode_fwd reserves one key/norm slot per index source, although only KV
     # producers have these checkpoint tensors. The trailing four slots are not
     # read by the current graph; initialize them deterministically nonetheless.
@@ -1175,6 +1188,8 @@ class ResidentDecodeWeights:
 class ResidentFullDecodeWeights(ResidentDecodeWeights):
     """Upload contiguous per-rank banks and alias their layer slices for prefill."""
 
+    _PARALLEL_COPY_MIN_BYTES = 64 << 10
+
     def __init__(self, worker, layout, parameter_names, slices):
         from pypto.runtime import StackedDeviceTensor
 
@@ -1186,9 +1201,10 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
         self._slot_shapes = {}
         self._stacked_tensor = StackedDeviceTensor
         pending = {name: set(range(layout.slots(name))) for name in _ALL}
+        copy_pool = ThreadPoolExecutor(max_workers=layout.world) if layout.world > 1 else None
         try:
             for item in slices:
-                self._upload_slice(item, pending)
+                self._upload_slice(item, pending, copy_pool=copy_pool)
             missing = {name: sorted(slots) for name, slots in pending.items() if slots}
             if missing:
                 raise ValueError(f"decode weight upload is missing slots: {missing}")
@@ -1196,8 +1212,11 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
         except BaseException:
             self.close()
             raise
+        finally:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
 
-    def _upload_slice(self, item, pending):
+    def _upload_slice(self, item, pending, *, copy_pool=None):
         name, slot, host = item.name, item.slot, item.value
         if slot not in pending.get(name, ()):
             raise ValueError(f"unexpected or duplicate decode weight slice {name}[{slot}]")
@@ -1228,11 +1247,23 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
             if self._slot_shapes[name] != slot_shape or target.shards[0].dtype != host.dtype:
                 raise ValueError(f"{name} weight slices disagree on shape or dtype")
             slot_bytes = host[0].nbytes
-            for rank, shard in enumerate(target.shards):
-                self.worker.copy_to(
-                    shard.data_ptr, host[rank].data_ptr(), slot_bytes,
-                    dst_offset=slot * slot_bytes, worker_id=rank,
-                )
+            dst_offset = slot * slot_bytes
+            if copy_pool is not None and slot_bytes >= self._PARALLEL_COPY_MIN_BYTES:
+                def _copy_rank(rank_and_shard):
+                    rank, shard = rank_and_shard
+                    self.worker.copy_to(
+                        shard.data_ptr, host[rank].data_ptr(), slot_bytes,
+                        dst_offset=dst_offset, worker_id=rank,
+                    )
+
+                for _ in copy_pool.map(_copy_rank, enumerate(target.shards)):
+                    pass
+            else:
+                for rank, shard in enumerate(target.shards):
+                    self.worker.copy_to(
+                        shard.data_ptr, host[rank].data_ptr(), slot_bytes,
+                        dst_offset=dst_offset, worker_id=rank,
+                    )
         pending[name].remove(slot)
 
     def full(self, name):

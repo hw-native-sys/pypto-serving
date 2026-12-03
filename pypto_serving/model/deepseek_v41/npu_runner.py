@@ -18,15 +18,17 @@ import json
 import logging
 import math
 import os
+import queue
 import subprocess
 import sys
 import time
 import zlib
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from types import MappingProxyType
 from typing import Callable
 
@@ -2913,6 +2915,7 @@ class ResidentDSparkWeights:
                 max_load_bytes=512 << 20, native_moe=native_moe,
             )) for rank in range(world)
         ]
+        copy_pool = ThreadPoolExecutor(max_workers=world) if world > 1 else None
         try:
             # Heads are replicated over EP.  Read them once and upload one copy
             # to every rank; the three draft layers remain rank-local.
@@ -2922,8 +2925,8 @@ class ResidentDSparkWeights:
                 for rank in range(world):
                     shard = worker.alloc_tensor(tuple(value.shape), value.dtype, worker_id=rank)
                     self._owned.append((rank, shard))
-                    self._copy(worker, shard, value, rank)
                     shards.append(shard)
+                self._copy_all_ranks(worker, shards, value, copy_pool=copy_pool)
                 shape, worker_ids = (world, *value.shape), tuple(range(world))
                 if name == "main_proj_weight":
                     self.tensors[name] = _DSparkProjectionWeights(worker, shards, shape, worker_ids)
@@ -2932,11 +2935,17 @@ class ResidentDSparkWeights:
 
             layer_shapes = {}
             layer_handles = {}
-            # Stream one rank/layer at a time.  In particular, do not retain
-            # the 3-layer expert payloads for all EP ranks on the host.
-            for rank, contract in enumerate(contracts):
-                for layer in range(3):
-                    packed = contract.load_layer_packed(layer).tensors
+            # Stream one draft layer at a time across EP ranks, overlapping
+            # rank-local packing and per-rank H2D transfers.
+            for layer in range(3):
+                if copy_pool is not None:
+                    per_rank_packed = list(copy_pool.map(
+                        lambda contract: contract.load_layer_packed(layer).tensors, contracts,
+                    ))
+                else:
+                    per_rank_packed = [contracts[0].load_layer_packed(layer).tensors]
+                copy_jobs = []
+                for rank, packed in enumerate(per_rank_packed):
                     for name, value in packed.items():
                         shape = tuple(value.shape)
                         previous = layer_shapes.get(name)
@@ -2948,11 +2957,25 @@ class ResidentDSparkWeights:
                             handles[rank] = worker.alloc_tensor(
                                 (3, *shape), value.dtype, worker_id=rank)
                             self._owned.append((rank, handles[rank]))
-                        self._copy(
-                            worker, handles[rank], value, rank,
-                            offset=layer * value.numel() * value.element_size(),
-                        )
-                    del packed
+                        copy_jobs.append((
+                            handles[rank], value, rank,
+                            layer * value.numel() * value.element_size(),
+                        ))
+                if copy_pool is not None:
+                    by_rank = [[] for _ in range(world)]
+                    for job in copy_jobs:
+                        by_rank[job[2]].append(job)
+
+                    def _upload_rank(jobs):
+                        for dst, src, rank, offset in jobs:
+                            self._copy(worker, dst, src, rank, offset=offset)
+
+                    for _ in copy_pool.map(_upload_rank, by_rank):
+                        pass
+                else:
+                    for dst, src, rank, offset in copy_jobs:
+                        self._copy(worker, dst, src, rank, offset=offset)
+                del per_rank_packed, copy_jobs
             for name, (shape, dtype) in layer_shapes.items():
                 handles = layer_handles[name]
                 if any(handle is None for handle in handles):
@@ -2962,6 +2985,22 @@ class ResidentDSparkWeights:
         except BaseException:
             self.close()
             raise
+        finally:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
+
+    @classmethod
+    def _copy_all_ranks(cls, worker, shards, source, *, offset=0, copy_pool=None):
+        if copy_pool is not None:
+            def _copy_rank(rank_and_shard):
+                rank, shard = rank_and_shard
+                cls._copy(worker, shard, source, rank, offset=offset)
+
+            for _ in copy_pool.map(_copy_rank, enumerate(shards)):
+                pass
+        else:
+            for rank, shard in enumerate(shards):
+                cls._copy(worker, shard, source, rank, offset=offset)
 
     @staticmethod
     def _copy(worker, destination, source, rank, *, offset=0):
@@ -2986,7 +3025,7 @@ class ResidentDSparkWeights:
 class ResidentDSparkEmbedding:
     """Stream the full target embedding into one device shard per EP rank."""
 
-    def __init__(self, worker, model_dir, world, *, chunk_rows=256):
+    def __init__(self, worker, model_dir, world, *, chunk_rows=2048):
         from pypto.runtime import StackedDeviceTensor
         from .weight_loader import V41WeightLoader
 
@@ -2995,30 +3034,28 @@ class ResidentDSparkEmbedding:
         first = V41WeightLoader(model_dir, tp_size=1, tp_rank=0, ep_size=world, ep_rank=0)
         vocab, hidden = first.config.vocab_size, first.config.hidden_size
         shards = []
+        copy_pool = ThreadPoolExecutor(max_workers=world) if world > 1 else None
         try:
             for rank in range(world):
-                loader = first if rank == 0 else V41WeightLoader(
-                    model_dir, tp_size=1, tp_rank=0, ep_size=world, ep_rank=rank)
                 shard = worker.alloc_tensor((vocab, hidden), torch.bfloat16, worker_id=rank)
                 self._owned.append((rank, shard))
-                row_bytes = hidden * 2
-                for start in range(0, vocab, chunk_rows):
-                    stop = min(start + chunk_rows, vocab)
-                    value = loader.load_rows("embed.weight", start, stop).weight
-                    if value.dtype != torch.bfloat16:
-                        raise ValueError("DSpark target embedding must be BF16")
-                    destination_ptr = shard.data_ptr
-                    if callable(destination_ptr):
-                        destination_ptr = destination_ptr()
-                    worker.copy_to(
-                        destination_ptr, value.data_ptr(), value.numel() * value.element_size(),
-                        dst_offset=start * row_bytes, worker_id=rank,
-                    )
-                    del value
                 shards.append(shard)
+            row_bytes = hidden * 2
+            for start in range(0, vocab, chunk_rows):
+                stop = min(start + chunk_rows, vocab)
+                value = first.load_rows("embed.weight", start, stop).weight
+                if value.dtype != torch.bfloat16:
+                    raise ValueError("DSpark target embedding must be BF16")
+                ResidentDSparkWeights._copy_all_ranks(
+                    worker, shards, value, offset=start * row_bytes, copy_pool=copy_pool,
+                )
+                del value
         except BaseException:
             self.close()
             raise
+        finally:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
         self.tensor = StackedDeviceTensor(tuple(shards), (world, vocab, hidden), tuple(range(world)))
 
     def close(self):
@@ -3231,12 +3268,14 @@ class V41ResidentResources:
                 (dspark_param_names or {}).get("decode"),
             )
         )
+        worker_started = time.perf_counter()
         with ExitStack() as sources:
             worker_kwargs = {}
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
+        _LOG.info("V4.1 distributed worker startup %.2fs", time.perf_counter() - worker_started)
         self.run_config = run_config
         self.host_resources = (input_host, decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
@@ -3316,10 +3355,13 @@ class V41ResidentResources:
                     "V4.1 generation-head ABI differs from the serving binding "
                     f"(declared={self._decode_head_param_names}, missing={missing}, extra={extra})"
                 )
+            engram_started = time.perf_counter()
             self.engram = (None if engram_host is None else self._own(
                 ResidentEngramWeights(self.worker, engram_host, external_domain=use_external_engram)))
             if use_external_engram:
+                _LOG.info("V4.1 engram host domain %.2fs", time.perf_counter() - engram_started)
                 _log_host_memory("engram host domain")
+            cache_dspark_started = time.perf_counter()
             if callable(cache_plan):
                 slots, plan_for_slots = cache_plan(self.worker)
                 cache = allocate_cache_with_retry(
@@ -3355,6 +3397,7 @@ class V41ResidentResources:
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
                 )
+            _LOG.info("V4.1 cache and dspark setup %.2fs", time.perf_counter() - cache_dspark_started)
             if prefill_program is not None:
                 if prefill_param_names is None or prefill_host.full_hidden_size is None:
                     raise ValueError("full prefill binding requires its ABI and metadata")
@@ -4212,16 +4255,67 @@ def prefill_ring_heap(capacity):
     return (2 << 30, attention_heap, 2 << 30, (6 << 30) - attention_heap)
 
 
+def _prefetch_layer_slices(slices_iterable, *, max_buffered_slices=64):
+    """Overlap CPU load/pack of layer i+1 with H2D upload of layer i."""
+    sentinel = object()
+    ready: queue.Queue = queue.Queue(maxsize=max_buffered_slices)
+    stop = Event()
+    error: list[BaseException] = []
+
+    def _producer():
+        try:
+            with closing(slices_iterable) as slices:
+                for item in slices:
+                    while not stop.is_set():
+                        try:
+                            ready.put(item, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop.is_set():
+                        return
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            while True:
+                try:
+                    ready.put(sentinel, timeout=0.05)
+                    break
+                except queue.Full:
+                    if stop.is_set():
+                        break
+
+    worker_thread = Thread(target=_producer, name="v41-weight-prefetch", daemon=True)
+    worker_thread.start()
+    try:
+        while True:
+            item = ready.get()
+            if item is sentinel:
+                break
+            yield item
+        if error:
+            raise error[0]
+    finally:
+        stop.set()
+        while True:
+            try:
+                ready.get_nowait()
+            except queue.Empty:
+                break
+        worker_thread.join()
+
+
 def _stream_decode_weight_slices(model_dir, layout, topology):
     started = time.perf_counter()
     previous_threads = torch.get_num_threads()
     if previous_threads < 8:
         torch.set_num_threads(8)
     try:
-        with closing(iter_decode_weight_slices(
+        slices = iter_decode_weight_slices(
             model_dir, topology, parallel_experts=True, native_moe=layout.native_moe,
-        )) as slices:
-            for item in slices:
+        )
+        with closing(_prefetch_layer_slices(slices)) as prefetched:
+            for item in prefetched:
                 yield item
                 if item.name == "hc_attn_fn":
                     _LOG.info("V4.1 checkpoint layer %d/%d uploaded", item.slot + 1, layout.layers)
