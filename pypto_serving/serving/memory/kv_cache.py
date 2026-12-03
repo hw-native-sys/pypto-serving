@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -219,6 +219,7 @@ class KvCacheManager:
         num_blocks: int | None = None,
         block_size: int = 64,
         enable_prefix_cache: bool = True,
+        enable_dplb: bool = False,
     ) -> None:
         """Create an empty registry of model-specific KV pools."""
         self._pools: dict[str, _CachePool] = {}
@@ -230,6 +231,13 @@ class KvCacheManager:
         self.request_blocks: dict[str, list[KVCacheBlock]] = {}
         self._group_pools: dict[str, _GroupBlockPool] = {}
         self._group_request_partitions: dict[str, int] = {}
+        self.enable_dplb = enable_dplb
+        # PD installs role-specific compute load; allocator capacity checks
+        # continue to count every owner, including remote-write reservations.
+        self.dplb_role = "local"
+        self.dplb_partition_load: Callable[[int, dict | None], dict[int, tuple]] | None = None
+        self._group_request_tokens: dict[str, int] = {}
+        self.dplb_dfx = None
         self._next_group_partition = 0
         self._group_checkpoints: GroupPrefixCheckpoints | None = None
         self.checkpoint_writer = GroupCheckpointWriter(self)
@@ -868,17 +876,49 @@ class KvCacheManager:
         max_cache_hit_tokens: int,
         shareable_group_names: tuple[str, ...] | None = None,
         partition: int | None = None,
-    ) -> tuple[dict[str, list[int]], int, int | None]:
+        load_tokens: int | None = None,
+        allocation_tokens: int | None = None,
+        prefill_target: Callable[[int, int], int] | None = None,
+        probe_slot_blocked_prefixes: bool = False,
+        busy_prefix_wait: tuple[dict[int, tuple[int, int]], Callable[[int, int | None], bool]] | None = None,
+    ) -> tuple[dict[str, list[int]], int, int | None] | None:
+        """Acquire an eligible prefix, or return None when the caller elects to wait."""
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
         if request_id in self._group_request_partitions:
             raise ValueError(f"Request {request_id!r} already owns grouped KV cache blocks")
+        observation = self._dfx_prefix_observation(
+            max_cache_hit_tokens, load_tokens, partition, allocation_tokens, prefill_target=prefill_target,
+        )
+        busy_prefix_targets, prefer_busy_prefix = busy_prefix_wait or (None, None)
+        reusable_busy_prefixes = set() if busy_prefix_targets else None
         best_blocks, best_hit_tokens, best_partition = self.select_group_prefix_blocks(
             block_hashes, max_cache_hit_tokens=max_cache_hit_tokens,
-            shareable_group_names=shareable_group_names, partition=partition)
+            shareable_group_names=shareable_group_names, partition=partition,
+            load_tokens=load_tokens, allocation_tokens=allocation_tokens,
+            prefill_target=prefill_target, probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
+            busy_prefix_targets=busy_prefix_targets, reusable_busy_prefixes=reusable_busy_prefixes,
+            observation=observation,
+        )
+        deferred = bool(reusable_busy_prefixes and prefer_busy_prefix is not None
+                        and prefer_busy_prefix(best_hit_tokens, best_partition))
+        if deferred and observation is not None:
+            observation.update(
+                reason="busy_prefix_wait", selected_group=None, hit_tokens=0,
+                reusable_busy_partitions=sorted(reusable_busy_prefixes),
+                immediate_hit_tokens=best_hit_tokens,
+            )
+        if observation is not None:
+            observation.update(self.dplb_dfx.begin_decision(request_id))
+            self.dplb_dfx.emit("prefix_lookup", **observation)
+        if deferred:
+            return None
         if best_partition is None or not best_hit_tokens:
             return {}, 0, None
         self._group_request_partitions[request_id] = best_partition
+        if self._balances_group_load:
+            self._next_group_partition = (best_partition + 1) % self.group_partition_count
+        self._group_request_tokens[request_id] = max(best_hit_tokens, load_tokens or 0)
         for name, pool in self._group_pools.items():
             owned = best_blocks[name]
             pool.request_blocks[request_id] = list(owned)
@@ -890,14 +930,22 @@ class KvCacheManager:
                 if block.ref_cnt == 0:
                     pool.free_queues[best_partition].remove(block)
                 block.ref_cnt += 1
+        if observation is not None:
+            observation.update(self.dplb_dfx.request_fields(request_id, acquire=True))
+            self.dplb_dfx.emit("placement_commit", **observation, commit_scope="cache_ownership")
+            self._dfx_owner(request_id, "acquired", best_partition,
+                            prompt_tokens=load_tokens, prefix_hit_tokens=best_hit_tokens)
+
         return ({name: [pool.local_block_id(block) for block in best_blocks[name] if block is not None]
                  for name, pool in self._group_pools.items()}, best_hit_tokens, best_partition)
 
     def select_group_prefix_blocks(
         self, block_hashes, *, max_cache_hit_tokens, shareable_group_names=None, partition=None,
-        lookup=None, checkpoint_keys=None,
+        lookup=None, checkpoint_keys=None, load_tokens=None, allocation_tokens=None, prefill_target=None,
+        restore_bytes=None, page_needs_block=None, observation=None, probe_slot_blocked_prefixes=False,
+        busy_prefix_targets=None, reusable_busy_prefixes=None,
     ):
-        """Select the longest complete grouped prefix without mutating ownership.
+        """Select the longest feasible grouped prefix without mutating ownership.
 
         Cache namespaces are rank-local, so every partition is evaluated and
         the partition with the longest hit is selected. Full-history groups
@@ -907,6 +955,11 @@ class KvCacheManager:
         row, so a matching page is self-validating. Partial pages are never
         shared. Sparse rolling rows are completed by ``ensure_group_blocks``
         before they are sent to a worker.
+
+        When probing slot-blocked prefixes, report their hits to
+        ``prefill_target`` so the scheduler can defer single-dispatch requests.
+        For busy partitions, collect candidates meeting the minimum hit and
+        fitting the requested allocation without acquiring cache ownership.
         """
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
@@ -945,24 +998,46 @@ class KvCacheManager:
         max_candidate = max_hit_tokens
         max_candidate -= max_candidate % alignment
         if max_candidate == 0:
+            if observation is not None:
+                observation.update(selected_group=None, reason="no_aligned_prefix", hit_tokens=0)
             return {}, 0, None
 
         best_partition: int | None = None
         best_hit_tokens = 0
+        best_restore_bytes = 0
         best_blocks: dict[str, list[KVCacheBlock | None]] = {}
         candidate_partitions = (
-            range(self.group_partition_count)
+            list(range(self.group_partition_count))
             if partition is None
-            else (partition,)
+            else [partition]
         )
         if partition is not None and not 0 <= partition < self.group_partition_count:
             raise ValueError(f"Invalid cache partition {partition}")
+        if self._balances_group_load:
+            candidate_partitions = self._rank_group_partitions(
+                candidate_partitions, load_tokens or max_hit_tokens, observation=observation,
+            )
+        if observation is not None:
+            observation["ranked"] = list(candidate_partitions)
+            observation["candidates"] = sorted(candidate_partitions)
+            for row in observation["groups"]:
+                if row["group_id"] not in candidate_partitions:
+                    row["exclusion_reasons"].append("explicit_partition")
+                    row["feasible"] = False
         request_limit = next(iter(self._group_pools.values())).spec.max_requests_per_partition
+        needs_block = page_needs_block if page_needs_block is not None else self._prefix_page_needs_block
+        check_capacity = allocation_tokens is not None or prefill_target is not None
         for candidate_partition in candidate_partitions:
-            if (request_limit is not None and
-                    sum(owner == candidate_partition for owner in self._group_request_partitions.values()) >= request_limit):
+            row = observation["groups"][candidate_partition] if observation is not None else None
+            slots_full = (
+                request_limit is not None
+                and sum(owner == candidate_partition for owner in self._group_request_partitions.values()) >= request_limit
+            )
+            if slots_full and not probe_slot_blocked_prefixes:
                 continue
             candidate = max_candidate
+            history_blocks = {}
+            history_page_costs = {}
             for name in selected_names:
                 pool = self._group_pools[name]
                 if pool.spec.sliding_window is not None:
@@ -973,16 +1048,20 @@ class KvCacheManager:
                     pool.spec.max_blocks_per_seq,
                     len(block_hashes[name]),
                 )
-                num_hit_blocks = 0
+                blocks = []
+                page_costs = [0]
                 for block_hash in block_hashes[name][:max_blocks]:
                     block = lookup(pool, candidate_partition, block_hash)
                     if block is None:
                         break
-                    num_hit_blocks += 1
-                candidate = min(candidate, num_hit_blocks * token_capacity)
+                    blocks.append(block)
+                    if check_capacity:
+                        page_costs.append(page_costs[-1] + needs_block(block))
+                history_blocks[name] = blocks
+                history_page_costs[name] = page_costs
+                candidate = min(candidate, len(blocks) * token_capacity)
 
             candidate -= candidate % alignment
-            candidate_blocks: dict[str, list[KVCacheBlock | None]] = {}
             if any(self._group_pools[name].spec.is_checkpoint_state for name in selected_names):
                 # State is materialized at sparse publication boundaries, not at
                 # every computed token. Validate only resident joint candidates.
@@ -992,9 +1071,10 @@ class KvCacheManager:
                                      if key[0] == candidate_partition and key[1] <= candidate}, reverse=True)
             else:
                 candidates = range(candidate, 0, -alignment)
-            candidate = 0
+            if row is not None:
+                row.update(prefix_hit_tokens=0, prefix_status="evaluated")
+                initial_exclusions = len(row["exclusion_reasons"])
             for boundary in candidates:
-                candidate = boundary
                 candidate_blocks = {}
                 valid = True
                 for name, pool in self._group_pools.items():
@@ -1002,48 +1082,77 @@ class KvCacheManager:
                         candidate_blocks[name] = []
                         continue
                     token_capacity = pool.spec.spec.token_capacity
-                    end_block = candidate // token_capacity
+                    end_block = boundary // token_capacity
                     if end_block > len(block_hashes[name]):
                         valid = False
                         break
 
                     if pool.spec.sliding_window is None:
-                        if end_block > pool.spec.max_blocks_per_seq:
-                            valid = False
-                            break
-                        selected: list[KVCacheBlock | None] = []
-                        lookup_indices = range(end_block)
-                    else:
-                        table_size = min(end_block, pool.spec.max_blocks_per_seq)
-                        selected = [None] * table_size
-                        tail_blocks = min(
-                            end_block,
-                            pool.spec.sliding_window // token_capacity,
-                        )
-                        lookup_indices = range(end_block - tail_blocks, end_block)
+                        blocks = history_blocks[name]
+                        del blocks[end_block:]
+                        candidate_blocks[name] = blocks
+                        continue
 
-                    for block_index in lookup_indices:
+                    table_size = min(end_block, pool.spec.max_blocks_per_seq)
+                    selected: list[KVCacheBlock | None] = [None] * table_size
+                    tail_blocks = min(end_block, pool.spec.sliding_window // token_capacity)
+                    for block_index in range(end_block - tail_blocks, end_block):
                         block_hash = block_hashes[name][block_index]
                         block = lookup(pool, candidate_partition, block_hash)
                         if block is None:
                             valid = False
                             break
-                        if pool.spec.sliding_window is None:
-                            selected.append(block)
-                        else:
-                            selected[block_index % len(selected)] = block
+                        selected[block_index % len(selected)] = block
                     if not valid:
                         break
                     candidate_blocks[name] = selected
 
-                if valid:
+                if not valid:
+                    continue
+                target = prefill_target(candidate_partition, boundary) if prefill_target is not None else allocation_tokens
+                if row is not None and not row["prefix_hit_tokens"]:
+                    row["prefix_hit_tokens"] = boundary
+                if slots_full:
                     break
-                candidate = 0
+                if prefill_target is not None and not target:
+                    busy = busy_prefix_targets.get(candidate_partition) if busy_prefix_targets else None
+                    if busy is not None and reusable_busy_prefixes is not None and boundary >= busy[0]:
+                        if not self._prefix_fits_allocation(
+                            candidate_blocks, boundary, candidate_partition, busy[1], needs_block, None,
+                            prefill=True, history_page_costs=history_page_costs,
+                        ):
+                            continue
+                        reusable_busy_prefixes.add(candidate_partition)
+                    if row is not None and "allocation_tokens" not in row:
+                        row["exclusion_reasons"].append("scheduler_partition_limit")
+                        row["feasible"] = False
+                    break
+                if row is not None:
+                    row["prefix_hit_tokens"] = boundary
+                    del row["exclusion_reasons"][initial_exclusions:]
+                    row["feasible"] = not row["exclusion_reasons"]
+                    if prefill_target is not None:
+                        row["allocation_tokens"] = target
+                if target is not None and not self._prefix_fits_allocation(
+                    candidate_blocks, boundary, candidate_partition, target, needs_block, row,
+                    prefill=prefill_target is not None, history_page_costs=history_page_costs,
+                ):
+                    continue
+                missing_bytes = restore_bytes(candidate_blocks) if restore_bytes is not None else 0
+                if row is not None and restore_bytes is not None:
+                    row["restore_bytes"] = missing_bytes
+                if (boundary, -missing_bytes) > (best_hit_tokens, -best_restore_bytes):
+                    best_partition = candidate_partition
+                    best_hit_tokens = boundary
+                    best_restore_bytes = missing_bytes
+                    best_blocks = candidate_blocks
+                break
 
-            if candidate > best_hit_tokens:
-                best_partition = candidate_partition
-                best_hit_tokens = candidate
-                best_blocks = candidate_blocks
+        if observation is not None:
+            reason = "longest_prefix" if best_hit_tokens else "no_prefix"
+            if best_partition is None and any(row["prefix_hit_tokens"] for row in observation["groups"]):
+                reason = "no_feasible_prefix"
+            observation.update(selected_group=best_partition, hit_tokens=best_hit_tokens, reason=reason)
 
         if best_partition is None or best_hit_tokens == 0:
             return {}, 0, None
@@ -1390,12 +1499,12 @@ class KvCacheManager:
                 block.ref_cnt += 1
         return GroupBlockSnapshot(self, tuple(groups))
 
-    def reserve_group_restore_pages(self, keys, partition):
+    def reserve_group_restore_pages(self, keys, partition, *, headroom=1):
         """Reserve externally restored pages through the normal grouped allocator."""
         counts = {}
         for name, _ in keys:
             counts[name] = counts.get(name, 0) + 1
-        if any(self._group_pools[name].num_free_blocks_in(partition) < amount + 1
+        if any(self._group_pools[name].num_free_blocks_in(partition) < amount + headroom
                for name, amount in counts.items()):
             raise KVCacheCapacityError("not enough cache pages for restore and suffix headroom")
         members, pages = {}, {}
@@ -1477,6 +1586,11 @@ class KvCacheManager:
         """Count new pages, including detach-on-write rolling destinations."""
         target = self._logical_group_blocks(pool, token_count)
         owned = pool.request_blocks.get(request_id, ())
+        previous = pool.request_logical_blocks.get(request_id, 0)
+        return self._group_growth_blocks(pool, owned, previous, target)
+
+    @staticmethod
+    def _group_growth_blocks(pool, owned, previous, target, *, is_shared=None):
         if pool.spec.sliding_window is None:
             if target > pool.spec.max_blocks_per_seq:
                 return pool.blocks_per_partition + 1
@@ -1485,20 +1599,45 @@ class KvCacheManager:
         table_size = min(target, pool.spec.max_blocks_per_seq)
         missing = max(0, table_size - len(owned))
         missing += sum(block is None for block in owned[:table_size])
-        previous = pool.request_logical_blocks.get(request_id, 0)
         shared_slots = set()
-        for logical_block in range(previous, target):
-            slot = (
-                logical_block
-                if logical_block < pool.spec.max_blocks_per_seq
-                else logical_block % pool.spec.max_blocks_per_seq
-            )
+        for logical_block in range(max(previous, target - table_size, pool.spec.max_blocks_per_seq), target):
+            slot = logical_block % pool.spec.max_blocks_per_seq
             if slot >= len(owned):
                 continue
             block = owned[slot]
-            if block is not None and block.ref_cnt > 1:
+            if block is not None and (block.ref_cnt > 1 if is_shared is None else is_shared(block)):
                 shared_slots.add(slot)
         return missing + len(shared_slots)
+
+    @staticmethod
+    def _prefix_page_needs_block(block):
+        return block.ref_cnt == 0
+
+    def _prefix_fits_allocation(
+        self, tables, boundary, partition, token_count, needs_block, row, *, prefill, history_page_costs,
+    ):
+        fits = True
+        for name, pool in self._group_pools.items():
+            owned = tables[name]
+            previous = boundary // pool.spec.spec.token_capacity
+            target = self._logical_group_blocks(pool, token_count)
+            pinned = not prefill or pool.spec.preserve_prefill_history
+            required = self._group_growth_blocks(
+                pool, owned, previous, target, is_shared=lambda block: pinned or not needs_block(block),
+            )
+            if name in history_page_costs:
+                required += history_page_costs[name][len(owned)]
+            else:
+                required += sum(needs_block(block) for block in owned if block is not None)
+            if row is not None:
+                capacity = row["capacity"][name]
+                capacity.update(required_blocks=required, required_status="evaluated")
+            if required > pool.num_free_blocks_in(partition):
+                fits = False
+                if row is not None:
+                    row["exclusion_reasons"].append(f"kv_capacity:{name}")
+                    row["feasible"] = False
+        return fits
 
     def _candidate_group_partitions(
         self,
@@ -1524,28 +1663,96 @@ class KvCacheManager:
             )
         ]
 
+    @property
+    def _balances_group_load(self) -> bool:
+        # Prefill uses the same logical request/KV load heuristic as the
+        # ordinary DPLB path.  Its PD-specific policy still controls prefix
+        # affinity and busy-prefix waiting, while this ranking keeps cold
+        # requests and equal-length prefix hits from sticking to group 0.
+        return self.enable_dplb
+
+    def _rank_group_partitions(
+        self, candidates: list[int], token_count: int, *, observation: dict | None = None,
+    ) -> list[int]:
+        """Rank admission by PD work or the local two-dimensional heuristic.
+
+        Short sequences fill concurrency gaps, breaking ties toward larger KV
+        loads. Long sequences fill KV gaps. Exact ties rotate to avoid rank bias.
+        KV ownership never moves after admission. Logical lengths include the
+        full prompt even while chunked prefill has allocated only its first chunk.
+        """
+        if self._balances_group_load and self.dplb_partition_load is not None:
+            if observation is not None:
+                observation["short_sequence"] = None
+            loads = self.dplb_partition_load(token_count, observation)
+            scores = {
+                p: (*loads[p], (p - self._next_group_partition) % self.group_partition_count)
+                for p in candidates
+            }
+            if observation is not None:
+                observation.update(scores=scores, pd_role=self.dplb_role,
+                                   score_order="ascending_lexicographic")
+            return sorted(candidates, key=scores.__getitem__)
+
+        counts = [0] * self.group_partition_count
+        tokens = [0] * self.group_partition_count
+        for request_id, partition in self._group_request_partitions.items():
+            counts[partition] += 1
+            tokens[partition] += self._group_request_tokens.get(request_id, 0)
+        short = token_count * sum(counts) <= sum(tokens)
+        if observation is not None:
+            observation.update(scores={}, short_sequence=short, score_order="ascending_lexicographic")
+
+        def score(partition):
+            rotation = (partition - self._next_group_partition) % self.group_partition_count
+            load = (
+                (counts[partition], -tokens[partition]) if short
+                else (tokens[partition], counts[partition])
+            )
+            result = (*load, rotation)
+            if observation is not None:
+                observation["scores"][partition] = result
+            return result
+
+        return sorted(candidates, key=score)
+
     def select_group_partition(
         self, request_id: str, token_count: int, *, partitions: Sequence[int] | None = None,
+        load_tokens: int | None = None, observation: dict | None = None,
     ) -> int | None:
         """Choose among capacity-qualified partitions, optionally restricted by the caller."""
         candidates = self._candidate_group_partitions(request_id, token_count, partitions)
+        if observation is not None:
+            observation["candidates"] = list(candidates)
         if not candidates:
             return None
         assigned = self._group_request_partitions.get(request_id)
         if assigned is not None:
             return assigned
 
-        first_pool = next(iter(self._group_pools.values()))
-        owned_counts = {
-            partition: sum(
-                request_partition == partition
-                for request_partition in first_pool.request_partitions.values()
-            )
-            for partition in candidates
-        }
-        from .placement import least_loaded_partition
-        partition = least_loaded_partition(candidates, owned_counts, self._next_group_partition,
-                                           self.group_partition_count)
+        if self._balances_group_load:
+            incoming = max(token_count, load_tokens or 0)
+            ranked = self._rank_group_partitions(candidates, incoming, observation=observation)
+            partition = ranked[0]
+            if observation is not None:
+                observation.update(ranked=ranked, rotation_start=self._next_group_partition)
+        else:
+            first_pool = next(iter(self._group_pools.values()))
+            owned_counts = dict.fromkeys(candidates, 0)
+            for owner in first_pool.request_partitions.values():
+                if owner in owned_counts:
+                    owned_counts[owner] += 1
+            from .placement import least_loaded_partition
+            partition = least_loaded_partition(candidates, owned_counts, self._next_group_partition,
+                                               self.group_partition_count)
+            if observation is not None:
+                scores = {
+                    p: (owned_counts[p], 0, (p - self._next_group_partition) % self.group_partition_count)
+                    for p in candidates
+                }
+                observation.update(scores=scores, short_sequence=None, score_order="ascending_lexicographic",
+                                   ranked=sorted(candidates, key=scores.__getitem__),
+                                   rotation_start=self._next_group_partition)
         if partition not in candidates:
             raise RuntimeError("placement selected an ineligible cache partition")
         self._next_group_partition = (partition + 1) % self.group_partition_count
@@ -1576,6 +1783,66 @@ class KvCacheManager:
         token_count: int,
         *,
         partition: int | None = None,
+        load_tokens: int | None = None,
+        partitions: Sequence[int] | None = None,
+    ) -> dict[str, list[int]]:
+        if not self._group_pools or not self._dfx_active():
+            return self._ensure_group_blocks(
+                request_id, token_count, partition=partition, load_tokens=load_tokens,
+                partitions=partitions,
+            )
+        dfx = self.dplb_dfx
+        assigned = self._group_request_partitions.get(request_id)
+        previous_tokens = self._group_request_tokens.get(request_id, 0)
+        observation = (self._dfx_allocation_observation(request_id, token_count, partition, load_tokens, partitions)
+                       if assigned is None else None)
+        try:
+            result = self._ensure_group_blocks(
+                request_id, token_count, partition=partition, load_tokens=load_tokens,
+                partitions=partitions, observation=observation,
+            )
+        except Exception as exc:
+            if observation is None:
+                observation = self._dfx_allocation_observation(request_id, token_count, partition, load_tokens,
+                                                               partitions)
+            dfx.emit("placement_failed", **observation, reason=type(exc).__name__,
+                     placement_committed=False,
+                     owner_present_on_failure=request_id in self._group_request_partitions)
+            raise
+        selected = self._group_request_partitions.get(request_id)
+        if observation is not None:
+            observation.update(dfx.request_fields(request_id, acquire=True))
+            reason = "explicit_partition" if partition is not None else self._dfx_load_reason(observation)
+            dfx.emit("placement_commit", **observation, selected_group=selected, reason=reason,
+                     commit_scope="cache_ownership")
+            self._dfx_owner(request_id, "acquired", selected, allocation_tokens=token_count,
+                            prompt_tokens=load_tokens)
+        else:
+            self._dfx_owner(request_id, "updated", selected, allocation_tokens=token_count,
+                            prompt_tokens=load_tokens, previous_logical_tokens=previous_tokens)
+        return result
+
+    def _dfx_allocation_observation(self, request_id, token_count, partition, load_tokens, partitions):
+        observation = dict(
+            **self.dplb_dfx.begin_decision(request_id), allocation_tokens=token_count,
+            incoming_logical_tokens=max(token_count, load_tokens or 0),
+            prompt_tokens=load_tokens, requested_partition=partition,
+            groups=self._dfx_groups(request_id, token_count), view="policy_logical",
+            policy=self._dfx_policy(), rotation_start=self._next_group_partition,
+        )
+        if partition is not None or partitions is not None:
+            allowed = (partition,) if partition is not None else partitions
+            exclusion = "explicit_partition" if partition is not None else "scheduler_partition_limit"
+            for row in observation["groups"]:
+                if row["group_id"] not in allowed:
+                    row["exclusion_reasons"].append(exclusion)
+                    row["feasible"] = False
+        return observation
+
+    def _ensure_group_blocks(
+        self, request_id: str, token_count: int, *, partition: int | None = None,
+        load_tokens: int | None = None, partitions: Sequence[int] | None = None,
+        observation: dict | None = None,
     ) -> dict[str, list[int]]:
         """Atomically grow all cache groups for a request and return block IDs."""
         if not self._group_pools:
@@ -1604,7 +1871,8 @@ class KvCacheManager:
         selected = (
             partition
             if partition is not None
-            else self.select_group_partition(request_id, token_count)
+            else self.select_group_partition(request_id, token_count, partitions=partitions,
+                                             load_tokens=load_tokens, observation=observation)
         )
         if selected is None or not self.can_ensure_group_blocks(
             request_id,
@@ -1673,6 +1941,7 @@ class KvCacheManager:
                     owned[slot] = self._take_group_block(pool, selected)
             pool.request_logical_blocks[request_id] = max(previous, target)
 
+        self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
         self._maintain_group_checkpoints()
         result = {}
         for name, pool in self._group_pools.items():
@@ -1686,8 +1955,10 @@ class KvCacheManager:
             result[name] = block_ids
         return result
 
-    def release_all_group_requests(self, request_id: str) -> None:
+    def release_all_group_requests(self, request_id: str, *, reason: str = "release") -> None:
         """Release every grouped block owned by a request."""
+        assigned_partition = self._group_request_partitions.get(request_id)
+        logical_tokens = self._group_request_tokens.get(request_id, 0)
         if self._group_checkpoints is not None:
             self._group_checkpoints.release(request_id)
         for pool in self._group_pools.values():
@@ -1704,7 +1975,128 @@ class KvCacheManager:
             self._release_group_blocks(pool, partition, self._group_tail(
                 blocks, end if pool.spec.sliding_window is not None else None))
         self._group_request_partitions.pop(request_id, None)
+        self._group_request_tokens.pop(request_id, None)
         self._maintain_group_checkpoints()
+        if assigned_partition is not None and self._dfx_lifecycle_active(request_id):
+            self.dplb_dfx.emit(
+                "owner_change", **self.dplb_dfx.request_fields(request_id), action="released",
+                group_id=assigned_partition, logical_tokens=logical_tokens, reason=reason,
+                groups=self._dfx_groups(), view="policy_logical",
+            )
+        if reason == "release":
+            self.dfx_terminal(request_id, reason)
+
+    def _dfx_active(self) -> bool:
+        return self.dplb_dfx is not None and self.dplb_dfx.accepting_new_events
+
+    def _dfx_lifecycle_active(self, request_id: str) -> bool:
+        return self.dplb_dfx is not None and self.dplb_dfx.captures_request_lifecycle(request_id)
+
+    def _dfx_policy(self) -> dict:
+        if self.enable_dplb and self.dplb_role == "prefill":
+            return dict(name="pd_prefill_prefix_affinity", version=1, enabled=True)
+        if self.enable_dplb and self.dplb_partition_load is not None:
+            return dict(name=f"pd_{self.dplb_role}_work", version=1, enabled=True)
+        return dict(name="deepinfer_count_length" if self.enable_dplb else "count_rotating",
+                    version=1, enabled=self.enable_dplb)
+
+    def _dfx_groups(self, request_id: str | None = None, token_count: int | None = None) -> list[dict]:
+        if not self._group_pools:
+            return []
+        assigned = self._group_request_partitions.get(request_id)
+        limit = next(iter(self._group_pools.values())).spec.max_requests_per_partition
+        groups = [dict(group_id=p, request_count=0, sum_logical_tokens=0, max_logical_tokens=0,
+                       request_limit=limit, exclusion_reasons=[], capacity={})
+                  for p in range(self.group_partition_count)]
+        for owner, partition in self._group_request_partitions.items():
+            row = groups[partition]
+            length = self._group_request_tokens.get(owner, 0)
+            row["request_count"] += 1
+            row["sum_logical_tokens"] += length
+            row["max_logical_tokens"] = max(row["max_logical_tokens"], length)
+        for row in groups:
+            if assigned is not None and assigned != row["group_id"]:
+                row["exclusion_reasons"].append("existing_owner")
+            if assigned is None and limit is not None and row["request_count"] >= limit:
+                row["exclusion_reasons"].append("request_limit")
+            for name, pool in self._group_pools.items():
+                required = (None if token_count is None
+                            else self._additional_group_blocks(pool, request_id, token_count))
+                free = pool.num_free_blocks_in(row["group_id"])
+                row["capacity"][name] = dict(required_blocks=required, free_blocks=free,
+                                              total_blocks=pool.blocks_per_partition,
+                                              token_capacity=pool.spec.spec.token_capacity,
+                                              max_blocks_per_seq=pool.spec.max_blocks_per_seq,
+                                              required_status=("not_evaluated" if required is None
+                                                               else "evaluated"))
+                if (token_count is not None and pool.spec.sliding_window is None
+                        and self._logical_group_blocks(pool, token_count) > pool.spec.max_blocks_per_seq):
+                    row["exclusion_reasons"].append(f"table_capacity:{name}")
+                if required is not None and required > free:
+                    row["exclusion_reasons"].append(f"kv_capacity:{name}")
+            row["feasible"] = not row["exclusion_reasons"]
+            row["prefix_hit_tokens"] = None
+            row["prefix_status"] = "not_evaluated"
+        return groups
+
+    def _dfx_load_reason(self, observation: dict) -> str:
+        if not self._balances_group_load:
+            return "request_count"
+        if self.dplb_partition_load is not None:
+            return f"{self.dplb_role}_work"
+        return "short_request_count" if observation["short_sequence"] else "long_logical_load"
+
+    def _dfx_prefix_observation(
+        self, max_cache_hit_tokens, load_tokens, partition, allocation_tokens, *, prefill_target=None,
+    ):
+        if not self._dfx_active():
+            return None
+        max_hit_tokens = max(0, int(max_cache_hit_tokens))
+        scope = "prefix_request_limit_only"
+        if prefill_target is not None:
+            scope = "prefill_step"
+        elif allocation_tokens is not None:
+            scope = "prefix_allocation"
+        return dict(
+            groups=self._dfx_groups(), incoming_logical_tokens=load_tokens or max_hit_tokens,
+            prompt_tokens=load_tokens, max_cache_hit_tokens=max_hit_tokens, requested_partition=partition,
+            allocation_tokens=allocation_tokens, rotation_start=self._next_group_partition,
+            policy=self._dfx_policy(), view="policy_logical",
+            feasibility_scope=scope,
+        )
+
+    def _dfx_owner(self, request_id: str, action: str, partition: int, **fields) -> None:
+        if self._dfx_active():
+            if action != "updated":
+                fields["groups"] = self._dfx_groups()
+            self.dplb_dfx.emit(
+                "owner_change", **self.dplb_dfx.request_fields(request_id),
+                action=action, group_id=partition,
+                logical_tokens=self._group_request_tokens.get(request_id, 0),
+                view="policy_logical", **fields,
+            )
+
+    def dfx_baseline(self) -> None:
+        if self._dfx_active():
+            self.dplb_dfx.emit("load_baseline", groups=self._dfx_groups(), policy=self._dfx_policy())
+            for request_id, partition in self._group_request_partitions.items():
+                self.dplb_dfx.request_fields(request_id, acquire=True, preexisting=True)
+                self._dfx_owner(request_id, "baseline", partition)
+
+    def dfx_terminal(self, request_id: str, reason: str) -> None:
+        if self._dfx_lifecycle_active(request_id):
+            self.dplb_dfx.terminal(request_id, reason)
+
+    def dfx_reservation(self, reservation: GroupCacheReservation, action: str) -> None:
+        if self._dfx_active() or (action in {"released", "quarantined"}
+                                  and self._dfx_lifecycle_active(reservation.request_id)):
+            self.dplb_dfx.emit(
+                "reservation_change", **self.dplb_dfx.request_fields(reservation.request_id),
+                reservation_id=reservation.reservation_id, action=action,
+                state=reservation.state.value, group_id=reservation.partition,
+                prompt_tokens=reservation.prompt_token_count, token_capacity=reservation.token_capacity,
+                prefix_hit_tokens=reservation.prefix_hit_tokens,
+            )
 
     @property
     def reservations(self) -> GroupedCacheReservations:
@@ -1733,8 +2125,12 @@ class KvCacheManager:
     def commit_group_cache(self, reservation_id: str, *, valid_from=None) -> GroupCacheReservation:
         return self.reservations.commit_group_cache(reservation_id, valid_from=valid_from)
 
-    def release_group_cache(self, reservation_id: str, *, confirmed_stopped=False) -> GroupCacheReservation:
-        return self.reservations.release_group_cache(reservation_id, confirmed_stopped=confirmed_stopped)
+    def release_group_cache(
+        self, reservation_id: str, *, confirmed_stopped=False, reason="reservation_released",
+    ) -> GroupCacheReservation:
+        return self.reservations.release_group_cache(
+            reservation_id, confirmed_stopped=confirmed_stopped, reason=reason,
+        )
 
     def authorize_group_cache_write(self, reservation_id: str):
         return self.reservations.authorize_group_cache_write(reservation_id)

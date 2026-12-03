@@ -21,6 +21,7 @@ from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
+from .load_balancing import decode_partition_load
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
@@ -83,6 +84,10 @@ class Service:
         self.cache = core.kv_cache_manager
         self.admission = DFirst()
         self.requests, self.terminal = {}, OrderedDict()
+        if role == "decode":
+            self.cache.dplb_role = "decode"
+            self.cache.dplb_partition_load = lambda tokens=0, observation=None: decode_partition_load(
+                self.cache, self.requests, tokens, observation)
         self.peers = PeerPool(len(config.prefill) + len(config.decode))
         self.pins = SourcePins(self.cache)
         self.chunks = {}
@@ -222,6 +227,8 @@ class Service:
         if self.requests.pop(entry.binding.request, None) is None:
             return
         self.chunks.pop(entry.binding.request, None)
+        if self.role == "decode" and entry.reservation is None:
+            self.cache.dfx_terminal(entry.binding.request, "pd_cancelled" if entry.cancelled else "pd_finished")
         self.remember_terminal(entry.binding)
         self.observe("finished", entry, cancelled=entry.cancelled, error=entry.error,
                      p_hit=entry.p_hit, d_hit=entry.reservation.prefix_hit_tokens
