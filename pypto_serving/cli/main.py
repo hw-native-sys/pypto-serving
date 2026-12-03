@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 _VALID_BACKENDS = {"npu"}
 _LEGACY_SERVING_PROFILE_ENV = ("SA_PROFILE_OUTPUT", "SA_PROFILE_LEVEL")
+_DEEPSEEK_V4_OFFLOAD_PREFILL_TOKENS_PER_RANK = 1024
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -122,6 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Instance-wide DDR prefix-cache capacity in bytes; zero disables offload.")
     parser.add_argument("--kv-offload-backend", choices=("simpler",), default="simpler",
                         help="DDR cache storage/transfer backend (default: simpler).")
+    parser.add_argument(
+        "--moe-offload-bytes", type=int, default=0, metavar="BYTES",
+        help="Per-rank HBM budget for routed expert slots on DeepSeek V4 Flash EP2 or EP4. "
+        "Zero selects resident experts (default: 0).",
+    )
     parser.add_argument("--max-model-len", type=int, default=1024, help="Maximum sequence length (prompt + generated; default: 1024).")
     parser.add_argument("--block-size", type=int, default=128, help="KV cache block size (default: 128).")
     parser.add_argument(
@@ -322,6 +328,17 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     devices = parse_device_ids(args.devices, default_device=args.device)
     model_config_data = read_model_config(model_dir)
     model_family = detect_model_family(model_config_data)
+    expert_cache_bytes = getattr(args, "moe_offload_bytes", 0)
+    if expert_cache_bytes < 0:
+        raise ValueError("--moe-offload-bytes must be non-negative")
+    if expert_cache_bytes:
+        if model_family != "deepseek_v4":
+            raise ValueError("--moe-offload-bytes requires a DeepSeek V4 Flash checkpoint")
+        if args.platform != "a2a3":
+            raise ValueError("DeepSeek V4 MoE offload requires --platform a2a3")
+        if args.pd_role or args.speculative_config is not None or args.num_speculative_tokens:
+            raise ValueError("DeepSeek V4 MoE offload requires standalone inference without speculative decoding")
+        executor_kwargs["expert_cache_bytes"] = expert_cache_bytes
     if args.max_num_batched_tokens is None:
         args.max_num_batched_tokens = 1024 if model_family == "deepseek_v41" else 4096
     eplb_config = _resolve_eplb_config(args, model_family, model_config_data)
@@ -634,6 +651,12 @@ def _build_runtime_config(
         max_prefill_tokens_per_request = int(
             kernel_contract.max_prefill_tokens_per_request
         )
+        if getattr(args, "moe_offload_bytes", 0) > 0:
+            ranks = args.expert_parallel_size
+            kv_cache_groups = tuple(dataclasses.replace(group, num_partitions=ranks) for group in kv_cache_groups)
+            max_prefill_tokens_per_request = min(
+                max_prefill_tokens_per_request, ranks * _DEEPSEEK_V4_OFFLOAD_PREFILL_TOKENS_PER_RANK,
+            )
         prefill_chunk_size_choices = PREFILL_CHUNK_SIZE_CHOICES
         requires_homogeneous_prefill_decode = bool(
             kernel_contract.requires_homogeneous_prefill_decode
@@ -915,27 +938,34 @@ def _validate_model_topology(
         return
     if config_data is None:
         config_data = read_model_config(Path(args.model).resolve())
+    offload = getattr(args, "moe_offload_bytes", 0) > 0
     quantization = config_data.get("quantization_config") or {}
     if quantization.get("quant_method") != "compressed-tensors":
+        if offload:
+            raise ValueError("DeepSeek V4 MoE offload requires a W8A8 compressed-tensors checkpoint")
         raise ValueError(
             "DeepSeekV4 serving requires the quantized W8A8 compressed-tensors checkpoint "
             "such as /data/models/dsv4-flash-w8a8; the original checkpoint is too large for 8 NPUs."
         )
+    ranks = parallel_config.expert_parallel_size if offload else 8
     if (
         parallel_config.placement_mode != "overlapped"
-        or parallel_config.data_parallel_size != 8
-        or parallel_config.expert_parallel_size != 8
+        or parallel_config.data_parallel_size != ranks
+        or parallel_config.expert_parallel_size != ranks
         or parallel_config.tensor_parallel_size != 1
+        or (offload and ranks not in (2, 4))
     ):
+        if offload:
+            raise ValueError("DeepSeek V4 MoE offload requires matching DP and EP sizes of 2 or 4 with --tp 1")
         raise ValueError("DeepSeekV4 serving requires --dp 8 --ep 8 with --tp 1 (the default)")
-    if len(parallel_config.devices) != 8:
-        raise ValueError("DeepSeekV4 serving requires exactly 8 NPU device ids")
+    if len(parallel_config.devices) != ranks:
+        raise ValueError(f"DeepSeekV4 serving requires exactly {ranks} NPU device ids")
     if args.block_size != 128:
         raise ValueError("DeepSeekV4 kernels require --block-size 128")
     from pypto_serving.model.deepseek.npu_runner import deepseek_v4_decode_layout
 
     layout = deepseek_v4_decode_layout(_resolve_num_speculative_tokens(args))
-    max_global_batch = layout.ranks * layout.decode_batch
+    max_global_batch = ranks * layout.decode_batch
     if args.max_num_seqs > max_global_batch:
         raise ValueError(
             "DeepSeekV4 decode kernels support at most "
