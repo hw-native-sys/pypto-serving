@@ -23,6 +23,8 @@ import importlib
 import logging
 import os
 from pathlib import Path
+import sys
+import tempfile
 import time
 
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
@@ -50,6 +52,47 @@ def _resolve_lib_root(explicit: str | None = None) -> Path:
     return (Path(__file__).resolve().parents[3] / "pypto-lib").resolve()
 
 
+def _probe_v41_extern_cacheable() -> str | None:
+    """Return an uncacheable reason if V4.1 extern kernels cannot be cached yet."""
+    try:
+        from pypto.runtime import _artifact_sources as artifact_sources  # noqa: PLC0415
+        from pypto.runtime._extern_includes import UnsupportedArtifactInput  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return None
+    package_external = getattr(artifact_sources, "_package_external", None)
+    if package_external is None:
+        return None
+    try:
+        li = importlib.import_module("models.deepseek_v4_1_flash.lightning_indexer")
+        source = getattr(li, "LI_SOURCE", None)
+        includes = getattr(li, "LI_INCLUDES", None)
+        if source is None or includes is None:
+            return None
+        with tempfile.TemporaryDirectory() as tmp:
+            package_external(
+                Path(tmp),
+                {"source": str(source), "extra_include_dirs": [str(p) for p in includes]},
+                0,
+            )
+    except UnsupportedArtifactInput as exc:
+        return str(exc)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _cache_bypass_reason() -> str | None:
+    try:
+        import pypto  # noqa: PLC0415
+
+        stats = pypto.cache_stats()
+        if getattr(stats, "bypasses", 0):
+            return str(getattr(stats, "last_bypass_reason", "unknown"))
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def precompile_v41_programs(
     *,
     platform: str = "a5",
@@ -59,6 +102,7 @@ def precompile_v41_programs(
     chip_runtime: str = "tensormap_and_ringbuffer",
     lm_head_tp: int = 1,
     lib_root: str | Path | None = None,
+    skip_if_uncacheable: bool = False,
 ) -> dict[str, object]:
     """Compile all V4.1 serving L3 programs on CPU into PyPTO's JIT cache."""
     if dp not in (4, 8):
@@ -81,12 +125,40 @@ def precompile_v41_programs(
         ring_heap=prefill_ring_heap(prefill_topology.capacity),
         ring_dep_pool=(16384, 16384, 32764, 16384) if dp == 4 else None,
     )
-    compiler = KernelCompiler(run_config=run_config)
+    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
     load_segment_modules(root, topology)
 
     started = time.perf_counter()
     use_dspark = bool(num_speculative_tokens)
     compiled: dict[str, object] = {}
+
+    # Compile the small generation head first (~3-5s) so toolchain/cache
+    # bypasses fail fast before spending ~10 min on decode and prefill.
+    # prefill_fwd parses sys.argv at import time if not already loaded.
+    old_argv = sys.argv
+    sys.argv = [old_argv[0]]
+    try:
+        head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
+    finally:
+        sys.argv = old_argv
+    compiled["generation_head"] = compiler.compile("v41_generation_head", head_entry)
+    if skip_if_uncacheable:
+        bypass_reason = _cache_bypass_reason()
+        if bypass_reason is not None:
+            _LOG.warning(
+                "Skipping V4.1 decode/prefill CPU precompile because PyPTO JIT cache bypassed: %s",
+                bypass_reason,
+            )
+            return compiled
+        extern_reason = _probe_v41_extern_cacheable()
+        if extern_reason is not None:
+            _LOG.info(
+                "Skipping V4.1 decode/prefill CPU precompile: extern kernel inputs are not yet "
+                "cacheable in this PyPTO build (%s)",
+                extern_reason,
+            )
+            return compiled
+
     if use_dspark:
         dspark_programs, _ = compile_decode_fwd_dspark(compiler, root, topology)
         compiled.update(dspark_programs)
@@ -96,8 +168,6 @@ def precompile_v41_programs(
         compiled["decode"] = decode_program
     prefill_program, _ = compile_prefill_fwd(compiler, root, prefill_topology, dspark=use_dspark)
     compiled["prefill"] = prefill_program
-    head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
-    compiled["generation_head"] = compiler.compile("v41_generation_head", head_entry)
     elapsed = time.perf_counter() - started
     _LOG.info("V4.1 CPU precompile finished in %.2fs (%d programs)", elapsed, len(compiled))
 
@@ -132,6 +202,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--lm-head-tp", type=int, default=1)
     parser.add_argument("--pypto-lib-root", default=None)
+    parser.add_argument(
+        "--skip-if-uncacheable",
+        action="store_true",
+        help="Skip decode/prefill precompilation if the active PyPTO build bypasses caching for them.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s | %(message)s")
@@ -143,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         chip_runtime=args.chip_runtime,
         lm_head_tp=args.lm_head_tp,
         lib_root=args.pypto_lib_root,
+        skip_if_uncacheable=args.skip_if_uncacheable,
     )
     return 0
 

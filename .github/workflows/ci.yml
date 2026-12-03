@@ -338,7 +338,8 @@ jobs:
             PYPTO_LIB_ROOT="$GITHUB_WORKSPACE/dspark-lib" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
-            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 5
+            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 5 \
+            --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"

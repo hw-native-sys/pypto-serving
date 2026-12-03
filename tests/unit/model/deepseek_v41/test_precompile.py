@@ -54,8 +54,9 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config):
+        def __init__(self, *, run_config, canonicalize_devices=False):
             self.run_config = run_config
+            self.canonicalize_devices = canonicalize_devices
 
         def compile(self, name, entry, **kwargs):
             calls.append((name, self.run_config.distributed_config.device_ids, self.run_config.distributed_config.runtime))
@@ -86,7 +87,37 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
 
     assert set(compiled) == {"decode", "prefill", "generation_head"}
     assert calls == [
+        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph"),
         ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph"),
         ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph"),
-        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph"),
     ]
+
+
+def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
+    calls = []
+
+    class _FakeCompiler:
+        def __init__(self, *, run_config, canonicalize_devices=False):
+            self.run_config = run_config
+
+        def compile(self, name, entry, **kwargs):
+            calls.append(name)
+            return SimpleNamespace(name=name)
+
+    monkeypatch.setattr(v41_precompile, "KernelCompiler", _FakeCompiler)
+    monkeypatch.setattr(v41_precompile, "load_segment_modules", lambda root, topo: None)
+    monkeypatch.setattr(
+        v41_precompile.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(l3_generation_head=object()),
+    )
+    monkeypatch.setattr(v41_precompile, "_cache_bypass_reason", lambda: None)
+    monkeypatch.setattr(v41_precompile, "_probe_v41_extern_cacheable", lambda: "symlink in extern")
+
+    compiled = v41_precompile.precompile_v41_programs(
+        platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
+        lib_root="/tmp/fake-lib", skip_if_uncacheable=True,
+    )
+
+    assert set(compiled) == {"generation_head"}
+    assert calls == ["v41_generation_head"]
