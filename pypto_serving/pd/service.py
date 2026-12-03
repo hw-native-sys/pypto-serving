@@ -21,6 +21,7 @@ from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
+from .load_balancing import decode_partition_load
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
@@ -83,6 +84,9 @@ class Service:
         self.cache = core.kv_cache_manager
         self.admission = DFirst()
         self.requests, self.terminal = {}, OrderedDict()
+        if role == "decode":
+            self.cache.dplb_partition_load = lambda tokens=0: decode_partition_load(
+                self.cache, self.requests, tokens)
         self.peers = PeerPool(len(config.prefill) + len(config.decode))
         self.pins = SourcePins(self.cache)
         self.chunks = {}
