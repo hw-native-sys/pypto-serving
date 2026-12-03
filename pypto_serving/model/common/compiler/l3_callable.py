@@ -36,6 +36,9 @@ class L3Callable:
     block_dim: int | None = None
     dispatch_args: tuple[Any, ...] = ()
     param_names: tuple[str, ...] = ()
+    semantic_scope: str | None = None
+    attention_kinds: tuple[str, ...] = ()
+    layer_ids: tuple[int, ...] = ()
 
 
 def callable_param_names(callable_spec: Any) -> tuple[str, ...]:
