@@ -602,7 +602,6 @@ class Service:
         inflight = None
         submitted = False
         prepare_start = pd_diag.now_ns()
-        pd_diag.interval("other", entry.diag_tokenizer_end_ns, end_ns=prepare_start, rid=request)
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             async def call(op, **payload):
                 return await asyncio.wait_for(session.call(op, dict(binding=entry.binding, **payload)),
@@ -661,9 +660,8 @@ class Service:
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.
                         job = await self.worker("submit", plan)
-                    put_submitted = pd_diag.now_ns() if job is not None else None
                     async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing,
-                                     phase=phase, put_submitted=put_submitted):
+                                     phase=phase):
                         try:
                             completion = (await self.progress.wait(job) if job is not None
                                           else Completion(plan_digest, plan.units))
@@ -671,7 +669,6 @@ class Service:
                             if not exc.uncertain:
                                 self.pins.release(request)
                             raise
-                        pd_diag.interval("kv_transfer_wait", put_submitted, **phase)
                         completion.check(plan_digest, plan.units)
                         entry.chunk, entry.end = plan.chunk + 1, plan.end
                         entry.completion_source = "owner_completion" if job is not None else "empty_plan"

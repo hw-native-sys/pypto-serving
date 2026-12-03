@@ -135,6 +135,7 @@ class Server(ServingServer):
             raise ValueError("HTTP peer differs from route binding")
         public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
         entry = self.service.register_http(binding, raw)
+        pd_diag.record_router_duration(request.headers, binding.request, self.service.role)
         if self.service.role == "decode":
             entry.diag_request_start_ns = resolve_started
             entry.diag_resolve_end_ns = pd_diag.now_ns()
@@ -165,6 +166,7 @@ class Server(ServingServer):
                     await asyncio.shield(entry.task)
                     raise
                 response = JSONResponse(dict(request=binding.request, status="ready"))
+                pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="prefill")
                 return response
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
@@ -189,7 +191,9 @@ class Server(ServingServer):
             else:
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
-                response.body_iterator = self.stream(response.body_iterator, binding.request)
+                response.body_iterator = self.stream(response.body_iterator, binding.request, resolve_started)
+            else:
+                pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="decode")
             return response
         except BaseException:
             entry.response_closed = True
@@ -197,7 +201,7 @@ class Server(ServingServer):
             raise
 
     @staticmethod
-    async def stream(iterator, request_id=None):
+    async def stream(iterator, request_id=None, resolve_started=None):
         from contextlib import aclosing
         try:
             output_count = 0
@@ -218,6 +222,7 @@ class Server(ServingServer):
                             output_count += 1
                             timing_outputs = output_count < 4
                     yield chunk
+            pd_diag.interval("http_complete", resolve_started, rid=request_id, role="decode")
         except Exception as exc:
             yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
             yield "data: [DONE]\n\n"

@@ -1,0 +1,19 @@
+{
+  "cluster": "pypto",
+  "model": "pypto",
+  "proxy_source": {
+    "enabled": false
+  },
+  "instances": [
+    {
+      "name": "P0",
+      "role": "prefill",
+      "url": "http://127.0.0.1:8001"
+    },
+    {
+      "name": "D0",
+      "role": "decode",
+      "url": "http://127.0.0.1:8002"
+    }
+  ]
+}

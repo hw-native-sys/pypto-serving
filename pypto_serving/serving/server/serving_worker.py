@@ -53,7 +53,7 @@ from pypto_serving.serving.server.ipc import (
     encode_result,
 )
 from pypto_serving.serving.utils.prefill import pack_prefill_batch
-from pypto_serving.observability import pd_diag
+from pypto_serving.observability import pd_diag, pd_diag_transport
 from pypto_serving.tools.profile import configure_profiler, get_profiler, profile_span
 
 if TYPE_CHECKING:
@@ -1628,10 +1628,12 @@ def _worker_entry(
     cache_capacity,
     profile_output_queue: mp.Queue | None = None,
     services_factory=None,
+    diagnostic_queue=None,
 ):
     """Entry point for the worker subprocess."""
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    pd_diag_transport.set_worker_queue(diagnostic_queue)
 
     # Spawned workers do not inherit the parent's logging config; configure a
     # stderr handler so per-stage progress logs (weight load, preflight) are
@@ -1688,6 +1690,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     input_queue = ctx.Queue()
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
+    diagnostic_queue = ctx.Queue(maxsize=256) if pd_diag.enabled() else None
     ready_event = ctx.Event()
     cache_capacity = ctx.Array("q", 1 + len(config.resolve_runtime_config().kv_cache_groups))
 
@@ -1701,6 +1704,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
             cache_capacity,
             profile_output_queue,
             services_factory,
+            diagnostic_queue,
         ),
         daemon=False,
     )
@@ -1709,6 +1713,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     if on_starting is not None:
         on_starting()
     process.start()
+    if diagnostic_queue is not None:
+        pd_diag_transport.receive_worker_records(diagnostic_queue, process)
     return (
         process,
         input_queue,

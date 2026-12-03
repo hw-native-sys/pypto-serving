@@ -29,6 +29,19 @@ spec.loader.exec_module(diag)
 
 
 class TestDiagnosticContext(unittest.TestCase):
+    def test_router_dispatch_uses_two_elapsed_intervals_from_one_clock(self):
+        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
+            with patch.object(diag.time, "perf_counter_ns", side_effect=[115, 125]):
+                for role in ("prefill", "decode"):
+                    headers = {}
+                    diag.set_router_duration(headers, start_ns=100)
+                    diag.record_router_duration(headers, "request-1", role)
+            events = [call.args[0] for call in emit.call_args_list]
+            self.assertEqual([(e["role"], e["duration_ns"]) for e in events], [("prefill", 15), ("decode", 25)])
+            for malformed in ("", "-15", "bad", "9" * 40):
+                diag.record_router_duration({diag.ROUTER_DURATION_HEADER: malformed}, "request-1", "decode")
+            self.assertEqual(emit.call_count, 2)
+
     def test_nested_measurements_keep_request_and_restore_scope(self):
         with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
             with diag.request_scope("request-1"):
@@ -182,9 +195,10 @@ class TestDiagnosticContext(unittest.TestCase):
             self.assertLess(worker_row.index('data-stage="tp"'), worker_row.index('data-stage="device_forward"'))
             for key, value in (
                 ("req_resolve", "2.000"), ("add_request", "6.000"), ("queue_time", "1.000"),
-                ("hash", "1.000"), ("other", "1.000"), ("detokenizer", "-"),
+                ("hash", "1.000"), ("detokenizer", "-"),
             ):
                 self.assertIn(f'data-stage="{key}">{value}</td>', text)
+            self.assertNotIn('data-stage="other"', text)
 
 
 if __name__ == "__main__":

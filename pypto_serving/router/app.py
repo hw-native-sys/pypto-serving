@@ -144,6 +144,9 @@ class ServingRouter:
             fleet_kwargs["transport_factory"] = transport_factory
         self.fleet = FleetManager(config, self.registry, **fleet_kwargs)
         self.app = FastAPI(title="PyPTO Serving Router", lifespan=self._lifespan)
+        from pypto_serving.observability.pd_diag_transport import install_routes
+
+        install_routes(self.app)
         self.app.state.router = self
 
         self.app.add_api_route("/health", self._health, methods=["GET"])

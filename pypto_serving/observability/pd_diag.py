@@ -13,14 +13,11 @@ import contextvars
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
-import json
-import logging
 import os
 import socket
 import time
 import uuid
 
-_LOG = logging.getLogger("pypto_serving.pd_diag")
 _HOST = socket.gethostname()
 _RUN = uuid.uuid4().hex[:12]
 _RID = contextvars.ContextVar("pd_diag_request", default=None)
@@ -28,6 +25,7 @@ _ADMISSION = contextvars.ContextVar("pd_diag_admission", default=None)
 _PARTS = contextvars.ContextVar("pd_diag_schedule_parts", default=None)
 _WORKER_STEP = contextvars.ContextVar("pd_diag_worker_step", default=None)
 _SAMPLED = contextvars.ContextVar("pd_diag_sampled", default=None)
+ROUTER_DURATION_HEADER = "x-pypto-pd-router-duration-ns"
 
 
 def enabled():
@@ -36,6 +34,21 @@ def enabled():
 
 def now_ns():
     return time.perf_counter_ns() if enabled() else None
+
+
+def set_router_duration(headers, start_ns):
+    if start_ns is not None:
+        headers[ROUTER_DURATION_HEADER] = str(time.perf_counter_ns() - start_ns)
+
+
+def record_router_duration(headers, request_id, role):
+    """Keep the elapsed interval from the router's clock on the selected node."""
+    if not enabled():
+        return
+    value = headers.get(ROUTER_DURATION_HEADER, "")
+    if 0 < len(value) <= 19 and value.isascii() and value.isdecimal() and int(value) < 2**63:
+        _emit({"span": "router", "request_id": request_id, "role": role, "scope": "router_dispatch",
+               "duration_ns": int(value), "status": "ok"})
 
 
 def has_generated_content(value):
@@ -97,17 +110,12 @@ def admission_start(request_id):
 
 
 def _emit(fields):
+    from pypto_serving.observability import pd_diag_transport
+
     try:
-        if not _LOG.handlers:
-            path = os.environ.get("PYPTO_SERVING_PD_DIAG_LOG")
-            handler = logging.FileHandler(path, encoding="utf-8") if path else logging.StreamHandler()
-            handler.setFormatter(logging.Formatter("%(message)s"))
-            _LOG.addHandler(handler)
-            _LOG.setLevel(logging.INFO)
-            _LOG.propagate = False
         row = {"version": 2, "event": "span", "host": _HOST, "pid": os.getpid(),
                "run_id": _RUN, "role": "prefill", **fields}
-        _LOG.info("[PD_DIAG] %s", json.dumps(row, separators=(",", ":")))
+        pd_diag_transport.emit(row)
     except Exception:
         pass
 
@@ -208,14 +216,8 @@ def record_schedule(output, start_ns, end_ns, parts, *, engine_index):
     fields = dict(step_id=output.diag_step_id, engine_index=engine_index,
                   request_ids=[request.request_id for request in requests])
     interval("schedule", start_ns, end_ns=end_ns, **fields)
-    covered = 0
-    right = start_ns
     for name, start, end in sorted(parts, key=lambda part: part[1]):
         interval(f"schedule.{name}", start, end_ns=end, **fields)
-        covered += max(0, end - max(start, right))
-        right = max(right, end)
-    _emit({"span": "schedule.other", "duration_ns": max(0, end_ns - start_ns - covered),
-           "status": "ok", **fields})
     for request in requests:
         queued = request.diag_queue_enter_ns
         if queued is not None and queued <= start_ns:

@@ -340,10 +340,11 @@ class Scheduler:
         self.requests[request.request_id] = request
         if start is not None:
             request.diag_queue_enter_ns = pd_diag.now_ns()
-            pd_diag.interval("other", start, end_ns=hash_started or request.diag_queue_enter_ns,
-                             rid=request.request_id)
+            # Admission and prefix hashing have separate columns in the request breakdown.
+            admission_end = hash_started if hash_started is not None else request.diag_queue_enter_ns
+            pd_diag.interval("add_request", start, end_ns=admission_end, rid=request.request_id)
             if hash_finished is not None:
-                pd_diag.interval("other", hash_finished, end_ns=request.diag_queue_enter_ns,
+                pd_diag.interval("add_request", hash_finished, end_ns=request.diag_queue_enter_ns,
                                  rid=request.request_id)
 
     def admit_prefilled(

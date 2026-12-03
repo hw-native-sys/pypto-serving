@@ -28,21 +28,18 @@ COLUMNS = (
     ("tokenizer", ("请求入口", "tokenizer")),
     ("pd_prepare_wait", ("请求入口", "pd_prepare_wait")),
     ("admission_hash", ("请求入口", "hash")),
-    ("admission_other", ("请求入口", "other")),
     ("add_request", ("请求入口", "add_request")),
     ("queue_time", ("schedule", "queue_time")),
     ("hash", ("schedule", "hash")),
     ("lookup", ("schedule", "lookup")),
     ("ddr_restore", ("schedule", "DDR restore")),
     ("alloc", ("schedule", "alloc")),
-    ("other", ("schedule", "other")),
     ("dispatch", ("schedule", "dispatch")),
     ("forward", ("模型", "forward · Worker")),
     ("tp", ("模型", "TP")),
     ("device_forward", ("模型", "forward · Device")),
     ("sampling", ("模型", "sampling")),
     ("kv_handoff_wait", ("交接", "kv_handoff_wait")),
-    ("kv_transfer_wait", ("交接", "kv_transfer_wait")),
     ("prepare", ("wait_for_save · Step 共享", "prepare")),
     ("put_submit", ("wait_for_save · Step 共享", "put", "submit")),
     ("put_wait", ("wait_for_save · Step 共享", "put", "wait_for_transfer")),
@@ -127,7 +124,6 @@ def request_cells(rows):
             ("tokenizer", "tokenizer"),
             ("pd_prepare_wait", "pd_prepare_wait"),
             ("admission_hash", "hash"),
-            ("admission_other", "other"),
             ("add_request", "add_request"),
             ("queue_time", "schedule.queue_time"),
             ("ddr_restore", "kv.ddr_restore"),
@@ -141,20 +137,8 @@ def schedule_cells(rows):
         "schedule": measure(schedules),
         "dispatch": measure(metrics(rows, "schedule.dispatch")),
     }
-    parts = []
     for key in ("hash", "lookup", "alloc"):
-        events = metrics(rows, f"schedule.{key}")
-        cells[key] = measure(events)
-        parts.extend(events)
-    parents = [interval(row) for row in schedules]
-    ranges = [interval(row) for row in parts]
-    if parents and all(parents) and all(
-        part is not None and any(start <= part[0] <= part[1] <= end for start, end in parents)
-        for part in ranges
-    ):
-        covered = measure(parts) if parts else 0.0
-        if covered is not None and cells["schedule"] is not None:
-            cells["other"] = max(0.0, cells["schedule"] - covered)
+        cells[key] = measure(metrics(rows, f"schedule.{key}"))
     return cells
 
 
@@ -191,7 +175,6 @@ def ttft_breakdown(request, steps, worker, transfers, clock, rid, unique_owner):
         ("add_request", metrics(request, "add_request")),
         ("pd_prepare_wait", metrics(request, "pd_prepare_wait")),
         ("hash", metrics(request, "hash")),
-        ("other", metrics(request, "other")),
         ("排队", metrics(request, "schedule.queue_time")),
         ("调度", []),
         ("派发", []),
@@ -265,7 +248,7 @@ def group_rows(rows):
             for member in row.get("request_ids", []):
                 devices[member, step].append(row)
         elif rid and step is not None and (event.startswith("wait_for_save")
-                                          or event in ("kv_handoff_wait", "kv_transfer_wait")):
+                                          or event == "kv_handoff_wait"):
             transfers[clock, rid, step].append(row)
         elif rid:
             by_request[clock, rid].append(row)
@@ -322,8 +305,7 @@ def group_rows(rows):
                 spans = [row for row in executor_forward[rid, step] if domain(row) == domain(forward[0])]
                 cells["forward"] = measure(metrics(spans, "forward"))
             handoff = transfers[clock, rid, step]
-            for phase in ("kv_handoff_wait", "kv_transfer_wait"):
-                cells[phase] = measure(metrics(handoff, phase))
+            cells["kv_handoff_wait"] = measure(metrics(handoff, "kv_handoff_wait"))
             for key, phase in (
                 ("prepare", ".prepare"),
                 ("put_submit", ".put.submit"), ("put_wait", ".put.wait_for_transfer"),

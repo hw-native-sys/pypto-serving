@@ -196,12 +196,14 @@ class PDCoordinator:
 
         try:
             def headers(peer):
-                return request_headers(request.headers, drop=("content-encoding", "content-type", "x-pd-context"),
+                outgoing = request_headers(request.headers,
+                    drop=("content-encoding", "content-type", "x-pd-context", pd_diag.ROUTER_DURATION_HEADER),
                     extra={SESSION_HEADER: session_id,
                            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
+                pd_diag.set_router_duration(outgoing, diag_start)
+                return outgoing
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
-            pd_diag.interval("router", diag_start, rid=binding.request, role="router")
             p_task.add_done_callback(lambda _: release(endpoints[0].name))
             d_task = asyncio.create_task(send(self.client, self.registry, endpoints[1], path,
                 json=payload, headers=headers(p), timeout=self._timeout(self.config.request_timeout)))

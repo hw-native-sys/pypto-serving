@@ -21,6 +21,7 @@ from typing import Literal
 
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.model.model_family import read_model_config
+from pypto_serving.observability.pd_diag_transport import install_routes as install_pd_diag_routes
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, TokenOutput
@@ -223,6 +224,7 @@ class ServingServer:
             )
 
     def _register_routes(self) -> None:
+        install_pd_diag_routes(self.app)
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
