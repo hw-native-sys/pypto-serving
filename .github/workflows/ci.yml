@@ -306,7 +306,7 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || 'cb8de0ecc7bc2175e00150d577924cc469f1aba8' }}
+          pypto-revision: ${{ inputs.pypto-revision || '524185fea358e3c1489094c12a1b786356b7eb91' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
