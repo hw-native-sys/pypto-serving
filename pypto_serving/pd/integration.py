@@ -124,6 +124,7 @@ class Server(ServingServer):
 
     async def handle(self, request, kind):
         resolve_started = pd_diag.now_ns()
+        metrics = getattr(self.real_engine, "metrics", None)
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
         raw = await request.json()
@@ -156,6 +157,10 @@ class Server(ServingServer):
                 pd_diag.interval("tokenizer", tokenizer_start, end_ns=tokenizer_end, rid=binding.request)
                 entry.diag_request_start_ns = resolve_started
                 entry.diag_tokenizer_end_ns = tokenizer_end
+                if metrics is not None:
+                    metrics.start_request(0, binding.request,
+                                          arrival_monotonic=resolve_started / 1e9,
+                                          num_prompt_tokens=len(tokens))
                 continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                             constraint.to_wire() if constraint else None)
                 entry.task = asyncio.create_task(self.service.prefill(entry, continuation, peer))
@@ -167,6 +172,11 @@ class Server(ServingServer):
                     raise
                 response = JSONResponse(dict(request=binding.request, status="ready"))
                 pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="prefill")
+                if metrics is not None:
+                    metrics.record_output(0, binding.request, completion_tokens=1,
+                                          timestamp=tokenizer_end / 1e9)
+                    metrics.finish_request(0, binding.request, "stop",
+                                           timestamp=tokenizer_end / 1e9)
                 return response
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
@@ -183,6 +193,10 @@ class Server(ServingServer):
             if entry.cancelled:
                 raise ValueError("request cancelled")
             continuation = entry.continuation
+            if metrics is not None:
+                metrics.start_request(0, binding.request,
+                                      arrival_monotonic=resolve_started / 1e9,
+                                      num_prompt_tokens=len(continuation.tokens))
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
             if kind == "chat":
@@ -191,9 +205,13 @@ class Server(ServingServer):
             else:
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
-                response.body_iterator = self.stream(response.body_iterator, binding.request, resolve_started)
+                response.body_iterator = self.stream(
+                    response.body_iterator, binding.request, resolve_started, metrics)
             else:
                 pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="decode")
+                if metrics is not None:
+                    metrics.record_output(0, binding.request, completion_tokens=1)
+                    metrics.finish_request(0, binding.request, "stop")
             return response
         except BaseException:
             entry.response_closed = True
@@ -201,7 +219,7 @@ class Server(ServingServer):
             raise
 
     @staticmethod
-    async def stream(iterator, request_id=None, resolve_started=None):
+    async def stream(iterator, request_id=None, resolve_started=None, metrics=None):
         from contextlib import aclosing
         try:
             output_count = 0
@@ -209,20 +227,26 @@ class Server(ServingServer):
             timing_outputs = request_id is not None and pd_diag.enabled()
             async with aclosing(iterator):
                 async for chunk in iterator:
-                    if timing_outputs and isinstance(chunk, str) and chunk.startswith("data: "):
+                    if isinstance(chunk, str) and chunk.startswith("data: "):
                         try:
                             payload = json.loads(chunk[6:])
                         except ValueError:
                             payload = None
                         if pd_diag.has_generated_content(payload):
                             now = pd_diag.now_ns()
-                            pd_diag.interval("output_interval", last_output, end_ns=now, rid=request_id,
-                                             role="decode", output_index=output_count)
+                            if timing_outputs:
+                                pd_diag.interval("output_interval", last_output, end_ns=now, rid=request_id,
+                                                 role="decode", output_index=output_count)
                             last_output = now
                             output_count += 1
+                            if metrics is not None:
+                                metrics.record_output(0, request_id, completion_tokens=output_count,
+                                                      timestamp=now / 1e9)
                             timing_outputs = output_count < 4
                     yield chunk
             pd_diag.interval("http_complete", resolve_started, rid=request_id, role="decode")
+            if metrics is not None and output_count:
+                metrics.finish_request(0, request_id, "stop")
         except Exception as exc:
             yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
             yield "data: [DONE]\n\n"
