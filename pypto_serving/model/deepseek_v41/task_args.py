@@ -280,6 +280,14 @@ class RequestLedger:
             if request.request_id == request_id
         )
 
+    def _in_flight_min_advance(self, request_id: str) -> int:
+        return sum(
+            1
+            for step in self._in_flight
+            for request in step.requests
+            if request.request_id == request_id
+        )
+
     def _latest_pages(self, request_id: str, owner: RequestProgress) -> Mapping[str, tuple[int, ...]]:
         for step in reversed(self._in_flight):
             for request in step.requests:
@@ -430,7 +438,11 @@ class RequestLedger:
             elif owner.length != start:
                 raise ValueError("decode must continue at the committed position and DP partition")
             tokens = (token, *(() if drafts is None else drafts[key]))
-            if start + len(tokens) > self.max_seq_len:
+            if optimistic:
+                min_anchor = owner.length + self._in_flight_min_advance(key)
+                if start >= self.max_seq_len or min_anchor + len(tokens) > self.max_seq_len:
+                    raise ValueError("decode exceeds sequence capacity")
+            elif start + len(tokens) > self.max_seq_len:
                 raise ValueError("decode exceeds sequence capacity")
             slices.append(RequestSlice(key, partition, owner.slot, start, tokens, owner.prompt_length,
                                        MappingProxyType({name: tuple(ids) for name, ids in pages.items()}),
@@ -441,7 +453,8 @@ class RequestLedger:
         self._in_flight.append(step)
         return step
 
-    def commit(self, step, *, accepted_counts=None):
+    def validate_commit(self, step, *, accepted_counts=None):
+        """Validate a FIFO step completion without mutating ledger state."""
         if not self._in_flight or step is not self._in_flight[0]:
             raise ValueError("stale or foreign forward completion")
         counts = ([len(request.token_ids) for request in step.requests]
@@ -451,16 +464,23 @@ class RequestLedger:
             for request, count in zip(step.requests, counts)
         ):
             raise ValueError("accepted counts must fit each dispatched token span")
+        updates = []
         for request, count in zip(step.requests, counts):
             owner = self.owners[request.request_id]
-            # Rejected proposals still wrote the reserved pages. Retain all
-            # ownership until release, but advance only the accepted prefix.
             next_length = (
                 request.start + count if step.phase == "prefill" else owner.length + count
             )
             if next_length > self.max_seq_len:
                 raise ValueError("committed decode exceeds sequence capacity")
-            owner.length, owner.pages = next_length, request.pages
+            updates.append((owner, next_length, request.pages))
+        return updates
+
+    def commit(self, step, *, accepted_counts=None):
+        updates = self.validate_commit(step, accepted_counts=accepted_counts)
+        for owner, next_length, pages in updates:
+            # Rejected proposals still wrote the reserved pages. Retain all
+            # ownership until release, but advance only the accepted prefix.
+            owner.length, owner.pages = next_length, pages
         self._in_flight.popleft()
         self.epoch += 1
 
@@ -491,13 +511,15 @@ class RequestLedger:
             names = owner.pages.keys() | request.pages.keys()
             owner.pages = MappingProxyType({name: tuple(dict.fromkeys(
                 (*owner.pages.get(name, ()), *request.pages.get(name, ())))) for name in names})
-        # All layer/cache writes are potentially partial. Invalidate the whole
-        # affected request, including its previously committed prefix.
+        # All layer/cache writes are potentially partial. Release requests no
+        # longer referenced by remaining in-flight steps immediately, and defer
+        # only those still in flight while poisoning the ledger.
         still_in_flight = self._in_flight_request_ids()
         affected = [r.request_id for r in step.requests]
-        if any(key in still_in_flight for key in affected):
+        deferred = [key for key in affected if key in still_in_flight]
+        releasable = [key for key in affected if key not in still_in_flight]
+        if releasable:
+            self.release(releasable, reset)
+        if deferred:
             self.poisoned = True
-            self.epoch += 1
-            return
-        self.release(affected, reset)
         self.epoch += 1

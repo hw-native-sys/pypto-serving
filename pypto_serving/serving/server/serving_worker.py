@@ -1820,6 +1820,11 @@ def _worker_entry(
         for index, group in enumerate(groups, 1):
             cache_capacity[index] = sizes.get(group.name, 0)
         cache_capacity[0] = num_pages
+        async_cap_index = 1 + len(groups)
+        if len(cache_capacity) > async_cap_index:
+            cache_capacity[async_cap_index] = (
+                1 if bool(getattr(worker.executor, "supports_async_decode_prepare", False)) else 0
+            )
         # Model weights, compiled kernels and KV-cache objects are now resident.
         # Freeze them so the GC won't rescan them during decode (avoids
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
@@ -1851,7 +1856,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
-    cache_capacity = ctx.Array("q", 1 + len(config.resolve_runtime_config().kv_cache_groups))
+    cache_capacity = ctx.Array("q", 2 + len(config.resolve_runtime_config().kv_cache_groups))
 
     process = ctx.Process(
         target=_worker_entry,

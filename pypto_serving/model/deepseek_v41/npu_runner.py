@@ -1415,6 +1415,7 @@ class V41PreparedDecode:
     request_rows: tuple[int, ...]
     bound_args: tuple[object, ...]
     optimistic: bool = True
+    predecessor_upper_bounds: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -1424,6 +1425,7 @@ class V41PendingDecode:
     prepared: V41PreparedDecode
     step: ForwardStep
     handle: object
+    model_id: str | None = None
 
 
 class V41ModelRunner:
@@ -1720,6 +1722,63 @@ class V41ModelRunner:
             last_sampled=last_sampled, lowered=lowered, request_ranks=request_ranks,
         )
 
+    def _resolve_prepared_decode_plan(
+        self,
+        ledger: RequestLedger,
+        prepared: V41PreparedDecode,
+        *,
+        optimistic: bool,
+    ) -> tuple[
+        tuple[tuple[str, int, int, int, Mapping[str, tuple[int, ...]]], ...],
+        Mapping[str, tuple[int, ...]],
+    ]:
+        """Rebase an optimistically prepared plan if a predecessor already committed."""
+        rebased_requests = []
+        rebased_drafts: dict[str, tuple[int, ...]] = {}
+        ends = []
+        changed = False
+        for key, partition, start, token, pages in prepared.requests:
+            owner = ledger.owners.get(key)
+            if owner is None or owner.length < owner.prompt_length:
+                raise ValueError("decode requires a completed prefill for the same request")
+            if type(start) is not int or owner.partition != partition:
+                raise ValueError("decode must continue at the committed position and DP partition")
+            max_advance = ledger._in_flight_max_advance(key) if optimistic else 0
+            min_advance = ledger._in_flight_min_advance(key) if optimistic else 0
+            if owner.length <= start <= owner.length + max_advance:
+                effective_start = start
+            elif (
+                key in prepared.predecessor_upper_bounds
+                and owner.length + max_advance < start <= prepared.predecessor_upper_bounds[key]
+            ):
+                effective_start = owner.length + max_advance
+                changed = True
+            else:
+                raise ValueError("decode must continue at the committed position and DP partition")
+            state = self.resources.dspark.states.get(key)
+            min_anchor = owner.length + min_advance
+            count = (
+                DSPARK_SPECULATIVE_TOKENS
+                if min_anchor + DSPARK_SPECULATIVE_TOKENS < state.position_limit
+                else 0
+            )
+            drafts = (0,) * count
+            if drafts != prepared.planned_drafts.get(key):
+                changed = True
+            rebased_drafts[key] = drafts
+            rebased_requests.append((key, partition, effective_start, token, pages))
+            ends.append(min(state.position_limit, effective_start + 1 + count))
+        if not changed:
+            return prepared.requests, prepared.planned_drafts
+        validate_page_tables(
+            [pages for _, _, _, _, pages in rebased_requests],
+            [partition for _, partition, _, _, _ in rebased_requests],
+            ends,
+            self.bindings.cache_groups,
+            defer_ownership=True,
+        )
+        return tuple(rebased_requests), MappingProxyType(rebased_drafts)
+
     def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
         """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
         with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
@@ -1735,16 +1794,24 @@ class V41ModelRunner:
                 ledger = self._request_ledger()
                 requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
                 planned_drafts = {}
+                predecessor_upper_bounds: dict[str, int] = {}
+                ends = []
                 for key, _, start, _, _ in requests:
-                    if key not in ledger.owners:
+                    owner = ledger.owners.get(key)
+                    if owner is None or owner.length < owner.prompt_length:
                         raise ValueError("decode requires a completed prefill for the same request")
+                    max_advance = ledger._in_flight_max_advance(key)
+                    if max_advance > 0:
+                        predecessor_upper_bounds[key] = owner.length + max_advance
+                    min_anchor = owner.length + ledger._in_flight_min_advance(key)
                     state = self.resources.dspark.states.get(key)
                     count = (DSPARK_SPECULATIVE_TOKENS
-                             if start + DSPARK_SPECULATIVE_TOKENS < state.position_limit else 0)
+                             if min_anchor + DSPARK_SPECULATIVE_TOKENS < state.position_limit else 0)
                     planned_drafts[key] = (0,) * count
+                    ends.append(min(state.position_limit, start + 1 + count))
                 validate_page_tables(
                     batch.block_ids_by_group, batch.cache_partitions,
-                    [start + 1 + len(planned_drafts[key]) for key, _, start, _, _ in requests],
+                    ends,
                     self.bindings.cache_groups,
                     defer_ownership=True,
                 )
@@ -1760,6 +1827,7 @@ class V41ModelRunner:
                     request_rows=rows,
                     bound_args=bound_args,
                     optimistic=True,
+                    predecessor_upper_bounds=MappingProxyType(predecessor_upper_bounds),
                 )
 
     def dispatch_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> V41PendingDecode:
@@ -1777,10 +1845,13 @@ class V41ModelRunner:
                         f"DSpark decode buffer_slot {prepared.buffer_slot} is already in flight"
                     )
                 ledger = self._request_ledger()
+                requests, planned_drafts = self._resolve_prepared_decode_plan(
+                    ledger, prepared, optimistic=prepared.optimistic,
+                )
                 max_in_flight = len(self.resources.dspark_host_resources.decode_slots)
                 step = ledger.begin_decode(
-                    prepared.requests,
-                    drafts=prepared.planned_drafts,
+                    requests,
+                    drafts=planned_drafts,
                     max_in_flight=max_in_flight,
                     optimistic=prepared.optimistic,
                 )
@@ -1799,7 +1870,12 @@ class V41ModelRunner:
                     except Exception:
                         ledger.poisoned = True
                 raise
-            return V41PendingDecode(prepared=prepared, step=step, handle=handle)
+            return V41PendingDecode(
+                prepared=prepared,
+                step=step,
+                handle=handle,
+                model_id=getattr(getattr(model, "config", None), "model_id", None),
+            )
 
     def reclaim_prepared_decode(self, pending: V41PendingDecode) -> DecodeResult:
         """Wait for an in-flight V4.1 DSpark decode handle, consume outputs, and commit."""
@@ -1824,6 +1900,9 @@ class V41ModelRunner:
                         prepared.request_ranks,
                         prepared.request_rows,
                         buffer_slot=prepared.buffer_slot,
+                        validate_counts=lambda counts: self.ledger.validate_commit(
+                            pending.step, accepted_counts=counts,
+                        ),
                     )
                     self.ledger.commit(
                         pending.step,
@@ -1855,9 +1934,12 @@ class V41ModelRunner:
             self._wait_for_in_flight_decodes()
             with self._lock:
                 ledger = self._request_ledger()
+                requests, planned_drafts = self._resolve_prepared_decode_plan(
+                    ledger, prepared, optimistic=False,
+                )
                 step = ledger.begin_decode(
-                    prepared.requests,
-                    drafts=prepared.planned_drafts,
+                    requests,
+                    drafts=planned_drafts,
                     max_in_flight=1,
                     optimistic=False,
                 )
@@ -1868,6 +1950,9 @@ class V41ModelRunner:
                         prepared.request_ranks,
                         prepared.request_rows,
                         buffer_slot=prepared.buffer_slot,
+                        validate_counts=lambda counts: ledger.validate_commit(
+                            step, accepted_counts=counts,
+                        ),
                     )
                     with profile_span("v41.wait", cat="v41.host", level="verbose"):
                         self.bindings.wait(self.resources)
@@ -4232,7 +4317,10 @@ class V41ResidentResources:
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
             handle = self.worker.submit(program.compiled, *bound_args, config=self.run_config)
-            self._record_first_dispatch("DSpark decode")
+            try:
+                self._record_first_dispatch("DSpark decode")
+            except Exception:
+                _LOG.debug("Ignoring first-dispatch log error after DSpark submit", exc_info=True)
             return handle
 
     def run_dspark_decode_bound(self, bound_args: tuple[object, ...]) -> None:
@@ -4248,7 +4336,13 @@ class V41ResidentResources:
             self._record_first_dispatch("DSpark decode")
 
     def consume_dspark_decode_outputs(
-        self, request_ids, ranks, rows, *, buffer_slot: int = 0,
+        self,
+        request_ids,
+        ranks,
+        rows,
+        *,
+        buffer_slot: int = 0,
+        validate_counts=None,
     ) -> DecodeResult:
         """Read compact Host outputs directly from ``buffer_slot`` and commit DSpark state."""
         with profile_span("v41.V41ResidentResources.consume_dspark_decode_outputs", cat="v41.host", level="verbose"):
@@ -4290,6 +4384,8 @@ class V41ResidentResources:
                 accepted.append(token_ids)
                 counts.append(count)
                 sampled.append(sampled_token)
+            if validate_counts is not None:
+                validate_counts(counts)
             self.dspark.apply_decode_outputs(
                 request_ids, accepted_counts=counts, last_sampled=sampled,
             )
