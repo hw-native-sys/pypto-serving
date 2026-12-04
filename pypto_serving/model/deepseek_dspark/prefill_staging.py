@@ -23,8 +23,8 @@ class PrefillEmbeddingSlot:
         flat = target.view(ranks * rows, *target.shape[2:])
         previous = self.dirty
         self.used_rows = max(self.used_rows, ranks * rows)
-        # An interrupted staging, submission or copy-back can leave any exposed
-        # row dirty. Only a successful forward establishes clean idle groups.
+        # Treat all exposed rows as dirty until the final writer completes.
+        # That is staging for resident activations and copy-back for Host InOut.
         self.dirty = ((0, self.used_rows),)
         for group, length in enumerate(group_lengths):
             if length == rows:
@@ -42,8 +42,8 @@ class PrefillEmbeddingSlot:
             dest.copy_(embedding.unsqueeze(1))
 
     def completed(self, rows: int, group_lengths: tuple[int, ...], tp: int) -> None:
-        # The Lib prefill ABI returns zero x_hc for idle groups. Every row of
-        # an active group (including padding) may have been written by the fwd.
+        # Idle groups are zero after staging and stay zero after the Lib fwd.
+        # Conservatively mark the entire extent of each active group dirty.
         group_rows = tp * rows
         dirty = [(g * group_rows, (g + 1) * group_rows)
                  for g, length in enumerate(group_lengths) if length]

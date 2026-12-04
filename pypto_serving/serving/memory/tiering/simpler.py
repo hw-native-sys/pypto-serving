@@ -156,20 +156,45 @@ class NativeCopy:
         timing = (ctypes.c_uint64 * 3)()
         planned = ctypes.c_size_t()
         prepare_end_ns = time.monotonic_ns()
-        try:
-            code = self.native.copy_cache_batch(self.commands, count, 2 if operation == "store" else 1,
-                                                self.stream, timing, ctypes.byref(planned))
-            if code:
-                raise RuntimeError(f"cache native copy failed: {code}")
-        except BaseException:
-            self.poisoned = True
-            raise
+        self._submit(count, 2 if operation == "store" else 1, timing, planned)
         return dict(pages=tuple(dict(handle=page[0], bytes=size,
                                      stopped=True, native_completed=True)
                                 for page, size in zip(pages, sizes)),
                     started_ns=timing[0], submitted_ns=timing[1], completed_ns=timing[2],
                     prepare_start_ns=prepare_start_ns, prepare_end_ns=prepare_end_ns,
                     native_commands=planned.value)
+
+    def upload(self, name, offset, size):
+        """Copy one contiguous Host extent into the beginning of a resident buffer."""
+        self._check()
+        _, address, extent, region = self.regions[name]
+        if offset < 0 or not 0 < size <= extent or offset + size > self.pool.nbytes:
+            raise ValueError("upload exceeds registered allocation")
+        host = self.pool.base + offset
+        # Keep the width within the A2/A3 2D-copy limit even for a 512 MiB shard.
+        width = 4 << 20
+        rows, tail = divmod(size, width)
+        count = 0
+        if rows:
+            self.commands[count] = Span(address, host, width, rows, width, region)
+            count += 1
+        if tail:
+            end = rows * width
+            self.commands[count] = Span(address + end, host + end, tail, 1, tail, region)
+            count += 1
+        timing = (ctypes.c_uint64 * 3)()
+        self._submit(count, 1, timing, ctypes.c_size_t())
+        return tuple(timing)
+
+    def _submit(self, count, kind, timing, planned):
+        try:
+            code = self.native.copy_cache_batch(self.commands, count, kind,
+                                               self.stream, timing, ctypes.byref(planned))
+            if code:
+                raise RuntimeError(f"cache native copy failed: {code}")
+        except BaseException:
+            self.poisoned = True
+            raise
 
     def close(self):
         if self.closed:
@@ -243,6 +268,8 @@ class CopyService:
                         result = provider.register(*payload)
                     elif operation == "copy_batch":
                         result = provider.copy_batch(*payload)
+                    elif operation == "upload":
+                        result = provider.upload(*payload)
                     elif operation == "stop":
                         result = self._retire(provider)
                     else:

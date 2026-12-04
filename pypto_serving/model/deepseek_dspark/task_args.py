@@ -220,7 +220,7 @@ def _prefill_scratch_sources(runner: DSparkModelRunner) -> dict[str, Any]:
     }
 
 
-def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
+def prefill_task_args(runner: DSparkModelRunner, *, x_hc=None) -> TaskArgs:
     """Build the ``TaskArgs`` for the packed ``l3_prefill_fwd`` dispatch."""
     layout = runner._compiled.layout
     slot_specs = _prefill_slots(
@@ -232,7 +232,9 @@ def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
 
     ta = TaskArgs(stacked=True)
     for name in _PREFILL_TENSOR_ORDER:
-        if name in slot_specs:
+        if name == "x_hc" and x_hc is not None:
+            ta.add_arg(name, x_hc)
+        elif name in slot_specs:
             dtype, shape = slot_specs[name]
             ta.add_slot(Slot(name, Placement.HOST_SHARED, dtype, lambda _, s=shape: s))
         elif name in ("hc_attn_fn", "hc_ffn_fn", "wo_a", "wo_b", "csa_weights_proj"):
