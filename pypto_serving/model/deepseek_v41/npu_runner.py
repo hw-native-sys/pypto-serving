@@ -157,62 +157,6 @@ class DecodeCachePlan:
         raise ValueError(f"unknown V4.1 cache field: {name}")
 
 
-def cache_bytes_per_rank(plan: DecodeCachePlan) -> int:
-    """Count the physical pool, including pages hidden from the scheduler."""
-    return sum(torch.Size(spec.shape[1:]).numel() * torch.empty((), dtype=spec.dtype).element_size()
-               for spec in plan.buffers)
-
-
-def make_post_resident_cache_planner(layers, groups, *, max_seq_len, abi,
-                                     utilization, max_request_slots,
-                                     reserved_bytes_per_rank, requested_pages=None):
-    """Build a V4-style post-resident cache planner for one persistent worker.
-
-    The caller must charge every layer scratch allocation that follows cache
-    allocation in ``reserved_bytes_per_rank``. Group capacities remain unset
-    until the worker reports HBM; the scheduler sees only non-padding pages.
-    """
-    if (not isinstance(utilization, (float, int)) or not 0 < utilization <= 1
-            or type(max_request_slots) is not int or max_request_slots <= 0
-            or type(reserved_bytes_per_rank) is not int or reserved_bytes_per_rank <= 0
-            or requested_pages is not None and (type(requested_pages) is not int or requested_pages <= 0)):
-        raise ValueError("invalid post-resident cache budget")
-    if any(group.num_blocks is not None for group in groups):
-        raise ValueError("dynamic cache groups must not fix scheduler block counts")
-    window_pages = groups[0].max_blocks_per_seq
-
-    def plan_for_slots(slots):
-        return plan_decode_cache_pools(
-            layers, groups, max_seq_len=max_seq_len,
-            primary_num_blocks=slots * window_pages,
-            request_slots=slots, abi=abi)
-
-    one, two = plan_for_slots(1), plan_for_slots(2)
-    one_bytes, two_bytes = cache_bytes_per_rank(one), cache_bytes_per_rank(two)
-    slot_bytes = two_bytes - one_bytes
-    fixed_bytes = one_bytes - slot_bytes
-    if slot_bytes <= 0 or fixed_bytes <= 0:
-        raise ValueError("cache shape does not scale linearly with request slots")
-
-    def choose(worker):
-        budgets = []
-        for rank in range(one.buffers[0].shape[0]):
-            free_bytes, total_bytes = worker.device_memory_info(rank)
-            if not 0 <= free_bytes <= total_bytes:
-                raise ValueError("device memory report is inconsistent")
-            used_bytes = total_bytes - free_bytes
-            budgets.append(int(total_bytes * utilization) - used_bytes - reserved_bytes_per_rank)
-        available = min(budgets)
-        if available < fixed_bytes + slot_bytes:
-            raise MemoryError("post-resident HBM cannot hold one V4.1 cache request slot")
-        slots = min(max_request_slots, (available - fixed_bytes) // slot_bytes)
-        if requested_pages is not None:
-            slots = min(slots, requested_pages // window_pages)
-        if slots < 1:
-            raise MemoryError("configured cache pages cannot hold one V4.1 request slot")
-        return slots, plan_for_slots
-
-    return choose
 
 
 def allocate_cache_with_retry(worker, requested_slots, plan_for_slots, state_reset, page_resets):
@@ -3677,16 +3621,6 @@ class ResidentDSparkCache:
                 self.worker.free_stacked_tensor(tensor)
                 setattr(self, name, None)
 
-
-@dataclass(frozen=True)
-class _DSparkDeviceState:
-    slot_ids: object
-    generations: object
-    tokens: object
-    meta: object
-
-    def __getitem__(self, name):
-        return getattr(self, {"state_tokens": "tokens", "state_meta": "meta"}.get(name, name))
 
 
 class ResidentDSparkBuffers:

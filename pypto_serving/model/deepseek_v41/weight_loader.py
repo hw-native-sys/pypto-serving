@@ -988,16 +988,6 @@ def _destination_shape(layout, name, source_shape):
     return (slots, *source_shape)
 
 
-def estimate_decode_weight_bytes(layout, geometry):
-    """Budget all 40-layer shared tensors before reading checkpoint payloads."""
-    if set(geometry) != _ALL:
-        raise ValueError("decode weight geometry must cover exactly the lib weight fields")
-    total = 0
-    for name, (shape, dtype) in geometry.items():
-        destination = _destination_shape(layout, name, shape)
-        total += torch.Size(destination).numel() * torch.empty((), dtype=dtype).element_size()
-    return total
-
 
 @dataclass(frozen=True)
 class DecodeWeightLayout:

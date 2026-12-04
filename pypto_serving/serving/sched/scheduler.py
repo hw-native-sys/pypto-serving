@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
-from pypto_serving.config.types import KVCacheGroupSpec
+from pypto_serving.config.types import KVCacheGroupSpec, RuntimeConfig
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.memory.kv_cache import GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager
 
@@ -70,6 +70,46 @@ class SchedulerConfig:
     async_scheduling: bool = False
     # Prefill-only execution retains cache until explicitly finished.
     stop_after_prefill: bool = False
+
+    @classmethod
+    def from_runtime(
+        cls,
+        runtime: RuntimeConfig,
+        *,
+        max_num_running_reqs: int,
+        max_num_scheduled_tokens: int,
+        long_prefill_token_threshold: int,
+        enable_prefix_cache: bool,
+        enable_chunk_prefill: bool,
+        supports_stochastic_speculation: bool,
+        async_scheduling: bool,
+    ) -> "SchedulerConfig":
+        """Build a scheduler config from runtime limits plus engine-level switches.
+
+        Every limit the scheduler shares with ``RuntimeConfig`` is read from *runtime*
+        here, so the runtime-to-scheduler mapping has exactly one home.
+        """
+        return cls(
+            max_num_running_reqs=max_num_running_reqs,
+            max_num_scheduled_tokens=max_num_scheduled_tokens,
+            long_prefill_token_threshold=long_prefill_token_threshold,
+            max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
+            prefill_chunk_alignment=runtime.prefill_chunk_alignment,
+            prefill_chunk_size_choices=runtime.prefill_chunk_size_choices,
+            max_seq_len=runtime.max_seq_len,
+            enable_prefix_cache=enable_prefix_cache,
+            enable_chunk_prefill=enable_chunk_prefill,
+            num_speculative_tokens=runtime.num_speculative_tokens,
+            supports_stochastic_speculation=supports_stochastic_speculation,
+            supports_chunked_prefill_with_speculation=(
+                runtime.supports_chunked_prefill_with_speculation
+            ),
+            speculative_prefix_cache_replay_tokens=runtime.speculative_prefix_cache_replay_tokens,
+            prefix_cache_replay_before_hit=runtime.prefix_cache_replay_before_hit,
+            prefix_cache_retention_interval=runtime.prefix_cache_retention_interval,
+            requires_homogeneous_prefill_decode=runtime.requires_homogeneous_prefill_decode,
+            async_scheduling=async_scheduling,
+        )
 
     def __post_init__(self) -> None:
         interval = self.prefix_cache_retention_interval

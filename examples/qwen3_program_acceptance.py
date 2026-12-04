@@ -304,7 +304,6 @@ def prepare(args, report):
         page_size=128,
         max_batch_size=16,
         max_seq_len=4096,
-        max_new_tokens=args.max_tokens,
         device="cpu",
         kv_dtype="bfloat16",
         weight_dtype="bfloat16",

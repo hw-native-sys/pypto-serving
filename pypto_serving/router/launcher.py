@@ -25,7 +25,7 @@ import asyncio
 import logging
 import shlex
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from pypto_serving.router.config import HostSpec, ReplicaSpec, RouterConfig
 
@@ -460,8 +460,3 @@ class HostPool:
         return True
 
 
-@dataclass
-class FleetState:
-    """What the router launched, so a restart can find it again."""
-
-    replicas: list[dict] = field(default_factory=list)

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 
 import torch
 
@@ -203,6 +204,14 @@ class ModelExecutor(ABC):
     ) -> list[GenerateResult] | None:
         """Optionally handle generation with an executor-specific fast path."""
         return None
+
+    def release_finished_requests(self, request_ids: Iterable[str]) -> None:
+        """Release model-side state for requests that reached a terminal state.
+
+        Executors that own per-request device state (speculative slots, cache
+        ownership metadata) release it here; the default is a no-op.
+        """
+        del request_ids
 
     @abstractmethod
     def run_prefill(self, model: RuntimeModel, batch: PrefillBatch) -> PrefillResult:

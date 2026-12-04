@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from .executor import ModelExecutor
@@ -271,6 +271,13 @@ class PyptoExecutor(ModelExecutor, ABC):
             if callable(requires):
                 return bool(requires(prepared))
         return super().prepared_decode_requires_token(prepared)
+
+    def release_finished_requests(self, request_ids: Iterable[str]) -> None:
+        """Forward the release to every runner that tracks per-request state."""
+        for runner in self._runners.values():
+            release = getattr(runner, "release_finished_requests", None)
+            if callable(release):
+                release(request_ids)
 
     def close(self) -> None:
         """Release runtime resources held by registered model runners."""

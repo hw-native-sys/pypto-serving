@@ -102,7 +102,7 @@ class DeepSeekDSpark:
 ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark}
 
 
-def select_adapter(executor):
+def select_adapter(executor) -> ModelAdapter:
     try:
         return ADAPTERS[executor]()
     except KeyError:

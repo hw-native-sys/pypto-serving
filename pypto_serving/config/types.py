@@ -350,8 +350,6 @@ class RuntimeConfig:
     # Whether the kernel requires each scheduler step to contain prefill or
     # decode work, never both.
     requires_homogeneous_prefill_decode: bool = False
-    # Compile-time generation limit used by model-specific runners.
-    max_new_tokens: int = 256
     # Extra cache positions and execution tokens reserved for speculative decode.
     num_speculative_tokens: int = 0
     # Model-specific cache families. Empty means the generic single KV pool.

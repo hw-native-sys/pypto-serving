@@ -299,27 +299,16 @@ class ReplicaEngineCore:
         max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
         if self.config.executor_cls == "PyptoDeepSeekV41Executor":
             max_num_scheduled_tokens = min(max_num_scheduled_tokens, runtime.max_num_batched_tokens)
-        scheduler_config = SchedulerConfig(
+        scheduler_config = SchedulerConfig.from_runtime(
+            runtime,
             max_num_running_reqs=self.config.max_num_running_reqs,
             max_num_scheduled_tokens=max_num_scheduled_tokens,
             max_num_scheduled_tokens_per_partition=runtime.max_num_batched_tokens_per_partition,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
-            max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
-            prefill_chunk_alignment=runtime.prefill_chunk_alignment,
-            prefill_chunk_size_choices=runtime.prefill_chunk_size_choices,
-            max_seq_len=runtime.max_seq_len,
             enable_prefix_cache=self.config.enable_prefix_cache,
             enable_chunk_prefill=self.config.enable_chunk_prefill,
-            num_speculative_tokens=runtime.num_speculative_tokens,
-            supports_stochastic_speculation=self.config.sampling_capabilities().supports_stochastic_speculation,
-            supports_chunked_prefill_with_speculation=(
-                runtime.supports_chunked_prefill_with_speculation
-            ),
-            speculative_prefix_cache_replay_tokens=runtime.speculative_prefix_cache_replay_tokens,
-            prefix_cache_replay_before_hit=runtime.prefix_cache_replay_before_hit,
-            prefix_cache_retention_interval=runtime.prefix_cache_retention_interval,
-            requires_homogeneous_prefill_decode=(
-                runtime.requires_homogeneous_prefill_decode
+            supports_stochastic_speculation=(
+                self.config.sampling_capabilities().supports_stochastic_speculation
             ),
             async_scheduling=self._async_scheduling,
         )
