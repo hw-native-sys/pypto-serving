@@ -264,7 +264,7 @@ class PDCoordinator:
                     "finish_reason": finish_reason or None,
                 })
                 proxy = {
-                    "event": "pd_proxy_request", "role": "router",
+                    "event": "pd_proxy_request", "span": "pd_proxy_request", "role": "router",
                     "request_id": binding.request, "api": "completions", "status": status,
                     "p_addr": endpoints[0].name, "d_addr": endpoints[1].name,
                     "stream": bool(payload.get("stream", False)),
