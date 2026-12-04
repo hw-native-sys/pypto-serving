@@ -455,17 +455,21 @@ def test_prefill_to_decode_staging_contract() -> None:
     checkpoint_ends = runner._packed_host_prefix(staged_prefill["state_checkpoint_ends"], 1)
     assert torch.count_nonzero(checkpoint_ends).item() == 0
 
-    x_hc = runner._packed_host_prefix(staged_prefill["x_hc"], 96)
-    expected_0 = embeddings[:tokens].unsqueeze(1).expand(-1, layout.hc_mult, -1)
-    expected_2 = embeddings[tokens:].unsqueeze(1).expand(-1, layout.hc_mult, -1)
-    torch.testing.assert_close(x_hc[0, :tokens], expected_0)
-    torch.testing.assert_close(x_hc[8, :tokens], expected_2)
-    assert bool(torch.count_nonzero(x_hc[:, tokens:]) == 0)
+    assert "x_hc" not in staged_prefill
+    embedding = runner._packed_host_prefix(staged_prefill["embedding"], 96)
+    assert embedding.shape == (layout.ranks, 96, layout.hidden_size)
+    assert embedding.dtype == torch.bfloat16
+    expected_0 = embeddings[:tokens].to(torch.bfloat16).expand(layout.tp_size, -1, -1)
+    expected_2 = embeddings[tokens:].to(torch.bfloat16).expand(layout.tp_size, -1, -1)
+    torch.testing.assert_close(embedding[:4, :tokens], expected_0)
+    torch.testing.assert_close(embedding[8:12, :tokens], expected_2)
+    assert bool(torch.count_nonzero(embedding[:, tokens:]) == 0)
 
     # Groups 1 and 3 are idle: the kernel skips their attention and sampling
     # tails natively (pypto-lib#1161), so their staging stays zero-initialized
     # (query_start_loc terminal 0) instead of mirroring an active group.
-    assert bool(torch.count_nonzero(x_hc[4]) == 0)
+    assert bool(torch.count_nonzero(embedding[4:8]) == 0)
+    assert bool(torch.count_nonzero(embedding[12:]) == 0)
     terminals = runner._packed_host_prefix(staged_prefill["query_start_loc"], 2)[:, -1].tolist()
     assert terminals == [tokens] * 4 + [0] * 4 + [tokens] * 4 + [0] * 4
     assert staged_prefill["logit_row_indices"][0, 0].item() == tokens - 1
@@ -628,17 +632,28 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
 
     runner._stage_prefill_inputs(inputs)
     staged = runner._prefill_task_args.tensors
-    x_hc = runner._packed_host_prefix(staged["x_hc"], 12)
-    expected = torch.cat([batch.input_embeddings[:5], batch.input_embeddings[12:]])
-    torch.testing.assert_close(x_hc[0, :11, 0], expected)
-    assert bool((x_hc[0, 11:] == 0).all())
+    embedding = runner._packed_host_prefix(staged["embedding"], 12)
+    expected = torch.cat([batch.input_embeddings[:5], batch.input_embeddings[12:]]).to(torch.bfloat16)
+    torch.testing.assert_close(embedding[0, :11], expected)
+    assert bool((embedding[0, 11:] == 0).all())
     for name, value in inputs.block_tables.items():
         torch.testing.assert_close(runner._packed_host_prefix(staged[name], 2), value)
-    # Exercise the host ABI descriptors without loading weights/device scratch.
+    layout = runner._compiled.layout
+    shard_shape = (layout.prefill_tokens, layout.hc_mult, layout.hidden_size)
+    shards = []
+    for rank in range(layout.ranks):
+        owner = SimpleNamespace(base=0x10000 * (rank + 1), tensor=Mock())
+        shards.append(runner_module.DeviceTensor(owner.base, shard_shape, torch.float32, buffer=owner))
+    workspace = runner_module.StackedDeviceTensor(shards, (layout.ranks, *shard_shape), range(layout.ranks))
+    runner._prefill_hc_workspace = workspace
+    # Exercise the dispatch descriptors without loading resident weights.
+    staged_args = dict(staged, x_hc=runner._require_prefill_hc_workspace())
     monkeypatch.setattr(runner, "_prefill_task_args", SimpleNamespace(
-        names=tuple(staged), tensors=staged, build=lambda: tuple(staged.values()),
+        names=tuple(staged_args), tensors=staged, build=lambda: tuple(staged_args.values()),
     ))
     args = dict(zip(runner._prefill_task_args.names, runner._prefill_dispatch_args(12, 2)))
+    assert args["embedding"].shape == (16, 12, layout.hidden_size)
+    assert args["x_hc"].full_shape == (16, 12, layout.hc_mult, layout.hidden_size)
     assert args["query_start_loc"].shape == (16, 3)
     assert args["ori_block_table"].shape[:2] == (16, 2)
     assert args["input_ids"].shape == (16, 3)
@@ -647,11 +662,27 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
     smaller = runner.prepare_prefill_inputs(model, _packed_prefill_batch((3,), (0,), (0,)))
     runner._stage_prefill_inputs(smaller)
     args = dict(zip(runner._prefill_task_args.names, runner._prefill_dispatch_args(4, 1)))
+    assert args["embedding"].shape == (16, 4, layout.hidden_size)
+    torch.testing.assert_close(args["embedding"][0, :3], smaller.embeddings[0].to(torch.bfloat16))
+    assert bool((args["embedding"][:4, 3:] == 0).all())
+    assert bool((args["embedding"][4:] == 0).all())
+    assert args["x_hc"].full_shape == (16, 4, layout.hc_mult, layout.hidden_size)
+    for view, shard in zip(args["x_hc"].shards, workspace.shards, strict=True):
+        assert view.dtype == torch.float32
+        assert view.data_ptr == shard.data_ptr
+        assert view.buffer is shard.buffer
     assert args["query_start_loc"][0].tolist() == [0, 3]
     assert args["query_start_loc"][8].tolist() == [0, 0]
     assert args["ori_block_table"].shape[:2] == (16, 1)
     assert bool((args["ori_block_table"][8] == -1).all())
     assert bool((args["logit_row_indices"][0, 1:] == -1).all())
+
+    # Regrowing the bucket re-exposes rows outside the smaller dispatch's prefix.
+    bigger = runner.prepare_prefill_inputs(model, _packed_prefill_batch((10,), (3,), (0,)))
+    runner._stage_prefill_inputs(bigger)
+    embedding = runner._packed_host_prefix(staged["embedding"], 12)
+    assert bool((embedding[:12] == 0).all())
+    assert bool((embedding[12:, 10:] == 0).all())
 
 
 def test_packed_prefill_reads_each_requests_sampled_slot(monkeypatch):
@@ -768,7 +799,8 @@ def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
     assert tuple(arg.arg for arg in decode.args.args) == (
         task_args_module._DECODE_TENSOR_ORDER
     )
-    assert len(task_args_module._PREFILL_TENSOR_ORDER) == 103
+    assert task_args_module._PREFILL_TENSOR_ORDER[:2] == ("embedding", "x_hc")
+    assert len(task_args_module._PREFILL_TENSOR_ORDER) == 104
     assert len(task_args_module._DECODE_TENSOR_ORDER) == 110
 
 
