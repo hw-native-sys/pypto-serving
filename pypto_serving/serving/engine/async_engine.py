@@ -145,18 +145,33 @@ class EngineConfig:
         )
         retention_interval = runtime.prefix_cache_retention_interval if self.enable_prefix_cache else 0
         max_num_batched_tokens = runtime.max_num_batched_tokens
+        max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
             # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
             v41_capacity = 4096
-            max_num_batched_tokens = min(max_num_batched_tokens, v41_capacity)
-            max_prefill_tokens_per_request = min(
-                max_prefill_tokens_per_request or max_num_batched_tokens,
+            partitions = (
+                runtime.kv_cache_groups[0].num_partitions
+                if runtime.kv_cache_groups else 1
+            )
+            per_partition = (
+                max_num_batched_tokens_per_partition
+                if max_num_batched_tokens_per_partition is not None
+                else min(max_num_batched_tokens, v41_capacity)
+            )
+            max_num_batched_tokens_per_partition = min(per_partition, v41_capacity)
+            max_num_batched_tokens = min(
                 max_num_batched_tokens,
+                max_num_batched_tokens_per_partition * partitions,
+            )
+            max_prefill_tokens_per_request = min(
+                max_prefill_tokens_per_request or max_num_batched_tokens_per_partition,
+                max_num_batched_tokens_per_partition,
             )
         if (runtime.requires_homogeneous_prefill_decode == homogeneous_prefill_decode
                 and runtime.prefix_cache_retention_interval == retention_interval
                 and runtime.max_num_batched_tokens == max_num_batched_tokens
+                and runtime.max_num_batched_tokens_per_partition == max_num_batched_tokens_per_partition
                 and runtime.max_prefill_tokens_per_request == max_prefill_tokens_per_request):
             return runtime
         return replace(
@@ -164,6 +179,7 @@ class EngineConfig:
             requires_homogeneous_prefill_decode=homogeneous_prefill_decode,
             prefix_cache_retention_interval=retention_interval,
             max_num_batched_tokens=max_num_batched_tokens,
+            max_num_batched_tokens_per_partition=max_num_batched_tokens_per_partition,
             max_prefill_tokens_per_request=max_prefill_tokens_per_request,
         )
 
@@ -286,6 +302,7 @@ class ReplicaEngineCore:
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,
             max_num_scheduled_tokens=max_num_scheduled_tokens,
+            max_num_scheduled_tokens_per_partition=runtime.max_num_batched_tokens_per_partition,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
@@ -313,6 +330,7 @@ class ReplicaEngineCore:
         self._request_contexts: dict[str, _RequestContext] = {}
         self._running = False
         self._executor_fatal_error: str | None = None
+        self._worker_cleanup_fatal = False
         self._loop_task: asyncio.Task | None = None
         self._request_counter = 0
         self._pending_free_ids: list[str] = []
@@ -420,6 +438,20 @@ class ReplicaEngineCore:
             reported_num_blocks = cache_capacity[0]
             group_sizes = {group.name: cache_capacity[index]
                            for index, group in enumerate(self._runtime.kv_cache_groups, 1)}
+            async_cap_index = 1 + len(self._runtime.kv_cache_groups)
+            if (
+                self._async_scheduling
+                and self._runtime.num_speculative_tokens > 0
+                and len(cache_capacity) > async_cap_index
+                and not cache_capacity[async_cap_index]
+            ):
+                logger.info(
+                    "Speculative executor does not support async decode prepare; "
+                    "disabling async scheduling"
+                )
+                self._async_scheduling = False
+                self._max_in_flight = 1
+                self.scheduler.config.async_scheduling = False
             self.kv_cache_manager.initialize(
                 self._runtime,
                 num_blocks=reported_num_blocks,
@@ -1002,19 +1034,12 @@ class ReplicaEngineCore:
             )
             self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
             return False
-        if step_result.error:
-            logger.error(f"Worker returned error: {step_result.error}")
+        if step_result.error or step_result.executor_fatal:
+            logger.error("Worker returned error: %s", step_result.error or "Executor failed irrecoverably")
             # This step's result was just consumed; only in-flight steps pend.
             self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
             if step_result.executor_fatal:
-                self._executor_fatal_error = step_result.error
-                for request_id in tuple(self.scheduler.requests):
-                    ctx = self._request_contexts.get(request_id)
-                    if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
-                        ctx.terminal_output_queued = True
-                        ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
-                    self._schedule_worker_free(request_id)
-                    self.scheduler.abort_request(request_id)
+                self._handle_executor_fatal(step_result.error)
             return False
 
         # Unwrap list[int] values back to int | list[int] for update_from_output.
@@ -1029,6 +1054,17 @@ class ReplicaEngineCore:
         ):
             self._process_step_output(scheduler_output, new_tokens, step_result.num_draft_tokens)
         return True
+
+    def _handle_executor_fatal(self, error: str | None) -> None:
+        """Retain executor failure and terminate all requests on this replica."""
+        self._executor_fatal_error = error or "Executor failed irrecoverably"
+        for request_id in tuple(self.scheduler.requests):
+            ctx = self._request_contexts.get(request_id)
+            if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
+                ctx.terminal_output_queued = True
+                ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
+            self._schedule_worker_free(request_id)
+            self.scheduler.abort_request(request_id)
 
     async def _get_live_result(self) -> bytes:
         """Return the next non-discarded StepResult, draining stale ones.
@@ -1049,6 +1085,8 @@ class ReplicaEngineCore:
             sid = result.step_id
             if sid in self._discard_result_step_ids:
                 self._discard_result_step_ids.discard(sid)
+                if result.executor_fatal:
+                    self._handle_executor_fatal(result.error)
                 logger.info("Drained stale result for discarded step_id=%d", sid)
                 continue
             return raw
@@ -1112,6 +1150,7 @@ class ReplicaEngineCore:
                     initial_output_tokens=len(req.output_token_ids),
                     constraint_spec=req.constraint_spec.to_wire() if req.constraint_spec else None,
                     initialize_from_cache=req.requires_initial_step,
+                    allow_token_feedback=req.ignore_eos and not req.stop_strings,
                     initial_output_token_ids=(
                         (int(req.output_token_ids[0]),) if req.requires_initial_step else ()
                     ),
@@ -1186,7 +1225,7 @@ class ReplicaEngineCore:
         empty StepResult, which we drain to keep the request/response queues in
         lock-step with the normal loop.
         """
-        if not self._pending_free_ids:
+        if not self._pending_free_ids or getattr(self, "_worker_cleanup_fatal", False):
             return
         # Only safe to run its own request/response round-trip when nothing else
         # is in flight; the caller (engine loop) only invokes this with an empty
@@ -1218,6 +1257,14 @@ class ReplicaEngineCore:
             step_result = decode_result(raw_output)
             if step_result.step_id != cleanup_cmd.step_id:
                 raise RuntimeError("Worker cleanup response ordering mismatch")
+            if step_result.executor_fatal:
+                # Retain the release obligation, but never retry device control
+                # after the worker reports that reclamation is unsafe.
+                self._worker_cleanup_fatal = True
+                self._handle_executor_fatal(step_result.error)
+                for request_id in finished_ids:
+                    self._schedule_worker_free(request_id)
+                return
             if step_result.error:
                 raise RuntimeError(step_result.error)
         except queue.Empty:

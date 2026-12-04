@@ -25,6 +25,7 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     PrefillBatch,
     SamplingParams,
     StaleDecodeMetadata,
@@ -132,6 +133,13 @@ class _ControlBarrier:
     """FIFO barrier for owner/cache control relative to device dispatch."""
 
     command: ControlCommand
+    completed: threading.Event
+
+
+@dataclass(frozen=True)
+class _RegistrationBarrier:
+    """Keep registration publication behind prior device and output consumers."""
+
     completed: threading.Event
 
 
@@ -405,6 +413,10 @@ class WorkerProcess:
                     continue
                 release_cache_entries: dict[str, object] = {}
                 if isinstance(cmd, StepCommand):
+                    if cmd.new_requests:
+                        barrier = _RegistrationBarrier(completed=threading.Event())
+                        work_queue.put((barrier, None, {}))
+                        barrier.completed.wait()
                     # Snapshot the entries this command intends to release before
                     # publishing newer registrations. Lifecycle release remains
                     # on the FIFO device lane; the snapshots prevent it from
@@ -414,6 +426,7 @@ class WorkerProcess:
                         for request_id in cmd.finished_request_ids
                     }
                     for new_request in cmd.new_requests:
+                        getattr(self, "_accepted_output_lengths", {}).pop(new_request.request_id, None)
                         self._req_cache[new_request.request_id] = new_request
                 owned_slot = None
                 if (
@@ -463,6 +476,9 @@ class WorkerProcess:
             if isinstance(cmd, ShutdownCommand):
                 output_work_queue.put(cmd)
                 return
+            if isinstance(cmd, _RegistrationBarrier):
+                output_work_queue.put(cmd)
+                continue
             if isinstance(cmd, _DecodeCommandFailure):
                 output_work_queue.put(_CompletedStepOutput(cmd.result))
                 continue
@@ -497,6 +513,11 @@ class WorkerProcess:
                 ))
                 continue
             try:
+                if (getattr(self.executor, "supports_async_decode_reclaim", False)
+                        and not self._can_split_decode_output(cmd, prepared)):
+                    with self._pending_decode_condition:
+                        prior = list(self._pending_decode_request_counts)
+                    self._wait_for_pending_decode_reclaims(prior)
                 self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                 accepted_lengths = getattr(self, "_accepted_output_lengths", {})
                 # Both grammar and stop-token masks depend on committed output.
@@ -532,7 +553,7 @@ class WorkerProcess:
                 logger.error("Worker command preparation for dispatch failed: %s", exc, exc_info=True)
                 output_work_queue.put(
                     _CompletedStepOutput(
-                        StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                        self._step_failure(exc, cmd.step_id),
                         buffer_slot=prepared.buffer_slot if prepared is not None else None,
                     )
                 )
@@ -555,7 +576,7 @@ class WorkerProcess:
                 except Exception as exc:
                     logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
                     output_work_queue.put(_CompletedStepOutput(
-                        StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                        self._step_failure(exc, cmd.step_id),
                         buffer_slot=prepared.buffer_slot,
                     ))
                 continue
@@ -576,11 +597,15 @@ class WorkerProcess:
                             tuple(cmd.decode_requests),
                         )
                         started_ns = self._decode_metrics.start() if self._decode_metrics else 0
-                        pending = self.executor.dispatch_prepared_decode(
-                            self.model_record.runtime_model,
-                            dispatch_batch,
-                            prepared.prepared,
-                        )
+                        model = self.model_record.runtime_model
+                        try:
+                            pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, prepared.prepared)
+                        except StaleDecodeMetadata:
+                            dispatch_batch = self._late_bind_prepared_decode_batch(
+                                prepared, tuple(cmd.decode_requests), force_host_token=True,
+                            )
+                            ticket = self.executor.prepare_decode(model, dispatch_batch, buffer_slot=prepared.buffer_slot)
+                            pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, ticket)
                     self._track_pending_decode_requests(cmd.decode_requests)
                     output_work_queue.put(
                         _PendingDecodeOutput(
@@ -596,7 +621,7 @@ class WorkerProcess:
                     logger.error("Worker decode dispatch failed: %s", exc, exc_info=True)
                     output_work_queue.put(
                         _CompletedStepOutput(
-                            StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                            self._step_failure(exc, cmd.step_id),
                             buffer_slot=prepared.buffer_slot,
                         )
                     )
@@ -607,7 +632,7 @@ class WorkerProcess:
                 logger.error("Worker step failed: %s", exc, exc_info=True)
                 for request in cmd.decode_requests:
                     self._last_tokens.pop(request.request_id, None)
-                result = StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id)
+                result = self._step_failure(exc, cmd.step_id)
             output_work_queue.put(
                 _CompletedStepOutput(
                     result,
@@ -625,6 +650,9 @@ class WorkerProcess:
             work = output_work_queue.get()
             if isinstance(work, ShutdownCommand):
                 return
+            if isinstance(work, _RegistrationBarrier):
+                work.completed.set()
+                continue
             if isinstance(work, _EplbDrainBarrier):
                 work.error = getattr(self, "_eplb_reclaim_error", None)
                 work.completed.set()
@@ -821,7 +849,7 @@ class WorkerProcess:
             return StepResult(new_tokens={}, step_id=work.cmd.step_id)
         except Exception as exc:
             logger.error("Worker prefill reclaim failed: %s", exc, exc_info=True)
-            return StepResult(new_tokens={}, error=str(exc), step_id=work.cmd.step_id)
+            return self._step_failure(exc, work.cmd.step_id)
 
     def _can_split_decode_output(
         self,
@@ -839,6 +867,13 @@ class WorkerProcess:
             and not cmd.new_requests
             and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
         )
+
+    def _step_failure(self, error: Exception, step_id: int) -> StepResult:
+        """Publish permanent executor failures through the engine readiness contract."""
+        fatal = isinstance(error, ExecutorFatalError)
+        if fatal:
+            self._executor_fatal_error = str(error)
+        return StepResult(new_tokens={}, error=str(error), step_id=step_id, executor_fatal=fatal)
 
     def _reclaim_pending_decode(self, work: _PendingDecodeOutput) -> StepResult:
         """Materialize tokens and lifecycle updates off the device lane."""
@@ -867,12 +902,14 @@ class WorkerProcess:
             )
         except Exception as exc:
             logger.error("Worker decode reclaim failed: %s", exc, exc_info=True)
-            return StepResult(new_tokens={}, error=str(exc), step_id=work.cmd.step_id)
+            return self._step_failure(exc, work.cmd.step_id)
 
     def _late_bind_prepared_decode_batch(
         self,
         prepared: _PreparedDecodeWork,
         scheduled: tuple[DecodeRequest, ...],
+        *,
+        force_host_token: bool = False,
     ) -> DecodeBatch:
         """Bind live constraints and patch a token only when the executor needs it.
 
@@ -896,15 +933,21 @@ class WorkerProcess:
                 stop_masks[request.request_id] = mask
         if constraints or stop_masks or batch.constraint_states or batch.stop_token_masks:
             batch = replace(batch, constraint_states=constraints, stop_token_masks=stop_masks)
-        if not self.executor.prepared_decode_requires_token(prepared.prepared):
+        requires_token = (
+            force_host_token
+            or (batch.token_ids_from_predecessor and bool(constraints or stop_masks))
+            or self.executor.prepared_decode_requires_token(prepared.prepared)
+        )
+        if not requires_token:
             return batch
+        self._wait_for_pending_decode_reclaims([request.request_id for request in scheduled])
         tokens = [self._resolve_decode_token(request) for request in scheduled]
         token_ids = torch.tensor(
             tokens,
             dtype=torch.long,
             device=self.model_record.runtime_model.runtime.device,
         ).unsqueeze(1)
-        return replace(batch, token_ids=token_ids)
+        return replace(batch, token_ids=token_ids, token_ids_from_predecessor=False)
 
     def _handle_profile_command(self, cmd: ProfileCommand) -> None:
         """Apply a profile command and acknowledge it after the file is flushed."""
@@ -980,7 +1023,7 @@ class WorkerProcess:
             return self._execute_step(cmd, prepared_decode=prepared)
         except Exception as e:
             logger.error(f"Worker step failed: {e}", exc_info=True)
-            return StepResult(new_tokens={}, error=str(e), step_id=cmd.step_id)
+            return self._step_failure(e, cmd.step_id)
 
     def _apply_command_lifecycle(
         self,
@@ -999,6 +1042,9 @@ class WorkerProcess:
         self._publish_release(released, cmd.step_id)
         for new_request in cmd.new_requests:
             self._last_tokens.pop(new_request.request_id, None)
+            release_sampler = getattr(getattr(self, "sampler", None), "release_requests", None)
+            if new_request.initial_output_tokens == 0 and callable(release_sampler):
+                release_sampler([new_request.request_id])
             previous_state = self._constraint_states.pop(new_request.request_id, None)
             if previous_state is not None:
                 previous_state.close()
@@ -1406,6 +1452,7 @@ class WorkerProcess:
             bind_policy=False,
         )
         batch.prepared_step_id = cmd.step_id
+        batch.token_ids_from_predecessor = all(dr.last_token == PLACEHOLDER_TOKEN for dr in cmd.decode_requests)
         with profile_span(
             "WorkerProcess.prepare_decode",
             cat="worker",
@@ -1498,15 +1545,15 @@ class WorkerProcess:
                 allow_device_greedy_sampling=allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
-            if (isinstance(getattr(runtime_model, "extra", None), dict)
-                    and runtime_model.extra.get("family") == "deepseek_v41"
-                    and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                lower = getattr(self.executor, "lower_dspark_decode_batch", None)
-                if not callable(lower):
-                    self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
-                batch.dspark_stages = lower(runtime_model, batch)
-            self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
             if prepared_decode is None:
+                if (isinstance(getattr(runtime_model, "extra", None), dict)
+                        and runtime_model.extra.get("family") == "deepseek_v41"
+                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
+                    lower = getattr(self.executor, "lower_dspark_decode_batch", None)
+                    if not callable(lower):
+                        self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
+                    batch.dspark_stages = lower(runtime_model, batch)
+                self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
                 if batch.dspark_stages is None:
                     decode_result = self.executor.run_decode(runtime_model, batch)
@@ -1527,19 +1574,13 @@ class WorkerProcess:
                         buffer_slot=prepared_decode.buffer_slot,
                     )
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
-                if batch.dspark_stages is None:
-                    try:
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                    except StaleDecodeMetadata:
-                        prepared = self.executor.prepare_decode(
-                            runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
-                        )
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                else:
-                    raise RuntimeError(
-                        "DSpark decode batches cannot use the generic prepared-decode lane; "
-                        "provide a DSpark-specific prepared/reclaim contract"
+                try:
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
+                except StaleDecodeMetadata:
+                    prepared = self.executor.prepare_decode(
+                        runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
                     )
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
             num_draft_tokens = self._consume_decode_result(scheduled, decode_result, new_tokens, batch=batch)
             if self._decode_metrics:
                 self._decode_metrics.record(
@@ -1782,6 +1823,11 @@ def _worker_entry(
         for index, group in enumerate(groups, 1):
             cache_capacity[index] = sizes.get(group.name, 0)
         cache_capacity[0] = num_pages
+        async_cap_index = 1 + len(groups)
+        if len(cache_capacity) > async_cap_index:
+            cache_capacity[async_cap_index] = (
+                1 if bool(getattr(worker.executor, "supports_async_decode_prepare", False)) else 0
+            )
         # Model weights, compiled kernels and KV-cache objects are now resident.
         # Freeze them so the GC won't rescan them during decode (avoids
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
@@ -1813,7 +1859,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
-    cache_capacity = ctx.Array("q", 1 + len(config.resolve_runtime_config().kv_cache_groups))
+    cache_capacity = ctx.Array("q", 2 + len(config.resolve_runtime_config().kv_cache_groups))
 
     process = ctx.Process(
         target=_worker_entry,

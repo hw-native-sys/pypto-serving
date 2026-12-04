@@ -19,7 +19,8 @@ from tests.unit.serving.test_grouped_prefix_cache import _prefill_scheduler, man
 
 
 def scheduler(cache, *, window=5):
-    config = replace(_prefill_scheduler(cache).config, max_num_scheduled_tokens=128 * cache.group_partition_count)
+    config = replace(_prefill_scheduler(cache).config, max_num_scheduled_tokens=128 * cache.group_partition_count,
+                     max_num_scheduled_tokens_per_partition=128)
     return PrefillScheduler(config=config, kv_cache_manager=cache, waiting_window=window)
 
 
@@ -35,6 +36,37 @@ def confirm(sched, output):
     sched.update_from_output(output, sampled)
     for name in sampled:
         sched.finish_prefilled_request(name)
+
+
+@pytest.mark.parametrize("enable_chunk_prefill", [True, False])
+def test_prefill_admission_stays_within_per_partition_budget(enable_chunk_prefill):
+    cache = manager(enabled=False, partitions=1)
+    config = replace(_prefill_scheduler(cache).config, max_num_scheduled_tokens=128,
+                     max_num_scheduled_tokens_per_partition=64, enable_chunk_prefill=enable_chunk_prefill)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache)
+    first = add(sched, "first", [1] * 48)
+    second = add(sched, "second", [2] * 48)
+    for request in (first, second):
+        output = sched.schedule()
+        step, = output.scheduled_requests
+        assert (step.request, step.num_new_tokens) == (request, 48)
+        confirm(sched, output)
+
+
+def test_prefill_waiting_uses_budget_remaining_after_running():
+    cache = manager(enabled=False, partitions=1)
+    config = replace(_prefill_scheduler(cache).config, max_num_scheduled_tokens=128,
+                     max_num_scheduled_tokens_per_partition=64)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache)
+    running = add(sched, "running", [1] * 96)
+    output = sched.schedule()
+    assert output.num_prefill_tokens == 64
+    confirm(sched, output)
+    waiting = add(sched, "waiting", [2] * 48)
+
+    assert [(step.request, step.num_new_tokens) for step in sched.schedule().scheduled_requests] == [
+        (running, 32), (waiting, 32),
+    ]
 
 
 @pytest.mark.parametrize("window", [1, 5])

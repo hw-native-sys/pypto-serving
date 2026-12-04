@@ -201,6 +201,16 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
         # device-resident paged KV pool prefill writes (self._kv_caches), so no
         # contiguous bridge / MAX_SEQ env is needed.
         qwen3_decode_fwd = _load_pypto_lib_qwen14b_module("decode_fwd", kernel_dir)
+
+        configure_layer_graph = getattr(qwen3_decode_fwd, "configure_layer_graph", None)
+        if configure_layer_graph is not None:
+            configure_layer_graph(self._chip_runtime == "host_build_graph")
+        elif self._chip_runtime == "host_build_graph":
+            raise RuntimeError(
+                "HBG decode requires a Lib with layer Graph support. "
+                "Set PYPTO_LIB_ROOT to a compatible checkout."
+            )
+
         qwen3_topk_select = _load_pypto_lib_qwen14b_module("topk_select", kernel_dir)
 
         self._validate_supported_shape(model)
@@ -285,7 +295,12 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
         page_size = model.runtime.page_size
         max_blocks_per_seq = (model.runtime.max_seq_len + page_size - 1) // page_size
         prefill = self._compile_jit_fwd_callable("prefill_fwd", prefill_host)
-        decode = self._compile_jit_fwd_callable("decode_fwd", qwen3_decode_fwd.qwen3_decode_host)
+        feedback_entry = None
+        if self._chip_runtime in ("host_build_graph", "tensormap_and_ringbuffer") and kernel_batch == 16 and model.config.num_hidden_layers == 40:
+            feedback_entry = getattr(qwen3_decode_fwd, "qwen3_decode_feedback_host", None)
+        decode = self._compile_jit_fwd_callable(
+            "decode_fwd", feedback_entry or qwen3_decode_fwd.qwen3_decode_host,
+        )
         topk_select = self._compile_jit_fwd_callable(
             "topk_select_fwd", qwen3_topk_select.qwen3_topk_select_host
         )
@@ -340,6 +355,7 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
             padded_embed_weight=padded_embed_weight,
             decode_weights=decode_weights,
             layout=layout,
+            token_feedback=feedback_entry is not None,
         )
 
     def _compile_jit_fwd_callable(

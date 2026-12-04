@@ -80,10 +80,13 @@ class PrefillScheduler(Scheduler):
             return 0
         return min(token_budget, self._remaining[partition])
 
-    def _schedule_waiting(self, output, token_budget):
+    def _schedule_waiting(self, output, token_budget, *, partition_token_budgets=None):
         cache = self.kv_cache_manager
         if not cache.has_groups or self._requires_single_prefill_dispatch():
-            return super()._schedule_waiting(output, token_budget)
+            return super()._schedule_waiting(output, token_budget, partition_token_budgets=partition_token_budgets)
+        if partition_token_budgets is not None:
+            for partition, available in partition_token_budgets.items():
+                self._remaining[partition] = min(self._remaining[partition], available)
         self._assign_waiting(token_budget)
         for partition in range(cache.group_partition_count):
             ready = self._ready.get(partition)
@@ -266,17 +269,20 @@ class PrefillScheduler(Scheduler):
         self._blocked = None
         super()._free_request_blocks(request)
 
-    def _limit_scheduled_tokens(self, request, token_budget):
-        partition = request.cache_partition if self.kv_cache_manager.has_groups else 0
+    def _limit_scheduled_tokens(self, request, token_budget, *, computed=None, partition=None):
         if partition is None:
-            available = max((tokens for partition, tokens in enumerate(self._remaining)
-                             if self._can_admit_waiting_partition(partition)), default=0)
+            partition = request.cache_partition if self.kv_cache_manager.has_groups else 0
+        if partition is None:
+            available = max((tokens for part, tokens in enumerate(self._remaining)
+                             if self._can_admit_waiting_partition(part)), default=0)
         elif (self._rows[partition] <= 0
               or self._continuing.get(partition, request.request_id) != request.request_id):
             return 0
         else:
             available = self._remaining[partition]
-        return super()._limit_scheduled_tokens(request, min(token_budget, available))
+        return super()._limit_scheduled_tokens(
+            request, min(token_budget, available), computed=computed, partition=partition,
+        )
 
     def _try_allocate_request_blocks(self, request, num_new_tokens, *, scheduled=None):
         cache = self.kv_cache_manager

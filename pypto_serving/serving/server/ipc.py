@@ -63,6 +63,8 @@ class NewRequestData(msgspec.Struct):
     initialize_from_cache: bool = False
     # Tokens committed before this worker request was registered (PD adoption).
     initial_output_token_ids: tuple[int, ...] = ()
+    # A successor may use the device result only when Host cannot replace it.
+    allow_token_feedback: bool = False
 
 
 class PrefillRequest(msgspec.Struct):

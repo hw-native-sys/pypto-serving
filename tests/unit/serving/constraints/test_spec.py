@@ -91,6 +91,15 @@ def test_constraint_spec_survives_worker_ipc():
     assert ConstraintSpec.from_wire(restored.new_requests[0].constraint_spec) == spec
 
 
+def test_qwen_structural_constraint_is_rejected_before_worker_registration(monkeypatch):
+    server = _server(monkeypatch)
+    server.engine.tokenizer.output_parser_id = "qwen3"
+    server.engine.config.executor_cls = "PyptoQwen14BExecutor"
+    request = _request(tool_choice="required")
+    with pytest.raises(ValueError, match="no DeepSeek V4 structural-tool format"):
+        server._constraint_spec(request, server._output_parser_spec(request))
+
+
 def test_preflight_rejects_invalid_schema_before_worker_registration(monkeypatch):
     server = _server(monkeypatch)
     spec = server._constraint_spec(

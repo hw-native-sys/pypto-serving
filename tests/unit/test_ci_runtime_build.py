@@ -240,3 +240,16 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
     assert "tests/test_qwen3_accuracy.py" in args
     assert f"--basetemp={diagnostics}/pytest" in args
     assert (diagnostics / "ascend").is_dir()
+
+
+@pytest.mark.parametrize("ci_job,guard_name", [
+    ("unit-tests", "Run DSpark HTTP guard (K=7, one 8-card server)"),
+    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=5, one 4-card server)"),
+])
+def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
+    # Both DSpark guards consume the repository's pypto-lib submodule directly.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"][ci_job]["steps"]
+    assert all(step.get("name") != "Checkout validated DSpark kernels" for step in steps)
+    guard = next(step for step in steps if step["name"] == guard_name)
+    assert "dspark-lib" not in guard["run"]

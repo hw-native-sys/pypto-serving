@@ -321,6 +321,10 @@ class RuntimeConfig:
     kv_offload_backend: str = "simpler"
     # Max tokens processed per scheduling step (chunked-prefill granularity).
     max_num_batched_tokens: int = 4096
+    # Optional per-DP-partition token cap per scheduling step. Used by
+    # overlapped DP/EP executors whose resident prefill graph is sized per DP
+    # rank while the scheduler coordinates all partitions in one step.
+    max_num_batched_tokens_per_partition: int | None = None
     # Optional model/kernel limit for one request's active prefill tokens in a
     # single dispatch. ``None`` means the model has no stricter per-request
     # limit than ``max_num_batched_tokens``.
@@ -331,6 +335,8 @@ class RuntimeConfig:
     # User-selectable scheduler chunk sizes supported by this model. Empty
     # means that the shared scheduler imposes no model-specific allowlist.
     prefill_chunk_size_choices: tuple[int, ...] = ()
+    # V4.1: run Decoder Prefill only over the bounded final SWA replay interval.
+    bounded_decoder_replay: bool = True
     # Whether speculative decoding can safely consume a prompt produced by
     # more than one prefill dispatch.
     supports_chunked_prefill_with_speculation: bool = True
@@ -364,6 +370,13 @@ class RuntimeConfig:
     chip_runtime: Literal["tensormap_and_ringbuffer", "host_build_graph"] = "tensormap_and_ringbuffer"
 
     def __post_init__(self) -> None:
+        if type(self.bounded_decoder_replay) is not bool:
+            raise ValueError("bounded_decoder_replay must be boolean")
+        if self.max_num_batched_tokens_per_partition is not None and (
+            type(self.max_num_batched_tokens_per_partition) is not int
+            or self.max_num_batched_tokens_per_partition <= 0
+        ):
+            raise ValueError("max_num_batched_tokens_per_partition must be a positive integer")
         if self.chip_runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
             raise ValueError(f"Unsupported chip runtime: {self.chip_runtime}")
         if type(self.prefix_cache_retention_interval) is not int or self.prefix_cache_retention_interval < 0:
@@ -559,6 +572,11 @@ class DecodeBatch:
     # objects prevents identity reuse when a request ID is registered again.
     request_generations: tuple[object, ...] = ()
     prepared_step_id: int | None = None
+    token_ids_from_predecessor: bool = False
+
+
+class ExecutorFatalError(RuntimeError):
+    """The executor cannot safely accept new work before it is retired."""
 
 
 class StaleDecodeMetadata(ValueError):

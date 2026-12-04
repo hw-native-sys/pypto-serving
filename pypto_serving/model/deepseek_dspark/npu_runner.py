@@ -752,29 +752,33 @@ class DSparkCacheLayout:
         """Usable requests, distinct from the kernel's padded group axis."""
         return self.decode_local_batch * self.tp_size
 
+    def validate_serving_limits(self, runtime: RuntimeConfig) -> None:
+        """Check the CLI and worker capacities against the selected DSpark layout."""
+        if runtime.page_size != self.block_size:
+            raise ValueError(
+                f"DSpark kernels require --block-size {self.block_size}, got {runtime.page_size}"
+            )
+        if runtime.max_seq_len > DSPARK_MAX_SEQ_LEN:
+            raise ValueError(
+                "DSpark decode cache tables support at most "
+                f"--max-model-len {DSPARK_MAX_SEQ_LEN}, got {runtime.max_seq_len}"
+            )
+        global_decode_capacity = self.partitions * self.decode_capacity
+        if runtime.max_batch_size > global_decode_capacity:
+            raise ValueError(
+                f"DSpark decode supports at most {global_decode_capacity} global requests "
+                f"({self.decode_capacity} per TP group), got --max-num-seqs {runtime.max_batch_size}"
+            )
+
     def validate_runtime(
         self, config: ModelConfig, runtime: RuntimeConfig, device_ids: Sequence[int]
     ) -> None:
         """Validate serving options against the kernel-fixed dimensions."""
         if len(device_ids) != self.ranks:
             raise ValueError(f"DSpark requires exactly {self.ranks} devices, got {len(device_ids)}")
-        if runtime.page_size != self.block_size:
-            raise ValueError(
-                f"DSpark kernels require page_size={self.block_size}, got {runtime.page_size}"
-            )
-        if runtime.max_seq_len > DSPARK_MAX_SEQ_LEN:
-            raise ValueError(
-                "DSpark decode cache tables support at most "
-                f"max_seq_len={DSPARK_MAX_SEQ_LEN}, got {runtime.max_seq_len}"
-            )
+        self.validate_serving_limits(runtime)
         if runtime.max_seq_len > config.max_position_embeddings:
             raise ValueError("DSpark max_seq_len exceeds checkpoint max_position_embeddings")
-        global_decode_capacity = self.partitions * self.decode_capacity
-        if runtime.max_batch_size > global_decode_capacity:
-            raise ValueError(
-                f"DSpark decode supports at most {global_decode_capacity} global requests "
-                f"({self.decode_capacity} per TP group), got max_batch_size={runtime.max_batch_size}"
-            )
         expected = {
             "hidden_size": DSPARK_HIDDEN_SIZE,
             "num_hidden_layers": DSPARK_FWD_NUM_LAYERS,
@@ -1695,7 +1699,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             max_seq_len=runtime.max_seq_len,
             max_prefill_tokens=min(
                 runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
-                runtime.max_num_batched_tokens,
+                runtime.max_num_batched_tokens_per_partition or runtime.max_num_batched_tokens,
             ),
             partitions=self._compiled.layout.partitions,
             max_requests_per_partition=math.ceil(runtime.max_batch_size / self._compiled.layout.partitions),
@@ -1749,8 +1753,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 f"{budgets.index(min(budgets))}; lower npu_memory_utilization or maintenance_workspace_bytes")
         step = layout.decode_seq
         if self._compiled.prefill is not None:
-            step = max(step, min(runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
-                                 runtime.max_num_batched_tokens))
+            step = max(
+                step,
+                min(
+                    runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
+                    runtime.max_num_batched_tokens_per_partition or runtime.max_num_batched_tokens,
+                ),
+            )
         counts = plan_cache_pages(
             self._cache_group_specs, min(budgets),
             active_requests=math.ceil(runtime.max_batch_size / layout.partitions),

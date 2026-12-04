@@ -754,7 +754,7 @@ def test_cli_selects_deepseek_executor_and_configures_mtp_depth(tmp_path):
             "--speculative-config",
             '{"method":"mtp","num_speculative_tokens":4}',
             "--max-num-seqs",
-            "16",
+            "2",
         ]
     )
 
@@ -820,24 +820,23 @@ def test_cli_keeps_deepseek_autoregressive_decode_when_mtp_is_disabled(tmp_path)
         ({"method": "mtp", "num_speculative_tokens": 0}, "must be positive"),
     ],
 )
-def test_cli_rejects_invalid_deepseek_speculative_config(config, message):
-    args = SimpleNamespace(
-        speculative_config=config,
-        num_speculative_tokens=None,
-    )
+def test_cli_rejects_invalid_deepseek_speculative_config(tmp_path, config, message):
+    (tmp_path / "config.json").write_text('{"model_type":"deepseek_v4"}')
+    args = cli.build_parser().parse_args(["--model", str(tmp_path), "--speculative-config", json.dumps(config)])
 
     with pytest.raises(ValueError, match=message):
-        cli._resolve_num_speculative_tokens(args)
+        cli.build_serving_engine_config(args)
 
 
-def test_cli_rejects_speculative_config_with_num_speculative_tokens_alias():
-    args = SimpleNamespace(
-        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
-        num_speculative_tokens=2,
-    )
+def test_cli_rejects_speculative_config_with_num_speculative_tokens_alias(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type":"deepseek_v4"}')
+    args = cli.build_parser().parse_args([
+        "--model", str(tmp_path), "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
+        "--num-speculative-tokens", "2",
+    ])
 
     with pytest.raises(ValueError, match="cannot be combined"):
-        cli._resolve_num_speculative_tokens(args)
+        cli.build_serving_engine_config(args)
 
 
 def test_tokenizer_falls_back_when_deepseek_config_fails_strict_validation(tmp_path, monkeypatch):

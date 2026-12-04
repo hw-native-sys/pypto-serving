@@ -140,6 +140,7 @@ def build_deepseek_v4_cache_group_specs(
     decode_batch: int = DEEPSEEK_V4_DECODE_TOKENS,
     enable_mtp: bool = False,
     max_seq_len: int = DEEPSEEK_V4_MAX_SEQ_LEN,
+    max_requests_per_partition: int | None = None,
 ) -> tuple[KVCacheGroupSpec, ...]:
     """Describe cache namespaces independently from their runtime pool sizes.
 
@@ -256,6 +257,7 @@ def build_deepseek_v4_cache_group_specs(
             max_blocks_per_seq=blocks_per_request,
             num_partitions=DEEPSEEK_V4_RANKS,
             sliding_window=sliding_window,
+            max_requests_per_partition=max_requests_per_partition,
             is_eagle_group=is_eagle_group,
             prefill_tail_tokens=DEEPSEEK_V4_PREFILL_SEQ if is_eagle_group else None,
         )
@@ -434,26 +436,30 @@ class DeepSeekV4CacheLayout:
     decode_csa_state_table_blocks: int = DEEPSEEK_V4_DECODE_CSA_STATE_TABLE_BLOCKS
     decode_csa_inner_state_table_blocks: int = DEEPSEEK_V4_DECODE_CSA_INNER_STATE_TABLE_BLOCKS
 
-    def validate_runtime(self, config: ModelConfig, runtime: RuntimeConfig, device_ids: Sequence[int]) -> None:
-        """Validate serving/runtime options against kernel-fixed dimensions."""
-        if len(device_ids) != self.ranks:
-            raise ValueError(f"DeepSeekV4 requires exactly {self.ranks} devices, got {len(device_ids)}")
+    def validate_serving_limits(self, runtime: RuntimeConfig) -> None:
+        """Check the CLI and worker capacities against the selected decode layout."""
         if runtime.page_size != self.block_size:
-            raise ValueError(f"DeepSeekV4 kernels require page_size={self.block_size}, got {runtime.page_size}")
+            raise ValueError(f"DeepSeekV4 kernels require --block-size {self.block_size}, got {runtime.page_size}")
         global_decode_capacity = self.ranks * self.decode_batch
         if runtime.max_batch_size > global_decode_capacity:
             raise ValueError(
                 f"DeepSeekV4 decode kernels support at most {global_decode_capacity} global active rows "
                 f"({self.decode_batch} per rank x {self.ranks} ranks), "
-                f"got max_batch_size={runtime.max_batch_size}"
+                f"got --max-num-seqs {runtime.max_batch_size}"
             )
         decode_state_capacity = self.decode_csa_state_table_blocks * self.c4_state_block_size
         if runtime.max_seq_len > decode_state_capacity:
             raise ValueError(
                 "DeepSeekV4 pypto-lib decode CSA state tables currently support at most "
-                f"max_seq_len={decode_state_capacity}, got {runtime.max_seq_len}. "
+                f"--max-model-len {decode_state_capacity}, got {runtime.max_seq_len}. "
                 "Increase the decode CSA state table depth in pypto-lib before serving longer contexts."
             )
+
+    def validate_runtime(self, config: ModelConfig, runtime: RuntimeConfig, device_ids: Sequence[int]) -> None:
+        """Validate serving/runtime options against kernel-fixed dimensions."""
+        if len(device_ids) != self.ranks:
+            raise ValueError(f"DeepSeekV4 requires exactly {self.ranks} devices, got {len(device_ids)}")
+        self.validate_serving_limits(runtime)
         if self.decode_tokens != self.decode_batch * self.decode_seq:
             raise ValueError("DeepSeekV4 layout decode_tokens must equal decode_batch * decode_seq")
         expected = {
