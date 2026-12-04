@@ -927,3 +927,112 @@ def test_v41_zos_async_engine_disables_async_when_speculative_worker_lacks_prepa
                     await engine._loop_task
 
     asyncio.run(_run())
+
+
+def test_v41_packed_qkv_layer_mapping_and_abi():
+    from pypto_serving.model.common.weights.nz import pack_nz
+    from pypto_serving.model.deepseek_v41.dspark_resources import _DRAFT_MODEL_KEYS
+    from pypto_serving.model.deepseek_v41.dspark_weights import _PACKED_LAYER_NAMES
+    from pypto_serving.model.deepseek_v41.weight_loader import (
+        _ATTENTION,
+        _DECODE_WEIGHT_FIELDS,
+        _MOE,
+        _PREFILL_WEIGHT_FIELDS,
+        DecodeWeightBank,
+        DecodeWeightLayout,
+        bind_decode_layer_weights,
+    )
+    from pypto_serving.model.deepseek_v41.weight_spec import pack_mx_scale
+
+    layout = DecodeWeightLayout(layers=40, kv_sources=4, index_sources=8, c2a_sources=3, world=4)
+    assert layout.slots("wqkv") == 32
+    assert layout.slots("wqkv_indexed") == 8
+    DecodeWeightBank.validate_abi(_DECODE_WEIGHT_FIELDS)
+    DecodeWeightBank.validate_abi(_PREFILL_WEIGHT_FIELDS)
+    assert "wqkv" in _DRAFT_MODEL_KEYS and "wkv" in _DRAFT_MODEL_KEYS and "wq_a" not in _DRAFT_MODEL_KEYS
+    assert "wqkv" in _PACKED_LAYER_NAMES and "wkv" in _PACKED_LAYER_NAMES and "wq_a" not in _PACKED_LAYER_NAMES
+
+    # Verify bind_decode_layer_weights routes ordinary layers to wqkv and index sources to wqkv_indexed.
+    index_sources = (2, 8, 14, 20, 24, 28, 32, 36)
+    kv_sources = (2, 8, 14, 20)
+    c2a_sources = (2, 8, 14)
+
+    def _dummy_attn(world=2, indexed=False):
+        wq_a = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wq_a_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        wq_b = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wq_b_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        wkv = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wkv_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        attn = {source: torch.zeros((world, 4)) for source in _ATTENTION.values()}
+        attn.update(
+            wq_a=wq_a, wq_a_scale=wq_a_scale, q_norm_weight=torch.ones((world, 32), dtype=torch.bfloat16),
+            wq_b=wq_b, wq_b_scale=wq_b_scale, wkv=wkv, wkv_scale=wkv_scale,
+        )
+        if indexed:
+            attn.update(
+                compressor_norm_weight=torch.zeros((world, 32)),
+                compressor_wkv=torch.zeros((world, 4)),
+                compressor_wgate=torch.zeros((world, 4)),
+                index_wk=torch.zeros((world, 4)),
+                index_norm_weight=torch.zeros((world, 4)),
+                index_wq_b=wq_b,
+                index_wq_b_scale=wq_b_scale,
+                index_weights_proj=torch.zeros((world, 4)),
+            )
+        return attn
+
+    moe = {source: torch.zeros((2, 4)) for source in _MOE.values()}
+    slices_l3 = bind_decode_layer_weights(
+        SimpleNamespace(layer_id=3, mode="c2a_reuse"), _dummy_attn(), moe,
+        kv_sources=kv_sources, index_sources=index_sources, c2a_sources=c2a_sources,
+    )
+    qkv_l3 = [s for s in slices_l3 if s.name == "wqkv"]
+    assert len(qkv_l3) == 1 and qkv_l3[0].slot == 2 and qkv_l3[0].value.dtype == torch.uint8
+
+    slices_l2 = bind_decode_layer_weights(
+        SimpleNamespace(layer_id=2, mode="c2a_full"), _dummy_attn(indexed=True), moe,
+        kv_sources=kv_sources, index_sources=index_sources, c2a_sources=c2a_sources,
+    )
+    qkv_l2 = [s for s in slices_l2 if s.name == "wqkv_indexed"]
+    assert len(qkv_l2) == 1 and qkv_l2[0].slot == 0 and qkv_l2[0].value.dtype == torch.uint8
+
+
+def test_v41_prefill_stage_full_history_and_main_plans():
+    from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
+
+    topo = SegmentTopology(dp=4, tp=1, local_capacity=256)
+    rope = (torch.ones(512, 32, dtype=torch.float32), torch.zeros(512, 32, dtype=torch.float32))
+    meta = PrefillMetadataResources(
+        topo, max_seq_len=512, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=rope, compressed_rope_tables=rope, full_hidden_size=16,
+        dspark_prefill=True, bounded_decoder_replay=True,
+    )
+    full_args = meta.full_arguments()
+    assert {"history_slots", "main_slots", "main_map"}.issubset(full_args)
+    assert "window_restore_slots" not in full_args
+
+    ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
+    pages = {"window": (0, 1, 2), "c2a": (0, 1, 2), "c1a": (0, 1, 2)}
+    step1 = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 360, pages)])
+    meta.stage_full(step1, torch.zeros((200, 16), dtype=torch.bfloat16))
+    ledger.commit(step1)
+
+    step2 = ledger.begin_prefill([("r1", 0, 200, tuple(range(160)), 360, pages)])
+    meta.stage_full(step2, torch.zeros((160, 16), dtype=torch.bfloat16))
+    dyn = meta.dynamic_full_arguments()
+    assert dyn["history_slots"].shape == (4, 2, 127)
+    assert dyn["main_slots"].shape == (4, 2, 2, 360)
+    assert (dyn["history_slots"][0, 0] >= 0).all()
+    # Tail-only SWA store for encoder (160 tokens -> first 32 are -1, last 128 are >= 0).
+    ws = meta.fields["full_window_slots"][0, 0]
+    assert (ws[:32] == -1).all() and (ws[32:160] >= 0).all() and (ws[160:] == -1).all()

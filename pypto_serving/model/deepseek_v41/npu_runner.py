@@ -67,6 +67,8 @@ from .dspark_runtime import (
     V41DSparkRuntime,
 )
 from .weight_loader import (
+    _PACKED_QKV_FIELDS,
+    _UNPACKED_QKV_FIELDS,
     DecodeWeightBank,
     DecodeWeightLayout,
     LayerPlan,
@@ -1346,7 +1348,12 @@ class DecodeForwardSegment:
 
     @classmethod
     def bind_arguments(cls, param_names, weights, cache, metadata, engram, *, counts_are_tensor=False):
-        arguments = {name: weights.full(name) for name in weights.layout_names}
+        excluded = _UNPACKED_QKV_FIELDS if "wqkv" in param_names else _PACKED_QKV_FIELDS
+        arguments = {
+            name: weights.full(name)
+            for name in weights.layout_names
+            if name not in excluded
+        }
         arguments.update({name: cache.full(name) for name in cache._full})
         arguments.update({name: metadata.fields[source]
                           for name, source in cls._METADATA.items()})
@@ -2372,10 +2379,6 @@ def prepare_swa_window_metadata(
             pages = request.pages.get(window_group)
             if not isinstance(pages, (tuple, list)) or len(pages) < min(3, (request.end + 127) // 128):
                 raise ValueError("SWA requires a complete private window ring")
-            if scratch_base is None and step.phase == "prefill" and (
-                (request.end - 1) // 128 - max(0, request.start - 127) // 128 >= len(pages)
-            ):
-                raise ValueError("prefill requires scratch when the chunk would overwrite entry history")
             for page in pages:
                 if type(page) is not int or not 0 <= page < cache_pages:
                     raise ValueError("SWA physical page is outside its partition cache pool")
@@ -2599,6 +2602,87 @@ def dspark_draft_context_rows(request, plan, row_offset):
     return row_slice, torch.arange(keep_start, keep_end, dtype=torch.int64)
 
 
+def _prefill_store_tail(slots: torch.Tensor, query_lens: Sequence[int], window: int = 128) -> torch.Tensor:
+    """Keep only the last window of each request in the persistent SWA pool."""
+    result = slots.clone()
+    begin = 0
+    for count in query_lens:
+        result[begin:begin + max(0, count - window)] = -1
+        begin += count
+    result[begin:] = -1
+    return result
+
+
+def _make_prefill_swa_plan(
+    window_indices: torch.Tensor,
+    query_lens: Sequence[int],
+    retained_counts: Sequence[int],
+    history_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Translate physical SWA window indices into kv_work indices and packed history slots."""
+    history = torch.full((history_capacity,), -1, dtype=torch.int32)
+    indices = torch.full_like(window_indices, -1)
+    row = h = 0
+    for count, retained in zip(query_lens, retained_counts, strict=True):
+        if count < 0 or retained < 0 or row + count > len(indices):
+            raise ValueError("invalid packed prefill SWA request")
+        if count == 0:
+            continue
+        if h + retained > history_capacity:
+            raise ValueError("prefill history workspace is too small")
+        first_history = window_indices[row, :retained]
+        if retained:
+            history[h:h + retained] = first_history
+        t = torch.arange(count)[:, None]
+        width = (retained + t + 1).clamp(max=128)
+        lane = torch.arange(128)
+        relative = t - width + 1 + lane
+        logical = torch.where(
+            relative < 0, h + retained + relative, history_capacity + row + relative,
+        )
+        live = (lane < width) & (window_indices[row:row + count] >= 0)
+        if retained and bool((first_history < 0).any()):
+            referenced = relative[live & (relative < 0)] + retained
+            if bool((first_history[referenced] < 0).any()):
+                raise ValueError("prefill query references an absent historical SWA row")
+        indices[row:row + count] = torch.where(live, logical, -1).int()
+        row += count
+        h += retained
+    return indices, history
+
+
+def _fill_prefill_main_plan(
+    main_out: torch.Tensor,
+    inverse_out: torch.Tensor,
+    *,
+    query_lens: Sequence[int],
+    end_positions: Sequence[int],
+    block_table: torch.Tensor,
+    ratio: int,
+) -> None:
+    """Populate contiguous physical compressed-cache rows and their inverse pool map."""
+    main_out.fill_(-1)
+    inverse_out.fill_(-1)
+    page = 128 // ratio
+    pool_rows = int(inverse_out.shape[0])
+    main_capacity = int(main_out.shape[0])
+    cursor = 0
+    for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
+        if count == 0:
+            continue
+        logical_main = torch.arange(end_pos // ratio)
+        if logical_main.numel() == 0:
+            continue
+        ids = block_table[req_idx, logical_main // page].long()
+        physical = ids * page + logical_main % page
+        num_rows = int(physical.numel())
+        if bool((ids < 0).any()) or bool((physical >= pool_rows).any()) or cursor + num_rows > main_capacity:
+            raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+        main_out[cursor:cursor + num_rows] = physical.int()
+        inverse_out[physical] = torch.arange(cursor, cursor + num_rows, dtype=torch.int32)
+        cursor += num_rows
+
+
 class PrefillMetadataResources:
     """Keep C2A and C1A page/length contracts separate for full forwards."""
 
@@ -2693,6 +2777,17 @@ class PrefillMetadataResources:
             shared("full_token_requests", (world, 2, tokens), torch.int32, -1)
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
             shared("full_logit_rows", (world, 16), torch.int32, -1)
+            hist_cap_max = max(1, max_requests * 127)
+            main_cap_max = max(1, max_requests * max_seq_len)
+            map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
+            shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, -1)
+            shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, -1)
+            shared("full_main_map", (world, 2, 2, map_rows), torch.int32, -1)
+            self._history_slots_view = self.fields["full_history_slots_buf"][:world * 2].view(world, 2, 1)
+            self._main_slots_view = self.fields["full_main_slots_buf"][:world * 2 * 2].view(world, 2, 2, 1)
+        else:
+            self._history_slots_view = None
+            self._main_slots_view = None
         if dspark_hidden_size is not None:
             shared("dspark_target_hidden", (world, tokens, dspark_hidden_size), torch.bfloat16)
         if self.dspark_prefill:
@@ -2853,6 +2948,77 @@ class PrefillMetadataResources:
                         ordinal = sum(1 for prior in step.requests[:request_index]
                                       if prior.partition == dp_rank) + 1
                         f["full_query_starts"][rank, 1, ordinal] = decoder_offsets[dp_rank]
+            # Build #2047 prefill workspace plans (history_slots, main_slots,
+            # main_map, tail-only window_slots, and kv_work window_indices) for
+            # both stages, aligned across all ranks and both stages.
+            dp_reqs: list[list[tuple[RequestSlice, object | None]]] = [
+                [] for _ in range(self.topology.dp)
+            ]
+            for req_idx, request in enumerate(step.requests):
+                req_plan = replay_plan.request_plans[req_idx] if replay_plan is not None else None
+                dp_reqs[request.partition].append((request, req_plan))
+            stage_specs: dict[tuple[int, int], tuple[list[int], list[int], list[int]]] = {}
+            hist_cap = 1
+            main_cap = 1
+            for dp_rank, entries in enumerate(dp_reqs):
+                enc_lens = [len(req.token_ids) for req, _ in entries]
+                enc_ends = [req.end for req, _ in entries]
+                enc_retained = [
+                    min(req.start, 127)
+                    if req.shared_prefix_tokens == 0
+                    else min(req.start - max(0, req.shared_prefix_tokens - 128), 127)
+                    for req, _ in entries
+                ]
+                stage_specs[(dp_rank, 0)] = (enc_lens, enc_retained, enc_ends)
+                hist_cap = max(hist_cap, sum(enc_retained))
+                main_cap = max(main_cap, sum(end // 2 for end in enc_ends), sum(enc_ends))
+                if replay_plan is None:
+                    stage_specs[(dp_rank, 1)] = (enc_lens, enc_retained, enc_ends)
+                else:
+                    dec_lens = [len(plan.replay_rows) for _, plan in entries]
+                    dec_retained = []
+                    row_cursor = 0
+                    sample_rank = dp_rank * self.topology.tp
+                    for dec_len in dec_lens:
+                        if dec_len == 0:
+                            dec_retained.append(0)
+                        else:
+                            first_live = int((f["full_window_indices"][sample_rank, 1, row_cursor] >= 0).sum())
+                            dec_retained.append(max(0, first_live - 1))
+                        row_cursor += dec_len
+                    stage_specs[(dp_rank, 1)] = (dec_lens, dec_retained, enc_ends)
+                    hist_cap = max(hist_cap, sum(dec_retained))
+            world = self.topology.world
+            self._history_slots_view = f["full_history_slots_buf"][:world * 2 * hist_cap].view(
+                world, 2, hist_cap,
+            )
+            self._history_slots_view.fill_(-1)
+            self._main_slots_view = f["full_main_slots_buf"][:world * 2 * 2 * main_cap].view(
+                world, 2, 2, main_cap,
+            )
+            self._main_slots_view.fill_(-1)
+            f["full_main_map"].fill_(-1)
+            for dp_rank in range(self.topology.dp):
+                for stage in (0, 1):
+                    q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
+                    for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
+                        f["full_window_slots"][rank, stage].copy_(
+                            _prefill_store_tail(f["full_window_slots"][rank, stage], q_lens, window=128)
+                        )
+                        ws_indices, history = _make_prefill_swa_plan(
+                            f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
+                        )
+                        f["full_window_indices"][rank, stage].copy_(ws_indices)
+                        self._history_slots_view[rank, stage].copy_(history)
+                        for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
+                            _fill_prefill_main_plan(
+                                self._main_slots_view[rank, stage, family_idx],
+                                f["full_main_map"][rank, stage, family_idx],
+                                query_lens=q_lens,
+                                end_positions=end_positions,
+                                block_table=f[prefix + "_index_block_table"][rank],
+                                ratio=ratio,
+                            )
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
             if stage_draft:
@@ -2909,8 +3075,8 @@ class PrefillMetadataResources:
             "logit_rows": "full_logit_rows",
             "position_ids": "full_position_ids", "freqs_cos": "full_freqs_cos",
             "freqs_sin": "full_freqs_sin", "window_slots": "full_window_slots",
-            "window_restore_slots": "window_restore_slots",
             "window_indices": "full_window_indices",
+            "main_map": "full_main_map",
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
             "c2a_index_block_table": "c2a_index_block_table",
@@ -2925,7 +3091,19 @@ class PrefillMetadataResources:
         ):
             if name in f:
                 names[name] = name
-        return {name: f[source] for name, source in names.items()}
+        result = {name: f[source] for name, source in names.items()}
+        result["history_slots"] = self._history_slots_view
+        result["main_slots"] = self._main_slots_view
+        return result
+
+    def dynamic_full_arguments(self):
+        """Return per-step contiguous shared-memory views for dynamic prefill plans."""
+        if self._history_slots_view is None or self._main_slots_view is None:
+            return {}
+        return {
+            "history_slots": self._history_slots_view,
+            "main_slots": self._main_slots_view,
+        }
 
 # final_output_resources
 @dataclass(frozen=True)
@@ -3101,7 +3279,11 @@ class PrefillForwardSegment:
             self._owned.append(self.pre_mix)
             self.arguments = dict(
                 metadata.full_arguments(),
-                **{name: weights.full(name) for name in weights.layout_names},
+                **{
+                    name: weights.full(name)
+                    for name in weights.layout_names
+                    if name not in _PACKED_QKV_FIELDS
+                },
                 **cache.prefill_full_views(),
                 final_norm_weight=final.norm_weight, lm_head_weight=final.head_weight,
                 x_hc_out=self.residual, pre_mix_out=self.pre_mix,
@@ -3165,7 +3347,10 @@ class PrefillForwardSegment:
             previous_reset = self.worker._reset_persistent_windows
             self.worker._reset_persistent_windows = False
             try:
-                arguments = self.arguments if sampling_inputs is None else {**self.arguments, **sampling_inputs}
+                arguments = dict(self.arguments)
+                arguments.update(self.metadata.dynamic_full_arguments())
+                if sampling_inputs is not None:
+                    arguments.update(sampling_inputs)
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
@@ -3692,7 +3877,7 @@ class V41ResidentResources:
             self.cache = self._own(cache)
             plan = cache.plan
             prefill_host.window_pages = plan.physical_group_blocks[plan.family_groups.window]
-            prefill_host.window_scratch_base = plan.group_blocks[plan.family_groups.window] + 1
+            prefill_host.window_scratch_base = None
             for metadata_host in (prefill_host, decode_host):
                 if metadata_host is not None:
                     metadata_host.compressed_pages = {

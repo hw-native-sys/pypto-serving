@@ -220,11 +220,11 @@ class V41DSparkPackedWeights:
 
 _PACKED_LAYER_NAMES = (
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight",
-    "wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale", "wkv",
-    "wkv_scale", "kv_norm_weight", "attn_sink", "wo_a", "wo_a_scale", "wo_b",
-    "wo_b_scale", "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_weight",
-    "gate_weight", "correction_bias", "routed_w1", "routed_w1_scale", "routed_w2",
-    "routed_w2_scale", "routed_w3", "routed_w3_scale", "shared_w1", "shared_w1_scale",
+    "wqkv", "wkv", "wkv_scale", "kv_norm_weight", "attn_sink", "wo_a",
+    "wo_a_scale", "wo_b", "wo_b_scale", "hc_ffn_fn", "hc_ffn_scale",
+    "hc_ffn_base", "ffn_norm_weight", "gate_weight", "correction_bias",
+    "routed_w1", "routed_w1_scale", "routed_w2", "routed_w2_scale",
+    "routed_w3", "routed_w3_scale", "shared_w1", "shared_w1_scale",
     "shared_w2", "shared_w2_scale", "shared_w3", "shared_w3_scale",
 )
 
@@ -526,6 +526,17 @@ class V41DSparkWeightContract:
                 result[abi_name] = value.to(torch.bfloat16).contiguous()
             else:
                 result[abi_name] = value.contiguous()
+
+        from .weight_spec import pack_qkv_proj_weights
+
+        result["wqkv"] = pack_qkv_proj_weights(
+            result["wq_a"], result["wq_a_scale"],
+            result["wq_b"], result["wq_b_scale"],
+            result["wkv"], result["wkv_scale"],
+            result["q_norm_weight"],
+        )
+        for obsolete in ("wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale"):
+            result.pop(obsolete)
 
         local_count = self.n_routed_experts // int(self.loader.ep_size)
         routed_values: dict[str, list[torch.Tensor]] = {
