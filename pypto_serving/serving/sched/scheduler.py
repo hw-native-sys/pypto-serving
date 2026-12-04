@@ -49,6 +49,7 @@ class RequestStatus(Enum):
 class SchedulerConfig:
     max_num_running_reqs: int = 32
     max_num_scheduled_tokens: int = 4096
+    max_num_scheduled_tokens_per_partition: int | None = None
     long_prefill_token_threshold: int = 2048
     max_prefill_tokens_per_request: int | None = None
     prefill_chunk_alignment: int = 1
@@ -88,6 +89,17 @@ class SchedulerConfig:
                 "max_num_scheduled_tokens must fit one decode token plus "
                 "num_speculative_tokens"
             )
+        if self.max_num_scheduled_tokens_per_partition is not None:
+            per_part = self.max_num_scheduled_tokens_per_partition
+            if not isinstance(per_part, int) or isinstance(per_part, bool) or per_part <= 0:
+                raise ValueError(
+                    "max_num_scheduled_tokens_per_partition must be a positive integer"
+                )
+            if self.num_speculative_tokens + 1 > per_part:
+                raise ValueError(
+                    "max_num_scheduled_tokens_per_partition must fit one decode token "
+                    "plus num_speculative_tokens"
+                )
         if (
             self.max_prefill_tokens_per_request is not None
             and self.max_prefill_tokens_per_request <= 0
@@ -466,6 +478,15 @@ class Scheduler:
 
     def _schedule(self, output: SchedulerOutput, *, allow_reject_stalled: bool) -> SchedulerOutput:
         token_budget = self.config.max_num_scheduled_tokens
+        partition_token_budgets: dict[int, int] | None = None
+        if (
+            self.config.max_num_scheduled_tokens_per_partition is not None
+            and self.kv_cache_manager.has_groups
+        ):
+            partition_token_budgets = {
+                partition: self.config.max_num_scheduled_tokens_per_partition
+                for partition in range(self.kv_cache_manager.group_partition_count)
+            }
         grouped_phase = self._grouped_cache_phase()
 
         # Phase 1: schedule RUNNING requests (decode or resumed prefill)
@@ -499,7 +520,13 @@ class Scheduler:
                 running_to_keep.append(request)
                 continue
 
-            num_new = self._limit_scheduled_tokens(request, token_budget)
+            effective_budget = token_budget
+            if partition_token_budgets is not None and request.cache_partition is not None:
+                effective_budget = min(
+                    effective_budget,
+                    partition_token_budgets.get(request.cache_partition, 0),
+                )
+            num_new = self._limit_scheduled_tokens(request, effective_budget)
 
             if num_new <= 0:
                 running_to_keep.append(request)
@@ -509,7 +536,7 @@ class Scheduler:
             scheduled = ScheduledRequest(request, num_new, is_prefill,
                                          num_computed_tokens=request.num_computed_tokens)
             scheduled_tokens = num_new + self._speculative_tokens_for(request, scheduled)
-            if scheduled_tokens > token_budget:
+            if scheduled_tokens > effective_budget:
                 running_to_keep.append(request)
                 continue
 
@@ -523,7 +550,11 @@ class Scheduler:
                         stalled_non_recomputable.append((request, reason))
                     running_to_keep.append(request)
                     continue
-                token_budget += preempted.get("returned_tokens", 0)
+                returned_tokens = preempted.get("returned_tokens", 0)
+                token_budget += returned_tokens
+                returned_partition = preempted.get("returned_partition")
+                if partition_token_budgets is not None and returned_partition in partition_token_budgets:
+                    partition_token_budgets[returned_partition] += returned_tokens
                 output.preempted_requests.append(preempted["request"])
                 if not self._try_allocate_request_blocks(request, scheduled_tokens, scheduled=scheduled):
                     running_to_keep.append(request)
@@ -546,6 +577,8 @@ class Scheduler:
             else:
                 output.num_decode_tokens += scheduled_tokens
             token_budget -= scheduled_tokens
+            if partition_token_budgets is not None and request.cache_partition is not None:
+                partition_token_budgets[request.cache_partition] -= scheduled_tokens
             running_to_keep.append(request)
 
         # Victims that appeared earlier in the iteration may already be in
@@ -669,9 +702,52 @@ class Scheduler:
             # limits as a cold request; it must not bypass a blocked partition.
             if request.num_computed_tokens >= request.num_prompt_tokens:
                 request.num_computed_tokens = max(0, request.num_prompt_tokens - 1)
-            num_new = self._limit_scheduled_tokens(request, token_budget)
-            if num_new <= 0 and (
-                not grouped_prefix_hit or self._can_admit_waiting_partition(request.cache_partition)
+
+            def _select_cold_partition() -> tuple[int | None, int]:
+                if partition_token_budgets is None:
+                    return None, self._limit_scheduled_tokens(request, token_budget)
+                candidates: dict[int, int] = {}
+                for part, part_budget in partition_token_budgets.items():
+                    if not self._can_admit_waiting_partition(part):
+                        continue
+                    candidate_new = self._limit_scheduled_tokens(
+                        request, min(token_budget, part_budget), partition=part,
+                    )
+                    if candidate_new <= 0:
+                        continue
+                    if self.kv_cache_manager.can_ensure_group_blocks(
+                        request.request_id,
+                        request.num_computed_tokens + candidate_new,
+                        partition=part,
+                    ):
+                        candidates[part] = candidate_new
+                if not candidates:
+                    return None, 0
+                chosen = self.kv_cache_manager.select_group_partition(
+                    request.request_id,
+                    request.num_computed_tokens + 1,
+                    partitions=tuple(candidates),
+                )
+                if chosen is None:
+                    return None, 0
+                return chosen, candidates[chosen]
+
+            if partition_token_budgets is not None and request.cache_partition is not None:
+                waiting_budget = min(
+                    token_budget, partition_token_budgets.get(request.cache_partition, 0),
+                )
+                num_new = self._limit_scheduled_tokens(request, waiting_budget)
+            elif partition_token_budgets is not None:
+                chosen_partition, num_new = _select_cold_partition()
+                request.cache_partition = chosen_partition
+            else:
+                num_new = self._limit_scheduled_tokens(request, token_budget)
+            if num_new <= 0 and not (
+                grouped_prefix_hit
+                and (
+                    partition_token_budgets is not None
+                    or not self._can_admit_waiting_partition(request.cache_partition)
+                )
             ):
                 self._release_waiting_prefix_blocks(request)
                 remaining_waiting.append(request)
@@ -685,7 +761,8 @@ class Scheduler:
                 # partition from the beginning of the prompt.
                 hit_partition = request.cache_partition
                 self._release_waiting_prefix_blocks(request)
-                cold_num_new = self._limit_scheduled_tokens(request, token_budget)
+                cold_partition, cold_num_new = _select_cold_partition()
+                request.cache_partition = cold_partition
                 if cold_num_new > 0:
                     allocated = self._try_allocate_request_blocks(
                         request,
@@ -705,7 +782,7 @@ class Scheduler:
             if not allocated:
                 self._release_waiting_prefix_blocks(request)
                 remaining_waiting.append(request)
-                if num_new <= 0:
+                if num_new <= 0 or partition_token_budgets is not None:
                     continue
                 break
 
@@ -738,6 +815,8 @@ class Scheduler:
             self._on_scheduled(scheduled)
             output.num_prefill_tokens += num_new
             token_budget -= num_new
+            if partition_token_budgets is not None and request.cache_partition is not None:
+                partition_token_budgets[request.cache_partition] -= num_new
 
         remaining_waiting.extend(self.waiting)
         self.waiting = remaining_waiting
@@ -771,10 +850,16 @@ class Scheduler:
 
     def _single_prefill_dispatch_limit(self) -> int:
         """Return the largest prompt that can be guaranteed to run in one step."""
-        limit = self._prefill_chunk_limit()
-        if limit is None:
-            return self.config.max_num_scheduled_tokens
-        return min(limit, self.config.max_num_scheduled_tokens)
+        limits = [self.config.max_num_scheduled_tokens]
+        chunk_limit = self._prefill_chunk_limit()
+        if chunk_limit is not None:
+            limits.append(chunk_limit)
+        if (
+            self.config.max_num_scheduled_tokens_per_partition is not None
+            and self.kv_cache_manager.has_groups
+        ):
+            limits.append(self.config.max_num_scheduled_tokens_per_partition)
+        return min(limits)
 
     def _requires_single_prefill_dispatch(self) -> bool:
         """Return whether unfinished prefill must fit in one scheduler step."""
@@ -826,6 +911,8 @@ class Scheduler:
         self,
         request: Request,
         token_budget: int,
+        *,
+        partition: int | None = None,
     ) -> int:
         """Apply per-request prefill limits and the remaining step budget."""
         needed = request.num_new_tokens_needed
@@ -1361,6 +1448,7 @@ class Scheduler:
             else:
                 output.num_decode_tokens -= returned_tokens
 
+        victim_partition = victim.cache_partition
         self._free_request_blocks(victim)
         victim.status = RequestStatus.PREEMPTED
         # The committed output is part of the model context on restart.
@@ -1380,7 +1468,11 @@ class Scheduler:
         victim.terminal_prefill_in_flight = False
         self.running = [r for r in self.running if r.request_id != victim.request_id]
         self.waiting.appendleft(victim)
-        return {"request": victim, "returned_tokens": returned_tokens}
+        return {
+            "request": victim,
+            "returned_tokens": returned_tokens,
+            "returned_partition": victim_partition,
+        }
 
     def _free_request_blocks(self, request: Request) -> None:
         self.kv_cache_manager.release_blocks_by_ids(

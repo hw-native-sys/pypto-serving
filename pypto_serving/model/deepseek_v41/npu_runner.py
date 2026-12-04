@@ -787,7 +787,9 @@ def lookup_token_embeddings(
 _MAX_REQUESTS_PER_DP = 12
 
 
-def _validate_dp_capacity(partitions, token_counts, *, phase, dp_size):
+def _validate_dp_capacity(
+    partitions, token_counts, *, phase, dp_size, max_tokens_per_dp=MAX_PREFILL_TOKENS_PER_DP,
+):
     requests = [0] * dp_size
     tokens = [0] * dp_size
     for partition, count in zip(partitions, token_counts):
@@ -797,8 +799,10 @@ def _validate_dp_capacity(partitions, token_counts, *, phase, dp_size):
         tokens[partition] += count
     if any(count > _MAX_REQUESTS_PER_DP for count in requests):
         raise ValueError("V4.1 lib supports at most 12 requests per DP partition")
-    if phase == "prefill" and any(count > MAX_PREFILL_TOKENS_PER_DP for count in tokens):
-        raise ValueError("V4.1 lib supports at most 4096 prefill tokens per DP partition")
+    if phase == "prefill" and any(count > max_tokens_per_dp for count in tokens):
+        raise ValueError(
+            f"V4.1 lib supports at most {max_tokens_per_dp} prefill tokens per DP partition"
+        )
 
 
 def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=False):
@@ -899,8 +903,11 @@ def prefill_requests(batch, config, runtime, groups):
         cursor += size
     if cursor != len(token_ids):
         raise ValueError("prefill chunk spans leave unclaimed packed tokens")
-    _validate_dp_capacity(batch.cache_partitions, batch.chunk_lens, phase="prefill",
-                          dp_size=groups[0].num_partitions)
+    _validate_dp_capacity(
+        batch.cache_partitions, batch.chunk_lens, phase="prefill",
+        dp_size=groups[0].num_partitions,
+        max_tokens_per_dp=runtime.max_num_batched_tokens_per_partition or MAX_PREFILL_TOKENS_PER_DP,
+    )
     pages = validate_page_tables(
         batch.block_ids_by_group, batch.cache_partitions, batch.seq_lens, groups, defer_ownership=True,
     )
@@ -5196,9 +5203,14 @@ def make_production_bindings(
             # large three-layer draft bank is intentionally packed lazily by
             # the stage-argument provider and is never materialized here.
             dspark_weight_contract.validate_index()
+        per_dp_tokens = (
+            runtime.max_num_batched_tokens_per_partition
+            if runtime.max_num_batched_tokens_per_partition is not None
+            else min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP)
+        )
         prefill_topology = SegmentTopology.for_prefill(
             dp=topology.dp,
-            max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+            max_tokens=min(per_dp_tokens, MAX_PREFILL_TOKENS_PER_DP),
             lm_head_tp=topology.lm_head_tp,
         )
         run_config = replace(
@@ -5252,6 +5264,7 @@ def make_production_bindings(
             layers, groups, max_seq_len=max_seq_len,
             primary_num_blocks=groups[0].max_blocks_per_seq * request_slots,
             request_slots=request_slots, abi=abi,
+            max_prefill_tokens=prefill_topology.capacity,
         )
         if (runtime.total_kv_pages is not None and
                 runtime.total_kv_pages < cache_plan.primary_num_blocks):

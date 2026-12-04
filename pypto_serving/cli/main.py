@@ -223,13 +223,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8000, help="Port for the serving server (default: 8000).")
     parser.add_argument(
         "--max-num-seqs", type=int, default=None,
-        help="Max concurrent requests (default: 16; PD decode: 72).",
+        help=(
+            "Max concurrent requests per DP partition "
+            "(default: 16; V4.1: 12; V4: 4; PD decode: 72)."
+        ),
     )
     parser.add_argument(
         "--max-num-batched-tokens", type=int, default=None,
         help=(
-            "Max tokens scheduled per iteration (default: V4.1 1024, other models 4096). "
-            "V4.1 uses at most 4096 tokens per prefill iteration."
+            "Max tokens scheduled per DP partition per iteration "
+            "(default: 4096; V4.1: 1024; global step budget scales by DP size)."
         ),
     )
     parser.add_argument(

@@ -1701,7 +1701,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             max_seq_len=runtime.max_seq_len,
             max_prefill_tokens=min(
                 runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
-                runtime.max_num_batched_tokens,
+                runtime.max_num_batched_tokens_per_partition or runtime.max_num_batched_tokens,
             ),
             partitions=self._compiled.layout.partitions,
             max_requests_per_partition=math.ceil(runtime.max_batch_size / self._compiled.layout.partitions),
@@ -1755,8 +1755,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 f"{budgets.index(min(budgets))}; lower npu_memory_utilization or maintenance_workspace_bytes")
         step = layout.decode_seq
         if self._compiled.prefill is not None:
-            step = max(step, min(runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
-                                 runtime.max_num_batched_tokens))
+            step = max(
+                step,
+                min(
+                    runtime.max_prefill_tokens_per_request or DSPARK_PREFILL_MAX_TOKENS,
+                    runtime.max_num_batched_tokens_per_partition or runtime.max_num_batched_tokens,
+                ),
+            )
         counts = plan_cache_pages(
             self._cache_group_specs, min(budgets),
             active_requests=math.ceil(runtime.max_batch_size / layout.partitions),

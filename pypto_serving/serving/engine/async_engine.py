@@ -145,18 +145,33 @@ class EngineConfig:
         )
         retention_interval = runtime.prefix_cache_retention_interval if self.enable_prefix_cache else 0
         max_num_batched_tokens = runtime.max_num_batched_tokens
+        max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
             # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
             v41_capacity = 4096
-            max_num_batched_tokens = min(max_num_batched_tokens, v41_capacity)
-            max_prefill_tokens_per_request = min(
-                max_prefill_tokens_per_request or max_num_batched_tokens,
+            partitions = (
+                runtime.kv_cache_groups[0].num_partitions
+                if runtime.kv_cache_groups else 1
+            )
+            per_partition = (
+                max_num_batched_tokens_per_partition
+                if max_num_batched_tokens_per_partition is not None
+                else min(max_num_batched_tokens, v41_capacity)
+            )
+            max_num_batched_tokens_per_partition = min(per_partition, v41_capacity)
+            max_num_batched_tokens = min(
                 max_num_batched_tokens,
+                max_num_batched_tokens_per_partition * partitions,
+            )
+            max_prefill_tokens_per_request = min(
+                max_prefill_tokens_per_request or max_num_batched_tokens_per_partition,
+                max_num_batched_tokens_per_partition,
             )
         if (runtime.requires_homogeneous_prefill_decode == homogeneous_prefill_decode
                 and runtime.prefix_cache_retention_interval == retention_interval
                 and runtime.max_num_batched_tokens == max_num_batched_tokens
+                and runtime.max_num_batched_tokens_per_partition == max_num_batched_tokens_per_partition
                 and runtime.max_prefill_tokens_per_request == max_prefill_tokens_per_request):
             return runtime
         return replace(
@@ -164,6 +179,7 @@ class EngineConfig:
             requires_homogeneous_prefill_decode=homogeneous_prefill_decode,
             prefix_cache_retention_interval=retention_interval,
             max_num_batched_tokens=max_num_batched_tokens,
+            max_num_batched_tokens_per_partition=max_num_batched_tokens_per_partition,
             max_prefill_tokens_per_request=max_prefill_tokens_per_request,
         )
 
@@ -286,6 +302,7 @@ class ReplicaEngineCore:
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,
             max_num_scheduled_tokens=max_num_scheduled_tokens,
+            max_num_scheduled_tokens_per_partition=runtime.max_num_batched_tokens_per_partition,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
