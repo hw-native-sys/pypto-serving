@@ -147,7 +147,8 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def __init__(self, kv_cache_manager=None, *, platform="a5", device_ids=tuple(range(8)),
                  pypto_build_dir=None, bindings=None,
                  lm_head_tp_size: int | None = None,
-                 dspark_lowering_provider: DSparkLoweringProvider | None = None):
+                 dspark_lowering_provider: DSparkLoweringProvider | None = None,
+                 runner_extension_factory=None):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
@@ -159,6 +160,8 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         self.platform = platform
         self.pypto_build_dir = pypto_build_dir
         self.dspark_lowering_provider = dspark_lowering_provider
+        self.runner_extension_factory = runner_extension_factory
+        self._extensions = {}
 
     def register_model(self, model_id, record):
         if model_id in self.runners:
@@ -202,8 +205,16 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             plan, bindings, device_ids=self.device_ids, runtime=record.runtime,
             build_options=BuildOptions(self.platform, self.pypto_build_dir),
         )
+        extension = None
         try:
+            if self.runner_extension_factory is not None:
+                extension = self.runner_extension_factory(runner=runner)
+                runner.build_options = replace(
+                    runner.build_options, cache_allocator_factories=extension.chip_service_factories())
+                self._extensions[model_id] = extension
             pages = runner.preflight()
+            if extension is not None:
+                extension.transfer.worker_ready()
         except Exception:
             if not runner.closed:
                 self._failed_runners.append(runner)
@@ -219,7 +230,15 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return self.runners[model.config.model_id].lookup_embeddings(token_ids)
 
     def run_prefill(self, model, batch):
-        return self.runners[model.config.model_id].run_prefill(model, batch)
+        model_id = model.config.model_id
+        result = self.runners[model_id].run_prefill(model, batch)
+        extension = self._extensions.get(model_id)
+        if extension is not None:
+            extension.prefill_complete(batch.request_ids)
+        return result
+
+    def runtime_extensions(self):
+        return tuple(self._extensions.values())
 
     @property
     def supports_device_sampling(self) -> bool:
@@ -284,11 +303,17 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return next(iter(self.runners.values())).lower_dspark_decode_batch(model, batch)
 
     def release_finished_requests(self, request_ids):
+        request_ids = tuple(request_ids)
+        for extension in self._extensions.values():
+            extension.retire(request_ids)
         for runner in self.runners.values():
             runner.release_finished_requests(request_ids)
 
     def close(self):
+        for extension in self._extensions.values():
+            extension.transfer.close()
         for runner in (*self.runners.values(), *self._failed_runners):
             runner.close()
+        self._extensions.clear()
         self.runners.clear()
         self._failed_runners.clear()

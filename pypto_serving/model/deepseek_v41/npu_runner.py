@@ -213,14 +213,16 @@ def make_post_resident_cache_planner(layers, groups, *, max_seq_len, abi,
     return choose
 
 
-def allocate_cache_with_retry(worker, requested_slots, plan_for_slots, state_reset, page_resets):
+def allocate_cache_with_retry(worker, requested_slots, plan_for_slots, state_reset, page_resets, *, exportable=False):
     """Release every cache family before retrying a smaller shared slot count."""
     if type(requested_slots) is not int or requested_slots <= 0:
         raise ValueError("requested cache slots must be positive")
     slots = requested_slots
+    factory = DecodeFullCachePools if exportable else DecodeCachePools
+    options = {"exportable": True} if exportable else {}
     while True:
         try:
-            return DecodeCachePools(worker, plan_for_slots(slots), state_reset, page_resets)
+            return factory(worker, plan_for_slots(slots), state_reset, page_resets, **options)
         except (MemoryError, RuntimeError) as exc:
             if slots == 1:
                 raise RuntimeError("V4.1 cache allocation failed at the one-slot minimum") from exc
@@ -496,7 +498,7 @@ class DecodeCachePools:
 class DecodeFullCachePools(DecodeCachePools):
     """One packed pool per field, with source views shared by prefill."""
 
-    def __init__(self, worker, plan, state_reset, page_resets):
+    def __init__(self, worker, plan, state_reset, page_resets, *, exportable=False):
         from pypto.runtime import StackedDeviceTensor
 
         self.worker, self.plan = worker, plan
@@ -508,7 +510,7 @@ class DecodeFullCachePools(DecodeCachePools):
                 if sum(math.prod(shape) for shape in shapes) != math.prod(spec.shape[1:]):
                     raise ValueError(f"{spec.name} packed cache source geometry is invalid")
                 self.source_counts[spec.name] = len(shapes)
-                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True)
+                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True, exportable=exportable)
                 self._full[spec.name] = base
                 offset = 0
                 for source, shape in enumerate(shapes):
@@ -579,6 +581,7 @@ class BuildOptions:
     """Worker-selected compilation settings passed unchanged to the adapter."""
     platform: str = "a5"
     pypto_build_dir: str | None = None
+    cache_allocator_factories: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1094,7 +1097,8 @@ def load_segment_modules(lib_root, topology):
         sys.argv = old_argv
 
 
-def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
+def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None,
+                        **worker_options):
     """Retain both programs' communication windows as in the V4 runner.
 
     Attention waits for (epoch - 1) * 2 before publishing the next phase.
@@ -1112,7 +1116,7 @@ def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, wind
     return SegmentWorker(
         [program.compiled for program in programs], config=run_config,
         persistent=True, reset_persistent_windows=False,
-        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources,
+        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources, **worker_options,
     )
 
 
@@ -3246,7 +3250,7 @@ class V41ResidentResources:
                  prefill_program=None, prefill_param_names=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
-                 dspark_host_resources=None):
+                 dspark_host_resources=None, cache_allocator_factories=None):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
@@ -3278,6 +3282,8 @@ class V41ResidentResources:
         worker_started = time.perf_counter()
         with ExitStack() as sources:
             worker_kwargs = {}
+            if cache_allocator_factories:
+                worker_kwargs["chip_service_factories"] = cache_allocator_factories
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
@@ -3369,12 +3375,14 @@ class V41ResidentResources:
                 _LOG.info("V4.1 engram host domain %.2fs", time.perf_counter() - engram_started)
                 _log_host_memory("engram host domain")
             cache_dspark_started = time.perf_counter()
+            exportable_cache = bool(cache_allocator_factories)
             if callable(cache_plan):
                 slots, plan_for_slots = cache_plan(self.worker)
                 cache = allocate_cache_with_retry(
-                    self.worker, slots, plan_for_slots, state_reset, page_resets)
+                    self.worker, slots, plan_for_slots, state_reset, page_resets, exportable=exportable_cache)
             else:
-                cache = DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets)
+                cache = DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets,
+                                             exportable=exportable_cache)
             self.cache = self._own(cache)
             plan = cache.plan
             prefill_host.window_pages = plan.physical_group_blocks[plan.family_groups.window]
@@ -4520,6 +4528,7 @@ def make_production_bindings(
             dspark_weight_contract=dspark_weight_contract,
             dspark_lowering_provider=dspark_lowering_provider,
             dspark_host_resources=dspark_host,
+            cache_allocator_factories=options.cache_allocator_factories,
             decode_head_program=decode_head,
             decode_head_param_names=decode_head_param_names,
         )
