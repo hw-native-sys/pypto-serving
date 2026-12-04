@@ -503,9 +503,10 @@ class RequestLedger:
             self.free[owner.partition].append(owner.slot)
 
     def abort(self, step, reset):
-        if step not in self._in_flight:
+        idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
+        if idx is None:
             raise ValueError("stale or foreign failed forward")
-        self._in_flight.remove(step)
+        del self._in_flight[idx]
         for request in step.requests:
             owner = self.owners[request.request_id]
             names = owner.pages.keys() | request.pages.keys()

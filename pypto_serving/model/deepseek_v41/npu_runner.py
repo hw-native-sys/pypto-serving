@@ -26,7 +26,7 @@ import zlib
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
 from types import MappingProxyType
@@ -1422,7 +1422,9 @@ class V41PreparedDecode:
     request_rows: tuple[int, ...]
     bound_args: tuple[object, ...]
     optimistic: bool = True
-    predecessor_upper_bounds: Mapping[str, int] = MappingProxyType({})
+    predecessor_upper_bounds: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}),
+    )
 
 
 @dataclass(frozen=True)
@@ -1894,7 +1896,7 @@ class V41ModelRunner:
                 self._in_flight_decodes += 1
             try:
                 handle = self.resources.submit_dspark_decode(prepared.bound_args)
-            except BaseException:
+            except BaseException as exc:
                 with self._decode_cond:
                     self._in_flight_decode_slots.discard(prepared.buffer_slot)
                     self._in_flight_decodes -= 1
@@ -1907,6 +1909,8 @@ class V41ModelRunner:
                         ledger.abort(step, self._reset_request)
                     except Exception:
                         ledger.poisoned = True
+                if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                    raise ExecutorFatalError(f"V4.1 DSpark decode dispatch failed: {exc}") from exc
                 raise
             return V41PendingDecode(
                 prepared=prepared,
@@ -1953,7 +1957,7 @@ class V41ModelRunner:
                     )
                     self._record_committed_upper_bounds(pending.step, accepted_counts, prev_lengths)
                     return result
-                except BaseException:
+                except BaseException as exc:
                     self.failed = True
                     if self.resources is not None:
                         self.resources.failed = True
@@ -1963,6 +1967,8 @@ class V41ModelRunner:
                             self.ledger.abort(pending.step, self._reset_request)
                         except Exception:
                             self.ledger.poisoned = True
+                    if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                        raise ExecutorFatalError(f"V4.1 DSpark decode reclaim failed: {exc}") from exc
                     raise
                 finally:
                     self._in_flight_decode_slots.discard(prepared.buffer_slot)

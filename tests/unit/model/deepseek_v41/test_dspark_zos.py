@@ -336,7 +336,9 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
     res._dspark_decode_arg_cache_key = None
     res._first_dispatches = set()
     res.ledger = None
-    res.release_request = lambda key: res.dspark.release_request(key)
+    res.release_request = lambda key: (
+        res.dspark.release([key]) if key in res.dspark.states.requests else None
+    )
     res._build_dspark_target_model = lambda resources, *, slot_buffers=None: {
         "embedding_weight": res.dspark_embedding.tensor,
         "attention_num_tokens": (slot_buffers.workspace if slot_buffers else resources.decode_workspace)["attention_num_tokens"],
@@ -353,7 +355,7 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
         cache_groups=groups,
         wait=lambda _r: None,
         close=lambda _r: None,
-        reset_request=lambda _r, _k, _o: None,
+        reset_request=lambda r, k, _o: r.release_request(k),
     )
     runner = object.__new__(V41ModelRunner)
     runner.plan = SimpleNamespace(placement=SimpleNamespace(dp_size=dp_size, ep_size=dp_size, tp_size=1))
@@ -777,10 +779,16 @@ def test_v41_zos_boundary_decode_span_matches_device_width_and_validates_before_
     worker2.next_outputs.append((0, 0, 2, [81, 82], 82))
     pending_edge = runner2.dispatch_prepared_decode(model2, batch_edge, prep_edge)
     worker2.events[0].set()
-    anchor_before = runner2.resources.dspark.states.get("a").anchor
-    with pytest.raises(ValueError, match="accepted counts must fit"):
+    from pypto_serving.config.types import ExecutorFatalError
+
+    state_before = runner2.resources.dspark.states.get("a")
+    anchor_before = state_before.anchor
+    with pytest.raises(ExecutorFatalError, match="accepted counts must fit") as exc_info:
         runner2.reclaim_prepared_decode(pending_edge)
-    assert runner2.resources.dspark.states.get("a").anchor == anchor_before
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert state_before.anchor == anchor_before
+    assert "a" not in runner2.resources.dspark.states.requests
+    assert "a" not in runner2.ledger.owners
 
 
 def test_v41_zos_ledger_commit_is_atomic_on_capacity_error():
@@ -832,6 +840,16 @@ def test_v41_zos_ledger_abort_releases_unreferenced_request_immediately():
     assert "b" not in ledger.owners
     assert "a" in ledger.owners
     assert ledger.poisoned is True
+
+    # Verify abort removes by object identity when two queued steps are value-equal.
+    ledger2 = RequestLedger(max_requests=4, max_seq_len=512, partitions=1, sliding_groups=("window",))
+    pf = ledger2.begin_prefill([("a", 0, 0, (1, 2, 3, 4), 4, pages_a)])
+    ledger2.commit(pf)
+    s1 = ledger2.begin_decode([("a", 0, 4, 10, pages_a)], drafts={"a": (0,) * 5}, max_in_flight=2, optimistic=True)
+    s2 = ledger2.begin_decode([("a", 0, 4, 10, pages_a)], drafts={"a": (0,) * 5}, max_in_flight=2, optimistic=True)
+    assert s1 == s2 and s1 is not s2
+    ledger2.abort(s2, lambda _k, _o: None)
+    assert len(ledger2.in_flight) == 1 and ledger2.in_flight[0] is s1
 
 
 def test_v41_zos_executor_reclaim_routes_by_model_id_with_multiple_runners():

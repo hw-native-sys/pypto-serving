@@ -109,7 +109,7 @@ def precompile_v41_programs(
         raise ValueError(f"V4.1 precompile requires dp in (4, 8), got {dp}")
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
-    topology = SegmentTopology(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
+    decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
@@ -127,7 +127,7 @@ def precompile_v41_programs(
         ring_dep_pool=(16384, 16384, 32764, 16384) if dp == 4 else None,
     )
     compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
-    load_segment_modules(root, topology)
+    load_segment_modules(root, decode_topology)
 
     started = time.perf_counter()
     use_dspark = bool(num_speculative_tokens)
@@ -145,7 +145,7 @@ def precompile_v41_programs(
         "--ep", str(prefill_topology.world),
         "--dp", str(prefill_topology.dp),
         "--capacity", str(prefill_topology.local_capacity),
-        "--moe-tokens", str(topology.local_capacity),
+        "--moe-tokens", str(decode_topology.local_capacity),
     ]
     try:
         head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
@@ -170,11 +170,11 @@ def precompile_v41_programs(
             return compiled
 
     if use_dspark:
-        dspark_programs, _ = compile_decode_fwd_dspark(compiler, root, topology)
+        dspark_programs, _ = compile_decode_fwd_dspark(compiler, root, decode_topology)
         compiled.update(dspark_programs)
     else:
         abi = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
-        decode_program, _ = compile_decode_fwd(compiler, abi.l3_decode_fwd, topology)
+        decode_program, _ = compile_decode_fwd(compiler, abi.l3_decode_fwd, decode_topology)
         compiled["decode"] = decode_program
     prefill_program, _ = compile_prefill_fwd(compiler, root, prefill_topology, dspark=use_dspark)
     compiled["prefill"] = prefill_program
