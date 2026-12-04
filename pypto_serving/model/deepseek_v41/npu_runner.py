@@ -267,8 +267,6 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
     physical_group_blocks = {name: blocks + 1 for name, blocks in group_blocks.items()}
     if type(max_prefill_tokens) is not int or not 0 < max_prefill_tokens <= MAX_PREFILL_TOKENS_PER_DP:
         raise ValueError("invalid prefill scratch capacity")
-    scratch_pages = (max_prefill_tokens + 127) // 128
-    physical_group_blocks[resolved.window] += scratch_pages
 
     kv_sources = sum(layer.kv_source == layer.layer_id for layer in layers)
     c2a_sources = sum(layer.mode == "c2a_full" for layer in layers)
@@ -315,7 +313,7 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
             world, c2a_sources * (request_slots + 1), abi.STATE_CAPACITY, abi.STATE_WIDTH), torch.float32),
     )
     return DecodeCachePlan(primary_num_blocks, resolved, group_blocks, physical_group_blocks,
-                           group_sources, buffers, request_slots, request_slots + 1, scratch_pages)
+                           group_sources, buffers, request_slots, request_slots + 1, 0)
 
 
 def make_state_reset_buffer(plan: DecodeCachePlan) -> torch.Tensor:
@@ -5029,13 +5027,16 @@ def _check_runtime_binaries(platform):
 
 
 def prefill_ring_heap(capacity):
-    """Redistribute the existing 10 GiB budget for complete long prefills.
+    """Size the four power-of-two ring heaps for the configured prefill capacity.
 
-    A 4K attention scope exhausts ring 1 at 2 GiB. The worker reserves two
-    resource sets, so growing their total footprint crowds out DP4 weights.
-    Move space from the deepest ring while keeping the total budget fixed.
+    A 4K attention scope needs 4 GiB in ring 1 while ring 3 only needs 2 GiB.
+    Smaller capacities (<= 2K, such as 1024-token chunked prefill) do not need
+    the 4 GiB ring 3 budget, reclaiming 4 GiB/rank across both resource sets
+    for DP4 weights and DP8 long-context KV cache.
     """
     attention_heap = max(2 << 30, capacity * (1 << 20))
+    if capacity <= 2048:
+        return (2 << 30, attention_heap, 2 << 30, 2 << 30)
     return (2 << 30, attention_heap, 2 << 30, (6 << 30) - attention_heap)
 
 
