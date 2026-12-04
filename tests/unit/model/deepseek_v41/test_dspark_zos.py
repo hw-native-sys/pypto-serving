@@ -1,0 +1,1084 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Unit tests for DeepSeek V4.1 DSpark Zero-Overhead Scheduling (ZOS) async decode pipeline."""
+
+from __future__ import annotations
+
+import queue
+import threading
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from pypto_serving.config.types import (
+    DecodeBatch,
+    DecodeResult,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    ModelConfig,
+    RuntimeConfig,
+    RuntimeModel,
+    SamplingParams,
+)
+from pypto_serving.model.deepseek_v41.dspark_resources import (
+    _DECODE_PIPELINE_SLOTS,
+    _STATE_ENGRAM_HISTORY_START,
+    _STATE_ENGRAM_HISTORY_WIDTH,
+    _STATE_HEADER_WIDTH,
+    DSparkResourceLayout,
+    allocate_dspark_host_resources,
+)
+from pypto_serving.model.deepseek_v41.dspark_runtime import DSparkStageRunner, V41DSparkRuntime
+from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+from pypto_serving.model.deepseek_v41.npu_runner import (
+    V41ModelRunner,
+    V41PendingDecode,
+    V41PreparedDecode,
+    V41ResidentResources,
+)
+from pypto_serving.model.deepseek_v41.task_args import RequestLedger, V41CacheGroups
+from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
+from pypto_serving.serving.server.ipc import (
+    DecodeRequest,
+    NewRequestData,
+    ShutdownCommand,
+    StepCommand,
+    decode_result,
+    encode_command,
+)
+from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+
+def _make_cache_groups(dp_size: int = 4, max_seq_len: int = 512, request_slots: int = 4):
+    max_pages = (max_seq_len + 127) // 128
+    window_pages = min(3, max_pages)
+    return (
+        KVCacheGroupSpec(
+            "window", (0,), KVCacheSpec(128, 16), window_pages,
+            num_blocks=window_pages * request_slots, num_partitions=dp_size,
+            max_requests_per_partition=request_slots, sliding_window=128,
+            prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            "c2a", (1,), KVCacheSpec(128, 16, 2), max_pages,
+            num_blocks=max_pages * request_slots, num_partitions=dp_size,
+            max_requests_per_partition=request_slots,
+        ),
+        KVCacheGroupSpec(
+            "c1a", (2,), KVCacheSpec(128, 16), max_pages,
+            num_blocks=max_pages * request_slots, num_partitions=dp_size,
+            max_requests_per_partition=request_slots,
+        ),
+    )
+
+
+def test_dspark_host_state_engram_history_init_and_reset():
+    assert _STATE_HEADER_WIDTH == _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH == 9
+    layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64)
+    resources = allocate_dspark_host_resources(layout)
+
+    # Initial header has -1 sentinels for engram history.
+    assert resources.state.meta[0, 0, 6:9].tolist() == [-1, -1, -1]
+
+    resources.state.initialize_slot(
+        0, 1, generation=2, prompt_length=5, anchor_token=42, position_limit=512,
+        engram_history=[11, 22, 33],
+    )
+    assert resources.state.meta[0, 1, 6:9].tolist() == [11, 22, 33]
+    assert int(resources.state.tokens[0, 1, 0]) == 42
+
+    resources.state.reset_slot(0, 1, generation=3)
+    assert resources.state.meta[0, 1, 6:9].tolist() == [-1, -1, -1]
+    assert int(resources.state.meta[0, 1, 0]) == 0
+
+    with pytest.raises(ValueError, match="engram_history"):
+        resources.state.initialize_slot(
+            0, 1, generation=3, prompt_length=5, anchor_token=42, position_limit=512,
+            engram_history=[1, 2],
+        )
+
+
+def test_dspark_ping_pong_slot_isolation():
+    layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64)
+    resources = allocate_dspark_host_resources(layout, pipeline_slots=_DECODE_PIPELINE_SLOTS)
+
+    assert len(resources.decode_slots) == 2
+    slot0 = resources.decode_slot(0)
+    slot1 = resources.decode_slot(1)
+
+    # All inherited tensors are shared memory.
+    inherited = resources.inherited_host_tensors()
+    inherited_ids = {id(t) for t in inherited}
+    assert all(t.is_shared() for t in inherited)
+    assert id(slot0.slot_ids) in inherited_ids
+    assert id(slot1.slot_ids) in inherited_ids
+
+    # Per-step Host I/O buffers are distinct across slots 0 and 1.
+    assert slot0.slot_ids is not slot1.slot_ids
+    assert slot0.generations is not slot1.generations
+    for key in ("target_window", "target_c2a", "target_c1a", "draft"):
+        assert slot0.cache_tables[key] is not slot1.cache_tables[key]
+    for key in (
+        "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
+        "state_block_table", "attention_num_tokens", "moe_num_tokens",
+        "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+    ):
+        assert slot0.workspace[key] is not slot1.workspace[key]
+
+    # Writing into slot 1 does not clobber slot 0.
+    slot0.slot_ids[0, 0] = 3
+    slot1.slot_ids[0, 0] = 7
+    slot0.workspace["accepted_counts"][0, 0] = 2
+    slot1.workspace["accepted_counts"][0, 0] = 5
+    slot0.cache_tables["target_window"][0, 0, 0] = 10
+    slot1.cache_tables["target_window"][0, 0, 0] = 20
+
+    assert int(slot0.slot_ids[0, 0]) == 3
+    assert int(slot1.slot_ids[0, 0]) == 7
+    assert int(slot0.workspace["accepted_counts"][0, 0]) == 2
+    assert int(slot1.workspace["accepted_counts"][0, 0]) == 5
+    assert int(slot0.cache_tables["target_window"][0, 0, 0]) == 10
+    assert int(slot1.cache_tables["target_window"][0, 0, 0]) == 20
+
+
+def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
+    groups = _make_cache_groups(dp_size=1, max_seq_len=640, request_slots=2)
+    cache = KvCacheManager(block_size=128, enable_prefix_cache=False)
+    cache.init_groups(groups, max_batch_size=2)
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_num_scheduled_tokens=512,
+            max_prefill_tokens_per_request=512,
+            max_seq_len=640,
+            num_speculative_tokens=5,
+            enable_prefix_cache=False,
+            async_scheduling=True,
+        ),
+        cache,
+    )
+    ledger = RequestLedger(max_requests=2, max_seq_len=640, partitions=1, sliding_groups=("window",))
+
+    # Prompt ends at 378 (page 2, offset 122), right before page 3 (384) which wraps 3 % 3 == 0.
+    prompt = list(range(378))
+    req_a = Request("a", prompt, max_new_tokens=32)
+    req_b = Request("b", list(range(10)), max_new_tokens=32)
+    scheduler.add_request(req_a)
+    scheduler.add_request(req_b)
+
+    # Complete prefill for both requests.
+    prefill_out = scheduler.schedule()
+    scheduler.advance_after_schedule(prefill_out)
+    prefill_step = ledger.begin_prefill([
+        (
+            item.request.request_id, item.cache_partition, item.num_computed_tokens,
+            item.request.prompt_token_ids[item.num_computed_tokens:item.num_computed_tokens + item.num_new_tokens],
+            len(item.request.prompt_token_ids), item.block_ids_by_group,
+        )
+        for item in prefill_out.scheduled_requests
+    ])
+    ledger.commit(prefill_step)
+    scheduler.update_from_output(prefill_out, {"a": [100], "b": [200]})
+    assert ledger.owners["a"].length == 378
+
+    # Schedule decode step 1 (covers 378..383, page 2) and step 2 (optimistic 384..389, page 3 -> wraps slot 0).
+    out1 = scheduler.schedule()
+    scheduler.advance_after_schedule(out1)
+    out2 = scheduler.schedule()
+    scheduler.advance_after_schedule(out2)
+
+    s1_a = next(s for s in out1.scheduled_requests if s.request.request_id == "a")
+    s2_a = next(s for s in out2.scheduled_requests if s.request.request_id == "a")
+    assert s1_a.num_computed_tokens == 378
+    assert s2_a.num_computed_tokens == 384  # Optimistic +6 crossed 384 boundary.
+
+    step1 = ledger.begin_decode(
+        [("a", 0, s1_a.num_computed_tokens, 0, s1_a.block_ids_by_group)],
+        drafts={"a": (0,) * 5},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    step2 = ledger.begin_decode(
+        [("a", 0, s2_a.num_computed_tokens, 0, s2_a.block_ids_by_group)],
+        drafts={"a": (0,) * 5},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    assert ledger.in_flight == (step1, step2)
+    assert ledger.pending is step1
+
+    # Depth-2 limit enforced.
+    with pytest.raises(RuntimeError, match="already in flight"):
+        ledger.begin_decode(
+            [("a", 0, 390, 0, s2_a.block_ids_by_group)],
+            drafts={"a": (0,) * 5},
+            max_in_flight=2,
+            optimistic=True,
+        )
+
+    # Releasing an in-flight request fails, but releasing an idle request ("b") succeeds.
+    with pytest.raises(RuntimeError, match="cannot release an in-flight batch"):
+        ledger.release(["a"], lambda _k, _o: None)
+    released = []
+    ledger.release(["b"], lambda key, _owner: released.append(key))
+    assert released == ["b"]
+    assert "b" not in ledger.owners
+
+    # Out-of-order commit is rejected.
+    with pytest.raises(ValueError, match="stale or foreign"):
+        ledger.commit(step2, accepted_counts=[2])
+
+    # FIFO commit advances owner.length by actual accepted counts (2 then 4), not optimistic +6.
+    ledger.commit(step1, accepted_counts=[2])
+    assert ledger.owners["a"].length == 380
+    assert ledger.in_flight == (step2,)
+    ledger.commit(step2, accepted_counts=[4])
+    assert ledger.owners["a"].length == 384
+    assert ledger.in_flight == ()
+
+
+class _FakeHandle:
+    def __init__(self, release_event: threading.Event, callback=None, error: BaseException | None = None):
+        self._release = release_event
+        self._callback = callback
+        self._error = error
+
+    def result(self):
+        if not self._release.wait(timeout=5.0):
+            raise TimeoutError("timed out waiting for fake handle release gate")
+        if self._error is not None:
+            raise self._error
+        if self._callback is not None:
+            self._callback()
+        return None
+
+
+class _FakeAsyncWorker:
+    def __init__(self):
+        self.submissions: list[tuple[object, tuple[object, ...]]] = []
+        self.events: list[threading.Event] = []
+        self.next_outputs: list[tuple[int, int, int, list[int], int]] = []
+        self.next_error: BaseException | None = None
+
+    def submit(self, compiled, *args, config=None):
+        self.submissions.append((compiled, args))
+        event = threading.Event()
+        self.events.append(event)
+        err = self.next_error
+        self.next_error = None
+        output_spec = self.next_outputs.pop(0) if self.next_outputs else None
+
+        def _write_outputs():
+            if output_spec is None:
+                return
+            # Positional args match param_names:
+            # (slot_ids, generations, accepted_counts, accepted_ids, last_sampled, active_widths, ...)
+            rank, row, width, tokens, last = output_spec
+            args[2][rank, row] = len(tokens)
+            args[3][rank, row, :len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+            args[4][rank, row] = last
+            args[5][rank, row] = width
+
+        return _FakeHandle(event, callback=_write_outputs, error=err)
+
+    def run(self, compiled, *args, config=None):
+        handle = self.submit(compiled, *args, config=config)
+        self.events[-1].set()
+        handle.result()
+
+
+def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512):
+    groups = _make_cache_groups(dp_size=dp_size, max_seq_len=max_seq_len, request_slots=4)
+    layout = DSparkResourceLayout(dp_size=dp_size, max_seq_len=max_seq_len, vocab_size=64)
+    host_resources = allocate_dspark_host_resources(layout, pipeline_slots=2)
+    worker = _FakeAsyncWorker()
+
+    res = object.__new__(V41ResidentResources)
+    res.closed = False
+    res.failed = False
+    res.worker = worker
+    res.run_config = None
+    res.dspark_host_resources = host_resources
+    res.dspark_buffers = None
+    res.dspark_weights = SimpleNamespace(tensors={}, full=lambda name: None)
+    res.dspark_embedding = SimpleNamespace(tensor=torch.zeros((1,)))
+    res.dspark_cache = SimpleNamespace(window_cache=torch.zeros((1,)))
+    res.final = SimpleNamespace(norm_weight=torch.zeros((1,)), head_weight=torch.zeros((1,)))
+    res.engram_host = None
+    res.engram = None
+    res.weights = None
+    res.decode_host = None
+    res._weight_param_names = ()
+    res.cache = SimpleNamespace(
+        plan=SimpleNamespace(family_groups=V41CacheGroups("window", "c2a", "c1a")),
+    )
+    res.dspark = V41DSparkRuntime(DSparkStageRunner(res.dispatch_dspark), max_seq_len=max_seq_len)
+    res.dspark_programs = {"decode": SimpleNamespace(compiled="fake_dspark_decode")}
+    res.dspark_param_names = {
+        "decode": (
+            "slot_ids", "generations",
+            "accepted_counts", "accepted_ids", "last_sampled", "active_widths",
+            "target_window_table", "target_c2a_table", "target_c1a_table", "draft_table",
+            "state_block_table", "attention_num_tokens", "moe_num_tokens",
+            "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+        )
+    }
+    res._dspark_generations = {}
+    res._dspark_decode_arg_cache = {}
+    res._dspark_decode_arg_cache_key = None
+    res._first_dispatches = set()
+    res.ledger = None
+    res.release_request = lambda key: (
+        res.dspark.release([key]) if key in res.dspark.states.requests else None
+    )
+    res._build_dspark_target_model = lambda resources, *, slot_buffers=None: {
+        "embedding_weight": res.dspark_embedding.tensor,
+        "attention_num_tokens": (slot_buffers.workspace if slot_buffers else resources.decode_workspace)["attention_num_tokens"],
+        "moe_num_tokens": (slot_buffers.workspace if slot_buffers else resources.decode_workspace)["moe_num_tokens"],
+        "state_block_table": (slot_buffers.workspace if slot_buffers else resources.decode_workspace)["state_block_table"],
+    }
+
+    runtime = RuntimeConfig(
+        page_size=128, max_seq_len=max_seq_len, max_batch_size=dp_size * 4,
+        chip_runtime="host_build_graph", num_speculative_tokens=5,
+        kv_cache_groups=groups,
+    )
+    bindings = SimpleNamespace(
+        cache_groups=groups,
+        wait=lambda _r: None,
+        close=lambda _r: None,
+        reset_request=lambda r, k, _o: r.release_request(k),
+    )
+    runner = object.__new__(V41ModelRunner)
+    runner.plan = SimpleNamespace(placement=SimpleNamespace(dp_size=dp_size, ep_size=dp_size, tp_size=1))
+    runner.bindings = bindings
+    runner.runtime = runtime
+    runner.resources = res
+    runner.num_pages = 16
+    runner.closed = False
+    runner.failed = False
+    runner.ledger = RequestLedger(
+        max_requests=4, max_seq_len=max_seq_len, partitions=dp_size, sliding_groups=("window",),
+    )
+    res.ledger = runner.ledger
+    runner._lock = threading.RLock()
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_decode_slots = set()
+    runner._plans = None
+
+    executor = DeepSeekV41PyptoExecutor(device_ids=tuple(range(dp_size)))
+    executor.runners["v41"] = runner
+
+    model_cfg = ModelConfig(
+        model_id="v41", architecture="DeepseekV41ForCausalLM", vocab_size=64,
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=16,
+        max_position_embeddings=max_seq_len, rms_norm_eps=1e-5, rope_theta=10000.0,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0, torch_dtype="bfloat16",
+    )
+    runtime_model = RuntimeModel(
+        config=model_cfg, runtime=runtime,
+        embed_tokens=torch.empty((0, 16), dtype=torch.bfloat16),
+        final_norm_weight=torch.empty(0, dtype=torch.bfloat16),
+        lm_head=torch.empty((0, 16), dtype=torch.bfloat16),
+        extra={"family": "deepseek_v41"},
+    )
+    return executor, runner, res, worker, runtime_model
+
+
+def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
+    executor, runner, res, worker, model = _make_fake_v41_runner_and_executor()
+
+    assert executor.supports_device_decode_embedding is True
+    assert executor.supports_async_decode_prepare is True
+    assert executor.supports_async_decode_reclaim is True
+
+    # Prefill request "r1" of length 4 -> anchor=4, anchor_token=10.
+    pages = {"window": [0], "c2a": [0], "c1a": [0]}
+    prefill = runner.ledger.begin_prefill([("r1", 0, 0, [1, 2, 3, 4], 4, pages)])
+    runner.ledger.commit(prefill)
+    runner.finalize_prefill(["r1"], [10])
+
+    # Step 1: prepare (slot 0) + dispatch (async, does not block).
+    batch1 = DecodeBatch(
+        request_ids=["r1"],
+        token_ids=torch.tensor([[0]], dtype=torch.long),  # placeholder token
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int32),  # anchor=4 -> seq_len=5
+        sampling_params=[SamplingParams(temperature=0.7, top_p=0.9, top_k=32, seed=7)],
+        block_ids_by_group=[pages],
+        cache_partitions=[0],
+    )
+    worker.next_outputs.append((0, 0, 6, [11, 12], 12))
+    prep1 = executor.prepare_decode(model, batch1, buffer_slot=0)
+    assert isinstance(prep1, V41PreparedDecode)
+    assert executor.prepared_decode_requires_token(prep1) is False
+    # Stochastic sampling params staged across all 6 rows of request 0.
+    slot0_ws = res.dspark_host_resources.decode_slot(0).workspace
+    assert torch.allclose(slot0_ws["sampling_temperatures"][0, :6], torch.full((6,), 0.7))
+    assert slot0_ws["sampling_top_ks"][0, :6].tolist() == [32] * 6
+
+    pending1 = executor.dispatch_prepared_decode(model, batch1, prep1)
+    assert isinstance(pending1, V41PendingDecode)
+    assert runner._in_flight_decodes == 1
+
+    # While step 1 is STILL in-flight, prepare (slot 1) + dispatch step 2 with optimistic seq_len (+6).
+    batch2 = DecodeBatch(
+        request_ids=["r1"],
+        token_ids=torch.tensor([[0]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([11], dtype=torch.int32),  # optimistic anchor=10 (4+6)
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        block_ids_by_group=[pages],
+        cache_partitions=[0],
+    )
+    worker.next_outputs.append((0, 0, 6, [13, 14, 15], 15))
+    prep2 = executor.prepare_decode(model, batch2, buffer_slot=1)
+    pending2 = executor.dispatch_prepared_decode(model, batch2, prep2)
+    assert runner._in_flight_decodes == 2
+    assert len(worker.submissions) == 2
+
+    # Slot 0 and slot 1 submissions bound distinct Host I/O buffers.
+    assert worker.submissions[0][1][0] is not worker.submissions[1][1][0]
+
+    # Complete step 1 on reclaim thread, then step 2.
+    worker.events[0].set()
+    res1 = executor.reclaim_prepared_decode(pending1)
+    assert res1.accepted_token_ids == [[11, 12]]
+    assert runner.ledger.owners["r1"].length == 6  # 4 + 2 (actual, not optimistic)
+    assert res.dspark.states.get("r1").anchor == 6
+    assert res.dspark.states.get("r1").anchor_token == 12
+
+    worker.events[1].set()
+    res2 = executor.reclaim_prepared_decode(pending2)
+    assert res2.accepted_token_ids == [[13, 14, 15]]
+    assert runner.ledger.owners["r1"].length == 9  # 6 + 3
+    assert res.dspark.states.get("r1").anchor == 9
+    assert res.dspark.states.get("r1").anchor_token == 15
+    assert runner._in_flight_decodes == 0
+
+    # Argument tuple is cached per buffer_slot on subsequent steps.
+    batch3 = DecodeBatch(
+        request_ids=["r1"],
+        token_ids=torch.tensor([[0]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([10], dtype=torch.int32),
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        block_ids_by_group=[pages],
+        cache_partitions=[0],
+    )
+    prep3 = executor.prepare_decode(model, batch3, buffer_slot=0)
+    assert prep3.bound_args is prep1.bound_args
+
+
+@dataclass
+class _StubPending:
+    step_id: int
+    buffer_slot: int
+    request_ids: tuple[str, ...]
+    fail: bool = False
+
+
+class _StubV41ZosExecutor:
+    """Minimal V4.1 DSpark ZOS executor for exercising WorkerProcess._pipelined_busy_loop."""
+
+    supports_device_sampling = True
+    supports_device_greedy_sampling = True
+    device_topk_sampling_k = 0
+    supports_device_decode_embedding = True
+    supports_async_decode_prepare = True
+    supports_async_decode_reclaim = True
+
+    def __init__(self):
+        self.lookup_calls = 0
+        self.prepared_slots: list[int] = []
+        self.dispatched: list[int] = []
+        self.reclaimed: list[int] = []
+        self.released: list[tuple[str, ...]] = []
+        self.fail_on_step: int | None = None
+        self.in_flight = 0
+        self.max_concurrent = 0
+        self._lock = threading.Lock()
+        self.step_gate: dict[int, threading.Event] = {}
+
+    def prepared_decode_requires_token(self, prepared) -> bool:
+        return False
+
+    def lookup_embeddings(self, model, token_ids):
+        self.lookup_calls += 1
+        return torch.zeros((len(token_ids), model.config.hidden_size), dtype=torch.bfloat16)
+
+    def prepare_decode(self, model, batch, *, buffer_slot: int = 0):
+        self.prepared_slots.append(buffer_slot)
+        return SimpleNamespace(buffer_slot=buffer_slot, request_ids=tuple(batch.request_ids))
+
+    def dispatch_prepared_decode(self, model, batch, prepared):
+        with self._lock:
+            self.in_flight += 1
+            self.max_concurrent = max(self.max_concurrent, self.in_flight)
+            step_num = len(self.dispatched) + 1
+            self.dispatched.append(step_num)
+        return _StubPending(
+            step_id=step_num,
+            buffer_slot=prepared.buffer_slot,
+            request_ids=prepared.request_ids,
+            fail=(self.fail_on_step == step_num),
+        )
+
+    def reclaim_prepared_decode(self, pending: _StubPending) -> DecodeResult:
+        gate = self.step_gate.get(pending.step_id)
+        if gate is not None and not gate.wait(timeout=5.0):
+            raise TimeoutError(f"timed out waiting for stub reclaim gate at step {pending.step_id}")
+        with self._lock:
+            self.in_flight -= 1
+            self.reclaimed.append(pending.step_id)
+        if pending.fail:
+            raise RuntimeError(f"injected decode failure at step {pending.step_id}")
+        return DecodeResult(
+            hidden_states=None,
+            logits=None,
+            accepted_token_ids=[[2] if pending.step_id == 2 else [11, 12] for _ in pending.request_ids],
+            num_draft_tokens=[5 for _ in pending.request_ids],
+        )
+
+    def run_prepared_decode(self, model, batch, prepared) -> DecodeResult:
+        pending = self.dispatch_prepared_decode(model, batch, prepared)
+        return self.reclaim_prepared_decode(pending)
+
+    def release_finished_requests(self, request_ids):
+        self.released.append(tuple(request_ids))
+
+
+def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown():
+    runtime = RuntimeConfig(
+        page_size=128, max_seq_len=512, max_batch_size=4,
+        chip_runtime="host_build_graph", num_speculative_tokens=5,
+        kv_cache_groups=_make_cache_groups(dp_size=1, max_seq_len=512, request_slots=4),
+    )
+    model_cfg = ModelConfig(
+        model_id="v41", architecture="DeepseekV41ForCausalLM", vocab_size=64,
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=16,
+        max_position_embeddings=512, rms_norm_eps=1e-5, rope_theta=10000.0,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0, torch_dtype="bfloat16",
+    )
+    runtime_model = RuntimeModel(
+        config=model_cfg, runtime=runtime,
+        embed_tokens=torch.empty((0, 16), dtype=torch.bfloat16),
+        final_norm_weight=torch.empty(0, dtype=torch.bfloat16),
+        lm_head=torch.empty((0, 16), dtype=torch.bfloat16),
+        extra={"family": "deepseek_v41"},
+    )
+    stub_exec = _StubV41ZosExecutor()
+    gate1 = threading.Event()
+    stub_exec.step_gate[1] = gate1
+    stub_exec.fail_on_step = 3
+
+    worker = object.__new__(WorkerProcess)
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.executor = stub_exec
+    worker.model_record = SimpleNamespace(runtime_model=runtime_model)
+    worker.input_queue = queue.Queue()
+    worker.output_queue = queue.Queue()
+    worker._req_cache = {
+        "r1": NewRequestData("r1", prompt_token_ids=[1, 2, 3], temperature=0.0, top_p=1.0, top_k=0),
+        "r2": NewRequestData("r2", prompt_token_ids=[4, 5, 6], temperature=0.0, top_p=1.0, top_k=0),
+    }
+    worker._last_tokens = {"r1": [10], "r2": [20]}
+    worker._constraint_states = {}
+    worker._accepted_output_lengths = {}
+    worker._decode_metrics = None
+    worker._batch_builder = worker._make_decode_batch
+
+    loop_thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    loop_thread.start()
+
+    pages = {"window": [0], "c2a": [0], "c1a": [0]}
+    # Step 1 (slot 1) & Step 2 (slot 0): overlapped async decode with placeholder tokens.
+    cmd1 = StepCommand(
+        new_requests=[],
+        prefill_requests=[],
+        decode_requests=[DecodeRequest("r1", last_token=-1, seq_len=4, block_ids=[0],
+                                       block_ids_by_group=pages, cache_partition=0)],
+        finished_request_ids=[],
+        step_id=1,
+    )
+    cmd2 = StepCommand(
+        new_requests=[],
+        prefill_requests=[],
+        decode_requests=[DecodeRequest("r1", last_token=-1, seq_len=10, block_ids=[0],
+                                       block_ids_by_group=pages, cache_partition=0)],
+        finished_request_ids=[],
+        step_id=2,
+    )
+    worker.input_queue.put(encode_command(cmd1))
+    worker.input_queue.put(encode_command(cmd2))
+
+    # Release gate1 once both steps have been dispatched concurrently.
+    deadline = threading.Event()
+    for _ in range(200):
+        if len(stub_exec.dispatched) >= 2:
+            break
+        deadline.wait(0.01)
+    assert stub_exec.max_concurrent == 2
+    gate1.set()
+
+    r1 = decode_result(worker.output_queue.get(timeout=5.0))
+    r2 = decode_result(worker.output_queue.get(timeout=5.0))
+    assert r1.error is None and r1.new_tokens == {"r1": [11, 12]}
+    assert r2.error is None and r2.new_tokens == {"r1": [2]}  # EOS token
+    assert stub_exec.lookup_calls == 0
+
+    # Step 3: release finished "r1" (EOS/preemption) and decode "r2" which injects a device error.
+    cmd3 = StepCommand(
+        new_requests=[],
+        prefill_requests=[],
+        decode_requests=[DecodeRequest("r2", last_token=-1, seq_len=4, block_ids=[0],
+                                       block_ids_by_group=pages, cache_partition=0)],
+        finished_request_ids=["r1"],
+        step_id=3,
+    )
+    worker.input_queue.put(encode_command(cmd3))
+    rel = decode_result(worker.output_queue.get(timeout=5.0))
+    assert getattr(rel, "request_ids", None) == ["r1"]
+    r3 = decode_result(worker.output_queue.get(timeout=5.0))
+    assert r3.error is not None and "injected decode failure" in r3.error
+    assert ("r1",) in stub_exec.released
+
+    # Clean shutdown after error (no leaked slot semaphores or hung threads).
+    worker.input_queue.put(encode_command(ShutdownCommand()))
+    loop_thread.join(timeout=5.0)
+    assert not loop_thread.is_alive()
+
+
+def _make_zos_runner(*, max_seq_len: int = 512, prompt_len: int = 4):
+    _executor, runner, _res, worker, model = _make_fake_v41_runner_and_executor(
+        dp_size=4, max_seq_len=max_seq_len,
+    )
+    num_pages = (prompt_len + 127) // 128
+    pages = {
+        "window": list(range(min(num_pages, 3))),
+        "c2a": list(range(num_pages)),
+        "c1a": list(range(num_pages)),
+    }
+    prefill = runner.ledger.begin_prefill([("a", 0, 0, [1] * prompt_len, prompt_len, pages)])
+    runner.ledger.commit(prefill)
+    runner.finalize_prefill(["a"], [10])
+    return runner, model, worker
+
+
+def _make_decode_batch(request_id: str, *, seq_len: int, pages: list[dict[str, list[int]]]):
+    return DecodeBatch(
+        request_ids=[request_id],
+        token_ids=torch.tensor([[0]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0, top_k=0)],
+        block_ids_by_group=pages,
+        cache_partitions=[0],
+    )
+
+
+def test_dspark_resource_layout_rejects_mismatched_engram_history():
+    with pytest.raises(ValueError, match="engram_history must be 3"):
+        DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64, engram_history=4)
+
+
+def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and_sync_fallback():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+
+    batch1 = _make_decode_batch("a", seq_len=5, pages=pages)
+    batch2 = _make_decode_batch("a", seq_len=11, pages=pages)  # optimistic start = 10
+
+    worker.next_outputs.append((0, 0, 6, [31, 32], 32))
+    worker.next_outputs.append((0, 0, 6, [41, 42, 43], 43))
+
+    prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
+    pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
+
+    # Prepare successor while step 1 is in flight (records optimistic start=10).
+    prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
+
+    # Predecessor finishes and commits only 2 tokens (anchor 4 -> 6) BEFORE step 2 dispatches.
+    worker.events[0].set()
+    res1 = runner.reclaim_prepared_decode(pending1)
+    assert res1.accepted_token_ids == [[31, 32]]
+    assert runner.ledger.owners["a"].length == 6
+
+    # Dispatching the already-prepared successor rebases start 10 -> 6 cleanly.
+    pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
+    worker.events[1].set()
+    res2 = runner.reclaim_prepared_decode(pending2)
+    assert res2.accepted_token_ids == [[41, 42, 43]]
+    assert runner.ledger.owners["a"].length == 9
+
+    # Also verify synchronous fallback (run_prepared_decode) rebases after predecessor reclaims.
+    batch3 = _make_decode_batch("a", seq_len=10, pages=pages)  # start = 9
+    batch4 = _make_decode_batch("a", seq_len=16, pages=pages)  # optimistic start = 15
+    worker.next_outputs.append((0, 0, 6, [51, 52], 52))
+    prep3 = runner.prepare_decode(model, batch3, buffer_slot=0)
+    pending3 = runner.dispatch_prepared_decode(model, batch3, prep3)
+    prep4 = runner.prepare_decode(model, batch4, buffer_slot=1)
+    worker.events[2].set()
+    runner.reclaim_prepared_decode(pending3)
+    assert runner.ledger.owners["a"].length == 11
+
+    def _run_sync(_compiled, *args, config=None):
+        args[2][0, 0] = 2
+        args[3][0, 0, :2] = torch.tensor([61, 62], dtype=torch.int32)
+        args[4][0, 0] = 62
+        args[5][0, 0] = 6
+
+    worker.run = _run_sync
+    res4 = runner.run_prepared_decode(model, batch4, prep4)
+    assert res4.accepted_token_ids == [[61, 62]]
+    assert runner.ledger.owners["a"].length == 13
+
+
+def test_v41_zos_boundary_decode_span_matches_device_width_and_validates_before_dspark_commit():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=501)
+    pages = [{"window": [0, 1, 2], "c2a": [0, 1, 2, 3], "c1a": [0, 1, 2, 3]}]
+
+    batch1 = _make_decode_batch("a", seq_len=502, pages=pages)  # start = 501
+    batch2 = _make_decode_batch("a", seq_len=508, pages=pages)  # optimistic start = 507
+
+    # Step 1 accepts only 1 token (device anchor 501 -> 502, where 5 drafts fit in 512).
+    # Step 2 runs on device at anchor 502 with active width 6 and accepts 2 tokens (502 -> 504).
+    worker.next_outputs.append((0, 0, 6, [71], 71))
+    worker.next_outputs.append((0, 0, 6, [72, 73], 73))
+
+    prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
+    pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
+    prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
+    assert len(prep2.planned_drafts["a"]) == 5
+
+    pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
+    worker.events[0].set()
+    res1 = runner.reclaim_prepared_decode(pending1)
+    assert res1.accepted_token_ids == [[71]]
+    worker.events[1].set()
+    res2 = runner.reclaim_prepared_decode(pending2)
+    assert res2.accepted_token_ids == [[72, 73]]
+    assert runner.ledger.owners["a"].length == 504
+
+    # Verify ledger validation rejects out-of-span counts BEFORE DSpark state advances.
+    runner2, model2, worker2 = _make_zos_runner(max_seq_len=512, prompt_len=507)
+    batch_edge = _make_decode_batch("a", seq_len=508, pages=pages)  # start=507, 507+5>=512 -> 0 drafts
+    prep_edge = runner2.prepare_decode(model2, batch_edge, buffer_slot=0)
+    assert len(prep_edge.planned_drafts["a"]) == 0
+    worker2.next_outputs.append((0, 0, 2, [81, 82], 82))
+    pending_edge = runner2.dispatch_prepared_decode(model2, batch_edge, prep_edge)
+    worker2.events[0].set()
+    from pypto_serving.config.types import ExecutorFatalError
+
+    state_before = runner2.resources.dspark.states.get("a")
+    anchor_before = state_before.anchor
+    with pytest.raises(ExecutorFatalError, match="accepted counts must fit") as exc_info:
+        runner2.reclaim_prepared_decode(pending_edge)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert state_before.anchor == anchor_before
+    assert "a" not in runner2.resources.dspark.states.requests
+    assert "a" not in runner2.ledger.owners
+
+
+def test_v41_zos_ledger_commit_is_atomic_on_capacity_error():
+    ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=1, sliding_groups=("window",))
+    pages_a = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+    pages_b = {"window": (1, 2, 3, 4), "c2a": (1, 2, 3, 4), "c1a": (1, 2, 3, 4)}
+    prefill = ledger.begin_prefill([
+        ("a", 0, 0, (1, 2, 3, 4), 4, pages_a),
+        ("b", 0, 0, (1,) * 510, 510, pages_b),
+    ])
+    ledger.commit(prefill)
+    step1 = ledger.begin_decode(
+        [("a", 0, 4, 10, pages_a), ("b", 0, 510, 20, pages_b)],
+        drafts={"a": (0,) * 5, "b": (0,)},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    # Request "b" would reach 510 + 3 = 513 > 512, but even a valid count of 2 for "b"
+    # after artificially setting owner length to 511 must not mutate "a".
+    ledger.owners["b"].length = 511
+    with pytest.raises(ValueError, match="exceeds sequence capacity"):
+        ledger.commit(step1, accepted_counts=[2, 2])
+    # Owner "a" must remain untouched at 4 and step1 must remain at head.
+    assert ledger.owners["a"].length == 4
+    assert ledger.in_flight == (step1,)
+
+
+def test_v41_zos_ledger_abort_releases_unreferenced_request_immediately():
+    ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=1, sliding_groups=("window",))
+    pages_a = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+    pages_b = {"window": (1,), "c2a": (1,), "c1a": (1,)}
+    prefill = ledger.begin_prefill([
+        ("a", 0, 0, (1, 2, 3, 4), 4, pages_a),
+        ("b", 0, 0, (5, 6, 7, 8), 4, pages_b),
+    ])
+    ledger.commit(prefill)
+    step1 = ledger.begin_decode(
+        [("a", 0, 4, 10, pages_a)], drafts={"a": (0,) * 5}, max_in_flight=2, optimistic=True,
+    )
+    step2 = ledger.begin_decode(
+        [("a", 0, 10, 11, pages_a), ("b", 0, 4, 12, pages_b)],
+        drafts={"a": (0,) * 5, "b": (0,) * 5},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    reset_keys = []
+    ledger.abort(step2, lambda key, owner: reset_keys.append(key))
+    assert reset_keys == ["b"]
+    assert "b" not in ledger.owners
+    assert "a" in ledger.owners
+    assert ledger.poisoned is True
+
+    # Verify abort removes by object identity when two queued steps are value-equal.
+    ledger2 = RequestLedger(max_requests=4, max_seq_len=512, partitions=1, sliding_groups=("window",))
+    pf = ledger2.begin_prefill([("a", 0, 0, (1, 2, 3, 4), 4, pages_a)])
+    ledger2.commit(pf)
+    s1 = ledger2.begin_decode([("a", 0, 4, 10, pages_a)], drafts={"a": (0,) * 5}, max_in_flight=2, optimistic=True)
+    s2 = ledger2.begin_decode([("a", 0, 4, 10, pages_a)], drafts={"a": (0,) * 5}, max_in_flight=2, optimistic=True)
+    assert s1 == s2 and s1 is not s2
+    ledger2.abort(s2, lambda _k, _o: None)
+    assert len(ledger2.in_flight) == 1 and ledger2.in_flight[0] is s1
+
+
+def test_v41_zos_executor_reclaim_routes_by_model_id_with_multiple_runners():
+    from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+
+    executor = DeepSeekV41PyptoExecutor.__new__(DeepSeekV41PyptoExecutor)
+    calls = []
+
+    class _DummyRunner:
+        def __init__(self, tag):
+            self.tag = tag
+            self.supports_async_decode_reclaim = True
+
+        def reclaim_prepared_decode(self, pending):
+            calls.append((self.tag, pending))
+            return DecodeResult(hidden_states=None, logits=None, accepted_token_ids=[[1]], num_draft_tokens=[5])
+
+    executor.runners = {"m1": _DummyRunner("m1"), "m2": _DummyRunner("m2")}
+    assert executor.supports_async_decode_reclaim is True
+    pending = SimpleNamespace(model_id="m2")
+    result = executor.reclaim_prepared_decode(pending)
+    assert result.accepted_token_ids == [[1]]
+    assert calls == [("m2", pending)]
+
+
+def test_v41_zos_submit_preserves_handle_when_first_dispatch_logging_fails():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+    batch = _make_decode_batch("a", seq_len=5, pages=pages)
+    worker.next_outputs.append((0, 0, 6, [91, 92], 92))
+
+    def _boom(_label):
+        raise RuntimeError("logging failure")
+
+    runner.resources._record_first_dispatch = _boom
+    prep = runner.prepare_decode(model, batch, buffer_slot=0)
+    pending = runner.dispatch_prepared_decode(model, batch, prep)
+    worker.events[0].set()
+    result = runner.reclaim_prepared_decode(pending)
+    assert result.accepted_token_ids == [[91, 92]]
+
+
+def test_v41_zos_async_engine_disables_async_when_speculative_worker_lacks_prepare():
+    import asyncio
+    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
+
+    runtime = RuntimeConfig(
+        page_size=128,
+        max_seq_len=512,
+        max_batch_size=4,
+        num_speculative_tokens=5,
+        kv_cache_groups=_make_cache_groups(dp_size=1, max_seq_len=512, request_slots=4),
+    )
+    cfg = EngineConfig(
+        model_id="v41",
+        model_dir="/tmp/unused",
+        executor_cls="PyptoDeepSeekV41Executor",
+        runtime_config=runtime,
+        enable_prefix_cache=False,
+        async_scheduling=None,
+    )
+
+    class _DummyProcess:
+        def is_alive(self):
+            return True
+
+    def _fake_worker_factory(config, **_kwargs):
+        ready = threading.Event()
+        ready.set()
+        # [num_pages, window, c2a, c1a, supports_async_decode_prepare=0]
+        cap = [8, 8, 8, 8, 0]
+        return _DummyProcess(), queue.Queue(), queue.Queue(), queue.Queue(), ready, cap
+
+    engine = ReplicaEngineCore(
+        config=cfg,
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        worker_factory=_fake_worker_factory,
+    )
+    assert engine._async_scheduling is True
+    assert engine._max_in_flight == 2
+
+    async def _run():
+        await engine.start()
+        try:
+            assert engine._async_scheduling is False
+            assert engine._max_in_flight == 1
+            assert engine.scheduler.config.async_scheduling is False
+        finally:
+            engine._running = False
+            if engine._loop_task is not None:
+                engine._loop_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await engine._loop_task
+
+    asyncio.run(_run())
+
+
+def test_v41_packed_qkv_layer_mapping_and_abi():
+    from pypto_serving.model.common.weights.nz import pack_nz
+    from pypto_serving.model.deepseek_v41.dspark_resources import _DRAFT_MODEL_KEYS
+    from pypto_serving.model.deepseek_v41.dspark_weights import _PACKED_LAYER_NAMES
+    from pypto_serving.model.deepseek_v41.weight_loader import (
+        _ATTENTION,
+        _DECODE_WEIGHT_FIELDS,
+        _MOE,
+        _PREFILL_WEIGHT_FIELDS,
+        DecodeWeightBank,
+        DecodeWeightLayout,
+        bind_decode_layer_weights,
+    )
+    from pypto_serving.model.deepseek_v41.weight_spec import pack_mx_scale
+
+    layout = DecodeWeightLayout(layers=40, kv_sources=4, index_sources=8, c2a_sources=3, world=4)
+    assert layout.slots("wqkv") == 32
+    assert layout.slots("wqkv_indexed") == 8
+    DecodeWeightBank.validate_abi(_DECODE_WEIGHT_FIELDS)
+    DecodeWeightBank.validate_abi(_PREFILL_WEIGHT_FIELDS)
+    assert "wqkv" in _DRAFT_MODEL_KEYS and "wkv" in _DRAFT_MODEL_KEYS and "wq_a" not in _DRAFT_MODEL_KEYS
+    assert "wqkv" in _PACKED_LAYER_NAMES and "wkv" in _PACKED_LAYER_NAMES and "wq_a" not in _PACKED_LAYER_NAMES
+
+    # Verify bind_decode_layer_weights routes ordinary layers to wqkv and index sources to wqkv_indexed.
+    index_sources = (2, 8, 14, 20, 24, 28, 32, 36)
+    kv_sources = (2, 8, 14, 20)
+    c2a_sources = (2, 8, 14)
+
+    def _dummy_attn(world=2, indexed=False):
+        wq_a = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wq_a_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        wq_b = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wq_b_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        wkv = torch.stack([pack_nz(torch.zeros((32, 32), dtype=torch.float8_e4m3fn)) for _ in range(world)])
+        wkv_scale = torch.stack([
+            pack_mx_scale(torch.ones((2, 32), dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+            for _ in range(world)
+        ])
+        attn = {source: torch.zeros((world, 4)) for source in _ATTENTION.values()}
+        attn.update(
+            wq_a=wq_a, wq_a_scale=wq_a_scale, q_norm_weight=torch.ones((world, 32), dtype=torch.bfloat16),
+            wq_b=wq_b, wq_b_scale=wq_b_scale, wkv=wkv, wkv_scale=wkv_scale,
+        )
+        if indexed:
+            attn.update(
+                compressor_norm_weight=torch.zeros((world, 32)),
+                compressor_wkv=torch.zeros((world, 4)),
+                compressor_wgate=torch.zeros((world, 4)),
+                index_wk=torch.zeros((world, 4)),
+                index_norm_weight=torch.zeros((world, 4)),
+                index_wq_b=wq_b,
+                index_wq_b_scale=wq_b_scale,
+                index_weights_proj=torch.zeros((world, 4)),
+            )
+        return attn
+
+    moe = {source: torch.zeros((2, 4)) for source in _MOE.values()}
+    slices_l3 = bind_decode_layer_weights(
+        SimpleNamespace(layer_id=3, mode="c2a_reuse"), _dummy_attn(), moe,
+        kv_sources=kv_sources, index_sources=index_sources, c2a_sources=c2a_sources,
+    )
+    qkv_l3 = [s for s in slices_l3 if s.name == "wqkv"]
+    assert len(qkv_l3) == 1 and qkv_l3[0].slot == 2 and qkv_l3[0].value.dtype == torch.uint8
+
+    slices_l2 = bind_decode_layer_weights(
+        SimpleNamespace(layer_id=2, mode="c2a_full"), _dummy_attn(indexed=True), moe,
+        kv_sources=kv_sources, index_sources=index_sources, c2a_sources=c2a_sources,
+    )
+    qkv_l2 = [s for s in slices_l2 if s.name == "wqkv_indexed"]
+    assert len(qkv_l2) == 1 and qkv_l2[0].slot == 0 and qkv_l2[0].value.dtype == torch.uint8
+
+
+def test_v41_prefill_stage_full_history_and_main_plans():
+    from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
+
+    topo = SegmentTopology(dp=4, tp=1, local_capacity=256)
+    rope = (torch.ones(512, 32, dtype=torch.float32), torch.zeros(512, 32, dtype=torch.float32))
+    meta = PrefillMetadataResources(
+        topo, max_seq_len=512, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=rope, compressed_rope_tables=rope, full_hidden_size=16,
+        dspark_prefill=True, bounded_decoder_replay=True,
+    )
+    full_args = meta.full_arguments()
+    assert {"history_slots", "main_slots", "main_map"}.issubset(full_args)
+    assert "window_restore_slots" not in full_args
+
+    ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
+    pages = {"window": (0, 1, 2), "c2a": (0, 1, 2), "c1a": (0, 1, 2)}
+    step1 = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 360, pages)])
+    meta.stage_full(step1, torch.zeros((200, 16), dtype=torch.bfloat16))
+    ledger.commit(step1)
+
+    step2 = ledger.begin_prefill([("r1", 0, 200, tuple(range(160)), 360, pages)])
+    meta.stage_full(step2, torch.zeros((160, 16), dtype=torch.bfloat16))
+    dyn = meta.dynamic_full_arguments()
+    assert dyn["history_slots"].shape == (4, 2, 127)
+    assert dyn["main_slots"].shape == (4, 2, 2, 360)
+    assert (dyn["history_slots"][0, 0] >= 0).all()
+    # Tail-only SWA store for encoder (160 tokens -> first 32 are -1, last 128 are >= 0).
+    ws = meta.fields["full_window_slots"][0, 0]
+    assert (ws[:32] == -1).all() and (ws[32:160] >= 0).all() and (ws[160:] == -1).all()
+
+
+def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+
+    batch1 = _make_decode_batch("a", seq_len=5, pages=pages)   # start = 4
+    batch2 = _make_decode_batch("a", seq_len=11, pages=pages)  # optimistic start = 10
+
+    worker.next_outputs.append((0, 0, 6, [31, 32, 33], 33))
+    worker.next_outputs.append((0, 0, 6, [41, 42], 42))
+
+    # Predecessor dispatches AND commits partial acceptance (4 -> 7) BEFORE successor prepare_decode runs.
+    prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
+    pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
+    worker.events[0].set()
+    res1 = runner.reclaim_prepared_decode(pending1)
+    assert res1.accepted_token_ids == [[31, 32, 33]]
+    assert runner.ledger.owners["a"].length == 7
+    assert runner.ledger.in_flight == ()
+
+    # Now prepare_decode runs for optimistic start=10 (<= committed upper bound 10) and dispatches cleanly.
+    prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
+    pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
+    worker.events[1].set()
+    res2 = runner.reclaim_prepared_decode(pending2)
+    assert res2.accepted_token_ids == [[41, 42]]
+    assert runner.ledger.owners["a"].length == 9

@@ -89,6 +89,5 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
             prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,
         ),
-        # Pipelining requires independently owned mutable snapshots and tickets.
-        supports_async_scheduling=False,
+        supports_async_scheduling=runtime.num_speculative_tokens == 5,
     )

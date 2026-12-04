@@ -1542,15 +1542,15 @@ class WorkerProcess:
                 allow_device_greedy_sampling=allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
-            if (isinstance(getattr(runtime_model, "extra", None), dict)
-                    and runtime_model.extra.get("family") == "deepseek_v41"
-                    and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                lower = getattr(self.executor, "lower_dspark_decode_batch", None)
-                if not callable(lower):
-                    self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
-                batch.dspark_stages = lower(runtime_model, batch)
-            self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
             if prepared_decode is None:
+                if (isinstance(getattr(runtime_model, "extra", None), dict)
+                        and runtime_model.extra.get("family") == "deepseek_v41"
+                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
+                    lower = getattr(self.executor, "lower_dspark_decode_batch", None)
+                    if not callable(lower):
+                        self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
+                    batch.dspark_stages = lower(runtime_model, batch)
+                self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
                 if batch.dspark_stages is None:
                     decode_result = self.executor.run_decode(runtime_model, batch)
@@ -1571,19 +1571,13 @@ class WorkerProcess:
                         buffer_slot=prepared_decode.buffer_slot,
                     )
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
-                if batch.dspark_stages is None:
-                    try:
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                    except StaleDecodeMetadata:
-                        prepared = self.executor.prepare_decode(
-                            runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
-                        )
-                        decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-                else:
-                    raise RuntimeError(
-                        "DSpark decode batches cannot use the generic prepared-decode lane; "
-                        "provide a DSpark-specific prepared/reclaim contract"
+                try:
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
+                except StaleDecodeMetadata:
+                    prepared = self.executor.prepare_decode(
+                        runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
                     )
+                    decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
             num_draft_tokens = self._consume_decode_result(scheduled, decode_result, new_tokens, batch=batch)
             if self._decode_metrics:
                 self._decode_metrics.record(
@@ -1826,6 +1820,11 @@ def _worker_entry(
         for index, group in enumerate(groups, 1):
             cache_capacity[index] = sizes.get(group.name, 0)
         cache_capacity[0] = num_pages
+        async_cap_index = 1 + len(groups)
+        if len(cache_capacity) > async_cap_index:
+            cache_capacity[async_cap_index] = (
+                1 if bool(getattr(worker.executor, "supports_async_decode_prepare", False)) else 0
+            )
         # Model weights, compiled kernels and KV-cache objects are now resident.
         # Freeze them so the GC won't rescan them during decode (avoids
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
@@ -1857,7 +1856,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
-    cache_capacity = ctx.Array("q", 1 + len(config.resolve_runtime_config().kv_cache_groups))
+    cache_capacity = ctx.Array("q", 2 + len(config.resolve_runtime_config().kv_cache_groups))
 
     process = ctx.Process(
         target=_worker_entry,

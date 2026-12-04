@@ -100,19 +100,20 @@ def precompile_v41_programs(
     max_num_batched_tokens: int = 1024,
     num_speculative_tokens: int = 5,
     chip_runtime: str = "tensormap_and_ringbuffer",
-    lm_head_tp: int = 1,
+    lm_head_tp: int | None = None,
     lib_root: str | Path | None = None,
     skip_if_uncacheable: bool = False,
 ) -> dict[str, object]:
     """Compile all V4.1 serving L3 programs on CPU into PyPTO's JIT cache."""
     if dp not in (4, 8):
         raise ValueError(f"V4.1 precompile requires dp in (4, 8), got {dp}")
+    resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
-    topology = SegmentTopology(tp=1, dp=dp, lm_head_tp=lm_head_tp)
+    decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
-        lm_head_tp=lm_head_tp,
+        lm_head_tp=resolved_lm_head_tp,
     )
     device_ids = list(range(dp))
     run_config = replace(
@@ -126,7 +127,7 @@ def precompile_v41_programs(
         ring_dep_pool=(16384, 16384, 32764, 16384) if dp == 4 else None,
     )
     compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
-    load_segment_modules(root, topology)
+    load_segment_modules(root, decode_topology)
 
     started = time.perf_counter()
     use_dspark = bool(num_speculative_tokens)
@@ -134,9 +135,18 @@ def precompile_v41_programs(
 
     # Compile the small generation head first (~3-5s) so toolchain/cache
     # bypasses fail fast before spending ~10 min on decode and prefill.
-    # prefill_fwd parses sys.argv at import time if not already loaded.
-    old_argv = sys.argv
-    sys.argv = [old_argv[0]]
+    # prefill_fwd parses sys.argv at import time if not already loaded, so
+    # supply the exact topology flags expected by compile_prefill_fwd.
+    old_argv = sys.argv[:]
+    sys.argv = [
+        old_argv[0],
+        "--tp", str(prefill_topology.tp),
+        "--lm-head-tp", str(prefill_topology.lm_head_tp),
+        "--ep", str(prefill_topology.world),
+        "--dp", str(prefill_topology.dp),
+        "--capacity", str(prefill_topology.local_capacity),
+        "--moe-tokens", str(decode_topology.local_capacity),
+    ]
     try:
         head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
     finally:
@@ -160,11 +170,11 @@ def precompile_v41_programs(
             return compiled
 
     if use_dspark:
-        dspark_programs, _ = compile_decode_fwd_dspark(compiler, root, topology)
+        dspark_programs, _ = compile_decode_fwd_dspark(compiler, root, decode_topology)
         compiled.update(dspark_programs)
     else:
         abi = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
-        decode_program, _ = compile_decode_fwd(compiler, abi.l3_decode_fwd, topology)
+        decode_program, _ = compile_decode_fwd(compiler, abi.l3_decode_fwd, decode_topology)
         compiled["decode"] = decode_program
     prefill_program, _ = compile_prefill_fwd(compiler, root, prefill_topology, dspark=use_dspark)
     compiled["prefill"] = prefill_program
@@ -200,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         default="tensormap_and_ringbuffer",
         choices=("tensormap_and_ringbuffer", "host_build_graph"),
     )
-    parser.add_argument("--lm-head-tp", type=int, default=1)
+    parser.add_argument("--lm-head-tp", type=int, default=None)
     parser.add_argument("--pypto-lib-root", default=None)
     parser.add_argument(
         "--skip-if-uncacheable",
