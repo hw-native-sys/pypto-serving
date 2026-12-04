@@ -87,9 +87,11 @@ class KernelCompiler:
         self,
         *,
         run_config: "RunConfig",
+        canonicalize_devices: bool = False,
         **extra_configs: Any,
     ) -> None:
         self._run_config = run_config
+        self._canonicalize_devices = canonicalize_devices
         self._extra_configs = extra_configs
 
     def compile(
@@ -114,18 +116,35 @@ class KernelCompiler:
         # additions. In particular, an explicit save_kernels_dir still bypasses
         # reuse; serving's normal build directory is configured separately.
         run_config = dataclasses.replace(self._run_config, **configs)
+        target_dc = run_config.distributed_config
+        canonical_ids = list(range(len(target_dc.device_ids)))
+        needs_device_rebind = self._canonicalize_devices and list(target_dc.device_ids) != canonical_ids
+        compile_run_config = (
+            dataclasses.replace(
+                run_config,
+                device_id=canonical_ids[0],
+                distributed_config=dataclasses.replace(target_dc, device_ids=canonical_ids),
+            )
+            if needs_device_rebind
+            else run_config
+        )
         # Worded so log-marker contracts (e.g. the DSpark K=7 one-L2 guard)
         # keep matching: PyPTO itself decides compile vs. validated restore.
         logger.info("[kernel-compile] compiling %s through PyPTO JIT", name)
-        with _runtime_compile_config(run_config) as compile_config:
+        with _runtime_compile_config(compile_run_config) as compile_config:
             compiled = jit_fn.compile(config=compile_config, **compile_kwargs)
         if not isinstance(compiled, DistributedCompiledProgram):
             raise TypeError(
                 f"{name} did not compile to DistributedCompiledProgram; "
                 f"got {type(compiled).__name__}"
             )
+        if needs_device_rebind:
+            compiled = DistributedCompiledProgram.from_dir(
+                compiled.output_dir,
+                distributed_config=target_dc,
+            )
         return L3Callable(
             compiled=compiled,
             name=name,
-            aicpu_thread_num=run_config.distributed_config.aicpu_thread_num,
+            aicpu_thread_num=target_dc.aicpu_thread_num,
         )
