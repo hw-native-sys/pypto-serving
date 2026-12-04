@@ -243,8 +243,8 @@ class Application:
         draft_tokens = engine_config.runtime_config.num_speculative_tokens
         if draft_tokens <= 0:
             raise ValueError("PD deployment requires speculative decoding")
-        if role == "decode" and draft_tokens == 1:
-            raise ValueError("PD Decode does not support DSpark K1")
+        if role == "decode" and draft_tokens not in (5, 7):
+            raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}")
         self.config = config
         parent, channel = socket.socketpair()
         progress = Progress(parent, config.handoff_timeout, config.capacity)

@@ -26,13 +26,29 @@ from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
 from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpark
 from pypto_serving.pd.config import Config, Endpoint
-from pypto_serving.pd.integration import Chunk
+from pypto_serving.pd.integration import Application, Chunk
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
 from pypto_serving.pd.protocol import DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract, Copy, Node, Placement, Plan, Topology, digest
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
+
+
+@pytest.mark.parametrize(("draft_tokens", "accepted"), [(1, False), (2, False), (5, True), (7, True)])
+def test_pd_decode_validates_draft_tokens_before_startup(monkeypatch, draft_tokens, accepted):
+    socketpair = Mock(side_effect=RuntimeError("socket setup reached"))
+    monkeypatch.setattr("pypto_serving.pd.integration.socket", SimpleNamespace(socketpair=socketpair))
+    engine_config = SimpleNamespace(
+        executor_cls="PyptoDeepSeekV4DSparkExecutor",
+        runtime_config=SimpleNamespace(num_speculative_tokens=draft_tokens),
+    )
+    error = RuntimeError if accepted else ValueError
+    message = "socket setup reached" if accepted else f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}"
+    with pytest.raises(error, match=message):
+        Application(engine_config, None, "decode", None, None, None)
+    assert socketpair.called is accepted
+
 
 def cache(length, partitions=1, enabled=True, ori_blocks=9, slots=4, state_pages=None):
     state_pages = state_pages or {}
