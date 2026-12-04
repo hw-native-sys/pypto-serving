@@ -826,24 +826,30 @@ class DecodeWeightSlice:
     value: torch.Tensor
 
 
+def _qkv_replicated_across_ranks(tensors: tuple[torch.Tensor, ...]) -> bool:
+    """Return whether every EP-stacked QKV tensor is identical across ranks (TP1)."""
+    world = int(tensors[0].shape[0])
+    if world <= 1:
+        return True
+    for tensor in tensors:
+        first = tensor[0].view(torch.uint8)
+        for rank in range(1, world):
+            if not torch.equal(first, tensor[rank].view(torch.uint8)):
+                return False
+    return True
+
+
 def _pack_stacked_qkv_layer(attention, *, indexed: bool = False) -> torch.Tensor:
     """Pack one EP-stacked layer of decode QKV weights into [world, bytes] uint8."""
     world = int(attention["wq_a"].shape[0])
-    rows = []
-    for rank in range(world):
-        rows.append(
-            pack_qkv_proj_weights(
-                attention["wq_a"][rank],
-                attention["wq_a_scale"][rank],
-                attention["wq_b"][rank],
-                attention["wq_b_scale"][rank],
-                attention["wkv"][rank],
-                attention["wkv_scale"][rank],
-                attention["q_norm_weight"][rank],
-                index_wq_b=attention["index_wq_b"][rank] if indexed else None,
-                index_wq_b_scale=attention["index_wq_b_scale"][rank] if indexed else None,
-            )
-        )
+    keys = ("wq_a", "wq_a_scale", "wq_b", "wq_b_scale", "wkv", "wkv_scale", "q_norm_weight")
+    if indexed:
+        keys = (*keys, "index_wq_b", "index_wq_b_scale")
+    stacked = tuple(attention[k] for k in keys)
+    if world > 1 and _qkv_replicated_across_ranks(stacked):
+        packed0 = pack_qkv_proj_weights(*(t[0] for t in stacked))
+        return packed0.unsqueeze(0).expand(world, -1).contiguous()
+    rows = [pack_qkv_proj_weights(*(t[rank] for t in stacked)) for rank in range(world)]
     return torch.stack(rows, dim=0).contiguous()
 
 
@@ -1382,21 +1388,25 @@ def _derive_packed_qkv_from_bank(tensors, model_dir, layout):
 
     def _pack_layer(layer_id, *, indexed: bool):
         index_slot = index_sources.index(layer_id) if indexed else None
-        rows = []
-        for rank in range(world):
-            rows.append(
-                pack_qkv_proj_weights(
-                    tensors["wq_a"][layer_id, rank],
-                    tensors["wq_a_scale"][layer_id, rank],
-                    tensors["wq_b"][layer_id, rank],
-                    tensors["wq_b_scale"][layer_id, rank],
-                    tensors["wkv"][layer_id, rank],
-                    tensors["wkv_scale"][layer_id, rank],
-                    tensors["q_norm_weight"][layer_id, rank],
-                    index_wq_b=tensors["index_wq_b"][index_slot, rank] if indexed else None,
-                    index_wq_b_scale=tensors["index_wq_b_scale"][index_slot, rank] if indexed else None,
-                )
+        layer_tensors = (
+            tensors["wq_a"][layer_id],
+            tensors["wq_a_scale"][layer_id],
+            tensors["wq_b"][layer_id],
+            tensors["wq_b_scale"][layer_id],
+            tensors["wkv"][layer_id],
+            tensors["wkv_scale"][layer_id],
+            tensors["q_norm_weight"][layer_id],
+        )
+        if indexed:
+            layer_tensors = (
+                *layer_tensors,
+                tensors["index_wq_b"][index_slot],
+                tensors["index_wq_b_scale"][index_slot],
             )
+        if world > 1 and _qkv_replicated_across_ranks(layer_tensors):
+            packed0 = pack_qkv_proj_weights(*(t[0] for t in layer_tensors))
+            return packed0.unsqueeze(0).expand(world, -1).contiguous()
+        rows = [pack_qkv_proj_weights(*(t[rank] for t in layer_tensors)) for rank in range(world)]
         return torch.stack(rows, dim=0)
 
     started = time.perf_counter()
