@@ -806,13 +806,20 @@ runs:
             umask 000
             _build="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-wheel-XXXXXX")" ||
               { umask "$_old_umask"; flock -u 9; return 1; }
-            if ! py_build_wheel "$_build" "$_src" "$@"; then
-              rm -rf "$_build"
-              umask "$_old_umask"
-              flock -u 9
-              echo "::error::building the wheel for $_src failed"
-              return 2
-            fi
+            _attempt=0
+            until py_build_wheel "$_build" "$_src" "$@"; do
+              _attempt=$((_attempt + 1))
+              if [ "$_attempt" -ge 3 ]; then
+                rm -rf "$_build"
+                umask "$_old_umask"
+                flock -u 9
+                echo "::error::building the wheel for $_src failed after $_attempt attempts"
+                return 2
+              fi
+              echo "wheel build of '$_src' attempt $_attempt failed; cleaning and retrying in $((_attempt * 10))s"
+              rm -rf "$_src/build" "$_src/_skbuild" "$_build"/*.whl
+              sleep $((_attempt * 10))
+            done
             if ! ls "$_build"/*.whl >/dev/null 2>&1; then
               rm -rf "$_build"
               umask "$_old_umask"
