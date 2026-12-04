@@ -317,6 +317,18 @@ class HostEngram:
         self.raw_history[request_id] = []
         self.history_offsets[request_id] = start_pos
 
+    def seed_continuation(self, request_id, prompt_token_ids) -> None:
+        """Restore the Engram tail at its original absolute positions."""
+        if request_id in self.history or request_id in self.raw_history or not prompt_token_ids:
+            raise ValueError("Engram continuation requires a fresh request with a prompt")
+        start = max(0, len(prompt_token_ids) - (self.layout.max_ngram_size - 1))
+        ids = torch.as_tensor(prompt_token_ids[start:], dtype=torch.int64, device="cpu")
+        if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
+            raise ValueError("Engram continuation requires valid token IDs")
+        self.history[request_id] = self.token_map[ids]
+        self.raw_history[request_id] = ids.tolist()
+        self.history_offsets[request_id] = start
+
     def append_raw_tokens(self, request_id, start_pos: int, token_ids) -> None:
         """Append raw accepted token IDs for device-side Engram hashing."""
         ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
