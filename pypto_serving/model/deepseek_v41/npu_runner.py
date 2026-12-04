@@ -92,6 +92,7 @@ class BuildOptions:
     platform: str = "a5"
     pypto_build_dir: str | None = None
     exportable_cache_fields: frozenset[str] = frozenset()
+    chip_service_factories: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1838,6 +1839,7 @@ def make_production_bindings(
             dspark_lowering_provider=dspark_lowering_provider,
             dspark_host_resources=dspark_host,
             exportable_cache_fields=options.exportable_cache_fields,
+            chip_service_factories=options.chip_service_factories,
             decode_head_program=decode_head,
             decode_head_param_names=decode_head_param_names,
         )

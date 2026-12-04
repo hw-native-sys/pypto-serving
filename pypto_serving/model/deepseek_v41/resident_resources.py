@@ -63,7 +63,7 @@ from .topology import (
 )
 
 
-def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
+def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None, **worker_options):
     """Retain both programs' communication windows as in the V4 runner.
 
     Attention waits for (epoch - 1) * 2 before publishing the next phase.
@@ -81,7 +81,7 @@ def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, wind
     return SegmentWorker(
         [program.compiled for program in programs], config=run_config,
         persistent=True, reset_persistent_windows=False,
-        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources,
+        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources, **worker_options,
     )
 
 
@@ -898,7 +898,7 @@ class V41ResidentResources:
                  prefill_hosts=None, model_dir=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
-                 dspark_host_resources=None, exportable_cache_fields=frozenset()):
+                 dspark_host_resources=None, exportable_cache_fields=frozenset(), chip_service_factories=None):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
@@ -932,6 +932,8 @@ class V41ResidentResources:
         worker_started = time.perf_counter()
         with ExitStack() as sources:
             worker_kwargs = {}
+            if chip_service_factories is not None:
+                worker_kwargs["chip_service_factories"] = chip_service_factories
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
