@@ -22,10 +22,10 @@ from tools.pd_diag_fetcher import adapt
 
 PROFILE = Path(__file__).resolve().parents[3] / "examples" / "pd" / "servingbench"
 P_STAGES = [
-    "router", "req_resolve", "pd_prepare_wait", "tokenizer", "add_request", "schedule",
-    "forward", "kv_handoff_wait", "sampling",
+    "router", "req_resolve", "tokenizer", "pd_prepare_wait", "add_request", "hash",
+    "schedule", "forward", "kv_handoff_wait", "sampling",
 ]
-SCHEDULE = ["queue_time", "hash", "lookup", "alloc", "dispatch"]
+SCHEDULE = ["queue_time", "lookup", "alloc", "dispatch"]
 D_STAGES = ["router", "req_resolve", "prepare", "wait_for_kv", "add_request", "detokenizer"]
 DECODE = ["forward", "sampling", "detokenizer"]
 

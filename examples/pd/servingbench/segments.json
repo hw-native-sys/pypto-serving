@@ -30,16 +30,6 @@
           ]
         },
         {
-          "id": "pd_prepare_wait",
-          "proc": "api",
-          "src": [
-            {
-              "event": "pypto_span",
-              "field": "pd_prepare_wait"
-            }
-          ]
-        },
-        {
           "id": "tokenizer",
           "proc": "api",
           "src": [
@@ -50,12 +40,36 @@
           ]
         },
         {
+          "id": "pd_prepare_wait",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "pd_prepare_wait"
+            }
+          ]
+        },
+        {
           "id": "add_request",
           "proc": "engine",
           "src": [
             {
               "event": "pypto_span",
               "field": "add_request"
+            }
+          ]
+        },
+        {
+          "id": "hash",
+          "proc": "engine",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "hash"
+            },
+            {
+              "event": "pypto_span",
+              "field": "schedule.hash"
             }
           ]
         },
@@ -71,16 +85,6 @@
                 {
                   "event": "pypto_span",
                   "field": "schedule.queue_time"
-                }
-              ]
-            },
-            {
-              "id": "hash",
-              "proc": "engine",
-              "src": [
-                {
-                  "event": "pypto_span",
-                  "field": "schedule.hash"
                 }
               ]
             },
