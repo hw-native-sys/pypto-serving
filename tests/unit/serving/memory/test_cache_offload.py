@@ -60,9 +60,13 @@ class Backend:
         self.live[handle] = self.device.setdefault(source, source)
         return self.job('store', handle, dict(bytes=1, stopped=True, native_completed=True))
 
-    def load(self, handle, destination, *, request=None):
-        self.device[destination] = self.live[handle]
-        return self.job('load', handle, dict(bytes=1, stopped=True, native_completed=True))
+    def load(self, copies, *, request=None):
+        futures = []
+        for handle, destination in copies:
+            self.device[destination] = self.live[handle]
+            futures.append(self.job('load', (handle, destination[1]),
+                                    dict(bytes=1, stopped=True, native_completed=True)))
+        return tuple(futures)
 
     def release(self, handle):
         del self.live[handle]
@@ -124,26 +128,27 @@ async def until(condition):
     pytest.fail('expected Host transition did not occur')
 
 
-@pytest.mark.parametrize('length', [129, 513, 8192, 8205, 8320])
-def test_joint_checkpoint_restore_preserves_content_and_alignment(length):
-    cache, tier, backend = fixture()
+@pytest.mark.parametrize("length, target", [(129, 0), (513, 0), (513, 1), (8192, 0), (8205, 0), (8320, 0)])
+def test_joint_checkpoint_restore_preserves_content_and_alignment(length, target):
+    cache, tier, backend = fixture(target + 1)
     tokens = prompt(0, length)
     boundary = warm(cache, tokens)
     hashes = cache.compute_group_block_hashes(tokens)
     expected = {key: backend.live[page.handle] for key, page in tier.tier.pages.items()}
     evict(cache)
+    backend.device.clear()
     assert cache.acquire_group_prefix_blocks('miss', hashes, max_cache_hit_tokens=boundary)[1] == 0
     if not boundary:
         return
-    assert not tier.prepare('restore', hashes, length, maximum=boundary)
+    assert tier.prepare('restore', hashes, length, maximum=boundary, partition=target) == (False, None)
     tier.progress()
-    assert tier.prepare('restore', hashes, length, maximum=boundary)
+    assert tier.prepare('restore', hashes, length, maximum=boundary, partition=target) == (True, target)
     tables, hit, partition = cache.acquire_group_prefix_blocks('restore', hashes, max_cache_hit_tokens=boundary)
-    assert hit == boundary and partition == 0
+    assert hit == boundary and partition == target
     for name, ids in tables.items():
         for local in ids:
-            block = cache._group_pools[name].block_from_local_id(0, local)
-            assert backend.device[name, 0, local] == expected[0, name, block.block_hash]
+            block = cache._group_pools[name].block_from_local_id(partition, local)
+            assert backend.device[name, partition, local] == expected[name, block.block_hash]
     cache.release_all_group_requests('restore')
     assert all(not b.ref_cnt for p in cache._group_pools.values() for b in p.blocks)
 
