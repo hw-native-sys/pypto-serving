@@ -1,0 +1,132 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Double-buffered DSpark prefill activations, uploaded outside the L3 lane."""
+
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import asdict
+from math import prod
+import multiprocessing as mp
+from pathlib import Path
+
+import torch
+
+from pypto_serving.serving.memory.tiering.backend import endpoints
+from pypto_serving.serving.memory.tiering.native import build_copy_library
+from pypto_serving.serving.memory.tiering.pool import allocate_pool
+from pypto_serving.serving.memory.tiering.simpler import descriptor_wire, serve_copy
+from pypto_serving.serving.utils.native_buffers import check_buffer_exports
+
+from .prefill_staging import PrefillEmbeddingSlot
+
+
+class PrefillActivationUploads:
+    def __init__(self, shape: tuple[int, ...]):
+        self.shape = shape
+        self.row_bytes = prod(shape[2:]) * torch.float32.itemsize
+        self.slot_bytes = prod(shape) * torch.float32.itemsize
+        self.embeddings = (PrefillEmbeddingSlot(), PrefillEmbeddingSlot())
+        self.pending = [[], []]
+        self.devices = []
+        self.exports = []
+        self.owners = []
+        self.worker = self.pool = self.library = self.host = self.executor = None
+
+    def start(self, worker, allocate):
+        from simpler.buffer_export import BufferExportError
+
+        check_buffer_exports()
+        self.worker = worker
+        self.library = build_copy_library()
+        self.pool = allocate_pool(2 * self.slot_bytes)
+        self.host = torch.frombuffer(self.pool.host_view(), dtype=torch.float32).view(2, *self.shape)
+        self.devices = [allocate(self.shape, torch.float32, exportable=True) for _ in range(2)]
+        wire = descriptor_wire(self.pool.to_descriptor())
+        wire["copy_library"] = str(Path(self.library.name) / "libcache_copy.so")
+        context = mp.get_context("spawn")
+        rank_endpoints = endpoints(context, self.shape[0])
+        for rank, (device, endpoint) in enumerate(zip(worker.dc.device_ids, rank_endpoints, strict=True)):
+            process = context.Process(target=serve_copy, name=f"prefill-upload-{rank}",
+                                      args=(device, endpoint.child, wire, endpoint.stopped))
+            process.start()
+            self.owners.append((endpoint, process))
+            endpoint.child.close()
+        for rank, (endpoint, _) in enumerate(self.owners):
+            endpoint.call("ready")
+            for slot, tensor in enumerate(self.devices):
+                try:
+                    exported = worker.export_buffer(tensor.shards[rank], worker_id=rank)
+                except BufferExportError as error:
+                    self.exports.append(error.exported)
+                    raise
+                self.exports.append(exported)
+                endpoint.call("register", (str(slot), asdict(exported)))
+        self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
+
+    def stage(self, slot, inputs, tp):
+        rows = inputs.physical_tokens
+        target = self.staging_view(slot, rows)
+        self.embeddings[slot].stage(target, inputs.group_lengths, inputs.groups,
+                                    inputs.packed_offsets, inputs.embeddings)
+        self.embeddings[slot].completed(rows, inputs.group_lengths, tp)
+        self.upload(slot, rows)
+
+    def staging_view(self, slot, rows):
+        # A cancelled plan can relinquish its scheduler slot while DMA still reads it.
+        self.wait(slot)
+        ranks, maximum, *tail = self.shape
+        if not 0 < rows <= maximum:
+            raise ValueError("activation upload rows exceed staging capacity")
+        return self.host[slot].view(-1)[:ranks * rows * prod(tail)].view(ranks, rows, *tail)
+
+    def upload(self, slot, rows):
+        pending = self.pending[slot]
+        if pending or not 0 < rows <= self.shape[1]:
+            raise ValueError("activation upload requires a free slot and valid row extent")
+        size = rows * self.row_bytes
+        for rank, (endpoint, _) in enumerate(self.owners):
+            offset = slot * self.slot_bytes + rank * size
+            pending.append(self.executor.submit(endpoint.call, "upload", (str(slot), offset, size)))
+
+    def wait(self, slot):
+        pending = self.pending[slot]
+        if not pending:
+            return ()
+        wait(pending)
+        receipts = tuple(future.result() for future in pending)
+        pending.clear()
+        return receipts
+
+    def device_tensor(self, slot):
+        self.wait(slot)
+        return self.devices[slot]
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+        for endpoint, process in self.owners:
+            if not endpoint.stopped.value:
+                try:
+                    endpoint.stop()
+                except (RuntimeError, OSError, EOFError):
+                    process.join(10)
+                    if process.exitcode != 0 or not endpoint.stopped.value:
+                        raise
+            process.join(10)
+            if process.exitcode != 0 or not endpoint.stopped.value:
+                raise RuntimeError("prefill upload owner did not retire normally")
+            endpoint.parent.close()
+        self.owners.clear()
+        while self.exports:
+            self.worker.release_export(self.exports[0])
+            self.exports.pop(0)
+        self.host = None
+        if self.pool is not None:
+            self.pool.close()
+        if self.library is not None:
+            self.library.cleanup()
