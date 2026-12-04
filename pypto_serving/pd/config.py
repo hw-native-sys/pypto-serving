@@ -15,7 +15,10 @@ import logging
 from pathlib import Path
 import uuid
 
-PROVIDERS = {"mooncake": ("pypto_serving.pd.transfer", "Mooncake")}
+PROVIDERS = {
+    "mooncake": ("pypto_serving.pd.transfer", "Mooncake"),
+    "fabric_tstore": ("pypto_serving.pd.a5_fabric", "FabricOwner"),
+}
 DEFAULT_CAPACITY = 256
 
 

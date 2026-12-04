@@ -43,7 +43,7 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
     rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8}
     geometry = [Geometry(c.name, (0, 1), 8, rows[c.group], 4, "torch.uint8") for c in COMPONENTS]
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
-    assert adapter.drafter_capacity(geometry) == 8
+    assert adapter.state_slot_capacity(geometry) == 8
     contract = adapter.contract("1017", geometry)
     assert contract == adapter.contract("1017", tuple(reversed(geometry)))
     wider_state_pool = [msgspec.structs.replace(g, blocks=16) if g.name == "state" else g for g in geometry]
@@ -52,6 +52,20 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
     changed = [msgspec.structs.replace(g, **change) if g.name == component else g for g in geometry]
     with pytest.raises(ValueError, match=error):
         adapter.contract("1017", changed)
+
+
+@pytest.mark.parametrize("tokens", [0, 5])
+def test_a3_pd_deployment(tokens):
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    engine = SimpleNamespace(runtime_config=SimpleNamespace(num_speculative_tokens=tokens))
+    config = SimpleNamespace(provider="mooncake")
+    assert adapter.needs_prompt_history and adapter.partial_pages and not adapter.commit_received_state
+    for role, expected in (("prefill", 0), ("decode", tokens)):
+        count, kwargs = adapter.deployment(engine, config, role)
+        assert count == kwargs["num_speculative_tokens"] == expected
+        assert kwargs["capture_prefill_tail"] == (role == "prefill" and tokens > 0)
+    with pytest.raises(ValueError, match="Mooncake"):
+        adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "decode")
 
 
 def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():

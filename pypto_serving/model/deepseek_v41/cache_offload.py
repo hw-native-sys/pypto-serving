@@ -10,15 +10,9 @@
 
 from math import prod
 
-import torch
-
 from pypto_serving.serving.memory.tiering.owners import CacheCopyOwners
 
-HISTORY_BACKINGS = {
-    "compressed_cache_pool": "compressed",
-    "index_cache_pool": "index",
-    "index_cache_scale_pool": "index",
-}
+from .cache_pools import HISTORY_BACKINGS, packed_source_span
 
 
 def history_regions(plan):
@@ -28,17 +22,9 @@ def history_regions(plan):
     for spec in plan.buffers:
         if spec.name not in HISTORY_BACKINGS:
             continue
-        shapes = plan.source_shapes(spec.name)
-        item_bytes = torch.empty((), dtype=spec.dtype).element_size()
         for name in names:
             sources = plan.group_sources[name][HISTORY_BACKINGS[spec.name]]
-            first = sources[0]
-            pages, *tail = shapes[first]
-            if sources != tuple(range(first, first + len(sources))) or any(
-                shapes[source] != shapes[first] for source in sources
-            ):
-                raise ValueError(f"{name} requires consecutive cache producers with the same page layout")
-            offset = sum(prod(shape) for shape in shapes[:first]) * item_bytes
+            offset, (pages, *tail), item_bytes = packed_source_span(plan, spec, sources)
             groups[name].append((spec.name, len(sources), pages, prod(tail) * item_bytes, offset))
     for regions in groups.values():
         if {region[0] for region in regions} != HISTORY_BACKINGS.keys():

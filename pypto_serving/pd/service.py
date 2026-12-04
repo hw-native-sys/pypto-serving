@@ -24,10 +24,10 @@ from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
-from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
-                       decode, digest, receive, send)
+from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
+                       Node, Placement, Plan, Topology, decode, digest, receive, send)
 from .session import PeerPool, Session
-from .transfer import TransferError
+from .transfer import TransferError, provider_class
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ class Request:
     mapping: tuple = ()
     normalized_digest: str = ""
     state_task: object = None
+    completing: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -123,7 +124,7 @@ class Service:
         self.node = Node(self.endpoint.node_id, self.role, boot, contract, digest(self.registry),
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
-            self.drafter_capacity = self.adapter.drafter_capacity(self.geometry)
+            self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
             self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
@@ -241,7 +242,7 @@ class Service:
         if not self.admission.accepts(active, self.core.config.max_num_running_reqs):
             return ()
         return tuple(group for group, used in enumerate(leases)
-                     if used < self.drafter_capacity and group not in excluded)
+                     if used < self.state_slot_capacity and group not in excluded)
 
     async def _reserve_decode(self, entry, prompt_tokens, max_new_tokens):
         request = entry.binding.request
@@ -348,6 +349,8 @@ class Service:
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
+            if getattr(provider_class(self.node.provider), "authorize_receiver", False):
+                await self.worker("install", hello["registry"])
             await send(writer, dict(node=self.node, registry=self.registry))
             async def dispatch(message):
                 try:
@@ -475,11 +478,25 @@ class Service:
             return plan_digest
         if operation == "complete":
             plan = entry.pending
-            if plan is None:
+            if plan is None or entry.completing or entry.source_done.is_set():
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
-            await self.release_transfer_permit(entry)
+            entry.completing = True
+            try:
+                await self.release_transfer_permit(entry)
+                if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
+                    try:
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
+                            request=request, tokens=entry.continuation.tokens,
+                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        await asyncio.shield(entry.state_task)
+                    except Exception as exc:
+                        self.fail(entry, exc)
+                        await self.abort(entry, stopped=True)
+                        return dict(error=str(exc))
+            finally:
+                entry.completing = False
             entry.pending = None
             entry.pending_digest = None
             entry.chunk += 1

@@ -46,7 +46,7 @@ def test_pd_decode_validates_draft_tokens_before_startup(monkeypatch, draft_toke
     error = RuntimeError if accepted else ValueError
     message = "socket setup reached" if accepted else f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}"
     with pytest.raises(error, match=message):
-        Application(engine_config, None, "decode", None, None, None)
+        Application(engine_config, SimpleNamespace(provider="mooncake"), "decode", None, None, None)
     assert socketpair.called is accepted
 
 
@@ -275,7 +275,7 @@ def service():
     core = SimpleNamespace(kv_cache_manager=cache, scheduler=SimpleNamespace(requests={}), is_ready=lambda: True)
     result = Service(config, config.endpoint("decode"), "decode", None, core, None)
     result.node = d
-    result.drafter_capacity = 64
+    result.state_slot_capacity = 64
     return result, p, d
 
 
@@ -324,7 +324,7 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         tokens = tuple(range(1025))
         node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
         node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
-        node.adapter, node.drafter_capacity = DeepSeekDSpark(), 1
+        node.adapter, node.state_slot_capacity = DeepSeekDSpark(), 1
         for partition, hit in enumerate((896, 384)):
             warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
 
@@ -396,6 +396,57 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
             s.cache.release_group_cache(binding.request)
         await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
+    asyncio.run(run())
+
+
+def test_imported_model_state_precedes_decode_cache_commit():
+    async def run():
+        case = handoff(128, enabled=False)
+        service, entry, plan = case.destination, case.entry, case.plans[-1]
+        service.adapter.commit_received_state = True
+        request = entry.binding.request
+        entry.pending, entry.pending_digest = plan, digest(plan)
+        permit = "in:" + entry.pending_digest
+        entry.transfer_permit = permit
+        service.cache.authorize_group_cache_write(request)
+        in_worker, finish = asyncio.Event(), asyncio.Event()
+        operations = []
+
+        async def worker(operation, value):
+            operations.append(operation)
+            if operation == "release_write":
+                assert value == {"key": permit}
+                return
+            assert operation == "commit_state"
+            assert entry.transfer_permit is None
+            assert value["pages"] == entry.reservation.block_ids_by_group
+            assert value["tokens"] == case.tokens
+            in_worker.set()
+            await finish.wait()
+
+        service.worker = worker
+        completion = Completion(entry.pending_digest, plan.units)
+        payload = dict(binding=msgspec.to_builtins(entry.binding),
+                       completion=msgspec.to_builtins(completion))
+        task = asyncio.create_task(service.control(case.nodes[0], (), "complete", payload))
+        try:
+            await asyncio.wait_for(in_worker.wait(), 2)
+            assert not entry.transferred.is_set()
+            assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+            with pytest.raises(ValueError, match="no authorized chunk"):
+                await asyncio.wait_for(service.control(case.nodes[0], (), "complete", payload), 2)
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            finish.set()
+            completed, _ = await asyncio.wait((task,), timeout=2)
+        assert task in completed, "final completion did not retire"
+        task.result()
+        assert entry.transferred.is_set() and entry.first_token == plan.first_token
+        assert service.cache.group_cache_reservation(request).state.value == "READY"
+        assert operations == ["release_write", "commit_state"]
+
     asyncio.run(run())
 
 
