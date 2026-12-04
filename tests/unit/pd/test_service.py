@@ -340,6 +340,57 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
     asyncio.run(run())
 
 
+def test_imported_model_state_precedes_decode_cache_commit():
+    async def run():
+        case = handoff(128, enabled=False)
+        service, entry, plan = case.destination, case.entry, case.plans[-1]
+        service.adapter.commit_received_state = True
+        request = entry.binding.request
+        entry.pending, entry.pending_digest = plan, digest(plan)
+        permit = "in:" + entry.pending_digest
+        entry.transfer_permit = permit
+        service.cache.authorize_group_cache_write(request)
+        in_worker, finish = asyncio.Event(), asyncio.Event()
+        operations = []
+
+        async def worker(operation, value):
+            operations.append(operation)
+            if operation == "release_write":
+                assert value == {"key": permit}
+                return
+            assert operation == "commit_state"
+            assert entry.transfer_permit is None
+            assert value["pages"] == entry.reservation.block_ids_by_group
+            assert value["tokens"] == case.tokens
+            in_worker.set()
+            await finish.wait()
+
+        service.worker = worker
+        completion = Completion(entry.pending_digest, plan.units)
+        payload = dict(binding=msgspec.to_builtins(entry.binding),
+                       completion=msgspec.to_builtins(completion))
+        task = asyncio.create_task(service.control(case.nodes[0], (), "complete", payload))
+        try:
+            await asyncio.wait_for(in_worker.wait(), 2)
+            assert not entry.transferred.is_set()
+            assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+            with pytest.raises(ValueError, match="no authorized chunk"):
+                await asyncio.wait_for(service.control(case.nodes[0], (), "complete", payload), 2)
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            finish.set()
+            completed, _ = await asyncio.wait((task,), timeout=2)
+        assert task in completed, "final completion did not retire"
+        task.result()
+        assert entry.transferred.is_set() and entry.first_token == plan.first_token
+        assert service.cache.group_cache_reservation(request).state.value == "READY"
+        assert operations == ["release_write", "commit_state"]
+
+    asyncio.run(run())
+
+
 def test_final_completion_retires_cancelled_decode():
     async def run():
         s, p, d = service()

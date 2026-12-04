@@ -4,15 +4,15 @@ PD is opt-in. Without `--pd-role`, Serving does not load PD or Mooncake, create 
 
 ## Requirements
 
-The adapter supports DeepSeek V4 Flash DSpark K5/K7, greedy sampling, identical model weights and compatible cache formats on P and D. Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
+The A2/A3 adapter supports DeepSeek V4 Flash DSpark K5/K7, greedy sampling, identical model weights and compatible cache formats on P and D. Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
 
-Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. No owner-service SDK patch is required. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
+Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. The Mooncake path uses the released SDK interfaces. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
 Control protocol version 4 adds source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
-Model nodes require Linux Python with `os.pidfd_open` and a Mooncake Ascend build that supports `register_memory(address, extent, "npu")`. Startup checks the binding before loading weights. [Mooncake #2191](https://github.com/kvcache-ai/Mooncake/pull/2191)
+Mooncake model nodes require Linux Python with `os.pidfd_open` and a Mooncake Ascend build that supports `register_memory(address, extent, "npu")`. Startup checks the binding before loading weights. [Mooncake #2191](https://github.com/kvcache-ai/Mooncake/pull/2191)
 
 Each rank has an independent transfer process and ACL context. It imports leased buffers on the same host and registers its own mapped addresses with Mooncake before the first transfer. The compute Worker retains allocation ownership; registration never exposes its process-local pointer to another process. Adding regions after a peer connection is established is not supported. Transfers are device-to-device without Host staging. Deploy on a trusted network: internal control endpoints are not authenticated.
 
@@ -138,6 +138,50 @@ TP1 kernel ABI and host lifecycle tests cover the asymmetric configuration.
 Physical dual-node EPLB acceptance remains in progress; a passing host test or
 available launch option does not establish end-to-end correctness or speedup.
 
+## DeepSeek V4.1 Flash on Ascend A5
+
+Use separate Prefill and Decode hosts in the same SuperPoD and set
+`"provider": "fabric_tstore"` in the shared PD configuration. Each instance
+uses TP1 with matching DP and EP sizes of 4 or 8, greedy K0, and disabled
+Prefix Cache and DDR offload.
+
+Compute ranks own the exportable Fabric V2 pools. A data process on each
+Prefill device uses that device's AIV to write into reserved Decode pages.
+Decode starts after native completion of the final chunk and state commit.
+
+Build the Fabric helper and AIV callable on each host before allocating devices.
+Use matching A5 CANN, PyPTO, Simpler and PTOAS builds with the V4.1
+[Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582),
+[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611) and
+[Fabric V2](https://github.com/hw-native-sys/simpler/pull/3246).
+The example overlay adds the cache allocator hooks to a private SDK copy.
+
+```bash
+export PYPTO_A5_PD_FABRIC_BUILD="$PWD/build/a5-fabric"
+python examples/a5_pd/prepare_fabric.py "$PYPTO_A5_PD_FABRIC_BUILD"
+python examples/a5_pd/prepare_sdk_overlay.py "$PWD/build/a5-fabric-sdk"
+export PYTHONPATH="$PWD/build/a5-fabric-sdk${PYTHONPATH:+:$PYTHONPATH}"
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+```
+
+Start Prefill with four assigned devices.
+
+```bash
+pypto-serving \
+  --model /path/to/deepseek-v4.1-flash --served-model-name dsv41 \
+  --backend npu --platform a5 --devices 0,1,2,3 \
+  --dp 4 --tp 1 --ep 4 --block-size 128 --max-num-seqs 8 \
+  --max-model-len 8320 --max-num-batched-tokens 1024 \
+  --enable-chunked-prefill --long-prefill-token-threshold 1024 \
+  --no-enable-prefix-caching --generate-config '{"temperature":0}' \
+  --pd-config pd-a5.json --pd-role prefill --host 0.0.0.0 --port 8000
+```
+
+On the Decode host, use `--pd-role decode` and its configured port. For eight
+devices, use `--dp 8 --ep 8` and the assigned devices. Start the Router with the
+same file. After draining, stop the Router, Prefill, then Decode.
+
 ## Configure and start
 
 Copy [the minimal configuration](https://github.com/hw-native-sys/pypto-serving/blob/main/examples/pd.json), replace the example IPs, and use the same configuration on all processes. Each service/model has its own Router and node pools. Add replica entries with either role for multiple nodes; the policy defaults to round-robin over compatible healthy pairs. With multiple entries in one role, select the node using `--pd-node-id host:port` (or an explicit entry `name`).
@@ -223,7 +267,7 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
 
-HTTP, control (HTTP port + 10000 by default), and Mooncake's dynamic RPC/RoCE endpoints must be reachable. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (currently `mooncake`), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_tstore` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
 
 `handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. Non-streaming JSON response headers also wait under `request_timeout`, because they follow generation; streaming setup headers retain `handoff_timeout`. Expiry still follows the normal abort and lease-retirement rules.
 

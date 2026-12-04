@@ -22,11 +22,11 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
-                      plan_chunk, rolling_bounds)
+                      plan_chunk, rank_mapping, rolling_bounds)
 from .protocol import (Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
                        decode, digest, receive, send)
 from .session import PeerPool, Session
-from .transfer import TransferError
+from .transfer import TransferError, provider_class
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,7 @@ class Request:
     mapping: tuple = ()
     normalized_digest: str = ""
     state_task: object = None
+    completing: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -268,6 +269,8 @@ class Service:
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
+            if getattr(provider_class(self.node.provider), "authorize_receiver", False):
+                await self.worker("install", hello["registry"])
             await send(writer, dict(node=self.node, registry=self.registry))
             async def dispatch(message):
                 try:
@@ -413,11 +416,25 @@ class Service:
             return plan_digest
         if operation == "complete":
             plan = entry.pending
-            if plan is None:
+            if plan is None or entry.completing or entry.source_done.is_set():
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
-            await self.release_transfer_permit(entry)
+            entry.completing = True
+            try:
+                await self.release_transfer_permit(entry)
+                if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
+                    try:
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
+                            request=request, tokens=entry.continuation.tokens,
+                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        await asyncio.shield(entry.state_task)
+                    except Exception as exc:
+                        self.fail(entry, exc)
+                        await self.abort(entry, stopped=True)
+                        return dict(error=str(exc))
+            finally:
+                entry.completing = False
             entry.pending = None
             entry.pending_digest = None
             entry.chunk += 1
@@ -469,7 +486,9 @@ class Service:
                 or (plan.final and plan.first_token is None)):
             raise ValueError("invalid chunk sequence or final boundary")
         topology = self.node.topology
-        self.adapter.validate_mapping(source_topology, topology, entry.reservation, plan.mapping)
+        if not plan.mapping or plan.mapping != rank_mapping(
+                source_topology, topology, source_topology.partition(plan.mapping[0][0]), entry.reservation.partition):
+            raise ValueError("invalid PD partition/TP slot mapping")
         if entry.mapping and entry.mapping != plan.mapping:
             raise ValueError("rank mapping changed during a request")
         expected = {(rank, c.name) for rank in topology.groups[entry.reservation.partition]
@@ -686,8 +705,8 @@ class Service:
                         with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
                             plan = plan_chunk(entry.binding, chunk, placement, self.node.contract,
                                               self.cache.group_specs, self.geometry, peer_geometry, p_hit,
-                                              self.adapter.mapping(self.node.topology, peer.topology,
-                                                                   chunk.partition, placement.partition),
+                                              rank_mapping(self.node.topology, peer.topology,
+                                                           chunk.partition, placement.partition),
                                               entry.normalized_digest,
                                               self.adapter.state_ranges(self.cache.group_specs, chunk.end)
                                               if chunk.final else {})
