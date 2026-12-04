@@ -1970,14 +1970,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             raise RuntimeError("DSpark stacked weights are not available")
         return tensors
 
-    def lookup_embedding_rows(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """Prefill embedding lookup from the lazily loaded table."""
-        embed = self._compiled.embedding_weight
-        if embed is None:
-            embed = self._compiled.weight_store.load_tensor("embed.weight").contiguous().cpu()
-            self._compiled.embedding_weight = embed
-        return embed.index_select(0, token_ids.detach().cpu().to(torch.long).reshape(-1))
-
     # ------------------------------------------------------------------
     # shared buffers
     # ------------------------------------------------------------------

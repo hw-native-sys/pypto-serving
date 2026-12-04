@@ -122,6 +122,3 @@ class Glm53PyptoExecutor(PyptoExecutor):
     def lookup_embeddings(self, model, token_ids):
         return self._runners[model.config.model_id].weights.lookup_rows(token_ids)
 
-    def release_finished_requests(self, request_ids):
-        for runner in self._runners.values():
-            runner.release_finished_requests(request_ids)

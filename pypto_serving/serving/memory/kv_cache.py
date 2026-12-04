@@ -55,20 +55,6 @@ class KVCacheBlock:
     next_free: "KVCacheBlock | None" = field(default=None, repr=False)
 
 
-@dataclass(frozen=True)
-class KVCacheBlocks:
-    """Scheduler-facing KV blocks grouped by cache group."""
-
-    blocks: tuple[list[KVCacheBlock], ...]
-
-    def get_block_ids(self) -> tuple[list[int], ...]:
-        return tuple([block.block_id for block in group] for group in self.blocks)
-
-    def get_unhashed_block_ids(self) -> list[int]:
-        if len(self.blocks) != 1:
-            raise ValueError("get_unhashed_block_ids requires one KV cache group")
-        return [block.block_id for block in self.blocks[0] if block.block_hash is None]
-
 
 class FreeKVCacheBlockQueue:
     """Doubly-linked free block queue in eviction order."""
@@ -750,27 +736,6 @@ class KvCacheManager:
                 blocks_per_partition=blocks_per_partition,
                 free_queues=free_queues,
             )
-
-    def required_group_block_counts(self, token_count: int) -> dict[str, int]:
-        """Return the per-group allocation size needed for ``token_count``."""
-        if token_count < 0:
-            raise ValueError("token_count must not be negative")
-        counts = {}
-        for name, pool in self._group_pools.items():
-            logical_blocks = math.ceil(token_count / pool.spec.spec.token_capacity)
-            if pool.spec.sliding_window is not None:
-                logical_blocks = min(logical_blocks, pool.spec.max_blocks_per_seq)
-            counts[name] = logical_blocks
-        return counts
-
-    def completed_group_block_counts(self, token_count: int) -> dict[str, int]:
-        """Return absolute full-page counts at a logical token boundary."""
-        if token_count < 0:
-            raise ValueError("token_count must not be negative")
-        return {
-            name: token_count // pool.spec.spec.token_capacity
-            for name, pool in self._group_pools.items()
-        }
 
     def published_group_block_counts(self, token_count: int) -> dict[str, int]:
         """Return the full-page counts eligible for prefix-cache publication."""

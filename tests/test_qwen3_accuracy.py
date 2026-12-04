@@ -59,7 +59,6 @@ def test_qwen3_output_matches_expected_tokens():
                     page_size=128,
                     max_batch_size=16,
                     max_seq_len=512,
-                    max_new_tokens=MAX_NEW_TOKENS,
                     device="cpu",
                     kv_dtype="bfloat16",
                     weight_dtype="float32",

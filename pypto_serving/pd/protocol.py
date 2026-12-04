@@ -171,18 +171,32 @@ class Completion(msgspec.Struct, frozen=True):
             raise ValueError("incomplete or mismatched transfer completion")
 
 
+def pack_frame(payload: bytes) -> bytes:
+    """Return ``payload`` behind the 4-byte big-endian length prefix every PD channel uses.
+
+    The bound is identical on every channel, so the size rule lives here instead of
+    in each sender.
+    """
+    if not 0 < len(payload) <= MAX_FRAME:
+        raise ValueError("invalid PD frame size")
+    return struct.pack("!I", len(payload)) + payload
+
+
+def unpack_frame_size(header: bytes) -> int:
+    """Return the payload length carried by a 4-byte PD frame header."""
+    size, = struct.unpack("!I", header)
+    if not 0 < size <= MAX_FRAME:
+        raise ValueError("invalid PD frame size")
+    return size
+
+
 async def send(writer, value):
-    payload = msgspec.msgpack.encode(value)
-    if len(payload) > MAX_FRAME:
-        raise ValueError("PD control frame too large")
-    writer.write(struct.pack("!I", len(payload)) + payload)
+    writer.write(pack_frame(msgspec.msgpack.encode(value)))
     await writer.drain()
 
 
 async def receive(reader):
-    size, = struct.unpack("!I", await reader.readexactly(4))
-    if not 0 < size <= MAX_FRAME:
-        raise ValueError("invalid PD control frame length")
+    size = unpack_frame_size(await reader.readexactly(4))
     return msgspec.msgpack.decode(await reader.readexactly(size))
 
 

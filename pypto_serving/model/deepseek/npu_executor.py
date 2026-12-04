@@ -13,7 +13,7 @@ import contextlib
 import importlib
 import os
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -316,13 +316,6 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         flat_ids = token_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
         embeddings = embed_weight.index_select(0, flat_ids)
         return embeddings.reshape(*token_ids.shape, model.config.hidden_size).to(device=token_ids.device)
-
-    def release_finished_requests(self, request_ids: Iterable[str]) -> None:
-        """Release runner-local DeepSeekV4 cache ownership metadata."""
-        for runner in self._runners.values():
-            release = getattr(runner, "release_finished_requests", None)
-            if callable(release):
-                release(request_ids)
 
     def _create_runner(self, model_id: str, compiled: object) -> ModelRunner:
         """Create the DeepSeekV4 runtime runner."""

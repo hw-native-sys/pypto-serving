@@ -368,23 +368,6 @@ def deepseek_v4_cache_blocks_for_slots(
     }
 
 
-def deepseek_v4_physical_cache_blocks(
-    group_specs: Sequence[KVCacheGroupSpec],
-    capacity_slots: int,
-    *,
-    scratch_blocks: int,
-) -> dict[str, int]:
-    """Return physical blocks per rank, including isolated padding pages."""
-    if scratch_blocks <= 0:
-        raise ValueError("DeepSeekV4 scratch_blocks must be positive")
-    return {
-        name: num_blocks + int(scratch_blocks)
-        for name, num_blocks in deepseek_v4_cache_blocks_for_slots(
-            group_specs,
-            capacity_slots,
-        ).items()
-    }
-
 
 _MTP_DEVICE_STATE_TOKEN_WIDTH = 2
 _MTP_DEVICE_STATE_META_WIDTH = 7
@@ -4962,16 +4945,6 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             raise ValueError(f"positions length {len(positions)} exceeds padded length {length}")
         out = torch.arange(length, dtype=torch.int32)
         out[: len(positions)] = torch.tensor(tuple(int(pos) for pos in positions), dtype=torch.int32)
-        return out
-
-    @staticmethod
-    def _pad_prefill_mapping(mapping: torch.Tensor, length: int) -> torch.Tensor:
-        if mapping.ndim != 1:
-            raise ValueError(f"prefill mapping must be rank-1, got shape={tuple(mapping.shape)}")
-        if mapping.numel() > length:
-            raise ValueError(f"prefill mapping length {mapping.numel()} exceeds padded length {length}")
-        out = torch.full((length,), -1, dtype=mapping.dtype)
-        out[: mapping.numel()].copy_(mapping.to(dtype=mapping.dtype))
         return out
 
     @staticmethod

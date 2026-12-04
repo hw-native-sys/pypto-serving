@@ -132,10 +132,6 @@ def _load_safetensors_weight_map(model_dir: Path) -> dict[str, str]:
     )
 
 
-def _safetensors_shard_filenames(weight_map: dict[str, str]) -> list[str]:
-    """Return the sorted unique shard filenames referenced by a weight map."""
-    return sorted(set(weight_map.values()))
-
 
 def _load_safetensors_subset(
     model_dir: Path,

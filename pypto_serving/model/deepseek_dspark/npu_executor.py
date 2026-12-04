@@ -24,7 +24,7 @@ import contextlib
 import importlib
 import os
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -361,13 +361,6 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
         return embeddings.reshape(*token_ids.shape, model.config.hidden_size).to(
             device=token_ids.device
         )
-
-    def release_finished_requests(self, request_ids: Iterable[str]) -> None:
-        """Forward request release to the runners (a no-op in M1)."""
-        for runner in self._runners.values():
-            release = getattr(runner, "release_finished_requests", None)
-            if callable(release):
-                release(request_ids)
 
     def _create_runner(self, model_id: str, compiled: object) -> ModelRunner:
         """Create the DSpark runtime runner."""

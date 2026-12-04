@@ -15,7 +15,6 @@ import multiprocessing
 import os
 import select
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -27,7 +26,7 @@ from pypto_serving.serving.utils.native_buffers import DeviceContext
 from pypto_serving.tools.observe import span
 from pypto_serving.tools.profile import configure_profiler, get_profiler
 from .config import PROVIDERS
-from .protocol import Copy, MAX_FRAME, decode
+from .protocol import Copy, decode, pack_frame, unpack_frame_size
 
 logger = logging.getLogger(__name__)
 
@@ -188,9 +187,7 @@ def _send(channel, value):
     with span(logger, "pd.owner.encode", log=False, thread_cpu=True,
               operation=value.get("operation", "reply"), sequence=value.get("sequence")):
         payload = msgspec.msgpack.encode(value)
-    if len(payload) > MAX_FRAME:
-        raise ValueError("transfer message too large")
-    channel.sendall(struct.pack("!I", len(payload)) + payload)
+    channel.sendall(pack_frame(payload))
 
 
 def _receive(channel):
@@ -202,10 +199,7 @@ def _receive(channel):
                 raise EOFError("transfer process exited")
             parts.extend(part)
         return bytes(parts)
-    size, = struct.unpack("!I", exact(4))
-    if not 0 < size <= MAX_FRAME:
-        raise ValueError("invalid transfer frame size")
-    return msgspec.msgpack.decode(exact(size))
+    return msgspec.msgpack.decode(exact(unpack_frame_size(exact(4))))
 
 
 class TransferWorker:

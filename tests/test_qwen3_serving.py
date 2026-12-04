@@ -54,9 +54,6 @@ DEVICE_ID = int(DEVICE_ID_ENV) if DEVICE_ID_ENV is not None else None
 PAGE_SIZE = 128
 MAX_BATCH_SIZE = 16
 MAX_SEQ_LEN = 512
-# Compile-time generation ceiling baked into the runner; per-request
-# GenerateConfig stays at or below this.
-RUNTIME_MAX_NEW_TOKENS = 16
 PREFILL_BUDGET = 80 if CHIP_RUNTIME == "host_build_graph" else 4096
 
 # Same greedy prompt / expected tokens as the offline accuracy guard. The
@@ -145,7 +142,6 @@ def harness():
             page_size=PAGE_SIZE,
             max_batch_size=MAX_BATCH_SIZE,
             max_seq_len=MAX_SEQ_LEN,
-            max_new_tokens=RUNTIME_MAX_NEW_TOKENS,
             device="cpu",
             kv_dtype="bfloat16",
             weight_dtype="float32",

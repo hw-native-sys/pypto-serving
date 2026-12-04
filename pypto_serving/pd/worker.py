@@ -14,14 +14,15 @@ from dataclasses import dataclass
 import logging
 import select
 import socket
-import struct
 import threading
 import time
 
 import msgspec
 
 from pypto_serving.tools.observe import record, span
-from .protocol import Completion, MAX_FRAME, Plan, Topology, decode, digest
+from .protocol import (
+    Completion, MAX_FRAME, Plan, Topology, decode, digest, pack_frame, unpack_frame_size,
+)
 from .maintenance import TransferGate
 from .transfer import Region, TransferError, TransferWorker
 
@@ -36,10 +37,9 @@ def _remaining(deadline):
 
 
 def _send_frame(channel, payload, deadline):
-    if not 0 < len(payload) <= MAX_FRAME:
-        raise ValueError("invalid independent transfer frame size")
+    frame = pack_frame(payload)
     channel.settimeout(_remaining(deadline))
-    channel.sendall(struct.pack("!I", len(payload)) + payload)
+    channel.sendall(frame)
 
 
 def _receive_frame(channel, deadline):
@@ -52,10 +52,7 @@ def _receive_frame(channel, deadline):
                 raise EOFError("independent transfer channel closed")
             parts.extend(part)
         return bytes(parts)
-    size, = struct.unpack("!I", exact(4))
-    if not 0 < size <= MAX_FRAME:
-        raise ValueError("invalid independent transfer frame size")
-    return exact(size)
+    return exact(unpack_frame_size(exact(4)))
 
 
 def _shutdown(channel):

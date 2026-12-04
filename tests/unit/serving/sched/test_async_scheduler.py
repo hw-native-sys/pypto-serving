@@ -33,6 +33,66 @@ def test_scheduler_rejects_speculative_depth_larger_than_token_budget():
         SchedulerConfig(max_num_scheduled_tokens=4, num_speculative_tokens=4)
 
 
+def test_scheduler_config_from_runtime_forwards_extra_and_overridden_fields():
+    runtime = RuntimeConfig(max_seq_len=512, num_speculative_tokens=1, prefill_chunk_size_choices=())
+    config = SchedulerConfig.from_runtime(
+        runtime,
+        max_num_running_reqs=8,
+        max_num_scheduled_tokens=64,
+        long_prefill_token_threshold=2048,
+        enable_prefix_cache=False,
+        enable_chunk_prefill=True,
+        supports_stochastic_speculation=False,
+        async_scheduling=False,
+        stop_after_prefill=True,
+        max_seq_len=256,
+    )
+    assert config.stop_after_prefill is True
+    assert config.max_seq_len == 256
+    assert config.num_speculative_tokens == 1
+    assert config.max_num_running_reqs == 8
+
+
+def test_scheduler_config_from_runtime_maps_per_partition_token_limit():
+    runtime = RuntimeConfig(
+        max_seq_len=512,
+        max_num_batched_tokens_per_partition=128,
+        prefill_chunk_size_choices=(),
+    )
+    switches = dict(
+        max_num_running_reqs=8,
+        max_num_scheduled_tokens=512,
+        long_prefill_token_threshold=2048,
+        enable_prefix_cache=False,
+        enable_chunk_prefill=True,
+        supports_stochastic_speculation=False,
+        async_scheduling=False,
+    )
+    mapped = SchedulerConfig.from_runtime(runtime, **switches)
+    assert mapped.max_num_scheduled_tokens_per_partition == 128
+    # An engine that names the scheduler field explicitly still works, and wins.
+    explicit = SchedulerConfig.from_runtime(
+        runtime, **switches, max_num_scheduled_tokens_per_partition=64
+    )
+    assert explicit.max_num_scheduled_tokens_per_partition == 64
+
+
+def test_scheduler_config_from_runtime_rejects_an_unknown_field():
+    runtime = RuntimeConfig(max_seq_len=512, prefill_chunk_size_choices=())
+    with pytest.raises(TypeError):
+        SchedulerConfig.from_runtime(
+            runtime,
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=64,
+            long_prefill_token_threshold=2048,
+            enable_prefix_cache=False,
+            enable_chunk_prefill=True,
+            supports_stochastic_speculation=False,
+            async_scheduling=False,
+            not_a_scheduler_field=1,
+        )
+
+
 @pytest.mark.parametrize("options", [
     {"prefill_chunk_alignment": 0}, {"prefill_chunk_alignment": True},
     {"prefill_chunk_alignment": 1.5},

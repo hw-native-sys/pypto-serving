@@ -10,11 +10,9 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 
 from pypto_serving.model.tokenizer import TransformersTokenizerAdapter
 
@@ -75,11 +73,6 @@ class V41TextConfig:
             values[name] = value
         return cls(**values, rms_norm_eps=float(eps), compress_ratios=tuple(ratios[:layers]))
 
-
-def load_text_config(model_dir: str | Path) -> V41TextConfig:
-    """Read only config.json; unknown optional modules are not initialized."""
-    raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
-    return V41TextConfig.from_dict(raw)
 
 
 # encoding

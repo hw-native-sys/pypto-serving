@@ -13,7 +13,7 @@ import warnings
 
 import torch
 
-from pypto_serving.config.types import GenerateConfig, SamplingCandidates, SamplingParams
+from pypto_serving.config.types import SamplingCandidates, SamplingParams
 
 
 class Sampler:
@@ -162,16 +162,6 @@ class Sampler:
         generator.manual_seed(seed)
         self._generators[request_id] = (seed, device, generator)
         return generator
-
-    @staticmethod
-    def from_generate_config(config: GenerateConfig) -> SamplingParams:
-        """Build sampler parameters from user-facing generation config."""
-        return SamplingParams(
-            temperature=config.temperature,
-            top_p=config.top_p,
-            top_k=config.top_k,
-            seed=config.seed,
-        )
 
     @staticmethod
     def _sanitize_logits(logits: torch.Tensor) -> torch.Tensor:
