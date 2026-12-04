@@ -20,18 +20,23 @@ class PrefillEmbeddingSlot:
               offsets: tuple[int, ...], embeddings: tuple[torch.Tensor, ...]) -> None:
         ranks, rows = target.shape[:2]
         tp = ranks // len(group_lengths)
-        flat = target.view(ranks * rows, *target.shape[2:])
+        exposed_rows = ranks * rows
+        flat = target.view(exposed_rows, *target.shape[2:])
         previous = self.dirty
-        self.used_rows = max(self.used_rows, ranks * rows)
-        # An interrupted staging, submission or copy-back can leave any exposed
-        # row dirty. Only a successful forward establishes clean idle groups.
+        self.used_rows = max(self.used_rows, exposed_rows)
+        # Keep a conservative bound until every embedding has been staged.
         self.dirty = ((0, self.used_rows),)
+        dirty = []
         for group, length in enumerate(group_lengths):
-            if length == rows:
-                continue
             first = group * tp * rows
+            group_end = first + tp * rows
+            if length == rows:
+                dirty.append((first, group_end))
+                continue
             # A fully idle TP group has one contiguous padding range.
-            for start in range(first, first + tp * rows, rows if length else tp * rows):
+            for start in range(first, group_end, rows if length else tp * rows):
+                if length:
+                    dirty.append((start, start + length))
                 stop = start + (rows if length else tp * rows)
                 for lo, hi in previous:
                     begin, end = max(lo, start + length), min(hi, stop)
@@ -39,15 +44,7 @@ class PrefillEmbeddingSlot:
                         flat[begin:end].zero_()
         for group, offset, embedding in zip(groups, offsets, embeddings, strict=True):
             dest = target[group * tp:(group + 1) * tp, offset:offset + len(embedding)]
-            dest.copy_(embedding.unsqueeze(1))
-
-    def completed(self, rows: int, group_lengths: tuple[int, ...], tp: int) -> None:
-        # The Lib prefill ABI returns zero x_hc for idle groups. Every row of
-        # an active group (including padding) may have been written by the fwd.
-        group_rows = tp * rows
-        dirty = [(g * group_rows, (g + 1) * group_rows)
-                 for g, length in enumerate(group_lengths) if length]
-        end = len(group_lengths) * group_rows
-        if end < self.used_rows:
-            dirty.append((end, self.used_rows))
+            dest.copy_(embedding)
+        # Dynamic P can shrink temporarily, leaving an old dirty suffix in the backing.
+        dirty.extend((max(lo, exposed_rows), hi) for lo, hi in previous if hi > exposed_rows)
         self.dirty = tuple(dirty)
