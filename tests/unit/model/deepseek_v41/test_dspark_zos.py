@@ -1036,3 +1036,31 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     # Tail-only SWA store for encoder (160 tokens -> first 32 are -1, last 128 are >= 0).
     ws = meta.fields["full_window_slots"][0, 0]
     assert (ws[:32] == -1).all() and (ws[32:160] >= 0).all() and (ws[160:] == -1).all()
+
+
+def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+
+    batch1 = _make_decode_batch("a", seq_len=5, pages=pages)   # start = 4
+    batch2 = _make_decode_batch("a", seq_len=11, pages=pages)  # optimistic start = 10
+
+    worker.next_outputs.append((0, 0, 6, [31, 32, 33], 33))
+    worker.next_outputs.append((0, 0, 6, [41, 42], 42))
+
+    # Predecessor dispatches AND commits partial acceptance (4 -> 7) BEFORE successor prepare_decode runs.
+    prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
+    pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
+    worker.events[0].set()
+    res1 = runner.reclaim_prepared_decode(pending1)
+    assert res1.accepted_token_ids == [[31, 32, 33]]
+    assert runner.ledger.owners["a"].length == 7
+    assert runner.ledger.in_flight == ()
+
+    # Now prepare_decode runs for optimistic start=10 (<= committed upper bound 10) and dispatches cleanly.
+    prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
+    pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
+    worker.events[1].set()
+    res2 = runner.reclaim_prepared_decode(pending2)
+    assert res2.accepted_token_ids == [[41, 42]]
+    assert runner.ledger.owners["a"].length == 9

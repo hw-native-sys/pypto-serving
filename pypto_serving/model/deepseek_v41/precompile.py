@@ -134,9 +134,18 @@ def precompile_v41_programs(
 
     # Compile the small generation head first (~3-5s) so toolchain/cache
     # bypasses fail fast before spending ~10 min on decode and prefill.
-    # prefill_fwd parses sys.argv at import time if not already loaded.
-    old_argv = sys.argv
-    sys.argv = [old_argv[0]]
+    # prefill_fwd parses sys.argv at import time if not already loaded, so
+    # supply the exact topology flags expected by compile_prefill_fwd.
+    old_argv = sys.argv[:]
+    sys.argv = [
+        old_argv[0],
+        "--tp", str(prefill_topology.tp),
+        "--lm-head-tp", str(prefill_topology.lm_head_tp),
+        "--ep", str(prefill_topology.world),
+        "--dp", str(prefill_topology.dp),
+        "--capacity", str(prefill_topology.local_capacity),
+        "--moe-tokens", str(topology.local_capacity),
+    ]
     try:
         head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
     finally:

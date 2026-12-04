@@ -1467,6 +1467,7 @@ class V41ModelRunner:
         self._decode_cond = Condition(self._lock)
         self._in_flight_decodes = 0
         self._in_flight_decode_slots: set[int] = set()
+        self._committed_upper_bounds: dict[str, int] = {}
         self._plans = None
 
     def preflight(self):
@@ -1697,6 +1698,10 @@ class V41ModelRunner:
             with profile_span("v41.wait", cat="v41.host", level="verbose"):
                 self.bindings.wait(self.resources)
             self.ledger.release(live_targets, self._reset_request)
+            bounds = getattr(self, "_committed_upper_bounds", None)
+            if bounds is not None:
+                for rid in live_targets:
+                    bounds.pop(rid, None)
 
     def finalize_prefill(self, request_ids, sampled_token_ids, sampling_params=None):
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
@@ -1786,6 +1791,24 @@ class V41ModelRunner:
         )
         return tuple(rebased_requests), MappingProxyType(rebased_drafts)
 
+    def _record_committed_upper_bounds(
+        self, step: ForwardStep, accepted_counts: Sequence[int], prev_lengths: Mapping[str, int],
+    ) -> None:
+        bounds = getattr(self, "_committed_upper_bounds", None)
+        if bounds is None:
+            self._committed_upper_bounds = bounds = {}
+        for req, count in zip(step.requests, accepted_counts, strict=True):
+            if count < len(req.token_ids):
+                bounds[req.request_id] = prev_lengths[req.request_id] + len(req.token_ids)
+            else:
+                bounds.pop(req.request_id, None)
+
+    def _clear_committed_upper_bounds(self, step: ForwardStep) -> None:
+        bounds = getattr(self, "_committed_upper_bounds", None)
+        if bounds is not None:
+            for req in step.requests:
+                bounds.pop(req.request_id, None)
+
     def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
         """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
         with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
@@ -1802,14 +1825,19 @@ class V41ModelRunner:
                 requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
                 planned_drafts = {}
                 predecessor_upper_bounds: dict[str, int] = {}
+                committed_bounds = getattr(self, "_committed_upper_bounds", {})
                 ends = []
                 for key, _, start, _, _ in requests:
                     owner = ledger.owners.get(key)
                     if owner is None or owner.length < owner.prompt_length:
                         raise ValueError("decode requires a completed prefill for the same request")
                     max_advance = ledger._in_flight_max_advance(key)
-                    if max_advance > 0:
-                        predecessor_upper_bounds[key] = owner.length + max_advance
+                    upper_bound = max(
+                        owner.length + max_advance,
+                        committed_bounds.get(key, owner.length),
+                    )
+                    if upper_bound > owner.length:
+                        predecessor_upper_bounds[key] = upper_bound
                     min_anchor = owner.length + ledger._in_flight_min_advance(key)
                     state = self.resources.dspark.states.get(key)
                     count = (DSPARK_SPECULATIVE_TOKENS
@@ -1872,6 +1900,9 @@ class V41ModelRunner:
                     self._in_flight_decodes -= 1
                     self._decode_cond.notify_all()
                     self.failed = True
+                    if self.resources is not None:
+                        self.resources.failed = True
+                    self._clear_committed_upper_bounds(step)
                     try:
                         ledger.abort(step, self._reset_request)
                     except Exception:
@@ -1902,6 +1933,10 @@ class V41ModelRunner:
                         raise result_error
                     if self.failed or self.resources is None or self.resources.failed:
                         raise RuntimeError("V4.1 runner failed before reclaim")
+                    prev_lengths = {
+                        req.request_id: self.ledger.owners[req.request_id].length
+                        for req in pending.step.requests
+                    }
                     result = self.resources.consume_dspark_decode_outputs(
                         prepared.request_ids,
                         prepared.request_ranks,
@@ -1911,15 +1946,18 @@ class V41ModelRunner:
                             pending.step, accepted_counts=counts,
                         ),
                     )
+                    accepted_counts = [len(tokens) for tokens in result.accepted_token_ids]
                     self.ledger.commit(
                         pending.step,
-                        accepted_counts=[len(tokens) for tokens in result.accepted_token_ids],
+                        accepted_counts=accepted_counts,
                     )
+                    self._record_committed_upper_bounds(pending.step, accepted_counts, prev_lengths)
                     return result
                 except BaseException:
                     self.failed = True
                     if self.resources is not None:
                         self.resources.failed = True
+                    self._clear_committed_upper_bounds(pending.step)
                     if self.ledger is not None:
                         try:
                             self.ledger.abort(pending.step, self._reset_request)
@@ -1951,6 +1989,10 @@ class V41ModelRunner:
                     optimistic=False,
                 )
                 try:
+                    prev_lengths = {
+                        req.request_id: ledger.owners[req.request_id].length
+                        for req in step.requests
+                    }
                     self.resources.run_dspark_decode_bound(prepared.bound_args)
                     result = self.resources.consume_dspark_decode_outputs(
                         prepared.request_ids,
@@ -1963,12 +2005,15 @@ class V41ModelRunner:
                     )
                     with profile_span("v41.wait", cat="v41.host", level="verbose"):
                         self.bindings.wait(self.resources)
+                    accepted_counts = [len(tokens) for tokens in result.accepted_token_ids]
                     ledger.commit(
                         step,
-                        accepted_counts=[len(tokens) for tokens in result.accepted_token_ids],
+                        accepted_counts=accepted_counts,
                     )
+                    self._record_committed_upper_bounds(step, accepted_counts, prev_lengths)
                     return result
                 except Exception:
+                    self._clear_committed_upper_bounds(step)
                     try:
                         with profile_span("v41.wait", cat="v41.host", level="verbose"):
                             self.bindings.wait(self.resources)
@@ -2966,7 +3011,7 @@ class PrefillMetadataResources:
                 enc_retained = [
                     min(req.start, 127)
                     if req.shared_prefix_tokens == 0
-                    else min(req.start - max(0, req.shared_prefix_tokens - 128), 127)
+                    else max(0, min(req.start - max(0, req.shared_prefix_tokens - 128), 127))
                     for req, _ in entries
                 ]
                 stage_specs[(dp_rank, 0)] = (enc_lens, enc_retained, enc_ends)
