@@ -422,6 +422,8 @@ class RequestLedger:
             if not tokens or not 0 <= start < start + len(tokens) <= prompt_length <= self.max_seq_len:
                 raise ValueError("invalid prefill extent")
             owner = self.owners.get(key)
+            if owner is not None and owner.awaiting_import:
+                raise ValueError("cannot run Prefill on a pending imported request")
             shared = prefix_cache_hits.get(key, 0 if owner is None else owner.shared_prefix_tokens)
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
