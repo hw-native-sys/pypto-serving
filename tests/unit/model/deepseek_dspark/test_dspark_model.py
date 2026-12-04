@@ -654,6 +654,44 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
     assert bool((args["logit_row_indices"][0, 1:] == -1).all())
 
 
+def test_packed_prefill_uploads_only_the_active_slot_and_binds_hbm(monkeypatch):
+    runner = _runner()
+    copied = {}
+
+    def copy_to(dst, src, nbytes, *, worker_id):
+        copied[worker_id] = dst, ctypes.string_at(src, nbytes)
+
+    monkeypatch.setattr(runner, "_shared_l3_worker", lambda: SimpleNamespace(copy_to=copy_to))
+    slots = []
+    shape = (4, 8, 4, 4)
+    for index in range(2):
+        offset = index * math.prod(shape)
+        host = torch.arange(offset, offset + math.prod(shape), dtype=torch.float32).reshape(shape)
+        task_args = SimpleNamespace(names=("x_hc",), tensors={"x_hc": host}, build=(lambda x=host: (x,)))
+        shards = []
+        for rank in range(shape[0]):
+            ptr = 0x10000 * (1 + index * shape[0] + rank)
+            owner = SimpleNamespace(base=ptr, tensor=Mock())
+            shards.append(runner_module.DeviceTensor(ptr, shape[1:], host.dtype, buffer=owner))
+        device = runner_module.StackedDeviceTensor(shards, shape, tuple(range(shape[0])))
+        runner._prefill_hc_device[host] = device
+        slots.append((task_args, host, device))
+
+    for (task_args, host, device), rows in zip(slots, (8, 4), strict=True):
+        copied.clear()
+        runner._upload_prefill_hc(task_args, rows)
+        (bound,) = runner._prefill_dispatch_args(rows, 1, task_args=task_args)
+        assert isinstance(bound, runner_module.StackedDeviceTensor)
+        assert bound.full_shape == (shape[0], rows, *shape[2:])
+        assert bound.worker_ids == device.worker_ids
+        row_size = rows * math.prod(shape[2:])
+        for rank, (shard, owner) in enumerate(zip(bound.shards, device.shards, strict=True)):
+            assert shard.buffer is owner.buffer
+            assert shard.shape == bound.full_shape[1:]
+            expected = host.flatten()[rank * row_size:(rank + 1) * row_size].numpy().tobytes()
+            assert copied[rank] == (owner.data_ptr, expected)
+
+
 def test_packed_prefill_reads_each_requests_sampled_slot(monkeypatch):
     runner = _runner()
     runner._compiled.prefill = object()
@@ -663,15 +701,24 @@ def test_packed_prefill_reads_each_requests_sampled_slot(monkeypatch):
     monkeypatch.setattr(
         runner, "_prefill_dispatch_args", lambda *args: (None,) * len(runner._prefill_task_args.names)
     )
+    events = []
+
+    def upload(task_args, rows):
+        assert task_args is runner._prefill_task_args
+        assert rows == 12
+        events.append("upload")
 
     def dispatch(*args):
+        events.append("dispatch")
         sampled = runner._prefill_task_args.tensors["sampled_ids"]
         sampled[0, 0, 0] = 10
         sampled[8, 0, 0] = 20
         sampled[0, 1, 0] = 30
 
+    monkeypatch.setattr(runner, "_upload_prefill_hc", upload)
     monkeypatch.setattr(runner, "_run_l3", dispatch)
     result = runner.run_prefill(SimpleNamespace(runtime=RuntimeConfig(max_seq_len=512)), batch)
+    assert events == ["upload", "dispatch"]
     assert result.sampled_token_ids.tolist() == [10, 20, 30]
 
 
