@@ -140,6 +140,7 @@ def build_deepseek_v4_cache_group_specs(
     decode_batch: int = DEEPSEEK_V4_DECODE_TOKENS,
     enable_mtp: bool = False,
     max_seq_len: int = DEEPSEEK_V4_MAX_SEQ_LEN,
+    max_requests_per_partition: int | None = None,
 ) -> tuple[KVCacheGroupSpec, ...]:
     """Describe cache namespaces independently from their runtime pool sizes.
 
@@ -256,6 +257,7 @@ def build_deepseek_v4_cache_group_specs(
             max_blocks_per_seq=blocks_per_request,
             num_partitions=DEEPSEEK_V4_RANKS,
             sliding_window=sliding_window,
+            max_requests_per_partition=max_requests_per_partition,
             is_eagle_group=is_eagle_group,
             prefill_tail_tokens=DEEPSEEK_V4_PREFILL_SEQ if is_eagle_group else None,
         )

@@ -74,18 +74,26 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     runtime = options.runtime
     tokens = runtime.num_speculative_tokens
     layout = deepseek_v4_decode_layout(tokens)
-    layout.validate_serving_limits(runtime)
+    per_dp_tokens = runtime.max_num_batched_tokens
+    scaled_runtime = replace(
+        runtime,
+        max_batch_size=runtime.max_batch_size * options.dp_size,
+        max_num_batched_tokens=per_dp_tokens * options.dp_size,
+        max_num_batched_tokens_per_partition=per_dp_tokens,
+    )
+    layout.validate_serving_limits(scaled_runtime)
     contract = load_deepseek_v4_serving_contract()
     layers, ratios = cache_layer_config(options.checkpoint)
     groups = build_deepseek_v4_cache_group_specs(
         layers, ratios, decode_batch=layout.decode_batch, enable_mtp=tokens == 1,
-        max_seq_len=runtime.max_seq_len,
+        max_seq_len=scaled_runtime.max_seq_len,
+        max_requests_per_partition=runtime.max_batch_size,
     )
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV4Executor",
         parallel=parallel,
         runtime=replace(
-            runtime, kv_cache_groups=groups, prefill_chunk_size_choices=PREFILL_CHUNK_SIZE_CHOICES,
+            scaled_runtime, kv_cache_groups=groups, prefill_chunk_size_choices=PREFILL_CHUNK_SIZE_CHOICES,
             max_prefill_tokens_per_request=int(contract.max_prefill_tokens_per_request),
             requires_homogeneous_prefill_decode=bool(contract.requires_homogeneous_prefill_decode),
         ),

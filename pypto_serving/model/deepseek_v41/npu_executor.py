@@ -112,12 +112,21 @@ class DeepSeekV41DirectoryLoader(SafetensorsDirectoryLoader):
                 ),
             )
         if len(layers) == 40:
-            capacity = MAX_PREFILL_TOKENS_PER_DP
+            partitions = runtime.kv_cache_groups[0].num_partitions if runtime.kv_cache_groups else 1
+            per_partition = min(
+                runtime.max_num_batched_tokens_per_partition
+                if runtime.max_num_batched_tokens_per_partition is not None
+                else min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+                MAX_PREFILL_TOKENS_PER_DP,
+            )
             runtime = replace(
                 runtime,
-                max_num_batched_tokens=min(runtime.max_num_batched_tokens, capacity),
+                max_num_batched_tokens=min(
+                    runtime.max_num_batched_tokens, per_partition * partitions,
+                ),
+                max_num_batched_tokens_per_partition=per_partition,
                 max_prefill_tokens_per_request=min(
-                    runtime.max_prefill_tokens_per_request or capacity, capacity),
+                    runtime.max_prefill_tokens_per_request or per_partition, per_partition),
                 requires_homogeneous_prefill_decode=True,
             )
         placeholder = torch.empty((0, text.hidden_size), dtype=torch.bfloat16)
@@ -283,18 +292,38 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def max_prefill_requests_per_partition(self) -> int:
         return 16
 
+    @staticmethod
+    def _runner_per_partition_tokens(runner) -> int:
+        per_partition = runner.runtime.max_num_batched_tokens_per_partition
+        if per_partition is None:
+            per_partition = runner.runtime.max_num_batched_tokens
+        return min(per_partition, MAX_PREFILL_TOKENS_PER_DP)
+
+    @staticmethod
+    def _runner_dp_size(runner) -> int:
+        groups = runner.runtime.kv_cache_groups
+        return groups[0].num_partitions if groups else 1
+
     @property
     def max_prefill_tokens(self) -> int:
         if not self.runners:
             return MAX_PREFILL_TOKENS_PER_DP
         return min(
-            min(runner.runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP)
+            min(
+                runner.runtime.max_num_batched_tokens,
+                self._runner_per_partition_tokens(runner) * self._runner_dp_size(runner),
+            )
             for runner in self.runners.values()
         )
 
     @property
     def max_prefill_tokens_per_partition(self) -> int:
-        return self.max_prefill_tokens
+        if not self.runners:
+            return MAX_PREFILL_TOKENS_PER_DP
+        return min(
+            self._runner_per_partition_tokens(runner)
+            for runner in self.runners.values()
+        )
 
     def finalize_prefill(
         self,

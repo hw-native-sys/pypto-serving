@@ -754,7 +754,7 @@ def test_cli_selects_deepseek_executor_and_configures_mtp_depth(tmp_path):
             "--speculative-config",
             '{"method":"mtp","num_speculative_tokens":4}',
             "--max-num-seqs",
-            "16",
+            "2",
         ]
     )
 

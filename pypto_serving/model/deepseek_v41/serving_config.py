@@ -57,9 +57,19 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     if runtime.max_batch_size <= 0 or runtime.max_num_batched_tokens <= 0:
         raise ValueError("V4.1 batch and token capacities must be positive")
     parallel = options.parallel_config("overlapped", model_local_attention=True)
-    if runtime.max_batch_size > 12 * dp:
-        raise ValueError("V4.1 supports at most 12 requests per DP partition")
-    request_slots = (runtime.max_batch_size + dp - 1) // dp
+    # --max-num-seqs and --max-num-batched-tokens are per-DP-partition limits.
+    if runtime.max_batch_size > 12:
+        raise ValueError(
+            "V4.1 supports at most 12 requests per DP partition "
+            f"(--max-num-seqs is per DP, got {runtime.max_batch_size})"
+        )
+    if runtime.max_num_batched_tokens > MAX_PREFILL_TOKENS_PER_DP:
+        raise ValueError(
+            f"V4.1 supports at most {MAX_PREFILL_TOKENS_PER_DP} batched tokens per DP partition "
+            f"(--max-num-batched-tokens is per DP, got {runtime.max_num_batched_tokens})"
+        )
+    request_slots = runtime.max_batch_size
+    global_max_seqs = request_slots * dp
     bindings = load_composite_bindings(
         options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
     )
@@ -74,17 +84,28 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     if len({group.name for group in groups}) != len(groups):
         raise ValueError("V4.1 cache group names must be unique")
     prefill = SegmentTopology.for_prefill(
-        dp=dp, max_tokens=min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+        dp=dp, max_tokens=runtime.max_num_batched_tokens,
         lm_head_tp=lm_head_tp,
     )
-    step_tokens = min(runtime.max_num_batched_tokens, prefill.capacity)
+    per_dp_tokens = min(runtime.max_num_batched_tokens, prefill.capacity)
+    if not options.enable_chunked_prefill and per_dp_tokens < runtime.max_seq_len:
+        raise ValueError(
+            f"V4.1 per-DP --max-num-batched-tokens ({per_dp_tokens}) is smaller than "
+            f"--max-model-len ({runtime.max_seq_len}) while --no-enable-chunked-prefill is set; "
+            "enable chunked prefill or increase --max-num-batched-tokens."
+        )
+    step_tokens = per_dp_tokens * dp
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV41Executor",
         parallel=parallel,
         executor_kwargs={"lm_head_tp_size": lm_head_tp},
         runtime=replace(
-            runtime, kv_cache_groups=groups, max_num_batched_tokens=step_tokens,
-            max_prefill_tokens_per_request=step_tokens, requires_homogeneous_prefill_decode=True,
+            runtime, kv_cache_groups=groups,
+            max_batch_size=global_max_seqs,
+            max_num_batched_tokens=step_tokens,
+            max_num_batched_tokens_per_partition=per_dp_tokens,
+            max_prefill_tokens_per_request=per_dp_tokens,
+            requires_homogeneous_prefill_decode=True,
             bounded_decoder_replay=runtime.bounded_decoder_replay,
             speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
             prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,

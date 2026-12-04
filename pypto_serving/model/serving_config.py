@@ -38,6 +38,7 @@ class ServingOptions:
     long_prefill_token_threshold: int
     enable_prefix_caching: bool
     eplb: EplbConfig | None
+    max_requests_explicit: bool = True
 
     def parallel_config(self, placement_mode: str, *, model_local_attention: bool = False) -> ParallelConfig:
         # DSpark and V4.1 manage attention DP/TP inside one EP-wide worker.
@@ -67,6 +68,7 @@ class SelectedModel:
     configure: Callable[[ServingOptions], ModelServingConfig]
     num_speculative_tokens: int = 0
     default_token_budget: int = 4096
+    default_max_requests: int = 16
     supports_eplb: bool = False
 
 
@@ -82,7 +84,7 @@ def select_model(
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
         tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-        return SelectedModel(configure, tokens, default_token_budget=1024)
+        return SelectedModel(configure, tokens, default_token_budget=1024, default_max_requests=12)
     if family == "deepseek_v4":
         from pypto_serving.model.deepseek.serving_config import configure, resolve_speculation
 
@@ -91,7 +93,12 @@ def select_model(
             from pypto_serving.model.deepseek_dspark.serving_config import configure as configure_dspark
 
             return SelectedModel(configure_dspark, tokens, supports_eplb=True)
-        return SelectedModel(configure, tokens)
+        from pypto_serving.model.deepseek.npu_runner import deepseek_v4_decode_layout
+
+        return SelectedModel(
+            configure, tokens,
+            default_max_requests=deepseek_v4_decode_layout(tokens).decode_batch,
+        )
     if speculative_config is not None or legacy_tokens:
         raise ValueError("--speculative-config/--num-speculative-tokens is only supported for DeepSeek V4")
     if family == "glm53":

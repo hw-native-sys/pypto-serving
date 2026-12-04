@@ -132,7 +132,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
         sys.executable, "-m", "pypto_serving.cli", "--model", str(model_dir),
         "--served-model-name", MODEL_NAME, "--backend", "npu", "--platform", "a5",
         "--devices", ",".join(devices), "--tp", "1", "--dp", "4", "--ep", "4",
-        "--block-size", "128", "--max-model-len", "8320", "--max-num-seqs", "8",
+        "--block-size", "128", "--max-model-len", "8320", "--max-num-seqs", "2",
         "--max-num-batched-tokens", str(max_batched_tokens), "--host", "127.0.0.1", "--port", str(port),
         "--enable-chunked-prefill", "--long-prefill-token-threshold", str(prefill_tokens),
         "--bounded-decoder-replay",

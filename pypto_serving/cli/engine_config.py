@@ -55,6 +55,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         long_prefill_token_threshold=args.long_prefill_token_threshold,
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
+        max_requests_explicit=args.max_num_seqs is not None,
     )
     model = selected.configure(options)
     first_group = model.parallel.replica_device_groups[0]
@@ -81,7 +82,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
 def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> RuntimeConfig:
     max_requests = args.max_num_seqs
     if max_requests is None:
-        max_requests = 16
+        max_requests = selected.default_max_requests
         if args.pd_role:
             from pypto_serving.pd.config import default_max_num_seqs
 
