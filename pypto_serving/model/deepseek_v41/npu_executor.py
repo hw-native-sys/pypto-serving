@@ -225,7 +225,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         )
         build_options = BuildOptions(self.platform, self.pypto_build_dir)
         if self.cache_offload_factory is not None:
-            from .cache_offload import HISTORY_BACKINGS
+            from .cache_pools import HISTORY_BACKINGS
 
             build_options = replace(build_options, exportable_cache_fields=frozenset(HISTORY_BACKINGS))
         runner = V41ModelRunner(
