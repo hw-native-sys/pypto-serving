@@ -260,3 +260,125 @@ def test_dspark_guards_use_the_validated_model_abi(ci_job, guard_name):
     for step in steps:
         if step.get("name", "").startswith("Run Qwen3"):
             assert "dspark-lib" not in step["run"]
+
+
+def test_torch_install_prefers_nju_mirror_with_official_cpu_fallback(tmp_path):
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    leaf = f"#!{sys.executable}\n" + '''import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
+if name == "uv" and "https://mirrors.nju.edu.cn/pytorch/whl/cpu" in sys.argv:
+    sys.exit(1)
+'''
+    for name in ("uv", "python", "rm", "sleep"):
+        tool = tool_dir / name
+        tool.write_text(leaf)
+        tool.chmod(0o755)
+    (tmp_path / "activate.sh").write_text("")
+    env = {
+        "PATH": str(tool_dir) + os.pathsep + os.defpath,
+        "CALLS": str(calls),
+        "PYPTO_SRC": str(tmp_path / "pypto"),
+        "PYPTO_USE_UV": "true",
+        "RUNTIME_PLATFORM": "a5",
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", BUILD["run"]],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = [json.loads(line) for line in calls.read_text().splitlines()]
+    torch_calls = [c for c in records if c[:3] == ["uv", "pip", "install"] and "torch==2.10.0" in c]
+    assert torch_calls == [
+        ["uv", "pip", "install", "torch==2.10.0", "--index-url", "https://mirrors.nju.edu.cn/pytorch/whl/cpu"],
+        ["uv", "pip", "install", "torch==2.10.0", "--index-url", "https://mirrors.nju.edu.cn/pytorch/whl/cpu"],
+        ["uv", "pip", "install", "torch==2.10.0", "--index-url", "https://mirrors.nju.edu.cn/pytorch/whl/cpu"],
+        ["uv", "pip", "install", "torch==2.10.0", "--index-url", "https://download.pytorch.org/whl/cpu"],
+    ]
+
+
+def test_uv_wheel_cache_builds_once_then_reuses_and_isolates_platforms(tmp_path):
+    pypto_src = tmp_path / "pypto-src"
+    runtime_src = pypto_src / "runtime"
+    runtime_src.mkdir(parents=True)
+    for repo in (pypto_src, runtime_src):
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "ci@test.local"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+        (repo / "README.md").write_text(repo.name)
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    uv_stub = f"#!{sys.executable}\n" + '''import json, os, sys
+from pathlib import Path
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(json.dumps(["uv", *sys.argv[1:]]) + "\\n")
+if sys.argv[1:3] == ["build", "--help"]:
+    print("  --no-build-isolation")
+    sys.exit(0)
+if sys.argv[1:3] == ["build", "--wheel"]:
+    out_dir = Path(sys.argv[sys.argv.index("--out-dir") + 1])
+    src = Path(sys.argv[-1])
+    pkg = "simpler" if src.name == "runtime" else "pypto"
+    (out_dir / f"{pkg}-0.1.0-cp310-cp310-linux_aarch64.whl").write_text("wheel")
+'''
+    (tool_dir / "uv").write_text(uv_stub)
+    (tool_dir / "uv").chmod(0o755)
+    python_stub = f"#!{sys.executable}\n" + '''import sys
+if len(sys.argv) >= 3 and sys.argv[1] == "-c" and "EXT_SUFFIX" in sys.argv[2]:
+    print("cpython-310-aarch64-linux-gnu")
+elif len(sys.argv) >= 2 and sys.argv[1] == "-":
+    print("cmake==3.31 nanobind==2.5 ninja==1.11 scikit-build-core==0.10")
+'''
+    (tool_dir / "python").write_text(python_stub)
+    (tool_dir / "python").chmod(0o755)
+
+    cache_root = tmp_path / "ci-cache"
+    cache_root.mkdir()
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    (tmp_path / "activate.sh").write_text("")
+
+    def run_once(platform_name: str, run_id: str):
+        calls = tmp_path / f"calls-{run_id}.jsonl"
+        env = {
+            "PATH": str(tool_dir) + os.pathsep + os.defpath,
+            "CALLS": str(calls),
+            "CI_CACHE_ROOT": str(cache_root),
+            "RUNNER_TEMP": str(runner_temp),
+            "PYPTO_SRC": str(pypto_src),
+            "PYPTO_USE_UV": "true",
+            "PYPTO_TOOLCHAIN": "/opt/pypto/toolchain/v1",
+            "PTO_ISA_COMMIT": "deadbeef",
+            "RUNTIME_PLATFORM": platform_name,
+        }
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", BUILD["run"]],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        records = [json.loads(line) for line in calls.read_text().splitlines()]
+        builds = [c for c in records if c[:3] == ["uv", "build", "--wheel"]]
+        wheel_installs = [c for c in records if c[:3] == ["uv", "pip", "install"] and any("@ file://" in a for a in c)]
+        return builds, wheel_installs
+
+    builds_a5_1, installs_a5_1 = run_once("a5", "a5-1")
+    assert len(builds_a5_1) == 2
+    assert any("build.targets=build_package_a5" in c for c in builds_a5_1)
+    assert len(installs_a5_1) == 2
+
+    builds_a5_2, installs_a5_2 = run_once("a5", "a5-2")
+    assert builds_a5_2 == []
+    assert len(installs_a5_2) == 2
+
+    builds_a2a3, installs_a2a3 = run_once("a2a3", "a2a3-1")
+    assert len(builds_a2a3) == 1
+    assert builds_a2a3[0][-1] == str(runtime_src)
+    assert "build.targets=build_package_a2a3" in builds_a2a3[0]
+    assert len(installs_a2a3) == 2
