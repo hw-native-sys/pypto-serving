@@ -784,7 +784,7 @@ def lookup_token_embeddings(
 
 
 # metadata
-_MAX_REQUESTS_PER_DP = 12
+_MAX_REQUESTS_PER_DP = DSPARK_MAX_BATCH_PER_DP
 
 
 def _validate_dp_capacity(partitions, token_counts, *, phase, dp_size):
@@ -796,7 +796,7 @@ def _validate_dp_capacity(partitions, token_counts, *, phase, dp_size):
         requests[partition] += 1
         tokens[partition] += count
     if any(count > _MAX_REQUESTS_PER_DP for count in requests):
-        raise ValueError("V4.1 lib supports at most 12 requests per DP partition")
+        raise ValueError(f"V4.1 decode capacity is {_MAX_REQUESTS_PER_DP} requests per DP partition")
     if phase == "prefill" and any(count > MAX_PREFILL_TOKENS_PER_DP for count in tokens):
         raise ValueError("V4.1 lib supports at most 4096 prefill tokens per DP partition")
 
@@ -996,10 +996,10 @@ class SegmentTopology:
 
     @classmethod
     def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
-        """Match the current lib's 12-request, six-row decode extent."""
+        """Match the selected lib's six-row decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
-        decode_tokens = 12 * 6
+        decode_tokens = DSPARK_MAX_BATCH_PER_DP * DSPARK_ROWS_PER_REQUEST
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
         return cls(
@@ -1080,6 +1080,22 @@ def load_segment_modules(lib_root, topology):
             1, topology.lm_head_tp, topology.world, topology.dp
         ):
             raise ValueError("lib CP/LM-head/EP/DP topology disagrees with the serving topology")
+        selected_batch = DSPARK_MAX_BATCH_PER_DP
+        configured_batch = getattr(config, "_serving_decode_batch", None)
+        if configured_batch is not None and configured_batch != selected_batch:
+            raise RuntimeError("V4.1 decode capacity changed after import; use a fresh worker")
+        if configured_batch is None and selected_batch != 12:
+            # Lib entries freeze these shared dimensions when imported.
+            if any(
+                    Path(module.__file__).resolve().parent == expected.parent
+                    for module in tuple(sys.modules.values())
+                    if module is not config and getattr(module, "__file__", None)):
+                raise RuntimeError("V4.1 decode entries are already imported; use a fresh worker")
+            config.DECODE_BATCH = selected_batch
+            config.DECODE_MAX_TOKENS = selected_batch * DSPARK_ROWS_PER_REQUEST
+            config.set_moe_tokens((config.DECODE_MAX_TOKENS + 15) // 16 * 16)
+            config.DECODE_INPUT_MAX_TOKENS = max(config.DECODE_MAX_TOKENS, config.MOE_TOKENS)
+            config._serving_decode_batch = selected_batch
         if (root / "models/deepseek_v4_1_flash/engram.py").is_file():
             sys.argv.extend(("--engram-table-rows", str(max(config.FLASH.engram_num_embeddings))))
             importlib.import_module("engram")
@@ -2087,29 +2103,43 @@ class V41ModelRunner:
                 ledger.abort(step, self._reset_request)
                 raise
 
-def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
+def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False, short_tail=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
     decode_topology = SegmentTopology.for_decode(
         tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
     )
     load_segment_modules(lib_root, decode_topology)
-    previous_argv = sys.argv[:]
+    moe_tokens = min(topology.local_capacity, 192)
+    config = sys.modules["config"]
+    previous_tokens = config.MOE_TOKENS
+    # Lib captures the slab and routing strides when these siblings are imported.
+    # Keep the decode graph's bindings while prefill imports its own kernels.
+    siblings = ("gate", "expert_shared", "expert_routed", "mega_moe", "prefill_moe") if moe_tokens != previous_tokens else ()
+    siblings += ("prefill_fwd",)
+    saved = {name: sys.modules.pop(name) for name in siblings if name in sys.modules}
+    previous_argv = sys.argv
     try:
         sys.argv = [previous_argv[0], "--tp", str(topology.tp),
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
-                    "--moe-tokens", str(decode_topology.local_capacity)]
-        module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
+                    "--moe-tokens", str(moe_tokens)]
+        # The short entry has a separate import identity, so its static row
+        # constants cannot overwrite the full prefill or generation-head graph.
+        module = importlib.import_module("prefill_fwd" if short_tail else "models.deepseek_v4_1_flash.prefill_fwd")
+        if (module.CAPACITY, module.RANKS, module.MOE_TOKENS) != (
+                topology.local_capacity, topology.world, moe_tokens):
+            raise ValueError("lib prefill_fwd was imported for another capacity, EP topology or MoE slab")
+        sys.modules["prefill_fwd"] = module
+        entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
+        return compiler.compile("v41_prefill_tail" if short_tail else ("v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"), entry), tuple(entry.param_names)
     finally:
         sys.argv = previous_argv
-    if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
-        raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
-    if module.MOE_TOKENS != decode_topology.local_capacity:
-        raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
-    entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
-    name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
-    return compiler.compile(name, entry), tuple(entry.param_names)
+        for name in siblings:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+        config.set_moe_tokens(previous_tokens)
+
 
 
 # segment_inputs
@@ -3141,7 +3171,7 @@ class PrefillMetadataResources:
                 rows_per_rank[rank] += count
                 per_rank[rank] += 1
                 request_index += 1
-            return counts
+            return counts, packed
 
     def full_arguments(self):
         if self.full_hidden_size is None:
@@ -3822,7 +3852,7 @@ class V41ResidentResources:
                  prefill_host, topology, decode_head_program, decode_head_param_names,
                  engram_host=None,
                  decode_input_host=None, decode_host=None, worker_factory=make_segment_worker,
-                 prefill_program=None, prefill_param_names=None,
+                 prefill_program=None, prefill_param_names=None, tail_program=None, tail_host=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
                  dspark_host_resources=None):
@@ -3832,6 +3862,7 @@ class V41ResidentResources:
         inherited = (input_host.inherited_host_tensors
                      + (() if decode_input_host is None else decode_input_host.inherited_host_tensors)
                      + prefill_host.inherited_host_tensors
+                     + (() if tail_host is None else tail_host.inherited_host_tensors)
                      + (() if decode_host is None else decode_host.inherited_host_tensors)
                      + (() if engram_host is None else engram_host.inherited_host_tensors)
                      + final_host.all_host_tensors
@@ -3863,6 +3894,7 @@ class V41ResidentResources:
         self.host_resources = (input_host, decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
+        self._prefill_variants = ()
         self.engram_host = engram_host
         self.decode_host = decode_host
         self.dspark_host_resources = dspark_host_resources
@@ -3987,6 +4019,15 @@ class V41ResidentResources:
                 if prefill_param_names is None or prefill_host.full_hidden_size is None:
                     raise ValueError("full prefill binding requires its ABI and metadata")
                 self._activate_prefill()
+                if tail_host is not None:
+                    tail_host.window_pages = prefill_host.window_pages
+                    tail_host.window_scratch_base = prefill_host.window_scratch_base
+                    tail_host.compressed_pages = prefill_host.compressed_pages.copy()
+                    tail = self._own(PrefillForwardSegment(
+                        self.worker, tail_program, prefill_param_names, run_config, tail_host.topology,
+                        self.weights, tail_host, self.cache, self.final, self.engram,
+                        dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache))
+                    self._prefill_variants = ((prefill_host, self._prefill_fwd), (tail_host, tail))
             if decode_host is not None:
                 plan = cache.plan
                 if decode_host.max_requests < plan.physical_request_slots:
@@ -4324,6 +4365,12 @@ class V41ResidentResources:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
             if step.phase == "prefill" and self._prefill_binding[0] is not None:
                 self._activate_prefill()
+                if self._prefill_variants:
+                    full, tail = self._prefill_variants
+                    counts = [0] * tail[0].topology.dp
+                    for request in step.requests:
+                        counts[request.partition] += len(request.token_ids)
+                    self.prefill_host, self._prefill_fwd = tail if max(counts) <= tail[0].topology.capacity else full
             elif step.phase == "decode":
                 self._activate_decode()
             dispatch_step = step
@@ -4333,13 +4380,17 @@ class V41ResidentResources:
                 for partition in padding_partitions:
                     self.cache.reset_padding(partition)
             host = self.prefill_host if step.phase == "prefill" else self.decode_host
-            counts = (host.stage_full(dispatch_step, embeddings, self.engram_host)
-                      if step.phase == "prefill" and self._prefill_fwd is not None else
-                      host.stage(dispatch_step, self.engram_host) if host is not None else None)
-            input_runtime = self.decode_input if step.phase == "decode" else self.input
-            if input_runtime is None:
-                raise ValueError("decode requires its own TP-local input capacity")
-            state, inputs = input_runtime.stage(embeddings, dispatch_step)
+            if step.phase == "prefill" and self._prefill_fwd is not None:
+                # Full prefill binds its own embedding. Only the row mapping is
+                # consumed here; segmented residual and pre-mix uploads are unused.
+                counts, inputs = host.stage_full(dispatch_step, embeddings, self.engram_host)
+                state = LayerState(inputs.residual, inputs.pre_mix, "tp_local_token")
+            else:
+                counts = host.stage(dispatch_step, self.engram_host) if host is not None else None
+                input_runtime = self.decode_input if step.phase == "decode" else self.input
+                if input_runtime is None:
+                    raise ValueError("decode requires its own TP-local input capacity")
+                state, inputs = input_runtime.stage(embeddings, dispatch_step)
             if dispatch_step is not step:
                 inputs = replace(inputs, request_last_rows=inputs.request_last_rows[:len(step.requests)])
             self._output_rows = prepare_final_output_rows(
@@ -4934,6 +4985,9 @@ class V41ResidentResources:
             return
         self._step = self._inputs = self._group_counts = self._output_rows = None
         try:
+            if self._prefill_variants:
+                self.prefill_host, self._prefill_fwd = self._prefill_variants[0]
+                self._prefill_variants = ()
             if self._prefill_fwd is not None:
                 self._prefill_fwd.close()
                 self._prefill_fwd = None
@@ -5176,6 +5230,11 @@ def make_production_bindings(
         from pypto_serving.model.common.compiler.compiler import KernelCompiler
         from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
+        if (DSPARK_MAX_BATCH_PER_DP != 12
+                and max((runtime.max_batch_size + topology.dp - 1) // topology.dp,
+                        request_slots) > DSPARK_MAX_BATCH_PER_DP):
+            raise ValueError(
+                "configured request capacity exceeds PYPTO_V41_DECODE_BATCH_PER_DP")
         if Path(plan.weights.model_dir).resolve() != model_dir or tuple(plan.layers) != layers:
             raise ValueError("V4.1 binding and execution plan refer to different checkpoints")
         if runtime.max_seq_len != max_seq_len or runtime.kv_cache_groups != groups:
@@ -5239,6 +5298,13 @@ def make_production_bindings(
         prefill, prefill_names = compile_prefill_fwd(
             compiler, root, prefill_topology, dspark=use_dspark,
         )
+        tail_topology = None
+        tail_program = None
+        if prefill_topology.capacity == 512 and topology.world != 4:
+            tail_topology = SegmentTopology.for_prefill(dp=topology.dp, max_tokens=192)
+            tail_program, tail_names = compile_prefill_fwd(compiler, root, tail_topology, short_tail=True, dspark=use_dspark)
+            if tail_names != prefill_names:
+                raise MissingCompositeInterface("short and full prefill must share argument names")
         head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
         decode_head_param_names = tuple(head_entry.param_names)
         decode_head = compiler.compile("v41_generation_head", head_entry)
@@ -5281,6 +5347,9 @@ def make_production_bindings(
             full_hidden_size=plan.weights.config.hidden_size,
             dspark_prefill=use_dspark,
         )
+        tail_host = None if tail_topology is None else PrefillMetadataResources(
+            tail_topology, **prefill_host_kwargs, full_hidden_size=plan.weights.config.hidden_size,
+            dspark_prefill=use_dspark)
         engram_host = None
         if "engram_ids" in set(decode_names) | set(prefill_names):
             tokenizer_adapter = tokenizer
@@ -5315,6 +5384,8 @@ def make_production_bindings(
         for program in (prefill, decode, decode_head, *dspark_programs.values()):
             if program is not None:
                 programs_by_id.setdefault(id(program.compiled), program)
+        if tail_program is not None:
+            programs_by_id[id(tail_program.compiled)] = tail_program
         programs = tuple(programs_by_id.values())
         bank = load_prepacked_bank(model_dir, layout, decode_names)
         weight_slices = (bank.iter_slices() if bank is not None
@@ -5329,6 +5400,7 @@ def make_production_bindings(
             final_host=final_host,
             engram_host=engram_host,
             topology=topology, prefill_program=prefill, prefill_param_names=prefill_names,
+            tail_host=tail_host, tail_program=tail_program,
             dspark_programs=dspark_programs, dspark_param_names=dspark_param_names,
             max_seq_len=max_seq_len,
             dspark_weight_contract=dspark_weight_contract,
