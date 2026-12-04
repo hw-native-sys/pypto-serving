@@ -98,8 +98,7 @@ DSPARK_LAYER_RULES: tuple[LayerRule, ...] = tuple(
 # Prefill reads the o-projection pair ND and the CSA indexer projection NZ on a new
 # layer axis, while decode reads the opposite of each — so prefill gets its own
 # copies packed under `prefill_` names and routed to its own slab uploads. Rule
-# order stays appended-only: DSpark has no prepacked sidecar, but the slab layout
-# follows the packed mapping and interleaving would churn every destination.
+# order stays appended-only so the slab layout follows the packed mapping.
 _DSPARK_HIDDEN = 4096
 _DSPARK_INDEXER_HEADS = 64
 DSPARK_PREFILL_LAYER_RULES: tuple[LayerRule, ...] = (
