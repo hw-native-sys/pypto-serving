@@ -230,9 +230,55 @@ class PDCoordinator:
                 body = await response.aread()
                 await ready()
                 finished = True
+                usage = finish = None
+                try:
+                    decoded = json.loads(body)
+                    usage = decoded.get("usage")
+                    finish = next((c.get("finish_reason") for c in decoded.get("choices", [])
+                                   if c.get("finish_reason")), "")
+                except (ValueError, AttributeError):
+                    pass
+                emit_proxy_record(True, pd_diag.now_ns(), usage, finish)
                 result = Response(body, headers=response_headers(response, session_id, decoded=True))
                 await retirement.wait()
                 return result
+
+            def emit_proxy_record(ok, first_output_ns, usage, finish_reason):
+                """Router-observed closure for the fetcher.
+
+                Two records: the pd_proxy_request line (ServingBench contract:
+                official TTFT/E2E from the Router clock) and a request_summary
+                span (tokens/finish_reason, folded into the document by the
+                PyPTO fetcher adapter).
+                """
+                if diag_start is None:
+                    return
+                end_ns = pd_diag.now_ns()
+                prompt_tokens = (usage or {}).get("prompt_tokens")
+                output_tokens = (usage or {}).get("completion_tokens")
+                status = "ok" if ok else "error"
+                pd_diag._emit({
+                    "event": "span", "span": "request_summary", "role": "router",
+                    "request_id": binding.request, "status": status,
+                    "prompt_tokens": prompt_tokens, "output_tokens": output_tokens,
+                    "finish_reason": finish_reason or None,
+                })
+                proxy = {
+                    "event": "pd_proxy_request", "role": "router",
+                    "request_id": binding.request, "api": "completions", "status": status,
+                    "p_addr": endpoints[0].name, "d_addr": endpoints[1].name,
+                    "stream": bool(payload.get("stream", False)),
+                    "http_status": response.status_code,
+                    "e2e_ms": (end_ns - diag_start) / 1e6,
+                    "finish": finish_reason or "",
+                }
+                if first_output_ns is not None:
+                    proxy["ttft_ms"] = (first_output_ns - diag_start) / 1e6
+                if prompt_tokens is not None:
+                    proxy["prompt_tokens"] = prompt_tokens
+                if output_tokens is not None:
+                    proxy["output_tokens"] = output_tokens
+                pd_diag._emit(proxy)
 
             async def stream():
                 nonlocal finished
@@ -240,6 +286,9 @@ class PDCoordinator:
                 size = 0
                 upstream_failed = False
                 first_output_pending = diag_start is not None
+                usage_seen = None
+                finish_seen = ""
+                first_output_ns = None
                 try:
                     retirement.begin()
                     async for line in response.aiter_lines():
@@ -257,6 +306,13 @@ class PDCoordinator:
                             value = None if terminal else json.loads(data)
                             if not terminal and not isinstance(value, dict):
                                 raise ValueError("Decode SSE data must be a JSON object")
+                            if value:
+                                if value.get("usage") is not None:
+                                    usage_seen = value["usage"]
+                                for choice in value.get("choices", []):
+                                    reason = choice.get("finish_reason")
+                                    if reason:
+                                        finish_seen = reason
                             if value and value.get("error") is not None:
                                 upstream_failed = True
                             if not upstream_failed and (terminal or (
@@ -268,12 +324,15 @@ class PDCoordinator:
                                 pd_diag.has_generated_content(value)
                             ):
                                 pd_diag.interval("end_to_end_ttft", diag_start, rid=binding.request, role="router")
+                                first_output_ns = pd_diag.now_ns()
                                 first_output_pending = False
                             yield text + "\n\n"
                             if terminal:
+                                emit_proxy_record(not upstream_failed, first_output_ns, usage_seen, finish_seen)
                                 return
                     if upstream_failed:
                         yield "data: [DONE]\n\n"
+                        emit_proxy_record(False, first_output_ns, usage_seen, finish_seen)
                         return
                     if not finished:
                         raise RuntimeError("Decode stream ended without terminal event")

@@ -35,6 +35,10 @@ def adapt(collector):
         except (ValueError, KeyError, TypeError):
             collector.c["unparsed"] += 1
             return
+        if span.get("event") == "pd_proxy_request":
+            # Router line: hand it to the upstream proxy branch (official
+            # TTFT/E2E from the Router clock, closure rule "complete").
+            return original_feed(source, side, "proxy", seq, line, now)
         collector.c["records"] += 1
         collector.sides_of[source] = side
         for rid in dict.fromkeys(m for m in members if isinstance(m, str) and m):
@@ -91,6 +95,20 @@ def adapt(collector):
                 cell["per_step_ms"] = cell["ms"] / len(steps)
         if intervals:
             doc["latency_ms"]["tpot"] = sum(intervals) / len(intervals)
+        # Fold the Router's request_summary into tokens/result (they have no
+        # other source: the pypto spans carry no api_summary records).
+        for row in details:
+            span = row["pypto_span"]
+            if span.get("span") == "request_summary":
+                if doc["tokens"].get("prompt") is None and span.get("prompt_tokens") is not None:
+                    doc["tokens"]["prompt"] = span["prompt_tokens"]
+                if doc["tokens"].get("output") is None and span.get("output_tokens") is not None:
+                    doc["tokens"]["output"] = span["output_tokens"]
+                if not doc["result"].get("finish_reason") and span.get("finish_reason"):
+                    doc["result"]["finish_reason"] = span["finish_reason"]
+                if not doc["result"].get("status") and span.get("status"):
+                    doc["result"]["status"] = span["status"]
+                break
         original_emit(doc, version, closed)
 
     collector.feed = feed
