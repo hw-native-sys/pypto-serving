@@ -246,6 +246,8 @@ class RequestProgress:
     length: int = 0
     pages: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
     shared_prefix_tokens: int = 0
+    generation: int = 1
+    anchor_token: int | None = None
 
 
 class RequestLedger:
@@ -255,6 +257,7 @@ class RequestLedger:
             raise ValueError("request capacities must be positive integers")
         self.max_seq_len = max_seq_len
         self.owners = {}
+        self._generations = [[1] * max_requests for _ in range(partitions)]
         self.free = [list(range(max_requests - 1, -1, -1)) for _ in range(partitions)]
         self._in_flight: deque[ForwardStep] = deque()
         self.epoch = 1
@@ -392,8 +395,10 @@ class RequestLedger:
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
                 if not available[partition]:
                     raise ValueError("compressor state slot capacity exhausted")
-                owner = RequestProgress(partition, available[partition].pop(), prompt_length,
-                                        length=start, shared_prefix_tokens=shared)
+                slot = available[partition].pop()
+                owner = RequestProgress(partition, slot, prompt_length, length=start,
+                                        shared_prefix_tokens=shared,
+                                        generation=self._generations[partition][slot] + 1)
                 additions[key] = owner
             if owner.shared_prefix_tokens != shared:
                 raise ValueError("request prefix boundary changed")
@@ -499,6 +504,7 @@ class RequestLedger:
             except Exception:
                 self.poisoned = True
                 raise
+            self._generations[owner.partition][owner.slot] = owner.generation + 1
             del self.owners[key]
             self.free[owner.partition].append(owner.slot)
 
