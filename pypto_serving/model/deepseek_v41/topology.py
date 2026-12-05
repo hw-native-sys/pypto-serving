@@ -1,0 +1,164 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Parallel topology and full-graph contracts."""
+
+from __future__ import annotations
+
+import logging
+import os
+import zlib
+from dataclasses import dataclass
+
+import torch
+
+
+
+
+
+MAX_PREFILL_TOKENS_PER_DP = 4096
+
+
+class MissingCompositeInterface(NotImplementedError):
+    """The selected lib revision cannot execute the requested serving segment."""
+
+
+@dataclass(frozen=True)
+class LayerState:
+    """Opaque device state carried between composites, never converted on host."""
+    residual: object
+    pre_mix: object
+    layout: str = "tp_replicated"
+
+
+_MAX_REQUESTS_PER_DP = 12
+
+
+_SUPPORTED_LM_HEAD_TP_SIZES = (1, 2, 4, 8)
+
+
+def _resolve_lm_head_tp(dp_size: int, lm_head_tp: int | None = None, *, world: int | None = None) -> int:
+    """Resolve and validate V4.1 LM-head TP, defaulting to DP size."""
+    if lm_head_tp is None:
+        env_value = os.environ.get("PYPTO_DSV41_LM_HEAD_TP")
+        if env_value not in (None, ""):
+            try:
+                lm_head_tp = int(env_value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"PYPTO_DSV41_LM_HEAD_TP must be one of {_SUPPORTED_LM_HEAD_TP_SIZES}"
+                ) from exc
+        else:
+            lm_head_tp = dp_size
+    target_world = dp_size if world is None else world
+    if (type(lm_head_tp) is not int
+            or lm_head_tp not in _SUPPORTED_LM_HEAD_TP_SIZES
+            or target_world % lm_head_tp):
+        raise ValueError(
+            f"V4.1 LM-head TP must be in {_SUPPORTED_LM_HEAD_TP_SIZES} and divide world size "
+            f"{target_world}, got {lm_head_tp}"
+        )
+    return lm_head_tp
+
+
+@dataclass(frozen=True)
+class SegmentTopology:
+    tp: int = 1
+    dp: int = 8
+    local_capacity: int = 16
+    lm_head_tp: int | None = None
+
+    @classmethod
+    def for_prefill(cls, *, dp: int, max_tokens: int, lm_head_tp: int | None = None):
+        """Keep prefill rows independent of the fixed decode ABI."""
+        if type(max_tokens) is not int or not 0 < max_tokens <= MAX_PREFILL_TOKENS_PER_DP:
+            raise ValueError("V4.1 prefill capacity must be between 1 and 4096 tokens")
+        # Shared MoE kernels retain decode's extent even for a smaller token budget.
+        return cls(
+            tp=1,
+            dp=dp,
+            local_capacity=max(
+                cls.for_decode(dp=dp, lm_head_tp=lm_head_tp).local_capacity,
+                (max_tokens + 15) // 16 * 16,
+            ),
+            lm_head_tp=lm_head_tp,
+        )
+
+    @classmethod
+    def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
+        """Match the current lib's 12-request, six-row decode extent."""
+        if type(tp) is not int or tp not in (1, 2, 4, 8):
+            raise ValueError("unsupported decode TP size")
+        decode_tokens = 12 * 6
+        row_tile = 16
+        local_rows = (decode_tokens + tp - 1) // tp
+        return cls(
+            tp=tp,
+            dp=dp,
+            local_capacity=(local_rows + row_tile - 1) // row_tile * row_tile,
+            lm_head_tp=lm_head_tp,
+        )
+
+    def __post_init__(self):
+        if self.tp not in (1, 2, 4, 8) or type(self.tp) is not int:
+            raise ValueError("unsupported TP size")
+        if type(self.dp) is not int or self.dp <= 0 or self.world not in (2, 4, 8):
+            raise ValueError("TP * DP must be a supported EP size")
+        if type(self.local_capacity) is not int or self.local_capacity <= 0:
+            raise ValueError("local capacity must be positive")
+        resolved_lm_head_tp = self.dp if self.lm_head_tp is None else self.lm_head_tp
+        if (type(resolved_lm_head_tp) is not int
+                or resolved_lm_head_tp not in _SUPPORTED_LM_HEAD_TP_SIZES
+                or self.world % resolved_lm_head_tp):
+            raise ValueError(
+                f"V4.1 LM-head TP must be in {_SUPPORTED_LM_HEAD_TP_SIZES} and divide world size "
+                f"{self.world}, got {resolved_lm_head_tp}"
+            )
+        object.__setattr__(self, "lm_head_tp", resolved_lm_head_tp)
+
+    @property
+    def world(self):
+        return self.tp * self.dp
+
+    @property
+    def capacity(self):
+        return self.tp * self.local_capacity
+
+    def counts(self, group_counts):
+        """Contiguous SP slabs; padded/empty ranks still participate in collectives."""
+        if len(group_counts) != self.dp or any(
+            type(n) is not int or not 0 <= n <= self.capacity for n in group_counts
+        ):
+            raise ValueError("one bounded active-token count is required per DP group")
+        attention = tuple(n for n in group_counts for _ in range(self.tp))
+        local = tuple(max(0, min(self.local_capacity, n - r * self.local_capacity))
+                      for n in group_counts for r in range(self.tp))
+        return attention, local
+
+
+_SAMPLING_INPUTS = (
+    "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds", "sampling_positions",
+)
+
+
+def _stage_sampling(inputs, rank, rows, request_id, params, *, position, width, vocab_size,
+                    include_positions: bool = True):
+    """Bind the same policy and position-keyed draws for prefill and decode."""
+    if params.temperature <= 0.0:
+        return
+    seed = zlib.crc32(request_id.encode()) if params.seed is None else params.seed
+    top_k = params.top_k if params.top_k is not None and params.top_k > 0 else vocab_size
+    inputs["sampling_temperatures"][rank, rows].fill_(max(params.temperature, 1e-5))
+    inputs["sampling_top_ks"][rank, rows].fill_(min(top_k, vocab_size))
+    inputs["sampling_top_ps"][rank, rows].fill_(params.top_p)
+    inputs["sampling_seeds"][rank, rows].fill_(int(seed) & 0x3FFFFFFF)
+    if include_positions:
+        inputs["sampling_positions"][rank, rows] = torch.arange(position, position + width, dtype=torch.int32)
+
+
+_LOG = logging.getLogger(__name__)

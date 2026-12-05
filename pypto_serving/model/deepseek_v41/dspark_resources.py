@@ -17,7 +17,7 @@ verified payload builder for the selected lib revision.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import torch
@@ -509,7 +509,7 @@ def validate_resource_mapping(resources: DSparkHostResources, phase: str = "deco
 
 
 def _validate_complete_lowered(lowered: DSparkLoweredInputs, resources: DSparkHostResources) -> None:
-    validate_resource_mapping(resources, "decode")
+    lowered.validate(phase="decode")
     if lowered.state is not resources.state:
         raise ValueError("DSpark lowered state must be owned by the resident resource allocator")
     if lowered.workspace is not resources.decode_workspace:
@@ -649,7 +649,7 @@ class V41DSparkLoweringProvider:
         if len(ranks) != len(request_ids):
             raise ValueError("DSpark request ranks must match decode request order")
         return DSparkDecodeDispatch(
-            request_ids=request_ids, stages=(), lowered=lowered, request_ranks=tuple(ranks),
+            request_ids=request_ids, lowered=replace(lowered, request_ranks=tuple(ranks)),
         )
 
 

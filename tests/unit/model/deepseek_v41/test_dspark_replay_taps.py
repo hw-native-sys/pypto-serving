@@ -11,7 +11,7 @@
 import pytest
 import torch
 
-from pypto_serving.model.deepseek_v41.npu_runner import DSPARK_WINDOW, dspark_draft_context_rows
+from pypto_serving.model.deepseek_v41.metadata import DSPARK_WINDOW, dspark_draft_context_rows
 from pypto_serving.model.deepseek_v41.task_args import RequestSlice, plan_decoder_replay_batch
 
 
