@@ -937,8 +937,19 @@ class PrefillMetadataResources:
         with profile_span('v41.PrefillMetadataResources.stage_full', cat='v41.host', level='verbose'):
             if self.full_hidden_size is None:
                 raise ValueError("full prefill staging was not allocated before worker startup")
-            if embeddings.shape[-1] != self.full_hidden_size:
+            if (not isinstance(embeddings, torch.Tensor) or embeddings.layout != torch.strided
+                    or embeddings.device.type != "cpu" or embeddings.dtype != torch.bfloat16
+                    or embeddings.ndim != 2):
+                raise ValueError("embeddings must be packed CPU BF16 [active_tokens, hidden_size]")
+            if embeddings.shape[1] != self.full_hidden_size:
                 raise ValueError("full prefill embedding width disagrees with the checkpoint")
+            if self.topology.tp == 1:
+                if embeddings.shape[0] != sum(len(req.token_ids) for req in step.requests):
+                    raise ValueError("prefill embeddings do not match request rows")
+                if not bool(torch.isfinite(embeddings).all()):
+                    raise ValueError("embeddings must be finite")
+            else:
+                packed = prepare_segment_inputs(embeddings, step, self.topology)
             counts = self.stage(step, engram)
             f = self.fields
             if self.topology.tp == 1:
@@ -958,7 +969,6 @@ class PrefillMetadataResources:
                 for rank, count in enumerate(cursors):
                     target[rank, count:].zero_()
             else:
-                packed = prepare_segment_inputs(embeddings, step, self.topology)
                 f["full_embedding"].zero_()
                 active = packed.row_indices >= 0
                 f["full_embedding"][active] = embeddings[packed.row_indices[active]]

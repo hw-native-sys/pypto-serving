@@ -71,7 +71,7 @@ def _map_shared_prepacked_tensors(fd: int, names: Iterable[str]) -> dict[str, to
         spec = header[name]
         dtype = spec["dtype"]
         if dtype not in _PACKED_NP_DTYPE:
-            raise ValueError(f"DeepSeekV4 packed weight {name} has unsupported dtype {dtype}")
+            raise ValueError(f"Packed weight {name} has unsupported dtype {dtype}")
         shape = tuple(int(dim) for dim in spec["shape"])
         count = 1
         for dim in shape:
@@ -80,7 +80,7 @@ def _map_shared_prepacked_tensors(fd: int, names: Iterable[str]) -> dict[str, to
         array = np.frombuffer(mapping, dtype=_PACKED_NP_DTYPE[dtype], count=count, offset=data_start + begin)
         if array.nbytes != end - begin:
             raise ValueError(
-                f"DeepSeekV4 packed weight {name} declares {end - begin} bytes but {dtype}{shape} needs "
+                f"Packed weight {name} declares {end - begin} bytes but {dtype}{shape} needs "
                 f"{array.nbytes}"
             )
         with warnings.catch_warnings():

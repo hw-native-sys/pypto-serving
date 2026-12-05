@@ -1330,8 +1330,6 @@ class V41ResidentResources:
                     self.cache.reset_padding(partition)
             host = self.prefill_host if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
-                if not bool(torch.isfinite(embeddings).all()):
-                    raise ValueError("embeddings must be finite")
                 counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
                 ends = [0] * host.topology.dp
@@ -1663,12 +1661,12 @@ class V41ResidentResources:
                 num_draft_tokens=proposed_counts,
             )
 
-    def _run_dspark_orchestrator(self, lowered: DSparkLoweredInputs, *, phase: str = "decode") -> None:
+    def _run_dspark_orchestrator(self, arguments, *, phase: str = "decode") -> None:
         """Run the proposal-first DSpark decode entry against resident stages."""
         with profile_span('v41.V41ResidentResources._run_dspark_orchestrator', cat='v41.host', level='verbose'):
             runner = _DSparkOrchestratorRunner(self, phase)
             try:
-                runner(None, self._dspark_decode_arguments(lowered))
+                runner(None, arguments)
                 runner.finish()
             except MissingCompositeInterface:
                 raise
@@ -1808,8 +1806,9 @@ class V41ResidentResources:
                 "serving must bind target decode, acceptance, draft/Markov outputs "
                 "and return DecodeResult"
             )
+        arguments = self._dspark_decode_arguments(lowered)
         try:
-            self._run_dspark_orchestrator(lowered, phase="decode")
+            self._run_dspark_orchestrator(arguments, phase="decode")
             self._record_first_dispatch("DSpark decode")
             counts_tensor = self._read_dspark_output(lowered, "accepted_counts")
             accepted_tensor = self._read_dspark_output(lowered, "accepted_ids")

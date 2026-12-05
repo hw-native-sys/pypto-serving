@@ -743,6 +743,15 @@ class V41ModelRunner:
                 tuple(int(token) for token in sampled_token_ids),
             )
 
+    @staticmethod
+    def _dspark_decode_owner(ledger, key):
+        owner = ledger.owners.get(key)
+        if owner is None or owner.length < owner.prompt_length:
+            raise ValueError("decode requires a completed prefill for the same request")
+        if owner.anchor_token is None:
+            raise ValueError(f"DSpark decode requires finalize_prefill for request {key!r}")
+        return owner
+
     def _resolve_prepared_decode_plan(
         self,
         ledger: RequestLedger,
@@ -759,18 +768,18 @@ class V41ModelRunner:
         ends = []
         changed = False
         for key, partition, start, token, pages in prepared.requests:
-            owner = ledger.owners.get(key)
-            if owner is None or owner.length < owner.prompt_length:
-                raise ValueError("decode requires a completed prefill for the same request")
+            owner = self._dspark_decode_owner(ledger, key)
             if type(start) is not int or owner.partition != partition:
                 raise ValueError("decode must continue at the committed position and DP partition")
             max_advance = ledger._in_flight_max_advance(key) if optimistic else 0
             min_advance = ledger._in_flight_min_advance(key) if optimistic else 0
             if owner.length <= start <= owner.length + max_advance:
                 effective_start = start
-            elif (
-                key in prepared.predecessor_upper_bounds
-                and owner.length + max_advance < start <= prepared.predecessor_upper_bounds[key]
+            # Both slots can be prepared before the first round is dispatched.
+            # Reclaim may therefore publish its bound after this ticket was built.
+            elif owner.length + max_advance < start <= max(
+                prepared.predecessor_upper_bounds.get(key, owner.length),
+                self._committed_upper_bounds.get(key, owner.length),
             ):
                 effective_start = owner.length + max_advance
                 changed = True
@@ -836,9 +845,7 @@ class V41ModelRunner:
                 committed_bounds = getattr(self, "_committed_upper_bounds", {})
                 ends = []
                 for key, _, start, _, _ in requests:
-                    owner = ledger.owners.get(key)
-                    if owner is None or owner.length < owner.prompt_length:
-                        raise ValueError("decode requires a completed prefill for the same request")
+                    owner = self._dspark_decode_owner(ledger, key)
                     max_advance = ledger._in_flight_max_advance(key)
                     upper_bound = max(
                         owner.length + max_advance,
@@ -1038,11 +1045,14 @@ class V41ModelRunner:
         """Lower and execute one K5 round within its request transaction."""
         if self.resources is None:
             raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
-        with self._lock:
+        with self._decode_cond:
+            while self._in_flight_decodes:
+                self._decode_cond.wait()
             ledger = self._request_ledger()
             requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
             planned_drafts = {}
             for key, _, start, _, _ in requests:
+                self._dspark_decode_owner(ledger, key)
                 count = (DSPARK_SPECULATIVE_TOKENS
                          if start + DSPARK_SPECULATIVE_TOKENS < ledger.max_seq_len else 0)
                 planned_drafts[key] = (0,) * count

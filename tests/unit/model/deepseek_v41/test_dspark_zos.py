@@ -1018,6 +1018,36 @@ def test_v41_packed_qkv_layer_mapping_and_abi():
     assert len(qkv_l2) == 1 and qkv_l2[0].slot == 0 and qkv_l2[0].value.dtype == torch.uint8
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("invalid", ["rows", "width", "dtype", "device", "ndim", "nan", "inf"])
+def test_full_prefill_rejects_invalid_embeddings_before_staging(tp, invalid):
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    ledger = RequestLedger(max_requests=1, max_seq_len=128, partitions=1, sliding_groups=("window",))
+    pages = {name: (0,) for name in ("window", "c2a", "c1a")}
+    step = ledger.begin_prefill([("r", 0, 0, (1, 2), 2, pages)])
+    host = object.__new__(PrefillMetadataResources)
+    host.full_hidden_size = 16
+    host.topology = SegmentTopology(dp=4 // tp, tp=tp, local_capacity=128)
+    host.stage = lambda *_: pytest.fail("invalid embeddings reached metadata and Engram staging")
+    embeddings = torch.zeros((2, 16), dtype=torch.bfloat16)
+    if invalid == "rows":
+        embeddings = embeddings[:1]
+    elif invalid == "width":
+        embeddings = embeddings[:, :8]
+    elif invalid == "dtype":
+        embeddings = embeddings.float()
+    elif invalid == "device":
+        embeddings = embeddings.to("meta")
+    elif invalid == "ndim":
+        embeddings = embeddings.flatten()
+    else:
+        embeddings[0, 0] = float(invalid)
+    with pytest.raises(ValueError, match="embedding"):
+        host.stage_full(step, embeddings)
+
+
 def test_v41_prefill_stage_full_history_and_main_plans():
     from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
 
@@ -1047,6 +1077,33 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     # Tail-only SWA store for encoder (160 tokens -> first 32 are -1, last 128 are >= 0).
     ws = meta.fields["full_window_slots"][0, 0]
     assert (ws[:32] == -1).all() and (ws[32:160] >= 0).all() and (ws[160:] == -1).all()
+
+
+def test_v41_zos_prepare_ahead_of_dispatch_then_partial_reclaim():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+    first = _make_decode_batch("a", seq_len=5, pages=pages)
+    second = _make_decode_batch("a", seq_len=11, pages=pages)
+    ticket1 = runner.prepare_decode(model, first, buffer_slot=0)
+    ticket2 = runner.prepare_decode(model, second, buffer_slot=1)
+    assert "a" not in ticket2.predecessor_upper_bounds
+
+    worker.next_outputs.append((0, 0, 6, [31, 32], 32))
+    pending = runner.dispatch_prepared_decode(model, first, ticket1)
+    worker.events[0].set()
+    runner.reclaim_prepared_decode(pending)
+    assert runner.ledger.owners["a"].length == 6
+
+    beyond = _make_decode_batch("a", seq_len=12, pages=pages)
+    with pytest.raises(ValueError, match="committed position"):
+        runner.dispatch_prepared_decode(model, beyond, runner.prepare_decode(model, beyond, buffer_slot=0))
+
+    worker.next_outputs.append((0, 0, 6, [41, 42, 43], 43))
+    pending = runner.dispatch_prepared_decode(model, second, ticket2)
+    assert pending.step.requests[0].start == 6
+    worker.events[1].set()
+    runner.reclaim_prepared_decode(pending)
+    assert runner.ledger.owners["a"].length == 9
 
 
 def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():
