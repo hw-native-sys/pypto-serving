@@ -27,7 +27,7 @@ import torch
 
 from pypto_serving.model.common.weights.store import LazySafetensorsStore
 from pypto_serving.model.common.weights.nz import pack_nz
-from pypto_serving.model.deepseek.weight_loader import (
+from pypto_serving.model.common.weights.sidecar import (
     _map_shared_prepacked_tensors,
     _sample_file_page_cache_residency,
 )
@@ -489,20 +489,7 @@ class V41ExecutionPlan:
             raise ValueError("invalid backbone layer_id")
         return self.layers[layer_id]
 
-    def weight_names(self, layer_id):
-        """One projection name per bundle, owned experts only; scales load with payloads.
 
-        Reuse layers consume shared cache state, not their producer's weights.
-        Keep checkpoint names until a specific composite binding is validated.
-        """
-        self.layer(layer_id)
-        return tuple(name for name in self.weights.names(layer_id) if not name.endswith(".scale"))
-
-    def load_weight(self, layer_id, name):
-        """Load one owned CPU bundle; the eventual runner owns upload/residency limits."""
-        if name not in self.weight_names(layer_id):
-            raise ValueError("weight is not owned by the selected layer and rank")
-        return self.weights.load(name)
 
     def for_rank(self, rank):
         """Create metadata-only owned weight access for one collective participant."""
@@ -988,15 +975,6 @@ def _destination_shape(layout, name, source_shape):
     return (slots, *source_shape)
 
 
-def estimate_decode_weight_bytes(layout, geometry):
-    """Budget all 40-layer shared tensors before reading checkpoint payloads."""
-    if set(geometry) != _ALL:
-        raise ValueError("decode weight geometry must cover exactly the lib weight fields")
-    total = 0
-    for name, (shape, dtype) in geometry.items():
-        destination = _destination_shape(layout, name, shape)
-        total += torch.Size(destination).numel() * torch.empty((), dtype=dtype).element_size()
-    return total
 
 
 @dataclass(frozen=True)
@@ -1105,22 +1083,6 @@ class DecodeWeightBank:
         self.allocated_bytes = total
         _LOG.info("V4.1 shared weight bank preallocation %.2fs", elapsed)
 
-    def prepare_rank_major_uploads(self, *, max_field_bytes=4 << 30):
-        """Coalesce small slot-major fields into one contiguous upload per rank."""
-        if self.rank_major_uploads:
-            return
-        for name, source in self.tensors.items():
-            if name in _SINGLE or self.layout.slots(name) < 2:
-                continue
-            if source.numel() * source.element_size() > max_field_bytes:
-                continue
-            slots = self.layout.slots(name)
-            if source.shape[:2] != (slots, self.layout.world):
-                raise ValueError(f"{name} weight bank has the wrong slot/rank axes")
-            target = torch.empty((self.layout.world, slots, *source.shape[2:]),
-                                 dtype=source.dtype).share_memory_()
-            target.view(torch.uint8).copy_(source.transpose(0, 1).view(torch.uint8))
-            self.rank_major_uploads[name] = target
 
     def append(self, item: DecodeWeightSlice):
         if not isinstance(item, DecodeWeightSlice) or item.name not in _ALL:
@@ -1169,69 +1131,9 @@ class DecodeWeightBank:
             raise ValueError("lib decode ABI omits checkpoint weight fields: " + ", ".join(sorted(absent)))
 
 
-class ResidentDecodeWeights:
-    """Upload the verified shared bank once and release every handle on close."""
-
-    def __init__(self, worker, bank: DecodeWeightBank, parameter_names):
-        if not isinstance(bank, DecodeWeightBank):
-            raise TypeError("decode weight upload requires a completed host bank")
-        bank.finish(parameter_names)
-        if not bank.prepacked and any(not tensor.is_shared() for tensor in bank.tensors.values()):
-            raise ValueError("decode weights must be shared before worker startup")
-        self.worker = worker
-        self.layout = bank.layout
-        self.tensors = {}
-        try:
-            for name, tensor in bank.tensors.items():
-                slots = self.layout.slots(name)
-                for slot in range(slots):
-                    host = tensor if name in _SINGLE else tensor[slot]
-                    self.tensors[name, slot] = worker.alloc_stacked_tensor(host)
-        except BaseException:
-            self.close()
-            raise
-
-    def view(self, name, slot):
-        """Borrow one layer/source slice without a second device allocation."""
-        slots = self.layout.slots(name)
-        if type(slot) is not int or not 0 <= slot < slots:
-            raise ValueError("decode weight view slot is outside its source axis")
-        return self.tensors[name, slot]
-
-    def prefill_weights(self, layer, *, kv_sources, index_sources, c2a_sources):
-        """Bind real producer weights to the existing half-layer ABI names."""
-        if not 0 <= layer.layer_id < self.layout.layers:
-            raise ValueError("prefill layer is outside the resident decode bank")
-        attention = {source: self.view(target, layer.layer_id)
-                     for target, source in _ATTENTION.items()}
-        moe = {source: self.view(target, layer.layer_id)
-               for target, source in _MOE.items()}
-        if layer.layer_id in kv_sources:
-            source = kv_sources.index(layer.layer_id)
-            attention["compressor_norm_weight"] = self.view("compressor_norm_weight", source)
-            attention["index_wk"] = self.view("index_wk", index_sources.index(layer.layer_id))
-            attention["index_norm_weight"] = self.view("index_norm_weight", index_sources.index(layer.layer_id))
-            if layer.mode == "c2a_full":
-                slot = c2a_sources.index(layer.layer_id)
-                attention["compressor_wkv"] = self.view("c2a_compressor_wkv", slot)
-                attention["compressor_wgate"] = self.view("c2a_compressor_wgate", slot)
-            elif layer.mode == "c1a_full":
-                attention["compressor_wkv"] = self.view("c1a_compressor_wkv", 0)
-            else:
-                raise ValueError("KV producer must be a C1A/C2A Full layer")
-        if layer.layer_id in index_sources:
-            slot = index_sources.index(layer.layer_id)
-            for name in ("index_wq_b", "index_wq_b_scale", "index_weights_proj"):
-                attention[name] = self.view(name, slot)
-        return attention, moe
-
-    def close(self):
-        for tensor in reversed(tuple(self.tensors.values())):
-            self.worker.free_stacked_tensor(tensor)
-        self.tensors.clear()
 
 
-class ResidentFullDecodeWeights(ResidentDecodeWeights):
+class ResidentFullDecodeWeights:
     """Upload contiguous per-rank banks and alias their layer slices for prefill."""
 
     _PARALLEL_COPY_MIN_BYTES = 64 << 10

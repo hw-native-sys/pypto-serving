@@ -18,7 +18,7 @@ from pypto import DataType
 from pypto.runtime import DeviceTensor, StackedDeviceTensor
 from pypto.runtime.runtime_base import Worker
 
-from pypto_serving.model.deepseek_v41.npu_runner import bind_routed_weight_panels
+from pypto_serving.model.deepseek_v41.resident_resources import bind_routed_weight_panels
 
 
 SOURCE_SHAPE = (2, 2, 256, 128)

@@ -18,18 +18,17 @@ resident bank without ever materialising the other ranks' experts.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
 
 from pypto_serving.model.common.weights.nz import pack_nz
 
+from .dspark_resources import DSPARK_DRAFT_LAYERS
 from .weight_loader import pack_native_expert, stack_expert_scales
 from .weight_spec import fp8_input_major, pack_fp4_tiles, pack_grouped_wo_a
 
-
-DSPARK_DRAFT_LAYERS = (0, 1, 2)
 
 # Raw checkpoint names and the names used by l3_dspark_drafter /
 # l3_markov_sample_from_hidden.  The projections are still in checkpoint
@@ -90,60 +89,27 @@ DSPARK_EXPERT_SOURCE_TO_ABI = {
     "w3.scale": "routed_w3_scale",
 }
 
-_LAYER_SUFFIXES = (
-    "attn_norm.weight",
-    "ffn_norm.weight",
-    "attn.wq_a.weight",
-    "attn.wq_a.scale",
-    "attn.wq_b.weight",
-    "attn.wq_b.scale",
-    "attn.wkv.weight",
-    "attn.wkv.scale",
-    "attn.q_norm.weight",
-    "attn.kv_norm.weight",
-    "attn.attn_sink",
-    "attn.wo_a.weight",
-    "attn.wo_a.scale",
-    "attn.wo_b.weight",
-    "attn.wo_b.scale",
-    "hc_attn_fn",
-    "hc_attn_scale",
-    "hc_attn_base",
-    "hc_ffn_fn",
-    "hc_ffn_scale",
-    "hc_ffn_base",
-    "ffn.gate.weight",
-    "ffn.gate.bias",
-    "ffn.shared_experts.w1.weight",
-    "ffn.shared_experts.w1.scale",
-    "ffn.shared_experts.w2.weight",
-    "ffn.shared_experts.w2.scale",
-    "ffn.shared_experts.w3.weight",
-    "ffn.shared_experts.w3.scale",
-)
-
-
 def dspark_v41_required_weight_names(n_routed_experts: int) -> tuple[str, ...]:
     """Return the deferred checkpoint names required by the K=5 DSpark path."""
     if type(n_routed_experts) is not int or n_routed_experts <= 0:
         raise ValueError("n_routed_experts must be a positive integer")
     names = list(DSPARK_HEAD_SOURCE_TO_ABI)
-    for layer in DSPARK_DRAFT_LAYERS:
-        names.extend(f"mtp.{layer}.{suffix}" for suffix in _LAYER_SUFFIXES)
+    for layer in range(DSPARK_DRAFT_LAYERS):
+        names.extend(f"mtp.{layer}.{suffix}" for suffix in DSPARK_LAYER_SOURCE_TO_ABI)
         names.extend(
             f"mtp.{layer}.ffn.experts.{expert}.{suffix}"
             for expert in range(n_routed_experts)
-            for suffix in ("w1.weight", "w1.scale", "w2.weight", "w2.scale", "w3.weight", "w3.scale")
+            for suffix in DSPARK_EXPERT_SOURCE_TO_ABI
         )
     return tuple(names)
 
 
 def dspark_v41_layer_weight_names(layer: int, n_routed_experts: int) -> tuple[str, ...]:
     """Return one draft layer's raw names for bounded, per-layer staging."""
-    if type(layer) is not int or layer not in DSPARK_DRAFT_LAYERS:
+    if type(layer) is not int or layer not in range(DSPARK_DRAFT_LAYERS):
         raise ValueError("DSpark draft layer must be one of 0, 1 or 2")
     prefix = f"mtp.{layer}."
-    names = [f"{prefix}{suffix}" for suffix in _LAYER_SUFFIXES]
+    names = [f"{prefix}{suffix}" for suffix in DSPARK_LAYER_SOURCE_TO_ABI]
     names.extend(
         f"{prefix}ffn.experts.{expert}.{suffix}"
         for expert in range(n_routed_experts)
@@ -181,41 +147,6 @@ class V41DSparkLayerWeights:
         return self.tensors[name]
 
 
-@dataclass(frozen=True)
-class V41DSparkPackedWeights:
-    """Packed draft weights for one EP rank.
-
-    ``load_packed_weights`` returns tensors without an EP axis.  Use
-    :meth:`stack_ranks` after every rank has been packed to create the leading
-    axis required by the host composite.  Keeping these two operations separate
-    lets a caller fill a resident bank incrementally instead of retaining every
-    rank's temporary source tensors.
-    """
-
-    tensors: Mapping[str, torch.Tensor]
-
-    def __getitem__(self, name: str) -> torch.Tensor:
-        return self.tensors[name]
-
-    @classmethod
-    def stack_ranks(
-        cls, values: Sequence["V41DSparkPackedWeights"]
-    ) -> "V41DSparkPackedWeights":
-        """Stack matching per-rank payloads on a new leading EP axis."""
-        ranks = tuple(values)
-        if not ranks:
-            raise ValueError("at least one EP rank is required")
-        names = tuple(ranks[0].tensors)
-        if any(tuple(value.tensors) != names for value in ranks[1:]):
-            raise ValueError("DSpark rank payloads must expose matching ABI names")
-        stacked = {}
-        for name in names:
-            tensors = tuple(value.tensors[name] for value in ranks)
-            if any(tensor.shape != tensors[0].shape or tensor.dtype != tensors[0].dtype
-                   for tensor in tensors[1:]):
-                raise ValueError(f"DSpark rank payload shape/dtype mismatch for {name}")
-            stacked[name] = torch.stack(tensors, dim=0).contiguous()
-        return cls(stacked)
 
 
 _PACKED_LAYER_NAMES = (
@@ -310,16 +241,6 @@ class V41DSparkWeightContract:
         result["confidence_weight"] = confidence.float().contiguous()
         return V41DSparkHeadWeights(result)
 
-    def load_layer(self, layer: int) -> Mapping[str, torch.Tensor]:
-        """Load one raw draft layer after validating its source names.
-
-        The returned tensors retain checkpoint orientation.  This is the
-        bounded input to the future V4.1 FP8/FP4 packer and is intentionally
-        not uploaded to an NPU by this module.
-        """
-        names = dspark_v41_layer_weight_names(layer, self.n_routed_experts)
-        self.loader.store.require(names)
-        return self.loader.store.load_many(names)
 
     def _layer_source_shapes(self) -> dict[str, tuple[int, ...]]:
         """Derive the checkpoint shapes for one deferred draft layer."""
@@ -376,60 +297,6 @@ class V41DSparkWeightContract:
             "ffn.shared_experts.w3.scale": (_ceil_div(moe_inter, 32), _ceil_div(hidden, 32)),
         }
 
-    def load_layer_abi(self, layer: int) -> V41DSparkLayerWeights:
-        """Load and validate one layer under the drafter ABI names.
-
-        Returned projections and scales retain checkpoint orientation.  This is
-        deliberate: TP/EP slicing and FP8/FP4 packing need the runtime topology
-        and belong to the future device packer, while this method guarantees the
-        source contract before any such step is attempted.
-        """
-        raw = self.load_layer(layer)
-        expected = self._layer_source_shapes()
-        tensors: dict[str, torch.Tensor] = {}
-        prefix = f"mtp.{layer}."
-        for suffix, abi_name in DSPARK_LAYER_SOURCE_TO_ABI.items():
-            source_name = prefix + suffix
-            value = raw[source_name]
-            shape = expected[suffix]
-            if tuple(value.shape) != shape:
-                raise ValueError(
-                    f"DSpark {source_name} must be {shape}, got {tuple(value.shape)}"
-                )
-            tensors[abi_name] = value
-
-        expert_shapes = {
-            "w1.weight": (self.loader.text["moe_intermediate_size"], self.loader.text["hidden_size"] // 2),
-            "w1.scale": (
-                self.loader.text["moe_intermediate_size"],
-                self.loader.text["hidden_size"] // 32,
-            ),
-            "w2.weight": (self.loader.text["hidden_size"], self.loader.text["moe_intermediate_size"] // 2),
-            "w2.scale": (
-                self.loader.text["hidden_size"],
-                self.loader.text["moe_intermediate_size"] // 32,
-            ),
-            "w3.weight": (self.loader.text["moe_intermediate_size"], self.loader.text["hidden_size"] // 2),
-            "w3.scale": (
-                self.loader.text["moe_intermediate_size"],
-                self.loader.text["hidden_size"] // 32,
-            ),
-        }
-        routed: dict[str, dict[int, torch.Tensor]] = {
-            abi_name: {} for abi_name in DSPARK_EXPERT_SOURCE_TO_ABI.values()
-        }
-        for expert in range(self.n_routed_experts):
-            expert_prefix = f"{prefix}ffn.experts.{expert}."
-            for suffix, abi_name in DSPARK_EXPERT_SOURCE_TO_ABI.items():
-                value = raw[expert_prefix + suffix]
-                shape = expert_shapes[suffix]
-                if tuple(value.shape) != shape:
-                    raise ValueError(
-                        f"DSpark {expert_prefix + suffix} must be {shape}, "
-                        f"got {tuple(value.shape)}"
-                    )
-                routed[abi_name][expert] = value
-        return V41DSparkLayerWeights(tensors=tensors, routed_experts=routed)
 
     def _load_layer_for_rank(self, layer: int) -> dict[str, torch.Tensor]:
         """Read the non-expert tensors for one draft layer.
@@ -439,7 +306,7 @@ class V41DSparkWeightContract:
         from expert reads; :meth:`_load_expert_for_rank` fetches one local
         expert at a time.
         """
-        if type(layer) is not int or layer not in DSPARK_DRAFT_LAYERS:
+        if type(layer) is not int or layer not in range(DSPARK_DRAFT_LAYERS):
             raise ValueError("DSpark draft layer must be one of 0, 1 or 2")
         ep_size = getattr(self.loader, "ep_size", 1)
         ep_rank = getattr(self.loader, "ep_rank", 0)
@@ -450,7 +317,7 @@ class V41DSparkWeightContract:
         if getattr(self.loader, "tp_size", 1) != 1:
             raise ValueError("V4.1 DSpark drafter packing currently requires TP1")
         prefix = f"mtp.{layer}."
-        names = [prefix + suffix for suffix in _LAYER_SUFFIXES]
+        names = [prefix + suffix for suffix in DSPARK_LAYER_SOURCE_TO_ABI]
         self.loader.store.require(names)
         return self.loader.store.load_many(names)
 
@@ -461,7 +328,7 @@ class V41DSparkWeightContract:
         local_count = self.n_routed_experts // ep_size
         first = ep_rank * local_count
         last = first + local_count
-        if type(layer) is not int or layer not in DSPARK_DRAFT_LAYERS:
+        if type(layer) is not int or layer not in range(DSPARK_DRAFT_LAYERS):
             raise ValueError("DSpark draft layer must be one of 0, 1 or 2")
         if type(expert) is not int or not first <= expert < last:
             raise ValueError("DSpark expert is outside the selected EP rank")
@@ -576,22 +443,6 @@ class V41DSparkWeightContract:
 
         return V41DSparkLayerWeights(tensors=result, routed_experts={})
 
-    def load_packed_weights(self) -> V41DSparkPackedWeights:
-        """Pack all three draft layers for this EP rank, bounded by layer.
-
-        This helper intentionally returns one rank only.  A serving resource
-        can call it once per EP rank and fill a shared bank incrementally;
-        keeping rank ownership here prevents every worker from reading all
-        routed experts.  The small heads are included for convenience.
-        """
-        heads = self.load_heads().tensors
-        layers = [self.load_layer_packed(layer).tensors for layer in DSPARK_DRAFT_LAYERS]
-        packed: dict[str, torch.Tensor] = {}
-        for name in _PACKED_LAYER_NAMES:
-            values = [layer[name] for layer in layers]
-            packed[name] = torch.stack(values, dim=0).contiguous()
-        packed.update({name: value.contiguous() for name, value in heads.items()})
-        return V41DSparkPackedWeights(packed)
 
 
 def _pack_expert_scale(scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
