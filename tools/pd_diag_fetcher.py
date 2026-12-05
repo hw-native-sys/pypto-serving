@@ -127,6 +127,13 @@ def adapt(collector):
                 doc["latency_ms"]["starts_at"] = "proxy"
             if px.get("e2e_ms") is not None:
                 doc["latency_ms"]["e2e"] = px["e2e_ms"]
+            if px.get("http_status") is not None:
+                doc["result"]["http_status"] = px["http_status"]
+        # The segments contract has no proxy nodes, so pdcalc's not_collected
+        # marks latency_ms.ttft/e2e as missing even though we just filled them.
+        # Scrub those from the missing list to avoid downstream misjudgment.
+        filled = {"latency_ms.ttft", "latency_ms.e2e"}
+        doc["missing"] = [m for m in (doc.get("missing") or []) if m not in filled]
         original_emit(doc, version, closed)
 
     collector.feed = feed

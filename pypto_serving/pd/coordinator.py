@@ -226,22 +226,6 @@ class PDCoordinator:
             if response.status_code != 200:
                 await response.aread()
                 raise RouterError(response.status_code, "upstream_error", response.text, response)
-            if not payload.get("stream", False):
-                body = await response.aread()
-                await ready()
-                finished = True
-                usage = finish = None
-                try:
-                    decoded = json.loads(body)
-                    usage = decoded.get("usage")
-                    finish = next((c.get("finish_reason") for c in decoded.get("choices", [])
-                                   if c.get("finish_reason")), "")
-                except (ValueError, AttributeError):
-                    pass
-                emit_proxy_record(True, pd_diag.now_ns(), usage, finish)
-                result = Response(body, headers=response_headers(response, session_id, decoded=True))
-                await retirement.wait()
-                return result
 
             def emit_proxy_record(ok, first_output_ns, usage, finish_reason):
                 """Router-observed closure for the fetcher.
@@ -279,6 +263,23 @@ class PDCoordinator:
                 if output_tokens is not None:
                     proxy["output_tokens"] = output_tokens
                 pd_diag._emit(proxy)
+
+            if not payload.get("stream", False):
+                body = await response.aread()
+                await ready()
+                finished = True
+                usage = finish = None
+                try:
+                    decoded = json.loads(body)
+                    usage = decoded.get("usage")
+                    finish = next((c.get("finish_reason") for c in decoded.get("choices", [])
+                                   if c.get("finish_reason")), "")
+                except (ValueError, AttributeError):
+                    pass
+                emit_proxy_record(True, pd_diag.now_ns(), usage, finish)
+                result = Response(body, headers=response_headers(response, session_id, decoded=True))
+                await retirement.wait()
+                return result
 
             async def stream():
                 nonlocal finished
@@ -323,8 +324,9 @@ class PDCoordinator:
                             if first_output_pending and not upstream_failed and value and (
                                 pd_diag.has_generated_content(value)
                             ):
-                                pd_diag.interval("end_to_end_ttft", diag_start, rid=binding.request, role="router")
                                 first_output_ns = pd_diag.now_ns()
+                                pd_diag.interval("end_to_end_ttft", diag_start,
+                                                  end_ns=first_output_ns, rid=binding.request, role="router")
                                 first_output_pending = False
                             yield text + "\n\n"
                             if terminal:
