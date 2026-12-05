@@ -38,7 +38,13 @@ def adapt(collector):
         if span.get("event") == "pd_proxy_request":
             # Router line: hand it to the upstream proxy branch (official
             # TTFT/E2E from the Router clock, closure rule "complete").
-            return original_feed(source, side, "proxy", seq, line, now)
+            # The upstream feed parses full log lines (pdcalc.LINE), so wrap
+            # the bare JSON into that shape first.
+            from datetime import datetime, timezone
+            ts = datetime.fromtimestamp(span["wall_ns"] / 1e9, timezone.utc).isoformat(
+                timespec="milliseconds")
+            wrapped = f"{ts} (proxy pid=0) INFO [pypto] [PD_DIAG] {line}"
+            return original_feed(source, side, "proxy", seq, wrapped, now)
         collector.c["records"] += 1
         collector.sides_of[source] = side
         for rid in dict.fromkeys(m for m in members if isinstance(m, str) and m):
@@ -109,6 +115,18 @@ def adapt(collector):
                 if not doc["result"].get("status") and span.get("status"):
                     doc["result"]["status"] = span["status"]
                 break
+        # Fold the Router's proxy row into latency_ms (official TTFT/E2E from
+        # the Router clock; P/D TTFTs overlap so only the Router sees the real
+        # end-to-end). The segments contract has no proxy nodes, so pdcalc's
+        # proxy_sourced path is empty - set it here instead.
+        proxy_rows = collector.reqs[doc["request_id"]].data["proxy"]
+        if proxy_rows:
+            px = proxy_rows[-1]
+            if px.get("ttft_ms") is not None:
+                doc["latency_ms"]["ttft"] = px["ttft_ms"]
+                doc["latency_ms"]["starts_at"] = "proxy"
+            if px.get("e2e_ms") is not None:
+                doc["latency_ms"]["e2e"] = px["e2e_ms"]
         original_emit(doc, version, closed)
 
     collector.feed = feed
