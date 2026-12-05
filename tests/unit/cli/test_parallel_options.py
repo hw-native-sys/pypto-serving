@@ -100,6 +100,8 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=12)
     assert config.model_id == alias.name and config.model_dir == str(model)
     assert config.executor_cls == "PyptoDeepSeekV41Executor"
+    assert config.runtime_config.chip_runtime == "host_build_graph"
+    assert config.runtime_config.ring_heap == [8 << 30, 0, 0, 0]
     assert config.executor_kwargs["lm_head_tp_size"] == head_tp
     assert config.device_id == 4 and config.worker_device_ids() == (4, 5, 6, 7)
     assert config.runtime_config.kv_cache_groups == (group,)
