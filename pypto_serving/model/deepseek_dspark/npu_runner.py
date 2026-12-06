@@ -50,7 +50,7 @@ from pypto_serving.config.types import (
     SamplingParams,
     StopTokenMask,
 )
-from pypto_serving.model.common.compiler.l3_callable import align_positional_args
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     StaticDeviceTensor,
     copy_shared,
@@ -2955,7 +2955,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 phase = "prefill" if callable_spec is self._compiled.prefill else "decode"
                 run_config = config if config is not None else self._l3_run_config
                 record = not bool(getattr(run_config, "enable_chip_swimlane", 0))
-                context = self._eplb.begin(phase, args[-2], args[-1], record=record)
+                param_names = callable_param_names(callable_spec)
+                if param_names:
+                    eplb_load = args[param_names.index("eplb_load")]
+                    eplb_control = args[param_names.index("eplb_control")]
+                else:
+                    eplb_load, eplb_control = args[-2], args[-1]
+                context = self._eplb.begin(phase, eplb_load, eplb_control, record=record)
         try:
             dispatch = super()._submit_l3(callable_spec, *args, config=config)
         except BaseException:

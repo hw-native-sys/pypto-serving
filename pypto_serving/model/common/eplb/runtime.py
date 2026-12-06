@@ -328,12 +328,13 @@ class EplbRuntime:
                 views = self.bank_layout.layer_views(worker, banks, move.layer_id)
                 for destination, source in zip((self._sources, self._changed), self.bank_layout.controls(move)):
                     destination.copy_(source)
-                self._epoch += 1
+                next_epoch = self._epoch + 1
                 args = align_positional_args(
                     transfer, ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale",
                                "sources", "changed", "epoch0"),
-                    (*views, self._sources, self._changed, self._epoch),
+                    (*views, self._sources, self._changed, next_epoch),
                 )
+                self._epoch = next_epoch
                 submitted = True
                 worker.run(transfer.compiled, *args, config=self.run_config)
             mapping, replicas = self._host_tables(plan.target)

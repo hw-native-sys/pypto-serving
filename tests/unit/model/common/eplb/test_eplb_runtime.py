@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 from threading import Event
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -280,6 +281,24 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure, kernel
             runtime.take_ready_plan()
         with pytest.raises(RuntimeError, match="fatal"):
             runtime.controller.current()
+
+
+def test_apply_preserves_epoch_when_transfer_signature_is_rejected():
+    runtime, layout = runtime_fixture()
+    history = np.full((2, 1, 8), 10)
+    history[:, :, 0] = 100
+    history[:, :, 1] = 80
+    plan = plan_rebalance(runtime.placement, history, runtime.config, expert_bytes=layout.expert_bytes)
+    assert plan is not None and plan.layers
+    transfer = SimpleNamespace(compiled=object(), param_names=("invalid_param",))
+    worker = Mock()
+    runtime._epoch = 7
+
+    with pytest.raises(ValueError, match="L3 signature mismatch"):
+        runtime.apply(worker, {}, transfer, plan)
+
+    assert runtime._epoch == 7
+    worker.run.assert_not_called()
 
 
 @pytest.mark.parametrize("role,phase", [("prefill", "prefill"), ("decode", "decode")])

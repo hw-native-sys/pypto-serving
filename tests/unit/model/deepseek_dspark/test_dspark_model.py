@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from pypto_serving.config.types import DecodeBatch, EplbConfig, PrefillBatch, RuntimeConfig
+from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.deepseek_dspark import task_args as task_args_module
 from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
 from pypto_serving.model.deepseek_dspark import npu_runner as runner_module
@@ -1436,6 +1437,28 @@ def _dspark_signature(kernel_signature, phase, eplb):
                  "draft_intermediate_hidden", "draft_head_hidden", "draft_draft_token_ids",
                  "draft_confidence_probs"),
     )
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_submit_l3_uses_eplb_parameter_names(monkeypatch, phase):
+    runner = _runner()
+    spec = SimpleNamespace(param_names=("tokens", "eplb_control", "weights", "sampled_ids", "eplb_load"))
+    setattr(runner._compiled, phase, spec)
+    runner._eplb = Mock()
+    compiled_dispatch = object()
+    monkeypatch.setattr(L3DispatchMixin, "_submit_l3", Mock(return_value=compiled_dispatch))
+    eplb_load = torch.zeros((4, 1, 16), dtype=torch.int32)
+    eplb_control = torch.zeros((4, 2), dtype=torch.int32)
+    aligned_args = (torch.zeros(4), eplb_control, torch.zeros(4), torch.zeros(4), eplb_load)
+
+    assert runner._submit_l3(spec, *aligned_args) is compiled_dispatch
+
+    runner._eplb.begin.assert_called_once()
+    (actual_phase, actual_load, actual_control), kwargs = runner._eplb.begin.call_args
+    assert actual_phase == phase
+    assert actual_load is eplb_load
+    assert actual_control is eplb_control
+    assert kwargs == {"record": True}
 
 
 @pytest.mark.parametrize("eplb", [False, True])
