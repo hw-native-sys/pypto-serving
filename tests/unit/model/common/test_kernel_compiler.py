@@ -16,7 +16,8 @@ and returns a ``spec``-typed stand-in for ``DistributedCompiledProgram``.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from pypto import CacheConfig
@@ -24,7 +25,9 @@ from pypto import CacheConfig
 from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 from pypto.runtime import RunConfig
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
-from pypto_serving.model.common.compiler.l3_callable import L3Callable
+from pypto_serving.model.common.compiler.l3_callable import (
+    L3Callable, align_positional_args, callable_param_names,
+)
 from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
 
@@ -230,3 +233,54 @@ def test_chip_runtime_default_and_invalid_value():
     assert _base_run_config().distributed_config.runtime == "tensormap_and_ringbuffer"
     with pytest.raises(ValueError, match="Unsupported chip runtime"):
         build_pypto_run_config(platform="a2a3", device_ids=(0,), runtime="unknown")
+
+
+@pytest.mark.parametrize("spec", [None, object(), Mock(), MagicMock(), L3Callable(object(), "empty")])
+def test_callable_without_metadata_preserves_arguments(spec):
+    assert callable_param_names(spec) == ()
+    assert align_positional_args(spec, ["a", "b"], [1, 2]) == (1, 2)
+
+
+def test_parameter_metadata_precedence_and_permutation():
+    program = SimpleNamespace(_get_metadata=lambda: ([SimpleNamespace(name="b__ssa_v0"),
+                                                      SimpleNamespace(name="a__ssa_v2")], [], []))
+    spec = L3Callable(program, "host")
+    assert callable_param_names(spec) == ("b", "a")
+    assert align_positional_args(spec, ("a", "b"), [1, 2]) == (2, 1)
+    spec.param_names = ("a", "b")
+    assert align_positional_args(spec, ("a", "b"), [1, 2]) == (1, 2)
+
+
+@pytest.mark.parametrize("legacy,target,values,error", [
+    (("a",), (), (), "Expected 1 named L3 arguments, got 0"),
+    (("a", "a"), ("a", "b"), (1, 2), "Duplicate"),
+    (("a", "b"), ("b", "b"), (1, 2), "Duplicate"),
+    (("a", "a"), ("a", "a"), (1, 2), "Duplicate"),
+    (("a", "b"), ("a", "c"), (1, 2), "missing.*'c'.*extra.*'b'"),
+    (("a",), ("a", "b"), (1,), "missing.*'b'"),
+    (("a", "b"), ("a",), (1, 2), "extra.*'b'"),
+])
+def test_alignment_rejects_invalid_signatures(legacy, target, values, error):
+    with pytest.raises(ValueError, match=error):
+        align_positional_args(L3Callable(None, "bad", param_names=target), legacy, values)
+
+
+@pytest.mark.parametrize("source", ["metadata", "wrapped", "callable"])
+def test_compiler_records_host_parameter_order(source):
+    program = MagicMock(spec=DistributedCompiledProgram)
+    jit = _FakeJitFn(program)
+    def host(a, b):
+        pass
+
+    if source == "callable":
+        host.compile = jit.compile
+        jit = host
+    else:
+        jit._fn = host
+    if source == "metadata":
+        program._get_metadata.return_value = ([SimpleNamespace(name="b__ssa_v0"),
+                                               SimpleNamespace(name="a")], [], [])
+    else:
+        del program._get_metadata
+    spec = _make_compiler().compile("host", jit)
+    assert spec.param_names == (("b", "a") if source == "metadata" else ("a", "b"))

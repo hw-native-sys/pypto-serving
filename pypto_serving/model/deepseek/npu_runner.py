@@ -38,6 +38,7 @@ from pypto_serving.config.types import (
     RuntimeModel,
     SamplingParams,
 )
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     copy_shared,
     share_cpu_tensor,
@@ -2538,10 +2539,9 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": max(inputs.actual_tokens)},
             ):
-                self._run_l3(
-                    self._require_prefill_callable(),
-                    *args,
-                )
+                program = self._require_prefill_callable()
+                args = align_positional_args(program, self._prefill_task_args.names, args)
+                self._run_l3(program, *args)
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed prefill dispatch failed "
@@ -3111,10 +3111,10 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": num_tokens},
             ):
-                self._run_l3(
-                    self._require_decode_callable(),
-                    *args,
-                )
+                program = self._require_decode_callable()
+                if callable_param_names(program):
+                    args = align_positional_args(program, ta.names, args)
+                self._run_l3(program, *args)
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed decode dispatch failed "
@@ -3314,11 +3314,11 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             cat="executor",
             args={"actual_tokens": n, "produce_draft": produce_draft},
         ):
-            self._run_l3(
-                self._require_mtp_prefill_callable(),
-                *self._mtp_prefill_args(),
-                self._int32_scalar(n),
+            program = self._require_mtp_prefill_callable()
+            args = align_positional_args(
+                program, (*ta.names, "num_tokens"), (*self._mtp_prefill_args(), self._int32_scalar(n)),
             )
+            self._run_l3(program, *args)
         if not produce_draft:
             return None
         with profile_span(
@@ -3447,19 +3447,27 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
 
         mtp_ta = self._mtp_decode_task_args[inputs.buffer_slot]
         mtp_args = mtp_ta.build()
-        mtp_only = tuple(
-            arg
+        mtp_only = {
+            name: arg
             for name, arg in zip(mtp_ta.names, mtp_args, strict=True)
             if name not in _FUSED_MTP_SHARED_TENSORS
-        )
+        }
         staged = self._decode_input_slots[inputs.buffer_slot]
-        return (
+        args = (
             *main_args,
             staged["mtp_tail_token_ids"],
             staged["mtp_tail_positions"],
-            *mtp_only,
+            *mtp_only.values(),
             self._int32_scalar(active_tokens),
         )
+
+        if not callable_param_names(getattr(self._compiled, "decode", None)):
+            return args
+        names = (
+            *self._decode_task_args[inputs.buffer_slot].names, "mtp_tail_token_ids", "mtp_tail_positions",
+            *(f"mtp_{name}" for name in mtp_only), "mtp_num_tokens",
+        )
+        return align_positional_args(self._require_decode_callable(), names, args)
 
     def _bind_prepared_mtp_dispatch(
         self,
@@ -3747,11 +3755,12 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": 1},
             ):
-                self._run_l3(
-                    self._require_mtp_decode_callable(),
-                    *self._mtp_decode_args(),
-                    self._int32_scalar(1),
-                )
+                program = self._require_mtp_decode_callable()
+                args = (*self._mtp_decode_args(), self._int32_scalar(1))
+                if callable_param_names(program):
+                    names = (*self._mtp_decode_task_args[0].names, "num_tokens")
+                    args = align_positional_args(program, names, args)
+                self._run_l3(program, *args)
 
             for rank, request_index in wave_items:
                 next_tokens[request_index] = int(

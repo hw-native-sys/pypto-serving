@@ -80,7 +80,7 @@ def test_identity_capacity_cannot_hide_a_disabled_routing_specialization():
         validate_kernel_contract(modules, placement)
 
 
-def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monkeypatch):
+def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monkeypatch, tmp_path):
     from pypto_serving.config.types import EplbConfig
     from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
 
@@ -90,6 +90,7 @@ def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monke
     monkeypatch.setattr(executor_module, "DSparkWeightStore", lambda **_kwargs: SimpleNamespace(
         validate_startup_contract=lambda **_kwargs: None,
     ))
+    monkeypatch.setattr(executor_module, "_find_pypto_lib_dspark_dir", lambda: tmp_path)
     executor = executor_module.DeepSeekV4DSparkPyptoExecutor(
         device_ids=range(16), compile_kernels=True,
         eplb_config=EplbConfig(enabled=True, num_redundant_experts=16, max_migration_bytes=1 << 34),

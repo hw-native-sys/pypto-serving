@@ -8,13 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Qwen3-14B per-dispatch-class :class:`TaskArgs` builders.
 
-Each builder registers, **in kernel-positional order**, every argument one L3
-callable takes -- host-shared I/O slots (allocated/staged here), static weights
-(uploaded once via ``StaticDeviceTensor``), and the worker-resident KV-cache
-handles (lazy sources resolved at ``build()`` time). There is no separate
-kernel-order tuple: the order is the ``add_slot`` / ``add_arg`` registration
-sequence, and each arg declares its kind at registration. This file is the
-single source of truth for each kernel's positional contract.
+Each builder registers host-shared slots, static weights and worker-resident
+KV-cache handles in legacy kernel order. The runner splices in per-call
+buffers and uses the kernel parameter names to align the assembled arguments
+with the compiled HOST signature.
 
 Qwen is single-rank, so every ``TaskArgs`` uses ``stacked=False``.
 
@@ -44,9 +41,34 @@ if TYPE_CHECKING:
 
 __all__ = [
     "decode_task_args",
+    "kernel_param_names",
     "prefill_task_args",
     "topk_select_task_args",
 ]
+
+
+_KERNEL_PARAM_NAMES = {
+    "decode_input_rms_weight": "input_rms_weight",
+    "decode_wq": "wq",
+    "decode_wk": "wk",
+    "decode_wv": "wv",
+    "decode_q_norm_weight": "q_norm_weight",
+    "decode_k_norm_weight": "k_norm_weight",
+    "decode_wo": "wo",
+    "decode_w_gate": "w_gate",
+    "decode_w_up": "w_up",
+    "decode_w_down": "w_down",
+    "decode_post_rms_weight": "post_rms_weight",
+    "padded_lm_head_weight": "lm_head_weight",
+    "padded_embed_weight": "embed_weight",
+    "logits": "out",
+    "token_ids": "sampled_ids_in",
+    "sampled_ids_host": "host_ids",
+}
+
+
+def kernel_param_names(task_args: TaskArgs) -> tuple[str, ...]:
+    return tuple(_KERNEL_PARAM_NAMES.get(name, name) for name in task_args.names)
 
 
 # Static-weight arg names -- each resolves to an already-built
