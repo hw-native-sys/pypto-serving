@@ -699,10 +699,8 @@ class Service:
                         queued = self.core.scheduler.requests[request].diag_queue_enter_ns
                         pd_diag.interval("kv_handoff_wait", chunk.diag_ready_ns, end_ns=queued, **phase)
                 self.core.finish_prefilled_request(request)
-                with pd_diag.measure("kv_handoff_drain", rid=request):
-                    await drain
-                with pd_diag.measure("source_done", rid=request):
-                    await call("source_done")
+                await drain
+                await call("source_done")
             except BaseException as exc:
                 if inflight is not None and not inflight.done():
                     try:
