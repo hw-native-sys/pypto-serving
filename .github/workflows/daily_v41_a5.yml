@@ -50,6 +50,22 @@ jobs:
             printf 'CANN_ROOT=%s\n' "$parent" >> "$GITHUB_ENV"
           fi
 
+      - name: Check benchmark inputs
+        shell: bash
+        env:
+          AGENTX_OVERRIDE: ${{ vars.V41_DAILY_AGENTX }}
+          LONGBENCH_OVERRIDE: ${{ vars.V41_DAILY_LONGBENCH }}
+        run: |
+          agentx="${AGENTX_OVERRIDE:-${V41_DAILY_AGENTX:-/data/disk2/datasets/agentx/cc-traces-weka-062126/traces.jsonl}}"
+          longbench="${LONGBENCH_OVERRIDE:-${V41_DAILY_LONGBENCH:-}}"
+          for path in "$agentx" "$longbench"; do
+            if [[ ! -f "$path" || ! -r "$path" ]]; then
+              echo "::error::Configure readable V41_DAILY_AGENTX and V41_DAILY_LONGBENCH fixtures on the runner"
+              exit 1
+            fi
+          done
+          printf 'V41_DAILY_AGENTX=%s\nV41_DAILY_LONGBENCH=%s\n' "$agentx" "$longbench" >> "$GITHUB_ENV"
+
       - name: Setup CI job
         uses: ./.github/actions/setup-ci-job
         with:
@@ -83,8 +99,10 @@ jobs:
             printf -v sidecar_q '%q' "${!sidecar_var}"
             run_cmd="$run_cmd $sidecar_var=$sidecar_q"
           fi
-          run_cmd="$run_cmd python scripts/daily_serving_perf.py --profile v41-a5 --expected-device-count $DEVICE_COUNT"
-          run_cmd="$run_cmd --model $model_q --output-dir $output_q --startup-timeout 5700"
+          printf -v agentx_q '%q' "$V41_DAILY_AGENTX"
+          printf -v longbench_q '%q' "$V41_DAILY_LONGBENCH"
+          run_cmd="$run_cmd python scripts/daily_v41_long.py --agentx $agentx_q --longbench $longbench_q"
+          run_cmd="$run_cmd --model $model_q --output-dir $output_q"
           # DT's fixed eight-card sequence includes cards outside the repository whitelist.
           task-submit --device auto --device-num "$DEVICE_COUNT" --ignore-whitelist \
             --timeout 6600 --max-time 9000 --run "$run_cmd"
