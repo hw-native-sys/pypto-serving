@@ -93,8 +93,8 @@ class V41Adapter:
         runtime = engine.runtime_config
         if runtime.num_speculative_tokens or engine.enable_prefix_cache or runtime.kv_offload_bytes:
             raise ValueError("V4.1 PD currently requires K0 with Prefix Cache and DDR offload disabled")
-        if config.provider != "fabric_tstore":
-            raise ValueError("V4.1 PD requires the fabric_tstore provider")
+        if config.provider != "fabric_v2":
+            raise ValueError("V4.1 PD requires the fabric_v2 provider")
         return 0, {}
 
     @staticmethod
