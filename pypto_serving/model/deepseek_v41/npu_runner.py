@@ -37,6 +37,7 @@ from pypto_serving.config.types import DecodeResult, ExecutorFatalError, KVCache
 from .task_args import (
     ForwardStep,
     RequestLedger,
+    RequestSlice,
     build_cache_groups,
     validate_cache_groups,
 )
@@ -475,6 +476,29 @@ class V41PendingDecode:
 
 
 @dataclass(frozen=True)
+class V41PreparedPrefill:
+    """Prepared V4.1 full-graph prefill plan owning one ping-pong Host metadata slot."""
+
+    buffer_slot: int
+    requests: tuple[tuple, ...]
+    prefix_hits: Mapping[str, int]
+    predicted_slots: Mapping[str, tuple[int, int]]
+    embeddings: torch.Tensor | None
+    device_embedding: bool
+
+
+@dataclass(frozen=True)
+class V41PendingPrefill:
+    """In-flight async V4.1 prefill handle handed to the reclaim lane."""
+
+    prepared: V41PreparedPrefill
+    step: ForwardStep
+    handle: object
+    model_id: str | None = None
+    wait_for_scratch: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True)
 class V41PreparedDecode:
     """Prepared V4.1 DSpark decode plan owning one ping-pong Host buffer slot."""
 
@@ -525,6 +549,9 @@ class V41ModelRunner:
         self._decode_cond = Condition(self._lock)
         self._in_flight_decodes = 0
         self._in_flight_decode_slots: set[int] = set()
+        self._prefill_cond = Condition(self._lock)
+        self._in_flight_prefills = 0
+        self._in_flight_prefill_slots: set[int] = set()
         self._committed_upper_bounds: dict[str, int] = {}
         self._plans = None
 
@@ -576,7 +603,35 @@ class V41ModelRunner:
     def prepared_decode_requires_token(self, prepared) -> bool:
         return not isinstance(prepared, V41PreparedDecode)
 
+    @property
+    def supports_device_embedding(self) -> bool:
+        return (
+            not self.closed
+            and not self.failed
+            and self.resources is not None
+            and bool(getattr(self.resources, "supports_device_prefill_embedding", False))
+        )
+
+    @property
+    def supports_async_prefill_reclaim(self) -> bool:
+        return (
+            not self.closed
+            and not self.failed
+            and self.resources is not None
+            and getattr(self.resources, "_prefill_fwd", None) is not None
+            and len(getattr(self.resources, "prefill_hosts", ())) >= 2
+        )
+
+    def _wait_for_in_flight_prefills(self) -> None:
+        cond = getattr(self, "_prefill_cond", None)
+        if cond is None:
+            return
+        with cond:
+            while getattr(self, "_in_flight_prefills", 0) > 0:
+                cond.wait()
+
     def close(self):
+        self._wait_for_in_flight_prefills()
         self._wait_for_in_flight_decodes()
         if self.closed:
             return
@@ -605,6 +660,7 @@ class V41ModelRunner:
 
     def run_prefill(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
+            self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
                 ledger = self._request_ledger()
@@ -618,6 +674,223 @@ class V41ModelRunner:
                     sampling_params=batch.sampling_params,
                 )
                 return self._run_transaction(step, batch.input_embeddings, initialize_requests=new_requests)
+
+    def prepare_prefill(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedPrefill | None:
+        """Stage full-graph prefill metadata into a ping-pong Host slot off the device lane."""
+        with profile_span("v41.V41ModelRunner.prepare_prefill", cat="v41.host", level="verbose"):
+            if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
+                raise MissingCompositeInterface("V4.1 full prefill resources are not initialized")
+            requests = prefill_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
+            hits = batch.prefix_cache_hit_tokens
+            if hits and len(hits) != len(batch.request_ids):
+                raise ValueError("prefix boundaries must contain one entry per prefill request")
+            prefix_hits = dict(zip(batch.request_ids, hits))
+            with self._lock:
+                if buffer_slot in self._in_flight_prefill_slots:
+                    raise RuntimeError(f"V4.1 prefill buffer_slot {buffer_slot} is still in flight")
+                ledger = self._request_ledger()
+                available = [list(slots) for slots in ledger.free]
+                predicted_slots: dict[str, tuple[int, int]] = {}
+                slices = []
+                for item in requests:
+                    if len(item) == 6:
+                        key, partition, start, tokens, prompt_length, pages = item
+                        read_pages = {}
+                    else:
+                        key, partition, start, tokens, prompt_length, pages, read_pages = item
+                    owner = ledger.owners.get(key)
+                    shared = prefix_hits.get(key, 0 if owner is None else owner.shared_prefix_tokens)
+                    if owner is not None:
+                        slot = owner.slot
+                    else:
+                        # Defer preparation to the device lane when all slots are currently
+                        # occupied; the command may carry pending finished_request_ids that
+                        # free a slot before prefill dispatch.
+                        if not available[partition]:
+                            return None
+                        slot = available[partition].pop()
+                    predicted_slots[key] = (slot, shared)
+                    immutable_pages = MappingProxyType({name: tuple(ids) for name, ids in pages.items()})
+                    slices.append(RequestSlice(
+                        key, partition, slot, start, tuple(tokens),
+                        prompt_length, immutable_pages, shared, read_pages,
+                    ))
+                preview_step = ForwardStep("prefill", tuple(slices), ledger.epoch)
+            use_device_emb = self.supports_device_embedding
+            if use_device_emb:
+                if batch.input_embeddings is not None:
+                    return None
+                stage_embeddings = None
+            else:
+                stage_embeddings = batch.input_embeddings
+                if stage_embeddings is None:
+                    stage_embeddings = self.lookup_embeddings(
+                        torch.tensor(preview_step.token_ids, dtype=torch.int64)
+                    )
+            slot_host = self.resources.prefill_host_slot(buffer_slot)
+            # Defer stateful engram_host.stage_ids to begin_step on the device lane
+            # so _reset_request for new requests never wipes pre-staged Engram history.
+            slot_host.stage_full(preview_step, stage_embeddings, None)
+            return V41PreparedPrefill(
+                buffer_slot=buffer_slot,
+                requests=tuple(requests),
+                prefix_hits=MappingProxyType(prefix_hits),
+                predicted_slots=MappingProxyType(predicted_slots),
+                embeddings=stage_embeddings,
+                device_embedding=use_device_emb,
+            )
+
+    def _prefill_slots_match(self, step: ForwardStep, prepared: V41PreparedPrefill) -> bool:
+        for req in step.requests:
+            expected = prepared.predicted_slots.get(req.request_id)
+            if expected != (req.state_slot, req.shared_prefix_tokens):
+                return False
+        return True
+
+    def dispatch_prepared_prefill(
+        self, model, batch, prepared: V41PreparedPrefill,
+    ) -> V41PendingPrefill:
+        """Submit a prepared non-terminal V4.1 prefill step asynchronously."""
+        with profile_span("v41.V41ModelRunner.dispatch_prepared_prefill", cat="v41.host", level="verbose"):
+            if not isinstance(prepared, V41PreparedPrefill):
+                raise TypeError("dispatch_prepared_prefill requires a V41PreparedPrefill plan")
+            if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
+                raise MissingCompositeInterface("V4.1 full prefill resources are not initialized")
+            self._wait_for_in_flight_prefills()
+            self._wait_for_in_flight_decodes()
+            with self._lock:
+                if self.failed or self.closed:
+                    raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
+                if prepared.buffer_slot in self._in_flight_prefill_slots:
+                    raise RuntimeError(
+                        f"V4.1 prefill buffer_slot {prepared.buffer_slot} is already in flight"
+                    )
+                ledger = self._request_ledger()
+                new_requests = tuple(
+                    item[0] for item in prepared.requests if item[0] not in ledger.owners
+                )
+                step = ledger.begin_prefill(
+                    prepared.requests,
+                    prefix_cache_hits=dict(prepared.prefix_hits),
+                    sampling_params={},
+                )
+                try:
+                    for key in new_requests:
+                        self._reset_request(key, ledger.owners[key])
+                    pre_staged = self._prefill_slots_match(step, prepared)
+                    self.resources.begin_step(
+                        prepared.embeddings, step,
+                        prefill_slot=prepared.buffer_slot,
+                        pre_staged=pre_staged,
+                    )
+                    handle = self.resources.submit_prefill_fwd(step, buffer_slot=prepared.buffer_slot)
+                except BaseException as exc:
+                    self.resources.clear_active_step()
+                    self.failed = True
+                    self.resources.failed = True
+                    try:
+                        ledger.abort(step, self._reset_request)
+                    except Exception:
+                        ledger.poisoned = True
+                    if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                        raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                    raise
+                self._in_flight_prefill_slots.add(prepared.buffer_slot)
+                self._in_flight_prefills += 1
+            return V41PendingPrefill(
+                prepared=prepared,
+                step=step,
+                handle=handle,
+                model_id=getattr(getattr(model, "config", None), "model_id", None),
+                wait_for_scratch=self._wait_for_in_flight_prefills,
+            )
+
+    def reclaim_prepared_prefill(self, pending: V41PendingPrefill) -> PrefillResult:
+        """Wait for an in-flight V4.1 prefill handle and commit its ledger progress."""
+        with profile_span("v41.V41ModelRunner.reclaim_prepared_prefill", cat="v41.host", level="verbose"):
+            if not isinstance(pending, V41PendingPrefill):
+                raise TypeError("reclaim_prepared_prefill requires a V41PendingPrefill handle")
+            prepared = pending.prepared
+            result_error: BaseException | None = None
+            try:
+                with profile_span("v41.handle.result", cat="v41.host", level="verbose"):
+                    pending.handle.result()
+            except BaseException as exc:
+                result_error = exc
+            with self._prefill_cond:
+                try:
+                    if self.resources is not None:
+                        self.resources.clear_active_step()
+                    if result_error is not None:
+                        raise result_error
+                    if self.failed or self.resources is None or self.resources.failed:
+                        raise RuntimeError("V4.1 runner failed before prefill reclaim")
+                    self.ledger.commit(pending.step)
+                    return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+                except BaseException as exc:
+                    self.failed = True
+                    if self.resources is not None:
+                        self.resources.failed = True
+                    if self.ledger is not None:
+                        try:
+                            self.ledger.abort(pending.step, self._reset_request)
+                        except Exception:
+                            self.ledger.poisoned = True
+                    if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                        raise ExecutorFatalError(f"V4.1 prefill reclaim failed: {exc}") from exc
+                    raise
+                finally:
+                    self._in_flight_prefill_slots.discard(prepared.buffer_slot)
+                    self._in_flight_prefills -= 1
+                    self._prefill_cond.notify_all()
+
+    def run_prefill_in_slot(
+        self, model, batch, *, buffer_slot: int = 0, prepared: V41PreparedPrefill | None = None,
+    ) -> PrefillResult:
+        """Run a terminal (or fallback) prefill step reusing an already-staged slot."""
+        if prepared is None:
+            return self.run_prefill(model, batch)
+        with profile_span("v41.V41ModelRunner.run_prefill_in_slot", cat="v41.host", level="verbose"):
+            self._wait_for_in_flight_prefills()
+            self._wait_for_in_flight_decodes()
+            with self._lock:
+                ledger = self._request_ledger()
+                new_requests = tuple(
+                    item[0] for item in prepared.requests if item[0] not in ledger.owners
+                )
+                step = ledger.begin_prefill(
+                    prepared.requests,
+                    prefix_cache_hits=dict(prepared.prefix_hits),
+                    sampling_params=batch.sampling_params,
+                )
+                try:
+                    for key in new_requests:
+                        self._reset_request(key, ledger.owners[key])
+                    pre_staged = self._prefill_slots_match(step, prepared)
+                    self.resources.begin_step(
+                        prepared.embeddings, step,
+                        prefill_slot=prepared.buffer_slot,
+                        pre_staged=pre_staged,
+                    )
+                    state = self.resources.run_prefill_fwd(step)
+                    result = self._finish_step(state, step)
+                    with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                        self.bindings.wait(self.resources)
+                    ledger.commit(step)
+                    return result
+                except Exception as exc:
+                    if isinstance(exc, ExecutorFatalError):
+                        self.failed = ledger.poisoned = True
+                        raise
+                    try:
+                        with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                            self.bindings.wait(self.resources)
+                    except Exception:
+                        self.failed = True
+                        ledger.poisoned = True
+                        raise
+                    ledger.abort(step, self._reset_request)
+                    raise
 
     def _run_transaction(self, step, embeddings, *, initialize_requests=()):
         try:
@@ -654,12 +927,18 @@ class V41ModelRunner:
     def _run_layers(self, step, embeddings):
         with profile_span('v41.V41ModelRunner._run_layers', cat='v41.host', level='verbose'):
             config = self.plan.weights.config
-            if embeddings is None:
-                embeddings = self.lookup_embeddings(torch.tensor(step.token_ids, dtype=torch.int64))
-            if (not isinstance(embeddings, torch.Tensor) or embeddings.device.type != "cpu"
-                    or embeddings.dtype != torch.bfloat16
-                    or tuple(embeddings.shape) != (len(step.token_ids), config.hidden_size)):
-                raise ValueError("input embeddings must be packed CPU BF16 [active_tokens, hidden_size]")
+            use_device_emb = (
+                step.phase == "prefill"
+                and embeddings is None
+                and self.supports_device_embedding
+            )
+            if not use_device_emb:
+                if embeddings is None:
+                    embeddings = self.lookup_embeddings(torch.tensor(step.token_ids, dtype=torch.int64))
+                if (not isinstance(embeddings, torch.Tensor) or embeddings.device.type != "cpu"
+                        or embeddings.dtype != torch.bfloat16
+                        or tuple(embeddings.shape) != (len(step.token_ids), config.hidden_size)):
+                    raise ValueError("input embeddings must be packed CPU BF16 [active_tokens, hidden_size]")
             inputs = self.bindings.initialize(embeddings, step, self.resources)
             if step.phase == "prefill":
                 state = self.bindings.prefill_backbone(step, self.resources)
@@ -696,6 +975,7 @@ class V41ModelRunner:
 
     def run_decode(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_decode', cat='v41.host', level='verbose'):
+            self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
                 ledger = self._request_ledger()
@@ -709,6 +989,7 @@ class V41ModelRunner:
                 return self._run_transaction(step, batch.hidden_states)
 
     def release_finished_requests(self, request_ids):
+        self._wait_for_in_flight_prefills()
         with self._decode_cond:
             if self.ledger is None:
                 return
@@ -833,6 +1114,7 @@ class V41ModelRunner:
                 raise ValueError("V4.1 prepared decode requires num_speculative_tokens=5")
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
+            self._wait_for_in_flight_prefills()
             with self._lock:
                 if buffer_slot in self._in_flight_decode_slots:
                     raise RuntimeError(
@@ -886,6 +1168,7 @@ class V41ModelRunner:
                 raise TypeError("dispatch_prepared_decode requires a V41PreparedDecode plan")
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
+            self._wait_for_in_flight_prefills()
             with self._lock:
                 if self.failed or self.closed:
                     raise RuntimeError("cannot dispatch decode on a closed or failed runner")
@@ -1191,15 +1474,16 @@ def _check_runtime_binaries(platform):
 def prefill_ring_heap(capacity):
     """Size the four power-of-two ring heaps for the configured prefill capacity.
 
-    A 4K attention scope needs 4 GiB in ring 1 while ring 3 only needs 2 GiB.
-    Smaller capacities (<= 2K, such as 1024-token chunked prefill) do not need
-    the 4 GiB ring 3 budget, reclaiming 4 GiB/rank across both resource sets
-    for DP4 weights and DP8 long-context KV cache.
+    A 4K prefill scope needs 4 GiB in rings 0, 1, and 2 (ring 0 exhausts a 2 GiB
+    heap on outer-scope allocations and ring 2 saturates 2 GiB under full-DP
+    4096-token chunks) while ring 3 only needs 2 GiB. Smaller capacities
+    (<= 2K, such as 1024-token chunked prefill) keep 2 GiB in rings 0, 2, and 3,
+    reclaiming HBM across both resource sets for DP4 weights and DP8 KV cache.
     """
     attention_heap = max(2 << 30, capacity * (1 << 20))
     if capacity <= 2048:
         return (2 << 30, attention_heap, 2 << 30, 2 << 30)
-    return (2 << 30, attention_heap, 2 << 30, (6 << 30) - attention_heap)
+    return (4 << 30, attention_heap, 4 << 30, (6 << 30) - attention_heap)
 
 
 def _prefetch_layer_slices(slices_iterable, *, max_buffered_slices=64):
@@ -1408,11 +1692,15 @@ def make_production_bindings(
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
         final_host = load_final_output_host_resources(model_dir, topology)
         prefill_host_kwargs = dict(host_kwargs, dspark_hidden_size=None)
-        prefill_host = PrefillMetadataResources(
-            prefill_topology, **prefill_host_kwargs,
-            full_hidden_size=plan.weights.config.hidden_size,
-            dspark_prefill=use_dspark,
+        prefill_hosts = tuple(
+            PrefillMetadataResources(
+                prefill_topology, **prefill_host_kwargs,
+                full_hidden_size=plan.weights.config.hidden_size,
+                dspark_prefill=use_dspark,
+            )
+            for _ in range(2)
         )
+        prefill_host = prefill_hosts[0]
         engram_host = None
         if "engram_ids" in set(decode_names) | set(prefill_names):
             tokenizer_adapter = tokenizer
@@ -1457,7 +1745,8 @@ def make_production_bindings(
             weight_slices=weight_slices, weight_param_names=decode_names,
             cache_plan=cache_plan, state_reset=state_reset, page_resets=resets,
             decode_input_host=decode_input_host,
-            prefill_host=prefill_host, decode_host=decode_host,
+            prefill_host=prefill_host, prefill_hosts=prefill_hosts, model_dir=model_dir,
+            decode_host=decode_host,
             final_host=final_host,
             engram_host=engram_host,
             topology=topology, prefill_program=prefill, prefill_param_names=prefill_names,
