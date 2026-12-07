@@ -399,10 +399,14 @@ class PrefillForwardSegment:
 
     def __init__(self, worker, program, param_names, run_config, topology,
                  weights, metadata, cache, final, engram=None, *,
-                 dspark_weights=None, dspark_cache=None):
+                 dspark_weights=None, dspark_cache=None, embedding_weight=None):
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
+        self._uses_device_embedding = (
+            "embedding_weight" in self.param_names and embedding_weight is not None
+        )
+        self._embedding_weight = embedding_weight if self._uses_device_embedding else None
         self.failed = False
         self._owned = []
         try:
@@ -414,8 +418,12 @@ class PrefillForwardSegment:
                 worker, (topology.world, topology.local_capacity, 4),
                 torch.float32, stacked=True)
             self._owned.append(self.pre_mix)
+            meta_args = dict(metadata.full_arguments())
+            if self._uses_device_embedding:
+                meta_args.pop("embedding", None)
+                meta_args["embedding_weight"] = self._embedding_weight
             self.arguments = dict(
-                metadata.full_arguments(),
+                meta_args,
                 **{
                     name: weights.full(name)
                     for name in weights.layout_names
@@ -473,7 +481,25 @@ class PrefillForwardSegment:
             self.close()
             raise
 
-    def run(self, *, sampling_inputs=None):
+    def _build_arguments(self, *, metadata=None, sampling_inputs=None):
+        meta = self.metadata if metadata is None else metadata
+        arguments = dict(self.arguments)
+        if meta is not self.metadata:
+            meta_args = dict(meta.full_arguments())
+            if self._uses_device_embedding:
+                meta_args.pop("embedding", None)
+                meta_args["embedding_weight"] = self._embedding_weight
+            arguments.update(meta_args)
+            if "engram_ids" in self.param_names and "engram_ids" in meta.fields:
+                arguments["engram_ids"] = meta.fields["engram_ids"]
+            elif "engram_ids" not in self.param_names:
+                arguments.pop("engram_ids", None)
+        arguments.update(meta.dynamic_full_arguments())
+        if sampling_inputs is not None:
+            arguments.update(sampling_inputs)
+        return arguments
+
+    def run(self, *, metadata=None, sampling_inputs=None):
         with profile_span('v41.PrefillForwardSegment.run', cat='v41.host', level='verbose'):
             if self.failed:
                 raise RuntimeError("full prefill failed; recreate the worker before reuse")
@@ -484,10 +510,7 @@ class PrefillForwardSegment:
             previous_reset = self.worker._reset_persistent_windows
             self.worker._reset_persistent_windows = False
             try:
-                arguments = dict(self.arguments)
-                arguments.update(self.metadata.dynamic_full_arguments())
-                if sampling_inputs is not None:
-                    arguments.update(sampling_inputs)
+                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
@@ -498,6 +521,29 @@ class PrefillForwardSegment:
             finally:
                 self.worker._reset_persistent_windows = previous_reset
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
+
+    def submit(self, *, metadata=None, sampling_inputs=None):
+        """Submit one full-graph prefill run asynchronously without blocking."""
+        with profile_span('v41.PrefillForwardSegment.submit', cat='v41.host', level='verbose'):
+            if self.failed:
+                raise RuntimeError("full prefill failed; recreate the worker before reuse")
+            if not getattr(self.worker, "_persistent", False) or not hasattr(
+                self.worker, "_reset_persistent_windows"
+            ):
+                raise RuntimeError("full prefill requires a persistent worker")
+            previous_reset = self.worker._reset_persistent_windows
+            self.worker._reset_persistent_windows = False
+            try:
+                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
+                with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
+                    return self.worker.submit(self.program.compiled,
+                                              *(arguments[name] for name in self.param_names),
+                                              config=self.run_config)
+            except BaseException:
+                self.failed = True
+                raise
+            finally:
+                self.worker._reset_persistent_windows = previous_reset
 
     def close(self):
         for tensor in reversed(self._owned):
@@ -867,14 +913,21 @@ class V41ResidentResources:
                  engram_host=None,
                  decode_input_host=None, decode_host=None, worker_factory=make_segment_worker,
                  prefill_program=None, prefill_param_names=None,
+                 prefill_hosts=None, model_dir=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
                  dspark_host_resources=None):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
+        resolved_prefill_hosts = (
+            tuple(prefill_hosts) if prefill_hosts is not None else (prefill_host,)
+        )
+        prefill_inherited = tuple(
+            t for h in resolved_prefill_hosts for t in h.inherited_host_tensors
+        )
         inherited = ((() if decode_input_host is None else decode_input_host.inherited_host_tensors)
-                     + prefill_host.inherited_host_tensors
+                     + prefill_inherited
                      + (() if decode_host is None else decode_host.inherited_host_tensors)
                      + (() if engram_host is None else engram_host.inherited_host_tensors)
                      + final_host.all_host_tensors
@@ -984,9 +1037,11 @@ class V41ResidentResources:
             cache = self._own(DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets))
             self.cache = cache
             plan = cache.plan
-            prefill_host.window_pages = plan.physical_group_blocks[plan.family_groups.window]
-            prefill_host.window_scratch_base = None
-            for metadata_host in (prefill_host, decode_host):
+            self.prefill_hosts = resolved_prefill_hosts
+            for ph in self.prefill_hosts:
+                ph.window_pages = plan.physical_group_blocks[plan.family_groups.window]
+                ph.window_scratch_base = None
+            for metadata_host in (*self.prefill_hosts, decode_host):
                 if metadata_host is not None:
                     metadata_host.compressed_pages = {
                         family: plan.physical_group_blocks[getattr(plan.family_groups, family)]
@@ -1010,6 +1065,12 @@ class V41ResidentResources:
                 )
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
+                )
+            elif (prefill_program is not None and model_dir is not None
+                    and prefill_param_names is not None
+                    and "embedding_weight" in prefill_param_names):
+                self.dspark_embedding = self._own(
+                    ResidentDSparkEmbedding(self.worker, model_dir, topology.world)
                 )
             _LOG.info("V4.1 cache and dspark setup %.2fs", time.perf_counter() - cache_dspark_started)
             if prefill_program is not None:
@@ -1298,10 +1359,16 @@ class V41ResidentResources:
             program, names, run_config, topology = self._prefill_binding
             if program is None:
                 raise RuntimeError("full prefill was not registered")
+            emb_weight = (
+                self.dspark_embedding.tensor
+                if getattr(self, "dspark_embedding", None) is not None
+                else None
+            )
             self._prefill_fwd = PrefillForwardSegment(
                 self.worker, program, names, run_config, topology,
                 self.weights, self.prefill_host, self.cache, self.final, self.engram,
-                dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache)
+                dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache,
+                embedding_weight=emb_weight)
 
     def _activate_decode(self):
         with profile_span('v41.V41ResidentResources._activate_decode', cat='v41.host', level='verbose'):
@@ -1314,7 +1381,22 @@ class V41ResidentResources:
                 self.worker, program, names, run_config, self.decode_host.topology,
                 counts_are_tensor, self.weights, self.cache, self.decode_host, self.final, self.engram)
 
-    def begin_step(self, embeddings, step):
+    def prefill_host_slot(self, buffer_slot: int = 0):
+        hosts = getattr(self, "prefill_hosts", None)
+        if not hosts:
+            if buffer_slot != 0:
+                raise IndexError(f"prefill buffer_slot {buffer_slot} out of range")
+            return self.prefill_host
+        return hosts[buffer_slot]
+
+    @property
+    def supports_device_prefill_embedding(self) -> bool:
+        return (
+            self._prefill_fwd is not None
+            and bool(getattr(self._prefill_fwd, "_uses_device_embedding", False))
+        )
+
+    def begin_step(self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
             if self.closed or self._step is not None:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
@@ -1328,9 +1410,24 @@ class V41ResidentResources:
                     step, embeddings, self.cache.plan)
                 for partition in padding_partitions:
                     self.cache.reset_padding(partition)
-            host = self.prefill_host if step.phase == "prefill" else self.decode_host
+            host = self.prefill_host_slot(prefill_slot) if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
-                counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
+                if pre_staged:
+                    if self.engram_host is not None:
+                        self.engram_host.stage_ids(
+                            host.fields["engram_ids"], dispatch_step, host.topology,
+                        )
+                    counts = host._last_group_counts
+                else:
+                    if self.supports_device_prefill_embedding:
+                        if embeddings is not None:
+                            raise ValueError(
+                                "explicit input_embeddings is unsupported when prefill_fwd "
+                                "uses device embedding_weight"
+                            )
+                        counts = host.stage_full(dispatch_step, None, self.engram_host)
+                    else:
+                        counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
                 ends = [0] * host.topology.dp
                 last_rows = []
@@ -1350,6 +1447,7 @@ class V41ResidentResources:
             self.final.host.sampled_ids.fill_(-1)
             self._step = step
             self._group_counts = counts
+            self._active_prefill_slot = prefill_slot if step.phase == "prefill" else 0
             return state
 
     def run_prefill_fwd(self, step):
@@ -1361,9 +1459,27 @@ class V41ResidentResources:
             if not all(name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS):
                 raise MissingCompositeInterface("V4.1 prefill requires the lib sampling inputs")
             sampling_inputs = self._stage_output_sampling(step)
-        state = self._prefill_fwd.run(sampling_inputs=sampling_inputs)
+        slot = getattr(self, "_active_prefill_slot", 0)
+        slot_meta = self.prefill_host_slot(slot)
+        state = self._prefill_fwd.run(metadata=slot_meta, sampling_inputs=sampling_inputs)
         self._record_first_dispatch("prefill")
         return state
+
+    def submit_prefill_fwd(self, step, *, buffer_slot: int = 0):
+        """Submit one pre-staged full-graph prefill run asynchronously."""
+        if (self.closed or step is not self._step or step.phase != "prefill"
+                or self._prefill_fwd is None):
+            raise ValueError("full prefill submit requires an active prefill step")
+        slot_meta = self.prefill_host_slot(buffer_slot)
+        handle = self._prefill_fwd.submit(metadata=slot_meta, sampling_inputs=None)
+        try:
+            self._record_first_dispatch("prefill")
+        except Exception:
+            _LOG.debug("Ignoring first-dispatch log error after prefill submit", exc_info=True)
+        return handle
+
+    def clear_active_step(self):
+        self._step = self._group_counts = self._output_rows = None
 
     def _record_first_dispatch(self, phase):
         if phase not in self._first_dispatches:
