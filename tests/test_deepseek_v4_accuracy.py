@@ -164,15 +164,15 @@ def _server_command(
         "--max-model-len",
         "2048" if enable_prefix_caching else "260",
         "--max-num-seqs",
-        "8",
+        "8" if num_speculative_tokens == 1 else "4",
         "--max-num-batched-tokens",
         "1024",
         "--npu-memory-utilization",
         "0.90",
         "--long-prefill-token-threshold",
         "1024",
-        "--num-speculative-tokens",
-        str(num_speculative_tokens),
+        "--speculative-config",
+        json.dumps({"method": "mtp", "num_speculative_tokens": num_speculative_tokens}),
         "--enable-prefix-caching" if enable_prefix_caching else "--no-enable-prefix-caching",
         "--ring-dep-pool",
         "16384",
@@ -508,12 +508,15 @@ def test_completion_http_error_includes_response_body(monkeypatch) -> None:
         )
 
 
-def test_server_command_uses_explicit_mtp_depth_and_serving_capacity(tmp_path) -> None:
-    command = _server_command(tmp_path, tuple(range(8)), 12345, 3)
+@pytest.mark.parametrize(("depth", "requests_per_dp"), [(1, "8"), (3, "4")])
+def test_server_command_uses_explicit_mtp_depth_and_serving_capacity(tmp_path, depth, requests_per_dp) -> None:
+    command = _server_command(tmp_path, tuple(range(8)), 12345, depth)
 
     assert "--enable-mtp" not in command
-    assert command[command.index("--num-speculative-tokens") + 1] == "3"
-    assert command[command.index("--max-num-seqs") + 1] == "8"
+    assert json.loads(command[command.index("--speculative-config") + 1]) == {
+        "method": "mtp", "num_speculative_tokens": depth,
+    }
+    assert command[command.index("--max-num-seqs") + 1] == requests_per_dp
     assert command[command.index("--long-prefill-token-threshold") + 1] == "1024"
     assert command[command.index("--ring-dep-pool") + 1] == "16384"
     assert command[command.index("--ring-task-window") + 1] == "16384"

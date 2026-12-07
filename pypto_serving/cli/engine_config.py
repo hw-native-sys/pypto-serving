@@ -38,6 +38,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         detect_model_family(checkpoint),
         getattr(args, "speculative_config", None),
         getattr(args, "num_speculative_tokens", None),
+        tp_size=args.tensor_parallel_size,
+        ep_size=args.expert_parallel_size,
     )
     options = ServingOptions(
         model_dir=str(model_dir),

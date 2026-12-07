@@ -130,7 +130,7 @@ Chunked prefill breaks long prompts into scheduler-visible chunks when a prompt 
 
 Prefix caching reuses KV cache state for repeated prompt prefixes when the model executor supports it. The flag is enabled by default, but model-specific decoding modes may disable caching or require an explicit choice; consult the model guide.
 
-`--speculative-config` selects a model-supported decoding method and its parameters. Currently only DeepSeek V4 accepts this option; see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+`--speculative-config` selects a model-supported decoding method and its parameters. DeepSeek V4 supports [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md). V4 DSpark with K=5 and TP8/DP1/EP1 selects [single-batch lowlat](../models/deepseek-v4/lowlat.md). DeepSeek V4.1 DSpark requires K=5. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
 
 ## Profiling Arguments
 

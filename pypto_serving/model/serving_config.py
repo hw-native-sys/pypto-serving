@@ -78,6 +78,7 @@ def _configure_qwen(options: ServingOptions) -> ModelServingConfig:
 
 def select_model(
     family: ModelFamily, speculative_config: dict[str, object] | None, legacy_tokens: int | None,
+    *, tp_size: int, ep_size: int,
 ) -> SelectedModel:
     """Resolve the variant and its draft width once, before building the runtime."""
     if family == "deepseek_v41":
@@ -90,6 +91,12 @@ def select_model(
 
         method, tokens = resolve_speculation(speculative_config, legacy_tokens)
         if method == "dspark":
+            if (tp_size, ep_size) == (8, 1):
+                if tokens != 5:
+                    raise ValueError("lowlat requires num_speculative_tokens=5")
+                from pypto_serving.model.deepseek_lowlat.serving_config import configure as configure_lowlat
+
+                return SelectedModel(configure_lowlat, tokens)
             from pypto_serving.model.deepseek_dspark.serving_config import configure as configure_dspark
 
             return SelectedModel(configure_dspark, tokens, supports_eplb=True)
