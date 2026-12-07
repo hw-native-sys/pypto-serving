@@ -633,7 +633,6 @@ class Service:
                         raise ValueError("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
-                    kv_plan_start = pd_diag.now_ns()
                     with span(logger, "pd.plan.build", log=False, thread_cpu=True,
                               request=request, chunk=chunk.chunk) as plan_timing:
                         with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
@@ -661,13 +660,11 @@ class Service:
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.
                         job = await self.worker("submit", plan)
-                    pd_diag.interval("kv_handoff_plan", kv_plan_start, **phase)
                     async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing,
                                      phase=phase):
                         try:
-                            with pd_diag.measure("kv_handoff", **phase):
-                                completion = (await self.progress.wait(job) if job is not None
-                                              else Completion(plan_digest, plan.units))
+                            completion = (await self.progress.wait(job) if job is not None
+                                          else Completion(plan_digest, plan.units))
                         except TransferError as exc:
                             if not exc.uncertain:
                                 self.pins.release(request)
@@ -684,8 +681,7 @@ class Service:
                                      plan_construct_thread_cpu_ms=plan_timing["construct_thread_cpu_ms"],
                                      plan_digest_ms=plan_timing["digest_ms"],
                                      plan_digest_thread_cpu_ms=plan_timing["digest_thread_cpu_ms"])
-                        with pd_diag.measure("kv_handoff_ack", **phase):
-                            response = await call("complete", completion=completion)
+                        response = await call("complete", completion=completion)
                         if response.get("error"):
                             raise ValueError(response["error"])
                         entry.pending = None
