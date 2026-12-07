@@ -30,10 +30,12 @@ from pypto_serving.config.types import (
     SamplingCandidates,
     StaleDecodeMetadata,
 )
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import StaticDeviceTensor, resolve_l3_arg
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.common.runner.task_args import TaskArgs
+from pypto_serving.model.qwen.task_args import kernel_param_names
 from pypto_serving.tools.profile import profile_span
 
 
@@ -871,13 +873,14 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
             self._drain_feedback()
             self._bind_decode_tokens(model, batch, slot.task_args, prepared.inputs.actual_batch)
         args = list(self._decode_kernel_args(device_sampling=True, task_args=slot.task_args))
+        names = callable_param_names(self._compiled.decode) or kernel_param_names(slot.task_args)
         with self._feedback.condition:
             self._raise_feedback_error()
             source = predecessor.output if predecessor is not None else None
             output = self._feedback.reserve(source)
         if source is not None:
-            args[slot.task_args.names.index("token_ids")] = source.tensor
-        args[slot.task_args.names.index("sampled_ids")] = output.tensor
+            args[names.index("sampled_ids_in")] = source.tensor
+        args[names.index("sampled_ids")] = output.tensor
         try:
             dispatch = self._submit_l3(self._compiled.decode, *args)
         except BaseException as exc:
@@ -941,7 +944,8 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
             batch.allow_device_greedy_sampling or batch.allow_device_topk_sampling
         )
         kernel_args = self._decode_kernel_args(device_sampling=device_sampling, task_args=task_args)
-        selector_logits = kernel_args[task_args.names.index("logits")]
+        names = callable_param_names(compiled.decode) or kernel_param_names(task_args)
+        selector_logits = kernel_args[names.index("out")]
         self._run_l3(
             compiled.decode,
             *kernel_args,
@@ -1079,7 +1083,8 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
         args = list(task_args.build())
         args[task_args.names.index("input_ids")] = inputs.token_ids
         args[task_args.names.index("slot_mapping")] = inputs.slot_mapping
-        return tuple(args)
+        program = getattr(self._compiled, "prefill", None)
+        return align_positional_args(program, kernel_param_names(task_args), args)
 
     def _decode_kernel_args(
         self, *, device_sampling: bool = False, task_args: TaskArgs | None = None,
@@ -1101,7 +1106,8 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
                 if slot.device_logits is not None:
                     args[task_args.names.index("logits")] = slot.device_logits
                     args[task_args.names.index("next_hidden")] = slot.device_hidden
-        return tuple(args)
+        program = getattr(self._compiled, "decode", None)
+        return align_positional_args(program, kernel_param_names(task_args), args)
 
     def _shared_l3_worker(self) -> Any:
         """Return the worker shared by the generation prefill/decode path."""

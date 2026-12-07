@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from pypto_serving.model.common.runner.task_args import TaskArgs
+    from pypto_serving.pd.adapter import _PreparedBootstrapRow
 
 import numpy as np
 import torch
@@ -50,6 +51,7 @@ from pypto_serving.config.types import (
     SamplingParams,
     StopTokenMask,
 )
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     StaticDeviceTensor,
     copy_shared,
@@ -344,6 +346,31 @@ DSPARK_MOE_TOKENS = DSPARK_DECODE_LOCAL_TOKENS
 # MOE_TOKENS): decode packs at most local_batch * decode_seq = 128 logit
 # rows per rank, prefill selects each request's last row, and markov at most 16 * 7.
 DSPARK_MAX_LOGIT_ROWS = DSPARK_MOE_TOKENS
+
+_FUSED_STATE_NAMES = (
+    "state_slot_ids", "state_generations", "state_tokens", "state_meta", "accepted_token_ids",
+    "accepted_counts",
+)
+_FUSED_PREPARE_NAMES = (
+    "group_state_slot_ids", "group_state_generations", "group_ori_block_table",
+    "group_hca_cmp_block_table", "group_csa_cmp_block_table", "group_idx_block_table",
+    "group_hca_state_block_table", "group_csa_state_block_table", "group_csa_inner_state_block_table",
+    "swa_rope_cos_table", "swa_rope_sin_table", "ratio4_rope_cos_table", "ratio4_rope_sin_table",
+    "ratio128_rope_cos_table", "ratio128_rope_sin_table",
+)
+_FUSED_DRAFTER_NAMES = (
+    "initial_hidden", "intermediate_hidden", "main_proj_weight", "main_norm_weight", "embedding_weight",
+    "block_tables", "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w", "wq_a", "wq_b",
+    "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv", "kv_caches", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
+    "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_w", "gate_w", "gate_bias", "tid2eid",
+    "routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale", "routed_w2", "routed_w2_scale",
+    "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale", "shared_w2", "shared_w2_scale",
+    "hc_head_fn", "hc_head_scale", "hc_head_base", "head_hidden",
+)
+_FUSED_MARKOV_NAMES = (
+    "final_norm_weight", "lm_head_weight", "markov_w1", "markov_w2", "confidence_head_weight",
+    "draft_token_ids", "confidence_probs",
+)
 
 # The fused one-L2 kernel derives these values from persistent device state and
 # allocates their storage inside the invocation, matching fused MTP.  They stay
@@ -1280,11 +1307,7 @@ class DSparkPreparedDecodePlan:
     owner_ranks: tuple[int, ...]
     owner_rows: tuple[int, ...]
     buffer_slot: int
-    # A newly adopted PD request has no Decode-local device state yet.  Its
-    # first prepared step must bind P's sampled token on the device lane before
-    # publishing the local drafter state.  Later steps consume recurrent device
-    # state and remain fully token-independent.
-    bootstrap_request_ids: tuple[str, ...] = ()
+    bootstrap_rows: tuple[_PreparedBootstrapRow, ...] = ()
     dispatch_inputs: DSparkPreparedDecodeInputs | None = None
 
 
@@ -1592,6 +1615,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._drafter_lease_zero: torch.Tensor | None = None
         self._drafter_task_args: TaskArgs | None = None
         self._markov_task_args: TaskArgs | None = None
+        self._bootstrap_one_l2_args: tuple[Any, ...] = ()
         self._fused_drafter_task_args: list[TaskArgs] = []
         self._fused_markov_task_args: list[TaskArgs] = []
         self._drafter_context_staging: dict[int, dict[str, torch.Tensor]] = {}
@@ -1923,11 +1947,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
     @staticmethod
     def prepared_decode_requires_token(prepared: object) -> bool:
         """A fully staged one-L2 snapshot reads its next token from device state."""
-        if (
-            isinstance(prepared, DSparkPreparedDecodePlan)
-            and prepared.bootstrap_request_ids
-        ):
-            return True
         return not (
             isinstance(prepared, DSparkPreparedDecodePlan)
             and prepared.dispatch_inputs is not None
@@ -2399,6 +2418,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     torch.bfloat16,
                     scope="drafter",
                 )
+        if self._compiled.bootstrap_one_l2 is not None:
+            self._bootstrap_one_l2_args = self._bind_one_l2_bootstrap_args()
         self._l3_shared_buffers_ready = True
 
     def _ensure_shared_host_allocation_before_worker(self, name: str) -> None:
@@ -2929,7 +2950,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 phase = "prefill" if callable_spec is self._compiled.prefill else "decode"
                 run_config = config if config is not None else self._l3_run_config
                 record = not bool(getattr(run_config, "enable_chip_swimlane", 0))
-                context = self._eplb.begin(phase, args[-2], args[-1], record=record)
+                param_names = callable_param_names(callable_spec)
+                if param_names:
+                    eplb_load = args[param_names.index("eplb_load")]
+                    eplb_control = args[param_names.index("eplb_control")]
+                else:
+                    eplb_load, eplb_control = args[-2], args[-1]
+                context = self._eplb.begin(phase, eplb_load, eplb_control, record=record)
         try:
             dispatch = super()._submit_l3(callable_spec, *args, config=config)
         except BaseException:
@@ -3103,6 +3130,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             task_args=args,
         )
         dispatch_args = self._grammar_dispatch_args(dispatch_args, args.names, constrained=False)
+        dispatch_args = align_positional_args(self._compiled.prefill, args.names, dispatch_args)
         self._trace_prefill_chunk(prepared.inputs, status="started")
         with profile_span("DSparkModelRunner.prefill.l3_dispatch", cat="executor",
                           args={"actual_tokens": max(prepared.inputs.actual_tokens), "async": True}):
@@ -3200,6 +3228,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             args = self._grammar_dispatch_args(
                 args, task_args.names, constrained=self._has_token_masks(batch)
             )
+            args = align_positional_args(self._compiled.prefill, task_args.names, args)
             self._trace_prefill_chunk(inputs, status="started")
             try:
                 with profile_span(
@@ -4075,9 +4104,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         if inputs is None or inputs.dispatch_args is None:
             raise RuntimeError("DSpark fused decode was not fully bound during prepare")
         self._ensure_l3_shared_buffers(model)
-        return self._ready_dispatch(batch, inputs)
+        return self._ready_dispatch(batch, prepared)
 
-    def _dispatch_ready_decode(self, batch, inputs):
+    def _dispatch_ready_decode(self, batch, prepared):
+        inputs = prepared.dispatch_inputs
         for request_id in inputs.request_ids:
             if not self._drafter_state(request_id).device_state_initialized:
                 raise RuntimeError(
@@ -4127,8 +4157,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             args = self._grammar_dispatch_args(
                 args, task_args.names, constrained=self._has_token_masks(batch)
             )
+            names = task_args.names
             if fused_device_state:
+                names = (*names, *_FUSED_STATE_NAMES)
                 args = (*args, *self._fused_decode_device_state_args(inputs.buffer_slot))
+            args = align_positional_args(self._compiled.decode, names, args)
             try:
                 with profile_span(
                     "DSparkModelRunner.decode.l3_dispatch",
@@ -4225,11 +4258,16 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             # Direct synchronous callers may bypass ``prepare_decode``; keep
             # that compatibility path outside the steady serving pipeline.
             args = self._bind_fused_decode_args(inputs)
-        names = tuple(
-            name for name in self._decode_task_args[inputs.buffer_slot].names
-            if name not in _DSPARK_FUSED_INTERNAL_PREPARE_NAMES
+        task_names = self._decode_task_args[inputs.buffer_slot].names
+        names = (
+            *(name for name in task_names
+              if name not in _DSPARK_FUSED_INTERNAL_PREPARE_NAMES and not name.startswith("eplb_")),
+            *_FUSED_STATE_NAMES, *_FUSED_PREPARE_NAMES,
+            *(f"draft_{name}" for name in (*_FUSED_DRAFTER_NAMES, *_FUSED_MARKOV_NAMES)),
+            *(name for name in task_names if name.startswith("eplb_")),
         )
         args = self._grammar_dispatch_args(args, names, constrained=self._has_token_masks(batch))
+        args = align_positional_args(self._compiled.decode, names, args)
         try:
             with profile_span(
                 "DSparkModelRunner.decode.l3_dispatch",
@@ -4327,36 +4365,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         markov_args = self._markov_dispatch_args(batch, task_args=markov_task_args)
         markov = dict(zip(markov_task_args.names, markov_args, strict=True))
 
-        drafter_order = (
-            "initial_hidden", "intermediate_hidden",
-            "main_proj_weight", "main_norm_weight",
-            "embedding_weight", "block_tables",
+        return (
+            *(drafter[name] for name in _FUSED_DRAFTER_NAMES),
+            *(markov[name] for name in _FUSED_MARKOV_NAMES),
         )
-        args = [drafter[name] for name in drafter_order]
-        args.extend(
-            drafter[name]
-            for name in (
-                "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
-                "wq_a", "wq_b", "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv",
-                "kv_caches", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
-                "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_w",
-                "gate_w", "gate_bias", "tid2eid",
-                "routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale",
-                "routed_w2", "routed_w2_scale",
-                "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale",
-                "shared_w2", "shared_w2_scale",
-                "hc_head_fn", "hc_head_scale", "hc_head_base", "head_hidden",
-            )
-        )
-        args.extend(
-            markov[name]
-            for name in (
-                "final_norm_weight", "lm_head_weight",
-                "markov_w1", "markov_w2", "confidence_head_weight",
-                "draft_token_ids", "confidence_probs",
-            )
-        )
-        return tuple(args)
 
     def _fused_decode_prepare_args(self, buffer_slot: int) -> tuple[Any, ...]:
         """Append group descriptors and resident RoPE tables for device prepare."""
@@ -6341,7 +6353,16 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 )
         return batch, context_rows
 
-    def _grant_prefill_generations(self, request_ids: Sequence[str]) -> None:
+    def _prefill_generation_row(self, generation: int) -> torch.Tensor:
+        grant = torch.zeros(DSPARK_STATE_META_WIDTH, dtype=torch.int32)
+        grant[DSparkStateMetaColumn.GENERATION] = generation
+        grant[DSparkStateMetaColumn.POSITION_LIMIT] = self._require_rope_tables().max_position
+        return grant
+
+    def _grant_prefill_generations(
+        self, request_ids: Sequence[str], *,
+        prepared_rows: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> None:
         """Publish lease ownership before any descriptor-driven device preparation."""
         layout = self._compiled.layout
         worker = self._shared_l3_worker()
@@ -6351,12 +6372,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             state = self._drafter_state(request_id)
             if state.prefill_generation_initialized:
                 continue
-            grant = torch.zeros(DSPARK_STATE_META_WIDTH, dtype=torch.int32)
-            grant[DSparkStateMetaColumn.GENERATION] = state.generation
-            grant[DSparkStateMetaColumn.POSITION_LIMIT] = self._require_rope_tables().max_position
-            empty_positions = torch.full((DSPARK_SLIDING_WINDOW,), -1, dtype=torch.int32)
+            if prepared_rows is None:
+                grant = self._prefill_generation_row(state.generation)
+                ring = torch.full((DSPARK_SLIDING_WINDOW,), -1, dtype=torch.int32)
+            else:
+                grant, ring = prepared_rows[request_id]
             for rank in range(state.group * layout.tp_size, (state.group + 1) * layout.tp_size):
-                for target, source in ((meta, grant), (positions, empty_positions)):
+                for target, source in ((meta, grant), (positions, ring)):
                     row_bytes = source.numel() * source.element_size()
                     worker.copy_to(
                         target.shards[rank].data_ptr, source.data_ptr(), row_bytes,
@@ -6543,7 +6565,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._bootstrap_prefill_requests(request_ids, sampled_token_ids)
 
     def _bootstrap_prefill_requests(
-        self, request_ids: Sequence[str], sampled_token_ids: Sequence[int]
+        self, request_ids: Sequence[str], sampled_token_ids: Sequence[int], *,
+        descriptor_rows: dict[str, torch.Tensor] | None = None,
     ) -> None:
         # The drafter seed ABI has one context/lease per group. Pack independent
         # groups together, then seed further requests in that group in later waves.
@@ -6569,11 +6592,15 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 waves.append([])
             waves[wave].append((request_id, int(token)))
         for wave in waves:
-            self._seed_prefill_wave(
-                [request_id for request_id, _ in wave], [token for _, token in wave]
-            )
+            ids = [request_id for request_id, _ in wave]
+            if self._compiled.bootstrap_metadata is not None:
+                self._run_device_bootstrap_wave(ids, descriptor_rows)
+            else:
+                self._seed_prefill_wave(ids, [token for _, token in wave])
 
-    def _stage_bootstrap_descriptors(self, request_ids: Sequence[str]) -> int:
+    def _stage_bootstrap_descriptors(
+        self, request_ids: Sequence[str], descriptor_rows: dict[str, torch.Tensor] | None = None,
+    ) -> int:
         batch = DSPARK_DRAFTER_BATCHES[0]
         rows = self._packed_host_prefix(self._prefill_prepare_buffers.bootstrap_descriptors, batch)
         rows.fill_(-1)
@@ -6587,19 +6614,17 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             if ordinal >= batch:
                 raise ValueError("Device bootstrap exceeds one TP group's padded batch")
             ordinals[state.group] = ordinal + 1
-            rows[state.group * tp:(state.group + 1) * tp, ordinal] = torch.tensor(
-                state.prefill_descriptor.to_row(), dtype=torch.int32
-            )
+            row = (torch.tensor(state.prefill_descriptor.to_row(), dtype=torch.int32)
+                   if descriptor_rows is None else descriptor_rows[request_id])
+            rows[state.group * tp:(state.group + 1) * tp, ordinal] = row
         return batch
 
-    def _prepare_device_bootstrap(self, request_ids: Sequence[str]) -> int:
-        batch = self._stage_bootstrap_descriptors(request_ids)
+    def _prepare_device_bootstrap(self, batch: int) -> None:
         rows = self._packed_host_prefix(self._prefill_prepare_buffers.bootstrap_descriptors, batch)
         self._run_l3(
             self._compiled.bootstrap_tokens, rows, self._prefill_prepared_device["sampled_ids"],
             self._stacked_device_prefix(self._device_scratch[("bootstrap", "next_prefill_tokens")], batch),
         )
-        return batch
 
     def _publish_device_bootstrap(self, request_ids: Sequence[str], batch: int) -> None:
         self._run_l3(
@@ -6619,7 +6644,9 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             state.device_draft_count = self._compiled.layout.draft_tokens if state.prefill_descriptor.bootstrap_valid else 0
             state.proposed_tokens += state.device_draft_count
 
-    def _run_device_bootstrap_wave(self, request_ids: Sequence[str]) -> None:
+    def _run_device_bootstrap_wave(
+        self, request_ids: Sequence[str], descriptor_rows: dict[str, torch.Tensor] | None,
+    ) -> None:
         """Skip inactive draft waves while still committing sample-only anchors."""
         from pypto_serving.model.deepseek_dspark.task_args import bootstrap_metadata_specs
 
@@ -6644,14 +6671,14 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         if os.environ.get("PYPTO_DSPARK_TRACE_PREFILL") == "1":
             logger.info("DSpark bootstrap wave: requests=%d draft_requests=%d action=%s",
                         len(request_ids), active_count, "draft" if active_count else "publish_only")
+        batch = self._stage_bootstrap_descriptors(request_ids, descriptor_rows)
         if not active_count:
-            batch = self._stage_bootstrap_descriptors(request_ids)
             self._publish_device_bootstrap(request_ids, batch)
             return
         if self._compiled.bootstrap_one_l2 is not None:
             self._run_one_l2_bootstrap_wave(request_ids)
             return
-        batch = self._prepare_device_bootstrap(request_ids)
+        self._prepare_device_bootstrap(batch)
         metadata = {
             name: self._device_scratch[("bootstrap_meta", name)]
             for name in bootstrap_metadata_specs(self._compiled.layout)
@@ -6676,11 +6703,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._run_drafter_and_markov(batch, context_rows, target_hidden=context, bootstrap=True)
         self._publish_device_bootstrap(request_ids, batch)
 
-    def _run_one_l2_bootstrap_wave(self, request_ids: Sequence[str]) -> None:
-        """Bind all bootstrap stages to one L2 program per rank."""
+    def _bind_one_l2_bootstrap_args(self) -> tuple[Any, ...]:
+        """Bind fixed bootstrap views after their shared buffers are materialized."""
         from pypto_serving.model.deepseek_dspark.task_args import bootstrap_metadata_specs
 
-        batch = self._stage_bootstrap_descriptors(request_ids)
+        batch = DSPARK_DRAFTER_BATCHES[0]
         context_rows = DSPARK_SLIDING_WINDOW // self._compiled.layout.tp_size * batch
         context = self._device_scratch[("prefill_state", "context")]
         drafter_args = dict(zip(
@@ -6721,9 +6748,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             args[name] = metadata[name]
         program = self._compiled.bootstrap_one_l2
         parameter_infos = program.compiled._get_metadata()[0]
-        self._run_l3(program, *(
-            args[name.partition("__ssa_v")[0]] for name in (info.name for info in parameter_infos)
-        ))
+        return tuple(args[info.name.partition("__ssa_v")[0]] for info in parameter_infos)
+
+    def _run_one_l2_bootstrap_wave(self, request_ids: Sequence[str]) -> None:
+        self._run_l3(self._compiled.bootstrap_one_l2, *self._bootstrap_one_l2_args)
         for request_id in request_ids:
             state = self._drafter_state(request_id)
             descriptor = state.prefill_descriptor
@@ -6739,9 +6767,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self, request_ids: Sequence[str], sampled_token_ids: Sequence[int]
     ) -> None:
         """Seed at most one request per TP group using independent prompt tails."""
-        if self._compiled.bootstrap_metadata is not None:
-            self._run_device_bootstrap_wave(request_ids)
-            return
         layout = self._compiled.layout
         tp = layout.tp_size
         rows_by_rank: list[list[DSparkDrafterRequestRow]] = [[] for _ in range(layout.ranks)]
@@ -6749,7 +6774,9 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         tails: dict[int, tuple[torch.Tensor | None, torch.Tensor]] = {}
         device_tail = self._compiled.prefill_capture is not None
         device_bootstrap = self._compiled.prefill_publish is not None
-        bootstrap_batch = self._prepare_device_bootstrap(request_ids) if device_bootstrap else None
+        bootstrap_batch = self._stage_bootstrap_descriptors(request_ids) if device_bootstrap else None
+        if bootstrap_batch is not None:
+            self._prepare_device_bootstrap(bootstrap_batch)
         max_position = self._require_rope_tables().max_position
         for request_id, token in zip(request_ids, sampled_token_ids, strict=True):
             state = self._drafter_state(request_id)
@@ -6986,12 +7013,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         drafter_args = self._drafter_dispatch_args(
             batch, context_rows, target_hidden=target_hidden, bootstrap=bootstrap
         )
+        names = self._drafter_task_args.names
         if self._compiled.draft_device_state_fused:
             markov_args = self._markov_dispatch_args(batch, bootstrap=bootstrap)
             # head_hidden and the three request selectors are already part of
             # the drafter ABI; the fused L3 consumes the remaining Markov ABI.
-            markov_tail = tuple(
-                arg
+            markov_tail = {
+                name: arg
                 for name, arg in zip(
                     self._markov_task_args.names, markov_args, strict=True
                 )
@@ -7002,7 +7030,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     "last_sampled",
                     "next_prefill_tokens",
                 }
-            )
+            }
             state_buffer_slot = 0 if buffer_slot is None else buffer_slot
             state_buffers = self._dspark_state_buffers[state_buffer_slot]
             if rows_by_rank is None:
@@ -7060,17 +7088,14 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 state_tokens,
                 state_meta,
             )
-            self._run_l3(
-                self._compiled.drafter,
-                *drafter_args,
-                *markov_tail,
-                *state_args,
-                config=self._drafter_run_config,
-            )
-            return
-        if self._compiled.markov is None:
+            names = (*names, *markov_tail, *_FUSED_STATE_NAMES[:4])
+            drafter_args = (*drafter_args, *markov_tail.values(), *state_args)
+        elif self._compiled.markov is None:
             raise RuntimeError("DSpark speculation requires the markov program")
+        drafter_args = align_positional_args(self._compiled.drafter, names, drafter_args)
         self._run_l3(self._compiled.drafter, *drafter_args, config=self._drafter_run_config)
+        if self._compiled.draft_device_state_fused:
+            return
         markov_args = self._markov_dispatch_args(batch, bootstrap=bootstrap)
         self._run_l3(self._compiled.markov, *markov_args, config=self._markov_run_config)
 
@@ -7360,6 +7385,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         for task_args in self._decode_task_args:
             task_args.close()
         self._decode_task_args = []
+        self._bootstrap_one_l2_args = ()
         self._decode_table_rows.clear()
         self._default_grammar_args.clear()
         # Speculative resources: the executor retains its runners, so

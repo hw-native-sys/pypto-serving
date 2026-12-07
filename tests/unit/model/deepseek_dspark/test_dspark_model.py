@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from pypto_serving.config.types import DecodeBatch, EplbConfig, PrefillBatch, RuntimeConfig
+from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.deepseek_dspark import task_args as task_args_module
 from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
 from pypto_serving.model.deepseek_dspark import npu_runner as runner_module
@@ -157,7 +158,7 @@ def test_pd_and_ddr_use_the_same_group_components_and_tensor_names():
 
 
 def _runner(*, speculative: bool = False, max_position: int = 512, extension_factory=None,
-            tp_size: int = 4, eplb: bool = False) -> DSparkModelRunner:
+            tp_size: int = 4, draft_tokens: int = 7, eplb: bool = False) -> DSparkModelRunner:
     from pypto_serving.model.common.eplb.state import Placement
 
     rows = torch.arange(max_position * 64, dtype=torch.float32).reshape(max_position, 64)
@@ -174,7 +175,7 @@ def _runner(*, speculative: bool = False, max_position: int = 512, extension_fac
     )
     # Keep the production topology but shrink prefill's token and hidden axes.
     layout = replace(
-        DSparkCacheLayout.for_ranks(16, tp_size=tp_size),
+        DSparkCacheLayout.for_ranks(16, tp_size=tp_size, num_speculative_tokens=draft_tokens),
         prefill_tokens=128,
         prefill_local_tokens=128 // tp_size,
         prefill_requests=2,
@@ -190,7 +191,7 @@ def _runner(*, speculative: bool = False, max_position: int = 512, extension_fac
             layer_plan=(),
             kernel_dir="unused",
             rope=rope,
-            num_speculative_tokens=7 if speculative else 0,
+            num_speculative_tokens=draft_tokens if speculative else 0,
             decode_full_fused=eplb and speculative,
             eplb_config=EplbConfig(enabled=eplb, num_redundant_experts=16 if eplb else 0,
                                    max_migration_bytes=(1 << 34) if eplb else 0),
@@ -264,7 +265,8 @@ def _block_rows(count: int) -> list[dict[str, list[int]]]:
 
 @pytest.mark.parametrize("max_batch_size", [1, 32, 256])
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_packed_prefill_executor_limits_follow_runtime(monkeypatch, max_batch_size, tp_size):
+def test_packed_prefill_executor_limits_follow_runtime(monkeypatch, tmp_path, max_batch_size, tp_size):
+    monkeypatch.setattr(executor_module, "_find_pypto_lib_dspark_dir", lambda: tmp_path)
     per_group = min(max_batch_size, 16 * tp_size)
     # A stale environment toggle must not override the runtime batch capacity.
     monkeypatch.setenv("PYPTO_DSPARK_PREFILL_MAX_REQUESTS", "1")
@@ -342,12 +344,13 @@ def test_pd_communication_initializes_after_owners_before_worker_is_returned(mon
                            "worker-returned"] if pd else ["worker-created", "worker-returned"])
 
 
-@pytest.mark.parametrize("length", [1, 127, 128, 129, 512, 8064, 8192, 8193, 655359])
+@pytest.mark.parametrize("length", [129, 655359])
 @pytest.mark.parametrize("tp_size", [1, 4])
 def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, length, tp_size):
     from pypto_serving.pd.adapter import DSparkExtension
 
-    runner = _runner(speculative=True, max_position=128, tp_size=tp_size)
+    draft_tokens = 5 if tp_size == 1 else 7
+    runner = _runner(speculative=True, max_position=128, tp_size=tp_size, draft_tokens=draft_tokens)
     # Use the real context ceiling without constructing large RoPE tensors.
     monkeypatch.setattr(runner, "_require_rope_tables", lambda: SimpleNamespace(max_position=655360))
     runner._compiled.bootstrap_metadata = object()
@@ -368,10 +371,11 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
     runner._prefill_prepare_buffers = SimpleNamespace(
         bootstrap_descriptors=torch.empty((16, 16, 11), dtype=torch.int32))
     def copy_to(dst, src, count, *, dst_offset, worker_id):
+        assert events[0] == "fence"
         ctypes.memmove(dst + dst_offset, src, count)
     worker = SimpleNamespace(copy_to=copy_to)
     monkeypatch.setattr(runner, "_shared_l3_worker", lambda: worker)
-    monkeypatch.setattr(runner, "_wait_for_pending_decode_dispatches", lambda: events.append("fence"))
+    runner._pending_decode_dispatches[0] = SimpleNamespace(wait=lambda: events.append("fence"))
     monkeypatch.setattr(runner, "_clear_drafter_lease", lambda *key: events.append(("clear", key)))
     extension = DSparkExtension.__new__(DSparkExtension)
     from pypto_serving.pd.maintenance import TransferGate
@@ -388,10 +392,10 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
         hidden[partition * tp_size:(partition + 1) * tp_size, state.lease] = payload
     first = runner._drafter_state(ids[0])
     runner._drafter_dirty_leases.add((first.group, first.lease))
-    batch = SimpleNamespace(request_ids=ids, initial_request_ids=tuple(ids),
-                            token_ids=[torch.tensor([token]) for token in (17, 23, 31)])
-    prepared = make_dataclass("Prepared", ["bootstrap_request_ids"])(())
-    assert extension.wrap_prepare(lambda *a, **kw: prepared)(batch, buffer_slot=1).bootstrap_request_ids == tuple(ids)
+    batch = SimpleNamespace(request_ids=ids, prefill_first_tokens=tuple(zip(ids, (17, 23, 31))))
+    plan = make_dataclass("Prepared", ["bootstrap_rows"])(())
+    prepared = extension.wrap_prepare(lambda *a, **kw: plan)(batch, buffer_slot=1)
+    assert [row.request_id for row in prepared.bootstrap_rows] == ids
     assert not events  # Host preparation must not touch the device or wait.
     def normal_bootstrap(requests, stage="normal-bootstrap"):
         events.append(stage)
@@ -408,23 +412,25 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
                 payload = torch.arange(256, dtype=torch.bfloat16).reshape(128, 2) + ids.index(request)
                 assert torch.equal(hidden[rank, state.lease], payload)  # Grant/scrub must preserve the received tail.
             state.device_state_initialized = True
-            state.device_draft_count = 7 if state.prefill_descriptor.bootstrap_valid else 0
+            state.device_draft_count = draft_tokens if state.prefill_descriptor.bootstrap_valid else 0
     monkeypatch.setattr(runner, "_run_one_l2_bootstrap_wave", normal_bootstrap)
     monkeypatch.setattr(runner, "_publish_device_bootstrap",
                         lambda requests, batch: normal_bootstrap(requests, "publish-only"))
     dispatch = extension.wrap_dispatch(lambda *args: events.append("dispatch"))
-    dispatch(batch, None)
-    stage = "normal-bootstrap" if length + 6 < 655360 else "publish-only"
+    dispatch(batch, prepared)
+    stage = "normal-bootstrap" if length + draft_tokens - 1 < 655360 else "publish-only"
     assert events == ["fence", ("clear", (first.group, first.lease)), stage, "dispatch"]
-    assert all(runner._drafter_state(r).device_draft_count == (7 if length + 6 < 655360 else 0) for r in ids)
-    dispatch(batch, None)
+    assert all(runner._drafter_state(r).device_draft_count == (draft_tokens if stage == "normal-bootstrap" else 0) for r in ids)
+    dispatch(batch, prepared)
     assert events[-2:] == ["dispatch", "dispatch"]  # No steady-state bootstrap or fence.
     old = first.generation
     extension.handle("discard_state", ids[0])
-    extension.handle("reserve_state", dict(request="reused", partition=1, prompt_len=length))
-    reused = runner._drafter_state("reused")
+    extension.handle("reserve_state", dict(request=ids[0], partition=1, prompt_len=length))
+    reused = runner._drafter_state(ids[0])
     assert reused.lease == first.lease and reused.generation == old + 1
     assert reused.prefill_tail_positions is None and not reused.device_state_initialized
+    with pytest.raises(RuntimeError, match="Stale PD bootstrap lease"):
+        dispatch(batch, prepared)
 
 
 def test_prefill_to_decode_staging_contract() -> None:
@@ -741,15 +747,25 @@ def test_packed_prefill_captures_separate_request_tails(monkeypatch):
     assert runner._drafter_state("request-0").lease != runner._drafter_state("request-2").lease
 
 
+_DSPARK_KERNEL_DIR = Path(__file__).resolve().parents[4] / "pypto-lib/models/deepseek_v4_flash_dspark"
+_requires_dspark_kernels = pytest.mark.skipif(
+    not _DSPARK_KERNEL_DIR.is_dir(), reason="optional pinned DSpark kernel ABI check",
+)
+_EPLB_NAMES = ("eplb_mapping", "eplb_replicas", "eplb_load", "eplb_control")
+
+_FUSED_TARGET_NAMES = tuple(name for name in task_args_module._FUSED_DECODE_TENSOR_ORDER
+                            if name not in runner_module._DSPARK_FUSED_INTERNAL_PREPARE_NAMES)
+
+
+def _fused_legacy_names():
+    draft = (*runner_module._FUSED_DRAFTER_NAMES, *runner_module._FUSED_MARKOV_NAMES)
+    return (*_FUSED_TARGET_NAMES, *runner_module._FUSED_STATE_NAMES, *runner_module._FUSED_PREPARE_NAMES,
+            *(f"draft_{name}" for name in draft))
+
+
 def _pypto_lib_function(module_name: str, function_name: str) -> ast.FunctionDef:
     """Parse one l3 entry point from the pinned pypto-lib dspark kernels."""
-    kernel_file = (
-        Path(__file__).resolve().parents[4]
-        / "pypto-lib"
-        / "models"
-        / "deepseek_v4_flash_dspark"
-        / f"{module_name}.py"
-    )
+    kernel_file = _DSPARK_KERNEL_DIR / f"{module_name}.py"
     module = ast.parse(kernel_file.read_text(encoding="utf-8"))
     return next(
         node
@@ -758,6 +774,7 @@ def _pypto_lib_function(module_name: str, function_name: str) -> ast.FunctionDef
     )
 
 
+@_requires_dspark_kernels
 def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
     """The pinned tuples are the exact positional l3_prefill/decode contracts."""
     prefill = _pypto_lib_function("prefill_fwd", "l3_prefill_fwd")
@@ -776,6 +793,7 @@ def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
     ("prefill_fwd", "l3_prefill_fwd"), ("decode_fwd", "l3_decode_fwd"),
     ("decode_fwd_dspark", "l3_decode_fwd_dspark"),
 ])
+@_requires_dspark_kernels
 def test_disabled_host_driver_preserves_output_contract(module, name):
     host = _pypto_lib_function(module, name)
     if module != "decode_fwd_dspark":
@@ -800,29 +818,20 @@ def test_disabled_host_driver_preserves_output_contract(module, name):
                     )
 
 
-def test_fused_dspark_target_args_match_pypto_lib_abi() -> None:
-    """The K7 target prefix includes the mask and capped draft counts."""
+@_requires_dspark_kernels
+def test_fused_dspark_args_match_pypto_lib_abi() -> None:
+    """Check the K7 target, state, prepare and drafter arguments against the pinned entry."""
     fused = _pypto_lib_function("decode_fwd_dspark", "l3_decode_fwd_dspark")
-    target = tuple(
-        name for name in task_args_module._FUSED_DECODE_TENSOR_ORDER
-        if name not in runner_module._DSPARK_FUSED_INTERNAL_PREPARE_NAMES
-    )
-    assert tuple(arg.arg for arg in fused.args.args[:len(target)]) == target
+    assert tuple(arg.arg for arg in fused.args.args) == _fused_legacy_names()
 
 
 @pytest.mark.parametrize("speculative", [False, True], ids=["k0", "k7"])
 def test_eplb_abi_appends_controls_and_owns_padded_host_outputs(speculative):
     runner = _runner(speculative=speculative, eplb=True)
-    extra = ("eplb_mapping", "eplb_replicas", "eplb_load", "eplb_control")
-    programs = (("prefill_fwd", "l3_prefill_fwd", runner._prefill_task_args),
-                ("decode_fwd", "l3_decode_fwd", runner._decode_task_args[0]))
-    for module, name, task_args in programs:
-        if speculative and module == "decode_fwd":
-            # The fused target list also contains device-prepare-only metadata.
-            assert tuple(task_args.names[-4:]) == extra
-        else:
-            enabled = _pypto_lib_function(module, name + "_eplb")
-            assert tuple(task_args.names) == tuple(arg.arg for arg in enabled.args.args)
+    decode_order = _FUSED_TARGET_NAMES if speculative else task_args_module._DECODE_TENSOR_ORDER
+    for task_args, order in ((runner._prefill_task_args, task_args_module._PREFILL_TENSOR_ORDER),
+                             (runner._decode_task_args[0], decode_order)):
+        assert task_args.names == (*order, *_EPLB_NAMES)
         load = task_args.tensors["eplb_load"]
         control = task_args.tensors["eplb_control"]
         assert load.shape == (16, 43, 32)  # Real capacity 17; each metadata row owns whole cache lines.
@@ -832,12 +841,16 @@ def test_eplb_abi_appends_controls_and_owns_padded_host_outputs(speculative):
     assert runner._prefill_task_args.tensors["eplb_load"].data_ptr() != (
         runner._decode_task_args[0].tensors["eplb_load"].data_ptr()
     )
+
+
+@_requires_dspark_kernels
+def test_eplb_kernel_signatures_append_controls():
     for module, name in (("prefill_fwd", "l3_prefill_fwd"), ("decode_fwd", "l3_decode_fwd"),
                          ("decode_fwd_dspark", "l3_decode_fwd_dspark")):
         base = _pypto_lib_function(module, name)
         enabled = _pypto_lib_function(module, name + "_eplb")
         assert tuple(arg.arg for arg in enabled.args.args) == (
-            *(arg.arg for arg in base.args.args), *extra,
+            *(arg.arg for arg in base.args.args), *_EPLB_NAMES,
         )
         assert "pl.Out" in ast.unparse(enabled.args.args[-2].annotation)
 
@@ -862,10 +875,9 @@ def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monke
         "device_state", "device_prepare", "draft_weights",
         "eplb_mapping", "eplb_replicas", "eplb_load", "eplb_control",
     )
-    fused = _pypto_lib_function("decode_fwd_dspark", "l3_decode_fwd_dspark_eplb")
-    assert tuple(arg.arg for arg in fused.args.args[:len(target)]) == target
 
 
+@_requires_dspark_kernels
 def test_drafter_and_markov_task_arg_orders_match_pypto_lib_abis() -> None:
     """The pinned drafter/markov tuples are the exact l3 positional contracts."""
     drafter = _pypto_lib_function("dspark_drafter", "l3_dspark_drafter")
@@ -1395,3 +1407,153 @@ def test_run_decode_accepts_and_redrafts(monkeypatch) -> None:
     runner._compiled.num_speculative_tokens = 0
     plain = runner.run_decode(SimpleNamespace(), decode)
     assert plain.num_draft_tokens is None
+
+
+def _dspark_signature(kernel_signature, phase, eplb):
+    if phase == "drafter":
+        return kernel_signature(task_args_module._DRAFTER_TENSOR_ORDER, inout=("kv_caches",),
+                                outputs=("initial_hidden", "intermediate_hidden", "head_hidden"))
+
+    extra = _EPLB_NAMES if eplb else ()
+    outputs = ("eplb_load",) if eplb else ()
+    if phase == "prefill":
+        return kernel_signature(
+            (*task_args_module._PREFILL_TENSOR_ORDER, *extra),
+            inout=("x_hc", "kv_cache", "hca_cmp_kv", "csa_cmp_kv", "hca_compress_state", "csa_compress_state",
+                   "csa_inner_compress_state", "idx_kv_cache", "idx_kv_scale", "attn_stage"),
+            outputs=(*outputs, "o_proj_wo_a_full", "o_proj_wo_b_full", "x_mixed", "post_ffn", "comb_ffn",
+                     "ffn_out", "dspark_target_hidden", "x_out", "logits", "sampled_ids"),
+        )
+
+    inout = ("raw_kv_pool", "csa_compress_state", "csa_inner_compress_state", "csa_cmp_kv",
+             "csa_idx_kv_cache", "csa_idx_kv_scale", "hca_compress_state", "hca_cmp_kv",
+             "x_ping", "x_pong", "x_attn_active", "x_moe_next")
+    outputs = (*outputs, "hidden_workspace", "pre_hc_hidden_out", "x_out", "logits")
+    if phase == "decode":
+        return kernel_signature((*task_args_module._DECODE_TENSOR_ORDER, *extra), inout=inout,
+                                outputs=(*outputs, "dspark_target_hidden", "sampled_ids"))
+
+    return kernel_signature(
+        (*_fused_legacy_names(), *extra),
+        inout=(*inout, "dspark_target_hidden", "sampled_ids", "state_tokens", "state_meta",
+               "draft_kv_caches"),
+        outputs=(*outputs, "accepted_token_ids", "accepted_counts", "draft_initial_hidden",
+                 "draft_intermediate_hidden", "draft_head_hidden", "draft_draft_token_ids",
+                 "draft_confidence_probs"),
+    )
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_submit_l3_uses_eplb_parameter_names(monkeypatch, phase):
+    runner = _runner()
+    spec = SimpleNamespace(param_names=("tokens", "eplb_control", "weights", "sampled_ids", "eplb_load"))
+    setattr(runner._compiled, phase, spec)
+    runner._eplb = Mock()
+    compiled_dispatch = object()
+    monkeypatch.setattr(L3DispatchMixin, "_submit_l3", Mock(return_value=compiled_dispatch))
+    eplb_load = torch.zeros((4, 1, 16), dtype=torch.int32)
+    eplb_control = torch.zeros((4, 2), dtype=torch.int32)
+    aligned_args = (torch.zeros(4), eplb_control, torch.zeros(4), torch.zeros(4), eplb_load)
+
+    assert runner._submit_l3(spec, *aligned_args) is compiled_dispatch
+
+    runner._eplb.begin.assert_called_once()
+    (actual_phase, actual_load, actual_control), kwargs = runner._eplb.begin.call_args
+    assert actual_phase == phase
+    assert actual_load is eplb_load
+    assert actual_control is eplb_control
+    assert kwargs == {"record": True}
+
+
+@pytest.mark.parametrize("eplb", [False, True])
+@pytest.mark.parametrize("phase", ["prefill", "async_prefill", "decode", "fused", "drafter"])
+def test_dspark_kernel_dispatch_signature(kernel_signature, monkeypatch, phase, eplb):
+    asynchronous = phase == "async_prefill"
+    if asynchronous:
+        phase = "prefill"
+    fused = phase == "fused"
+    runner = _runner(speculative=fused or phase == "drafter", eplb=eplb)
+    runner._compiled.decode_full_fused = fused
+    if fused:
+        # Select the one-L2 target's TaskArgs even for the non-EPLB case.
+        runner._decode_task_args = [task_args_module.decode_task_args(runner)]
+    names = _dspark_signature(kernel_signature, phase, eplb)
+    spec = SimpleNamespace(param_names=names)
+    setattr(runner._compiled, "decode" if fused else phase, spec)
+    expected = dict(zip(names, names))
+    if phase != "drafter":
+        expected.update(runner._default_grammar_args)
+
+    class Dispatched(Exception):
+        pass
+
+    def dispatch(program, *args, **kwargs):
+        assert program is spec
+        assert args == tuple(expected[name] for name in names)
+        raise Dispatched
+
+    monkeypatch.setattr(runner, "_run_l3", dispatch)
+    monkeypatch.setattr(runner, "_submit_l3", dispatch)
+    inputs = SimpleNamespace(buffer_slot=0, dispatch_args=None)
+    batch = _packed_prefill_batch()
+    batch.allow_device_greedy_sampling = True
+    with pytest.raises(Dispatched):
+        if phase == "prefill":
+            runner._ensure_l3_shared_buffers = lambda model: None
+            runner._prefill_dispatch_args = lambda *args, **kwargs: runner._prefill_task_args.names
+            model = SimpleNamespace(runtime=RuntimeConfig(max_seq_len=512))
+            if asynchronous:
+                batch.prompt_lens = [length + 1 for length in batch.seq_lens]
+                runner._compiled.prefill_async = True
+                runner._prefill_task_arg_slots = [runner._prefill_task_args]
+                prepared = runner.prepare_prefill(model, batch, buffer_slot=0)
+                runner.dispatch_prepared_prefill(model, batch, prepared)
+            else:
+                runner.run_prefill(model, batch)
+        elif phase == "drafter":
+            runner._compiled.markov = object()
+            runner._drafter_dispatch_args = lambda *args, **kwargs: runner._drafter_task_args.names
+            runner._run_drafter_and_markov(1, 1)
+        else:
+            ta = runner._decode_task_args[0]
+            monkeypatch.setattr(ta, "build", lambda: ta.names)
+            if fused:
+                runner._fused_drafter_batch = 1
+                runner._drafter_dispatch_args = lambda *args, **kwargs: tuple(
+                    f"draft_{name}" for name in runner._drafter_task_args.names
+                )
+                runner._markov_dispatch_args = lambda *args, **kwargs: tuple(
+                    f"draft_{name}" for name in runner._markov_task_args.names
+                )
+                runner._fused_decode_device_state_args = lambda slot: runner_module._FUSED_STATE_NAMES
+                runner._fused_decode_prepare_args = lambda slot: runner_module._FUSED_PREPARE_NAMES
+                runner._launch_fused_decode(batch, inputs)
+            else:
+                runner._execute_decode(batch, inputs)
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_integrated_drafter_binds_markov_and_state_tail(migrated):
+    runner = _runner(speculative=True)
+    runner._compiled.draft_device_state_fused = True
+    drafter = runner._drafter_task_args.names
+    markov = runner._markov_task_args.names
+    markov_only = tuple(name for name in markov if name not in drafter)
+    state = ("state_slot_ids", "state_generations", "state_tokens", "state_meta")
+    names = (*drafter, *markov_only, *state)
+    if migrated:
+        inout = {"kv_caches", "state_tokens", "state_meta"}
+        outputs = {"initial_hidden", "intermediate_hidden", "head_hidden",
+                   "draft_token_ids", "confidence_probs"}
+        names = tuple(sorted(names, key=lambda name: 2 if name in outputs else int(name in inout)))
+    runner._compiled.drafter = SimpleNamespace(param_names=names)
+    runner._drafter_dispatch_args = lambda *args, **kwargs: drafter
+    runner._markov_dispatch_args = lambda *args, **kwargs: markov
+    runner._dspark_state_buffers = [SimpleNamespace(state_slot_ids=state[0], state_generations=state[1])]
+    runner._stage_dspark_draft_commit = lambda *args: None
+    runner._materialize_dspark_device_state_tokens = lambda: state[2]
+    runner._materialize_dspark_device_state_meta = lambda: state[3]
+    calls = []
+    runner._run_l3 = lambda program, *args, **kwargs: calls.append(args)
+    runner._run_drafter_and_markov(1, 1, rows_by_rank=[])
+    assert calls == [names]

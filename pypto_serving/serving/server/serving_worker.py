@@ -488,6 +488,9 @@ class WorkerProcess:
                 barrier.completed.wait()
                 continue
             if isinstance(cmd, ControlCommand):
+                if self._services is not None and self._services.is_host_only_command(cmd.operation):
+                    self._handle_control_command(cmd)
+                    continue
                 barrier = _ControlBarrier(command=cmd, completed=threading.Event())
                 output_work_queue.put(barrier)
                 barrier.completed.wait()
@@ -976,7 +979,7 @@ class WorkerProcess:
             )
 
     def _handle_control_command(self, cmd: ControlCommand) -> None:
-        """Run a worker-owned PD operation after all older device work settles."""
+        """Run a PD operation at its ordered Worker control point."""
         error = None
         payload = b""
         try:
@@ -1285,19 +1288,6 @@ class WorkerProcess:
                 pr.request_id: self._sampling_params(pr.request_id) for pr in terminal
             }
 
-    @staticmethod
-    def _require_v41_dspark_stages(runtime_model, batch, *, phase: str) -> None:
-        """Reject V4.1 speculative work before it falls back to target-only dispatch."""
-        extra = getattr(runtime_model, "extra", {})
-        runtime = getattr(runtime_model, "runtime", None)
-        if (isinstance(extra, dict) and extra.get("family") == "deepseek_v41"
-                and getattr(runtime, "num_speculative_tokens", 0) == 5
-                and batch.dspark_stages is None):
-            raise RuntimeError(
-                f"V4.1 DSpark {phase} requires lowered dspark_stages; "
-                "ordinary target-only dispatch is not a valid fallback"
-            )
-
     def _batch_prefill(
         self,
         scheduled: list[PrefillRequest],
@@ -1543,19 +1533,8 @@ class WorkerProcess:
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
             if prepared_decode is None:
-                if (isinstance(getattr(runtime_model, "extra", None), dict)
-                        and runtime_model.extra.get("family") == "deepseek_v41"
-                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
-                    lower = getattr(self.executor, "lower_dspark_decode_batch", None)
-                    if not callable(lower):
-                        self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
-                    batch.dspark_stages = lower(runtime_model, batch)
-                self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
-                if batch.dspark_stages is None:
-                    decode_result = self.executor.run_decode(runtime_model, batch)
-                else:
-                    decode_result = self.executor.run_dspark_decode_batch(batch)
+                decode_result = self.executor.run_decode(runtime_model, batch)
             else:
                 if prepared_decode.error is not None:
                     raise RuntimeError(prepared_decode.error)

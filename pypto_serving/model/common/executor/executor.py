@@ -228,13 +228,3 @@ class ModelExecutor(ABC):
     def run_decode(self, model: RuntimeModel, batch: DecodeBatch) -> DecodeResult:
         """Run one decode step for active requests and return next-token logits."""
         raise NotImplementedError
-
-    def run_dspark_decode_batch(self, batch: DecodeBatch) -> DecodeResult:
-        """Run a pre-lowered DSpark target/accept/draft/Markov round."""
-        raise NotImplementedError(f"{type(self).__name__} does not support DSpark decode")
-
-    def lower_dspark_decode_batch(
-        self, model: RuntimeModel, batch: DecodeBatch,
-    ) -> object:
-        """Return a complete DSpark decode payload for one serving batch."""
-        raise NotImplementedError(f"{type(self).__name__} does not support DSpark lowering")

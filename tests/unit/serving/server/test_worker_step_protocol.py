@@ -31,6 +31,7 @@ from pypto_serving.serving.sched.scheduler import (
 )
 from pypto_serving.serving.server import serving_worker
 from pypto_serving.serving.server.ipc import (
+    ControlCommand,
     DecodeRequest,
     NewRequestData,
     PrefillRequest,
@@ -39,6 +40,7 @@ from pypto_serving.serving.server.ipc import (
     StepResult,
     ShutdownCommand,
     decode_command,
+    decode_control_result,
     decode_result,
     encode_command,
 )
@@ -1002,6 +1004,25 @@ def test_worker_routes_decode_failures_through_device_fifo():
     assert isinstance(second, serving_worker._CompletedStepOutput)
     assert second.result.error == "malformed"
     assert isinstance(output_work_queue.get_nowait(), ShutdownCommand)
+
+
+def test_pd_host_reservation_bypasses_the_output_reclaim_lane():
+    from pypto_serving.pd.worker import Services
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = Services.__new__(Services)
+    worker._services.handle_command = lambda operation, _: operation.encode()
+    worker.profile_output_queue = Queue()
+    commands = Queue()
+    commands.put((ControlCommand(1, "reserve_state"), None, {}))
+    commands.put((ShutdownCommand(), None, {}))
+
+    def publish(output):
+        assert isinstance(output, ShutdownCommand), "reservation must not wait on an output barrier"
+
+    worker._device_execution_loop(commands, SimpleNamespace(put=publish))
+    reply = decode_control_result(worker.profile_output_queue.get_nowait())
+    assert (reply.command_id, reply.payload, reply.error) == (1, b"reserve_state", None)
 
 
 def test_worker_reclaims_device_accepted_tokens_after_request_cache_release():

@@ -17,11 +17,11 @@ import pytest
 import torch
 from pypto.runtime import DeviceTensor
 
-from pypto_serving.model.deepseek_v41.npu_runner import (
+from pypto_serving.model.deepseek_v41.resident_resources import (
     ResidentDSparkEmbedding,
     ResidentDSparkWeights,
-    _prefetch_layer_slices,
 )
+from pypto_serving.model.deepseek_v41.npu_runner import _prefetch_layer_slices
 from pypto_serving.model.deepseek_v41.weight_loader import (
     _ALL,
     _SINGLE,

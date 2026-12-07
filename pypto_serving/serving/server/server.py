@@ -662,14 +662,20 @@ class ServingServer:
         kwargs["add_generation_prompt"] = True
         return self.engine.tokenizer.apply_chat_template(hf_messages, **kwargs)
 
-    @staticmethod
-    def _chat_kwargs(chat_template_kwargs: dict | None, reasoning_effort: str | None) -> dict:
+    def _chat_kwargs(self, chat_template_kwargs: dict | None, reasoning_effort: str | None) -> dict:
         kwargs = dict(chat_template_kwargs or {})
+        deepseek_v4 = getattr(self.engine.tokenizer, "output_parser_id", None) == "deepseek_v4"
+        if deepseek_v4:
+            # The V4 template only uses the boolean thinking flags.
+            kwargs.pop("thinking_mode", None)
+            if reasoning_effort is None:
+                template_effort = kwargs.get("reasoning_effort")
+                reasoning_effort = template_effort if isinstance(template_effort, str) else "high"
         if reasoning_effort is not None:
             if reasoning_effort == "none":
                 kwargs["enable_thinking"] = False
                 kwargs["thinking"] = False
-            else:
+            elif not deepseek_v4 or "thinking" not in kwargs:
                 kwargs.setdefault("enable_thinking", True)
             kwargs["reasoning_effort"] = reasoning_effort
         return kwargs

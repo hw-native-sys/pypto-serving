@@ -37,6 +37,29 @@ ROOT = Path(__file__).resolve().parents[1]
 QWEN3_KERNEL_DIR = ROOT / "pypto-lib" / "models" / "qwen3" / "14b"
 
 
+# Kernel-side names are independent of the runner's TaskArgs aliases.
+_QWEN_WEIGHTS = ("input_rms_weight", "wq", "wk", "wv", "q_norm_weight", "k_norm_weight")
+_QWEN_TAIL_WEIGHTS = (
+    "wo", "w_gate", "w_up", "w_down", "post_rms_weight", "final_norm_weight", "lm_head_weight",
+)
+_QWEN_PREFILL = (
+    "input_ids", "seq_lens", "chunk_lens", "chunk_offsets", *_QWEN_WEIGHTS,
+    "rope_cos", "rope_sin", "block_table", "slot_mapping", "k_cache", "v_cache",
+    *_QWEN_TAIL_WEIGHTS, "embed_weight", "out",
+)
+_QWEN_DECODE = (
+    *_QWEN_WEIGHTS, "seq_lens", "block_table", "slot_mapping", "rope_cos", "rope_sin",
+    "k_cache", "v_cache", *_QWEN_TAIL_WEIGHTS, "out", "embed_weight", "sampled_ids_in",
+    "sampled_ids", "next_hidden",
+)
+
+
+def _qwen_decode_signature(kernel_signature, feedback):
+    outputs = ("out", "sampled_ids", "next_hidden")
+    extra = ("host_ids",) if feedback else ()
+    return kernel_signature((*_QWEN_DECODE, *extra), inout=("k_cache", "v_cache"), outputs=(*outputs, *extra))
+
+
 def _model(
     max_batch_size: int,
     max_seq_len: int = 128,
@@ -303,7 +326,9 @@ def test_prepare_decode_inputs_caches_block_table_until_pages_change():
 
 
 @pytest.mark.parametrize("feedback,buffer_slot", [(False, 0), (True, 0), (True, 1)])
-def test_decode_topk_selects_from_device_resident_logits(monkeypatch, feedback, buffer_slot):
+def test_decode_topk_selects_from_device_resident_logits(
+    monkeypatch, feedback, buffer_slot, kernel_signature,
+):
     model = _model(max_batch_size=1)
     compiled = _compiled_kernels(model)
     compiled.token_feedback = feedback
@@ -312,6 +337,7 @@ def test_decode_topk_selects_from_device_resident_logits(monkeypatch, feedback, 
         name="decode",
         aicpu_thread_num=1,
     )
+    compiled.decode.param_names = _qwen_decode_signature(kernel_signature, feedback)
     compiled.topk_select = _L3Callable(
         compiled=object(),
         name="topk_select",
@@ -360,8 +386,8 @@ def test_decode_topk_selects_from_device_resident_logits(monkeypatch, feedback, 
     assert result.logits is None
     assert result.sampling_candidates is not None
     assert dispatches[0][0] is compiled.decode
-    assert dispatches[0][1][20] is device_logits
-    assert dispatches[0][1][24] is device_next_hidden
+    assert dispatches[0][1][compiled.decode.param_names.index("out")] is device_logits
+    assert dispatches[0][1][compiled.decode.param_names.index("next_hidden")] is device_next_hidden
     assert dispatches[1][0] is compiled.topk_select
     assert dispatches[1][1][0] is device_logits
 
@@ -531,13 +557,16 @@ def test_failed_dispatch_consumes_ticket_and_allows_next_slot_use(monkeypatch):
     runner.run_prepared_decode(model, batch, next_plan)
 
 
-def _feedback_runner(monkeypatch, kernel_batch=1):
+def _feedback_runner(monkeypatch, kernel_batch=1, *, kernel_signature=None):
     from pypto_serving.config.types import SamplingParams
     from pypto_serving.model.qwen.feedback import TokenVersion
 
     model = _model(max_batch_size=kernel_batch)
     compiled = _compiled_kernels(model)
     compiled.token_feedback = True
+    if kernel_signature:
+        compiled.decode.param_names = _qwen_decode_signature(kernel_signature, feedback=True)
+        legacy_names = (*_QWEN_DECODE, "host_ids")
     runner = ModelRunner(compiled=compiled)
     runner._kv_caches[model.config.model_id] = SimpleNamespace(key_pages=object(), value_pages=object())
     runner._feedback.versions = [
@@ -585,6 +614,9 @@ def _feedback_runner(monkeypatch, kernel_batch=1):
             self.done = True
 
     def submit(_callable, *args):
+        if kernel_signature:
+            by_name = dict(zip(_callable.param_names, args, strict=True))
+            args = tuple(by_name[name] for name in legacy_names)
         event = threading.Event()
         dispatch = Dispatch(args, calls[-1] if calls else None, event)
         calls.append(dispatch)
@@ -595,8 +627,8 @@ def _feedback_runner(monkeypatch, kernel_batch=1):
     return model, runner, batch, calls, events
 
 
-def test_device_feedback_submits_before_predecessor_and_retains_both_consumers(monkeypatch):
-    model, runner, batch, calls, events = _feedback_runner(monkeypatch)
+def test_device_feedback_submits_before_predecessor_and_retains_both_consumers(monkeypatch, kernel_signature):
+    model, runner, batch, calls, events = _feedback_runner(monkeypatch, kernel_signature=kernel_signature)
     first = batch(1, 7)
     p1 = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first, buffer_slot=0))
     second = batch(2, 999)
@@ -1164,3 +1196,29 @@ def test_failure_between_predecessor_selection_and_reservation_blocks_submission
     with pytest.raises(ExecutorFatalError, match="Prior device feedback"):
         runner.dispatch_prepared_decode(model, second, prepared)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("phase,variant", [("prefill", False), ("prefill", True),
+                                           ("decode", False), ("decode", True)])
+def test_qwen_kernel_signature_binds_every_slot(kernel_signature, phase, variant, monkeypatch):
+    model = _model(max_batch_size=1)
+    compiled = _compiled_kernels(model)
+    compiled.token_feedback = variant and phase == "decode"
+    runner = ModelRunner(compiled=compiled, hbg_prefill=variant and phase == "prefill")
+    task_args = getattr(runner, f"_{phase}_task_args")
+    spec = getattr(compiled, phase)
+    if phase == "prefill":
+        legacy = _QWEN_PREFILL + (("host_chunk_lens", "host_chunk_offsets") if variant else ())
+        spec.param_names = kernel_signature(legacy, inout=("k_cache", "v_cache"), outputs=("out",))
+    else:
+        legacy = _QWEN_DECODE + (("host_ids",) if variant else ())
+        spec.param_names = _qwen_decode_signature(kernel_signature, variant)
+    values = {name: object() for name in legacy}
+    monkeypatch.setattr(task_args, "build", lambda: tuple(values.values()))
+    if phase == "prefill":
+        inputs = SimpleNamespace(token_ids=object(), slot_mapping=object())
+        args = runner._prefill_kernel_args(inputs)
+        values.update(input_ids=inputs.token_ids, slot_mapping=inputs.slot_mapping)
+    else:
+        args = runner._decode_kernel_args()
+    assert args == tuple(values[name] for name in spec.param_names)

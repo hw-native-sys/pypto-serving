@@ -39,3 +39,18 @@ def fingerprint_tensors():
         }
 
     return _fingerprint
+
+
+@pytest.fixture(params=["legacy", "migrated"])
+def kernel_signature(request):
+    """Order the supplied legacy parameters as a compiled HOST entry would."""
+    def order(legacy, *, inout=(), outputs=(), scalars=()):
+        groups = (inout, outputs, scalars)
+        directions = {name: direction for direction, names in enumerate(groups, 1) for name in names}
+        assert len(directions) == sum(map(len, groups))
+        assert directions.keys() <= set(legacy)
+        if request.param == "legacy":
+            return tuple(legacy)
+        return tuple(sorted(legacy, key=lambda name: directions.get(name, 0)))
+
+    return order

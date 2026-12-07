@@ -40,24 +40,37 @@ class Owner:
 
 @pytest.mark.parametrize('tp,failed', [(1, False), (4, False), (4, True)])
 def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
-    owners = [Owner(failed and i == 0) for i in range(tp)]
+    owners = [Owner(failed and i == 0) for i in range(2 * tp)]
     backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}),
                              tp*4*PAGESIZE)
-    assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
-    assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
-    future = backend.store(1, ('idx', 0, 0))
-    if failed:
-        with pytest.raises(RuntimeError, match='unknown'):
-            future.result(2)
-        with pytest.raises(RuntimeError, match='uncertain'):
+    try:
+        assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
+        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
+        future = backend.store(1, ('idx', 0, 0))
+        if failed:
+            with pytest.raises(RuntimeError, match='unknown'):
+                future.result(2)
+        else:
+            assert future.result(2)['bytes'] == tp*264
+            loaded, = backend.load(((1, ('idx', 1, 2)),), request='r')
+            assert loaded.result(2)['native_completed']
+            assert list(backend.pop_completed('load')) == [(1, 1)]
+            for owner, extent in zip(owners[tp:], backend.records[1].extents):
+                load, = [payload for op, payload in owner.calls if op == 'copy_batch']
+                direction, ((handle, offset, size, spans),) = load
+                assert (direction, handle, (offset, size)) == ('load', 1, extent)
+                assert [(span[0], span[1]) for span in spans] == [('k', 256), ('scale', 8)]
+            backend.release(1).result(2)
+            assert backend.extents.free == [(0, tp*4*PAGESIZE)]
+    finally:
+        if failed:
+            with pytest.raises(RuntimeError, match='uncertain'):
+                backend.close()
+        else:
             backend.close()
+    if failed:
         assert backend.records and not any(op == 'stop' for o in owners for op, _ in o.calls)
     else:
-        assert future.result(2)['bytes'] == tp*264
-        assert backend.load(1, ('idx', 0, 1), request='r').result(2)['native_completed']
-        backend.release(1).result(2)
-        assert backend.extents.free == [(0, tp*4*PAGESIZE)]
-        backend.close()
         assert all(o.calls[-1][0] == 'stop' for o in owners)
 
 
@@ -66,7 +79,7 @@ def test_v41_packed_history_and_owner_layout(ranks):
     import torch
 
     from pypto_serving.model.deepseek_v41.cache_offload import HISTORY_BACKINGS, history_regions
-    from pypto_serving.model.deepseek_v41.npu_runner import CacheBufferSpec, DecodeCachePlan
+    from pypto_serving.model.deepseek_v41.cache_pools import CacheBufferSpec, DecodeCachePlan
     from pypto_serving.model.deepseek_v41.task_args import V41CacheGroups
 
     widths = dict(zip(HISTORY_BACKINGS, (320, 64, 4), strict=True))
@@ -90,7 +103,8 @@ def test_v41_packed_history_and_owner_layout(ranks):
                     base + 15 * rows * widths[name], rows * widths[name], producers, 16 * rows * widths[name])
             assert backend.reserve(1, destination)
             assert backend.store(1, destination).result(2)["bytes"] == size
-            assert backend.load(1, (group, ranks - 1, 1)).result(2)["bytes"] == size
+            loaded, = backend.load(((1, (group, ranks - 1, 1)),))
+            assert loaded.result(2)["bytes"] == size
             backend.release(1).result(2)
         assert all(not owner.calls for owner in owners[:-1])
         with pytest.raises(ValueError, match="outside physical region"):

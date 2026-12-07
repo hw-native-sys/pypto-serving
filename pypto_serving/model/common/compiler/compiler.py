@@ -16,7 +16,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .l3_callable import L3Callable
+from .l3_callable import L3Callable, callable_param_names
 
 if TYPE_CHECKING:
     from pypto.runtime import RunConfig
@@ -143,8 +143,10 @@ class KernelCompiler:
                 compiled.output_dir,
                 distributed_config=target_dc,
             )
-        return L3Callable(
+        spec = L3Callable(
             compiled=compiled,
             name=name,
             aicpu_thread_num=target_dc.aicpu_thread_num,
         )
+        spec.param_names = callable_param_names(spec)
+        return spec

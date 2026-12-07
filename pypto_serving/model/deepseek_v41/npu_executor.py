@@ -22,6 +22,8 @@ from pypto_serving.config.types import (
     DecodeResult,
     LoadedModel,
     ModelConfig,
+    PrefillBatch,
+    PrefillResult,
     RuntimeConfig,
     RuntimeModel,
 )
@@ -252,6 +254,45 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return True
 
     @property
+    def supports_device_embedding(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_device_embedding for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_prefill_reclaim(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_prefill_reclaim for runner in self.runners.values()
+        )
+
+    def prepare_prefill(self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0):
+        return self.runners[model.config.model_id].prepare_prefill(
+            model, batch, buffer_slot=buffer_slot,
+        )
+
+    def dispatch_prepared_prefill(self, model: RuntimeModel, batch: PrefillBatch, prepared):
+        return self.runners[model.config.model_id].dispatch_prepared_prefill(model, batch, prepared)
+
+    def reclaim_prepared_prefill(self, pending) -> PrefillResult:
+        if not self.runners:
+            raise RuntimeError("V4.1 runner is not registered")
+        model_id = getattr(pending, "model_id", None)
+        if model_id is not None and model_id in self.runners:
+            return self.runners[model_id].reclaim_prepared_prefill(pending)
+        if len(self.runners) != 1:
+            raise RuntimeError(
+                "V4.1 prefill reclaim requires one registered model or a model-tagged pending handle"
+            )
+        return next(iter(self.runners.values())).reclaim_prepared_prefill(pending)
+
+    def run_prefill_in_slot(
+        self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0, prepared=None,
+    ) -> PrefillResult:
+        return self.runners[model.config.model_id].run_prefill_in_slot(
+            model, batch, buffer_slot=buffer_slot, prepared=prepared,
+        )
+
+    @property
     def supports_device_decode_embedding(self) -> bool:
         return bool(self.runners) and all(
             runner.supports_device_decode_embedding for runner in self.runners.values()
@@ -354,28 +395,10 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         )
 
     def run_decode(self, model, batch):
-        return self.runners[model.config.model_id].run_decode(model, batch)
-
-    def run_dspark_decode_batch(self, batch: DecodeBatch) -> DecodeResult:
-        """Dispatch one serving-owned DSpark verification round."""
-        if not self.runners:
-            raise RuntimeError("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise RuntimeError("V4.1 DSpark batch dispatch requires one registered model")
-        result = next(iter(self.runners.values())).run_dspark_decode_batch(batch)
-        if not isinstance(result, DecodeResult):
-            raise TypeError("V4.1 DSpark runner must return DecodeResult")
-        return result
-
-    def lower_dspark_decode_batch(self, model: RuntimeModel, batch: DecodeBatch):
-        """Create a complete DSpark decode payload through the resident provider."""
-        if not self.runners:
-            raise MissingCompositeInterface("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark lowering requires one registered model"
-            )
-        return next(iter(self.runners.values())).lower_dspark_decode_batch(model, batch)
+        runner = self.runners[model.config.model_id]
+        if runner.runtime.num_speculative_tokens == 5:
+            return runner.run_dspark_decode_batch(model, batch)
+        return runner.run_decode(model, batch)
 
     def release_finished_requests(self, request_ids):
         for runner in self.runners.values():
