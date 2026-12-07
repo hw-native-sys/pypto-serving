@@ -42,7 +42,7 @@ def test_supported_kernel_exports_and_target_capacity(ranks, redundant, speculat
 
 
 @pytest.mark.parametrize("name", ["prefill_fwd", "decode_fwd", "decode_fwd_dspark", "eplb"])
-@pytest.mark.parametrize("version", [None, 0, 2, "1", True])
+@pytest.mark.parametrize("version", [None, 0, 1, EPLB_ABI_VERSION + 1, "2", True])
 def test_mixed_kernel_revision_is_rejected(name, version):
     placement = Placement.initial(layers=43, logical_experts=256, ranks=16, redundant_experts=16)
     modules = modules_for(placement)

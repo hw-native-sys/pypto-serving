@@ -14,7 +14,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import deque
+from contextlib import nullcontext
 import logging
+import os
 from threading import Lock
 from time import monotonic, perf_counter
 from typing import Any
@@ -32,6 +34,10 @@ from .transfer import ExpertBankLayout, ExpertBankSpec
 
 logger = logging.getLogger(__name__)
 
+# On EP16 a single upload across 18 untouched 16-KiB mapping rows was faster
+# than a second synchronous copy on each rank. Keep wider gaps separate.
+_MAX_TABLE_UPLOAD_GAP_BYTES = 288 * 1024
+
 
 @dataclass(frozen=True)
 class DispatchContext:
@@ -41,6 +47,17 @@ class DispatchContext:
     output: torch.Tensor
     record_enabled: bool
     submitted_at: float
+    phase_eligible: bool = False
+    sample_selected: bool = False
+
+
+@dataclass(frozen=True)
+class _Installation:
+    plan: RebalancePlan
+    controls: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    uploads: tuple[tuple[str, int, torch.Tensor], ...]
+    remote_slots: int
+    replica_changes: int
 
 
 class EplbRuntime:
@@ -51,6 +68,8 @@ class EplbRuntime:
         self.placement = placement
         self.config = config
         self.execution_role = execution_role
+        self._step_log_level = (logging.INFO if os.environ.get("PYPTO_SERVING_EPLB_TRACE_STEPS") == "1"
+                                else logging.DEBUG)
         # None keeps the model family's default resident bank convention.
         self.bank = bank
         config.phase_for_role(execution_role)
@@ -61,7 +80,7 @@ class EplbRuntime:
         self._next_dispatch = 1
         self._sample_dispatches = 0
         self._next_reclaim = 1
-        self._completed: dict[int, LoadSample | None] = {}
+        self._completed: dict[int, tuple[bool, LoadSample | None]] = {}
         self._inflight: set[int] = set()
         # Serving dispatches every migrated layer on one persistent L3 worker
         # whose retained CommDomain signal windows are not reset, so the
@@ -72,6 +91,7 @@ class EplbRuntime:
         self._planner: ThreadPoolExecutor | None = None
         self._planning: Future | None = None
         self._candidate: RebalancePlan | None = None
+        self._installation: _Installation | None = None
         self._retry_at = 0.0
         self._last_commit = -float("inf")
         self._dispatch_seconds = 0.0
@@ -80,10 +100,10 @@ class EplbRuntime:
         self._commits = 0
         self._commit_times: deque[float] = deque()
         ranks, slots = placement.ranks, placement.local_slots
-        self._sources = shared_empty((ranks, ranks, slots, 2), torch.int32, name="eplb_sources")
-        self._changed = shared_empty((ranks, ranks, slots), torch.int32, name="eplb_changed")
-        self._sources.zero_()
-        self._changed.zero_()
+        self._routes = shared_empty((ranks, 1 + ranks * slots, 3), torch.int32, name="eplb_routes")
+        self._installs = shared_empty((ranks, 1 + slots), torch.int32, name="eplb_installs")
+        self._routes.zero_()
+        self._installs.zero_()
 
     @property
     def run_config(self):
@@ -117,7 +137,7 @@ class EplbRuntime:
         return self.config.maintenance_workspace_bytes
 
     def inherited_tensors(self) -> list[torch.Tensor]:
-        return [self._sources, self._changed]
+        return [self._routes, self._installs]
 
     def check_healthy(self) -> None:
         if self._failure is not None:
@@ -146,6 +166,11 @@ class EplbRuntime:
             raise RuntimeError("Enabled EPLB requires a compiled device maintenance program")
         layout = ExpertBankLayout.inspect(banks, self.placement, self.bank)
         self.table(worker, "eplb_mapping")
+        # The target ABI has an output operand even on skipped steps. Binding a
+        # resident shard avoids an allocating host output and device-to-host copy.
+        padded = (self.placement.local_slots + 15) // 16 * 16
+        self.unrecorded_output = worker.alloc_stacked_tensor(torch.zeros(
+            (self.placement.ranks, self.placement.layers, padded), dtype=torch.int32))
         # Do not execute a zero-migration transfer during startup.  The transfer
         # program still allocates cross-rank windows and waits on barriers even when
         # every slot is unchanged; that no-op path can poison device startup.  The
@@ -156,7 +181,7 @@ class EplbRuntime:
         self._epoch = 0
         self.bank_layout = layout
         self.controller = EplbController(self.placement, self.config, expert_bytes=layout.expert_bytes,
-                                         execution_role=self.execution_role)
+                                         execution_role=self.execution_role, step_log_level=self._step_log_level)
         logger.info("[eplb] prepared role=%s generation=0 physical_experts=%d local_slots=%d receive_bytes_per_rank=%d",
                     self.execution_role, self.placement.physical_to_logical.shape[1], self.placement.local_slots,
                     layout.receive_bytes_per_rank)
@@ -172,17 +197,23 @@ class EplbRuntime:
             self._next_dispatch += 1
             placement = self.controller.current()
             self._inflight.add(dispatch_id)
-            record = (record and phase == self.controller.phase
-                      and (not self.config.max_rebalances or self._commits < self.config.max_rebalances))
-            if record:
+            eligible = record and phase == self.controller.phase
+            selected = eligible and (not self.config.max_rebalances or self._commits < self.config.max_rebalances)
+            if selected:
                 self._sample_dispatches += 1
-                record = self._sample_dispatches % self.config.sample_stride == 0
+                selected = self._sample_dispatches % self.config.sample_stride == 0
+            # Earlier incomplete dispatches may fail or retire out of order. Count
+            # all of them as possible successes when deciding if this output is needed.
+            pending_steps = dispatch_id - self._next_reclaim + 1
+            capture = selected and self.controller.needs_load_counts(pending_steps)
         control[:, 0].fill_(dispatch_id)
-        control[:, 1].fill_(int(record and phase == self.controller.phase))
-        return DispatchContext(dispatch_id, phase, placement, output, record, monotonic())
+        control[:, 1].fill_(int(capture))
+        return DispatchContext(dispatch_id, phase, placement, output, capture, monotonic(), eligible, selected)
 
     def complete(self, context: DispatchContext, *, success: bool = True):
         """Retire each context once, forwarding samples in submission order."""
+        measured = logger.isEnabledFor(self._step_log_level)
+        reclaim_started = monotonic() if measured else 0
         with self._lock:
             if context.dispatch_id not in self._inflight:
                 return
@@ -193,17 +224,27 @@ class EplbRuntime:
                     slots = context.placement.local_slots
                     counts = context.output[:, :, :slots].numpy()
                     sample = LoadSample(context.dispatch_id, context.phase, context.placement, counts)
-                    if context.phase == self.controller.phase:
-                        elapsed = monotonic() - context.submitted_at
-                        self._dispatch_seconds = (elapsed if not self._dispatch_seconds
-                                                  else .9 * self._dispatch_seconds + .1 * elapsed)
+                selected = success and context.sample_selected
+                if selected:
+                    elapsed = monotonic() - context.submitted_at
+                    self._dispatch_seconds = (elapsed if not self._dispatch_seconds
+                                              else .9 * self._dispatch_seconds + .1 * elapsed)
                 self._inflight.remove(context.dispatch_id)
-                self._completed[context.dispatch_id] = sample
+                self._completed[context.dispatch_id] = (selected, sample)
                 while self._next_reclaim in self._completed:
-                    sample = self._completed.pop(self._next_reclaim)
+                    selected, sample = self._completed.pop(self._next_reclaim)
                     if sample is not None:
                         self.controller.record(sample)
+                    elif selected:
+                        self.controller.advance_without_counts(self._next_reclaim)
                     self._next_reclaim += 1
+                if measured:
+                    logger.log(self._step_log_level,
+                               "[eplb] reclaim role=%s phase=%s dispatch_id=%d generation=%d "
+                               "record=%d success=%d eligible=%d submit_to_reclaim_ms=%.3f reclaim_ms=%.3f",
+                               self.execution_role, context.phase, context.dispatch_id, context.placement.generation,
+                               context.record_enabled, success, context.phase_eligible,
+                               (reclaim_started - context.submitted_at) * 1000, (monotonic() - reclaim_started) * 1000)
             except BaseException as error:
                 self._failure = error
                 self.controller.failed(error)
@@ -240,24 +281,32 @@ class EplbRuntime:
             self._failure = error
             self.controller.failed(error)
             raise
-        if plan is not None:
-            if not self._admit(plan, monotonic()):
-                return None
-            logger.info("[eplb] plan ready base_generation=%d planning_ms=%.3f balance=%s",
-                        plan.base_generation, elapsed_ms,
-                        "n/a" if plan.target_balance is None else f"{plan.target_balance:.4f}")
+        if plan is None:
+            logger.info("[eplb] plan empty role=%s planning_ms=%.3f", self.execution_role, elapsed_ms)
+            return None
+        now = monotonic()
+        logger.info("[eplb] plan ready role=%s base_generation=%d planning_ms=%.3f age_ms=%.3f balance=%s",
+                    self.execution_role, plan.base_generation, elapsed_ms, (now - plan.sampled_at) * 1000,
+                    "n/a" if plan.target_balance is None else f"{plan.target_balance:.4f}")
+        if not self._admit(plan, now):
+            return None
         return plan
 
     def _admit(self, plan, now):
         if (plan.base_generation != self.placement.generation
                 or now - plan.sampled_at > self.config.max_sample_age_seconds):
+            logger.info("[eplb] rejected role=%s base_generation=%d reason=%s age_ms=%.3f",
+                        self.execution_role, plan.base_generation,
+                        "generation" if plan.base_generation != self.placement.generation else "age",
+                        (now - plan.sampled_at) * 1000)
             return False
         # Dispatch wall time is a proxy, not a measured MoE kernel speedup.
         savings = self._dispatch_seconds * plan.predicted_gain * self.config.amortization_steps
         cost = self._pause_seconds * max(1.0, plan.payload_bytes / max(1, self._last_payload_bytes))
         if cost and savings < cost * self.config.maintenance_cost_margin:
-            logger.info("[eplb] deferred role=%s reason=amortization predicted_savings_ms=%.3f cost_ms=%.3f",
-                        self.execution_role, savings * 1000, cost * 1000)
+            logger.info("[eplb] deferred role=%s base_generation=%d reason=amortization "
+                        "predicted_savings_ms=%.3f cost_ms=%.3f",
+                        self.execution_role, plan.base_generation, savings * 1000, cost * 1000)
             return False
         return True
 
@@ -289,7 +338,42 @@ class EplbRuntime:
     def _plan(self):
         started = perf_counter()
         plan = self.controller.take_ready_plan()
-        return plan, (perf_counter() - started) * 1000
+        planned = perf_counter()
+        if plan is not None:
+            self._installation = self._prepare_installation(plan)
+            logger.info("[eplb] plan prepared role=%s base_generation=%d layers=%d table_ranges=%d prepare_ms=%.3f",
+                        self.execution_role, plan.base_generation, len(plan.layers), len(self._installation.uploads),
+                        (perf_counter() - planned) * 1000)
+        return plan, (planned - started) * 1000
+
+    def _prepare_installation(self, plan: RebalancePlan) -> _Installation:
+        self.validate(plan)
+        layers = sorted(move.layer_id for move in plan.layers)
+        replica_changes = np.count_nonzero(
+            self.placement.replica_count[layers] != plan.target.replica_count[layers], axis=1)
+        uploads = []
+        for name, table, changed in (
+            ("eplb_mapping", plan.target.logical_to_physical, layers),
+            ("eplb_replicas", plan.target.replica_count,
+             [layer for layer, count in zip(layers, replica_changes) if count]),
+        ):
+            if not changed:
+                continue
+            row_bytes = table[0].size * np.dtype(np.int32).itemsize
+            starts = [0]
+            for i in range(1, len(changed)):
+                gap_bytes = (changed[i] - changed[i - 1] - 1) * row_bytes
+                if gap_bytes > _MAX_TABLE_UPLOAD_GAP_BYTES:
+                    starts.append(i)
+            for i, end in zip(starts, [*starts[1:], len(changed)]):
+                first, last = changed[i], changed[end - 1]
+                source = torch.from_numpy(table[first:last + 1].astype(np.int32))
+                uploads.append((name, first * row_bytes, source))
+        destination = np.arange(self.placement.ranks)[:, None]
+        remote = sum(np.count_nonzero(move.changed & (move.sources[..., 0] != destination))
+                     for move in plan.layers)
+        return _Installation(plan, tuple(self.bank_layout.controls(move) for move in plan.layers),
+                             tuple(uploads), int(remote), int(replica_changes.sum()))
 
     def close(self):
         """Join CPU planning before the runner releases its native worker."""
@@ -310,6 +394,27 @@ class EplbRuntime:
             if self._inflight or self._completed:
                 raise RuntimeError("EPLB maintenance requires every submitted output to be reclaimed")
 
+    def _upload_tables(self, worker, uploads):
+        ranks = self.placement.ranks
+        sent_bytes = 0
+        # Each rank owns a separate worker mailbox. Finish a range on every rank before the next one.
+        with (ThreadPoolExecutor(max_workers=4) if ranks >= 8 else nullcontext()) as pool:
+            for name, offset, source in uploads:
+                shards = self.tables[name].shards
+                size = source.numel() * source.element_size()
+
+                def copy_shard(rank):
+                    worker.copy_to(shards[rank].data_ptr, source.data_ptr(), size, dst_offset=offset,
+                                   worker_id=rank)
+
+                if pool is None:
+                    for rank in range(ranks):
+                        copy_shard(rank)
+                else:
+                    list(pool.map(copy_shard, range(ranks)))
+                sent_bytes += size * ranks
+        return len(uploads) * ranks, sent_bytes
+
     def apply(self, worker, banks, transfer, plan: RebalancePlan):
         """Publish a new layout only after all writes and every table upload complete."""
         self.validate(plan)
@@ -317,43 +422,53 @@ class EplbRuntime:
         if self._epoch + len(plan.layers) >= np.iinfo(np.int32).max:
             raise RuntimeError("EPLB maintenance epoch exhausted")
         started = perf_counter()
-        replica_changes = int(np.count_nonzero(self.placement.replica_count != plan.target.replica_count))
-        changed_slots = sum(int(move.changed.sum()) for move in plan.layers)
-        destination_ranks = np.arange(self.placement.ranks).reshape(-1, 1)
-        remote_slots = sum(int(np.count_nonzero(move.changed & (move.sources[:, :, 0] != destination_ranks)))
-                           for move in plan.layers)
+        installation = self._installation
+        if installation is None or installation.plan is not plan:
+            installation = self._prepare_installation(plan)
+        first = self._commits == 0
+        transfer_seconds = controls_seconds = 0.0
         submitted = False
         try:
-            for move in plan.layers:
+            for move, controls in zip(plan.layers, installation.controls):
+                preparing = perf_counter()
                 views = self.bank_layout.layer_views(worker, banks, move.layer_id)
-                for destination, source in zip((self._sources, self._changed), self.bank_layout.controls(move)):
+                for destination, source in zip((self._routes, self._installs), controls):
                     destination.copy_(source)
                 next_epoch = self._epoch + 1
                 args = align_positional_args(
                     transfer, ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale",
-                               "sources", "changed", "epoch0"),
-                    (*views, self._sources, self._changed, next_epoch),
+                               "routes", "installs", "epoch0"),
+                    (*views, self._routes, self._installs, next_epoch),
                 )
                 self._epoch = next_epoch
+                transferring = perf_counter()
+                controls_seconds += transferring - preparing
                 submitted = True
                 worker.run(transfer.compiled, *args, config=self.run_config)
-            mapping, replicas = self._host_tables(plan.target)
-            for name, host in (("eplb_mapping", mapping), ("eplb_replicas", replicas)):
-                table = self.tables[name]
-                for rank, shard in enumerate(table.shards):
-                    source = host[rank].contiguous()
-                    worker.copy_to(shard.data_ptr, source.data_ptr(), source.numel() * source.element_size(),
-                                   worker_id=rank)
+                transferred = perf_counter()
+                transfer_seconds += transferred - transferring
+                logger.debug("[eplb] layer role=%s base_generation=%d layer=%d controls_ms=%.3f transfer_ms=%.3f",
+                             self.execution_role, plan.base_generation, move.layer_id,
+                             (transferring - preparing) * 1000, (transferred - transferring) * 1000)
+            upload_start = perf_counter()
+            upload_calls, upload_bytes = self._upload_tables(worker, installation.uploads)
+            publish_start = perf_counter()
             self.controller.committed(plan)
             self.placement = plan.target
+            self._installation = None
             self._last_commit = monotonic()
             self._commit_times.append(self._last_commit)
             self._commits += 1
             logger.info("[eplb] committed role=%s generation=%d layers=%s payload_bytes=%d predicted_gain=%.6f "
-                        "changed_slots=%d replica_changes=%d remote_bytes=%d elapsed_ms=%.3f balance=%s",
+                        "base_generation=%d first=%s changed_slots=%d replica_changes=%d remote_bytes=%d "
+                        "controls_ms=%.3f transfer_ms=%.3f "
+                        "upload_ms=%.3f upload_calls=%d upload_bytes=%d publish_ms=%.3f elapsed_ms=%.3f balance=%s",
                         self.execution_role, plan.target.generation, [move.layer_id for move in plan.layers],
-                        plan.payload_bytes, plan.predicted_gain, changed_slots, replica_changes,
-                        remote_slots * self.bank_layout.expert_bytes, (perf_counter() - started) * 1000,
+                        plan.payload_bytes, plan.predicted_gain, plan.base_generation, first,
+                        plan.payload_bytes // self.bank_layout.expert_bytes, installation.replica_changes,
+                        installation.remote_slots * self.bank_layout.expert_bytes, controls_seconds * 1000,
+                        transfer_seconds * 1000, (publish_start - upload_start) * 1000, upload_calls, upload_bytes,
+                        (perf_counter() - publish_start) * 1000, (perf_counter() - started) * 1000,
                         "n/a" if plan.target_balance is None else f"{plan.target_balance:.4f}")
         except BaseException as error:
             if submitted:
