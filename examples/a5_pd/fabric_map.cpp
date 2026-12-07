@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 #include <acl/acl.h>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <new>
@@ -22,6 +23,12 @@ struct Mapping {
     void *address = nullptr;
     aclrtDrvMemHandle physical = nullptr;
     bool mapped = false;
+};
+
+struct CopyRange {
+    uintptr_t source;
+    uintptr_t destination;
+    size_t length;
 };
 
 int superpod_id(int64_t *pod) {
@@ -138,4 +145,20 @@ extern "C" int pd_fabric_map(const Descriptor *input, void **address, size_t *ex
 
 extern "C" int pd_fabric_unmap(Mapping *mapping) {
     return release_mapping(mapping);
+}
+
+extern "C" int pd_fabric_memcpy(const CopyRange *ranges, size_t count) {
+    // Readback on A5 Fabric V2 verified this size on both imported mappings.
+    constexpr size_t maxCopyBytes = 512 * 1024;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &range = ranges[i];
+        for (size_t offset = 0; offset < range.length;) {
+            const size_t size = std::min(maxCopyBytes, range.length - offset);
+            int status = aclrtMemcpy(reinterpret_cast<void *>(range.destination + offset), size,
+                reinterpret_cast<const void *>(range.source + offset), size, ACL_MEMCPY_DEFAULT);
+            if (status) return status;
+            offset += size;
+        }
+    }
+    return 0;
 }

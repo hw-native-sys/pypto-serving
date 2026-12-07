@@ -110,7 +110,7 @@ class WorkerRuntime:
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
                             for name, tensor in tensors.items())
-            if self.settings.provider == "fabric_tstore":
+            if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
                     owner.call("prepare")
             self.registry = dict(geometry=geometry, regions=regions,
