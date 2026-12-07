@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 from threading import Event
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -229,7 +230,7 @@ def test_async_planner_failure_stops_future_submissions(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [None, "transfer", "upload"])
-def test_maintenance_publishes_only_after_all_rank_table_uploads(failure):
+def test_maintenance_publishes_only_after_all_rank_table_uploads(failure, kernel_signature):
     from dataclasses import replace
     runtime, layout = runtime_fixture()
     runtime.config = replace(runtime.config, max_rebalances=1)
@@ -242,10 +243,17 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure):
         name: SimpleNamespace(shards=[SimpleNamespace(data_ptr=100 + rank) for rank in range(4)])
         for name in ("eplb_mapping", "eplb_replicas")
     }
+    banks = ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale")
+    names = kernel_signature((*banks, "sources", "changed", "epoch0"), inout=banks, scalars=("epoch0",))
+    transfer = SimpleNamespace(compiled=object(), param_names=names)
     events = []
 
     class Worker:
-        def run(self, *args, **kwargs):
+        def run(self, program, *args, **kwargs):
+            assert program is transfer.compiled
+            expected = dict(zip(banks, range(6)))
+            expected.update(sources=runtime._sources, changed=runtime._changed, epoch0=1)
+            assert args == tuple(expected[name] for name in names)
             events.append("install")
             if failure == "transfer":
                 raise RuntimeError("uncertain partial installation")
@@ -257,7 +265,7 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure):
                 raise RuntimeError("rank table upload failed")
 
     if failure is None:
-        runtime.apply(Worker(), {}, SimpleNamespace(compiled=object()), plan)
+        runtime.apply(Worker(), {}, transfer, plan)
         assert runtime.placement is plan.target
         assert events == ["install"] + ["upload"] * 8
         assert runtime.controller.current().generation == 1
@@ -267,12 +275,30 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure):
         assert not control[:, 1].any() and runtime.take_ready_plan() is None
     else:
         with pytest.raises(RuntimeError):
-            runtime.apply(Worker(), {}, SimpleNamespace(compiled=object()), plan)
+            runtime.apply(Worker(), {}, transfer, plan)
         assert runtime.placement.generation == 0
         with pytest.raises(RuntimeError, match="stopped"):
             runtime.take_ready_plan()
         with pytest.raises(RuntimeError, match="fatal"):
             runtime.controller.current()
+
+
+def test_apply_preserves_epoch_when_transfer_signature_is_rejected():
+    runtime, layout = runtime_fixture()
+    history = np.full((2, 1, 8), 10)
+    history[:, :, 0] = 100
+    history[:, :, 1] = 80
+    plan = plan_rebalance(runtime.placement, history, runtime.config, expert_bytes=layout.expert_bytes)
+    assert plan is not None and plan.layers
+    transfer = SimpleNamespace(compiled=object(), param_names=("invalid_param",))
+    worker = Mock()
+    runtime._epoch = 7
+
+    with pytest.raises(ValueError, match="L3 signature mismatch"):
+        runtime.apply(worker, {}, transfer, plan)
+
+    assert runtime._epoch == 7
+    worker.run.assert_not_called()
 
 
 @pytest.mark.parametrize("role,phase", [("prefill", "prefill"), ("decode", "decode")])

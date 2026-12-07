@@ -50,6 +50,7 @@ from pypto_serving.config.types import (
     SamplingParams,
     StopTokenMask,
 )
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     StaticDeviceTensor,
     copy_shared,
@@ -344,6 +345,31 @@ DSPARK_MOE_TOKENS = DSPARK_DECODE_LOCAL_TOKENS
 # MOE_TOKENS): decode packs at most local_batch * decode_seq = 128 logit
 # rows per rank, prefill selects each request's last row, and markov at most 16 * 7.
 DSPARK_MAX_LOGIT_ROWS = DSPARK_MOE_TOKENS
+
+_FUSED_STATE_NAMES = (
+    "state_slot_ids", "state_generations", "state_tokens", "state_meta", "accepted_token_ids",
+    "accepted_counts",
+)
+_FUSED_PREPARE_NAMES = (
+    "group_state_slot_ids", "group_state_generations", "group_ori_block_table",
+    "group_hca_cmp_block_table", "group_csa_cmp_block_table", "group_idx_block_table",
+    "group_hca_state_block_table", "group_csa_state_block_table", "group_csa_inner_state_block_table",
+    "swa_rope_cos_table", "swa_rope_sin_table", "ratio4_rope_cos_table", "ratio4_rope_sin_table",
+    "ratio128_rope_cos_table", "ratio128_rope_sin_table",
+)
+_FUSED_DRAFTER_NAMES = (
+    "initial_hidden", "intermediate_hidden", "main_proj_weight", "main_norm_weight", "embedding_weight",
+    "block_tables", "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w", "wq_a", "wq_b",
+    "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv", "kv_caches", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
+    "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_w", "gate_w", "gate_bias", "tid2eid",
+    "routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale", "routed_w2", "routed_w2_scale",
+    "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale", "shared_w2", "shared_w2_scale",
+    "hc_head_fn", "hc_head_scale", "hc_head_base", "head_hidden",
+)
+_FUSED_MARKOV_NAMES = (
+    "final_norm_weight", "lm_head_weight", "markov_w1", "markov_w2", "confidence_head_weight",
+    "draft_token_ids", "confidence_probs",
+)
 
 # The fused one-L2 kernel derives these values from persistent device state and
 # allocates their storage inside the invocation, matching fused MTP.  They stay
@@ -2929,7 +2955,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 phase = "prefill" if callable_spec is self._compiled.prefill else "decode"
                 run_config = config if config is not None else self._l3_run_config
                 record = not bool(getattr(run_config, "enable_chip_swimlane", 0))
-                context = self._eplb.begin(phase, args[-2], args[-1], record=record)
+                param_names = callable_param_names(callable_spec)
+                if param_names:
+                    eplb_load = args[param_names.index("eplb_load")]
+                    eplb_control = args[param_names.index("eplb_control")]
+                else:
+                    eplb_load, eplb_control = args[-2], args[-1]
+                context = self._eplb.begin(phase, eplb_load, eplb_control, record=record)
         try:
             dispatch = super()._submit_l3(callable_spec, *args, config=config)
         except BaseException:
@@ -3103,6 +3135,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             task_args=args,
         )
         dispatch_args = self._grammar_dispatch_args(dispatch_args, args.names, constrained=False)
+        dispatch_args = align_positional_args(self._compiled.prefill, args.names, dispatch_args)
         self._trace_prefill_chunk(prepared.inputs, status="started")
         with profile_span("DSparkModelRunner.prefill.l3_dispatch", cat="executor",
                           args={"actual_tokens": max(prepared.inputs.actual_tokens), "async": True}):
@@ -3200,6 +3233,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             args = self._grammar_dispatch_args(
                 args, task_args.names, constrained=self._has_token_masks(batch)
             )
+            args = align_positional_args(self._compiled.prefill, task_args.names, args)
             self._trace_prefill_chunk(inputs, status="started")
             try:
                 with profile_span(
@@ -4127,8 +4161,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             args = self._grammar_dispatch_args(
                 args, task_args.names, constrained=self._has_token_masks(batch)
             )
+            names = task_args.names
             if fused_device_state:
+                names = (*names, *_FUSED_STATE_NAMES)
                 args = (*args, *self._fused_decode_device_state_args(inputs.buffer_slot))
+            args = align_positional_args(self._compiled.decode, names, args)
             try:
                 with profile_span(
                     "DSparkModelRunner.decode.l3_dispatch",
@@ -4225,11 +4262,16 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             # Direct synchronous callers may bypass ``prepare_decode``; keep
             # that compatibility path outside the steady serving pipeline.
             args = self._bind_fused_decode_args(inputs)
-        names = tuple(
-            name for name in self._decode_task_args[inputs.buffer_slot].names
-            if name not in _DSPARK_FUSED_INTERNAL_PREPARE_NAMES
+        task_names = self._decode_task_args[inputs.buffer_slot].names
+        names = (
+            *(name for name in task_names
+              if name not in _DSPARK_FUSED_INTERNAL_PREPARE_NAMES and not name.startswith("eplb_")),
+            *_FUSED_STATE_NAMES, *_FUSED_PREPARE_NAMES,
+            *(f"draft_{name}" for name in (*_FUSED_DRAFTER_NAMES, *_FUSED_MARKOV_NAMES)),
+            *(name for name in task_names if name.startswith("eplb_")),
         )
         args = self._grammar_dispatch_args(args, names, constrained=self._has_token_masks(batch))
+        args = align_positional_args(self._compiled.decode, names, args)
         try:
             with profile_span(
                 "DSparkModelRunner.decode.l3_dispatch",
@@ -4327,36 +4369,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         markov_args = self._markov_dispatch_args(batch, task_args=markov_task_args)
         markov = dict(zip(markov_task_args.names, markov_args, strict=True))
 
-        drafter_order = (
-            "initial_hidden", "intermediate_hidden",
-            "main_proj_weight", "main_norm_weight",
-            "embedding_weight", "block_tables",
+        return (
+            *(drafter[name] for name in _FUSED_DRAFTER_NAMES),
+            *(markov[name] for name in _FUSED_MARKOV_NAMES),
         )
-        args = [drafter[name] for name in drafter_order]
-        args.extend(
-            drafter[name]
-            for name in (
-                "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
-                "wq_a", "wq_b", "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv",
-                "kv_caches", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
-                "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_w",
-                "gate_w", "gate_bias", "tid2eid",
-                "routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale",
-                "routed_w2", "routed_w2_scale",
-                "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale",
-                "shared_w2", "shared_w2_scale",
-                "hc_head_fn", "hc_head_scale", "hc_head_base", "head_hidden",
-            )
-        )
-        args.extend(
-            markov[name]
-            for name in (
-                "final_norm_weight", "lm_head_weight",
-                "markov_w1", "markov_w2", "confidence_head_weight",
-                "draft_token_ids", "confidence_probs",
-            )
-        )
-        return tuple(args)
 
     def _fused_decode_prepare_args(self, buffer_slot: int) -> tuple[Any, ...]:
         """Append group descriptors and resident RoPE tables for device prepare."""
@@ -6986,12 +7002,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         drafter_args = self._drafter_dispatch_args(
             batch, context_rows, target_hidden=target_hidden, bootstrap=bootstrap
         )
+        names = self._drafter_task_args.names
         if self._compiled.draft_device_state_fused:
             markov_args = self._markov_dispatch_args(batch, bootstrap=bootstrap)
             # head_hidden and the three request selectors are already part of
             # the drafter ABI; the fused L3 consumes the remaining Markov ABI.
-            markov_tail = tuple(
-                arg
+            markov_tail = {
+                name: arg
                 for name, arg in zip(
                     self._markov_task_args.names, markov_args, strict=True
                 )
@@ -7002,7 +7019,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     "last_sampled",
                     "next_prefill_tokens",
                 }
-            )
+            }
             state_buffer_slot = 0 if buffer_slot is None else buffer_slot
             state_buffers = self._dspark_state_buffers[state_buffer_slot]
             if rows_by_rank is None:
@@ -7060,17 +7077,14 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 state_tokens,
                 state_meta,
             )
-            self._run_l3(
-                self._compiled.drafter,
-                *drafter_args,
-                *markov_tail,
-                *state_args,
-                config=self._drafter_run_config,
-            )
-            return
-        if self._compiled.markov is None:
+            names = (*names, *markov_tail, *_FUSED_STATE_NAMES[:4])
+            drafter_args = (*drafter_args, *markov_tail.values(), *state_args)
+        elif self._compiled.markov is None:
             raise RuntimeError("DSpark speculation requires the markov program")
+        drafter_args = align_positional_args(self._compiled.drafter, names, drafter_args)
         self._run_l3(self._compiled.drafter, *drafter_args, config=self._drafter_run_config)
+        if self._compiled.draft_device_state_fused:
+            return
         markov_args = self._markov_dispatch_args(batch, bootstrap=bootstrap)
         self._run_l3(self._compiled.markov, *markov_args, config=self._markov_run_config)
 
