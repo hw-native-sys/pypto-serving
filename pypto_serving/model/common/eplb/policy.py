@@ -139,11 +139,14 @@ def plan_rebalance(base: Placement, history: np.ndarray, config: EplbConfig,
     if not history.any():
         return None
     scoring = history if config.policy == "temporal_greedy" else history.sum(axis=0, keepdims=True)
-    layer_limit = config.max_layers_per_rebalance
-    if base.generation == 0 and config.first_rebalance_layers > layer_limit:
-        # The first plan starts from the naive initial layout; cover more layers
-        # once so the remaining plans do not each pay another maintenance pause.
-        layer_limit = min(config.first_rebalance_layers, base.layers)
+    layer_limit = config.max_layers_per_rebalance or base.layers
+    if base.generation == 0 and config.first_rebalance_layers:
+        # A configured first-plan budget overrides the all-layer default or
+        # expands an explicit regular budget.
+        if config.max_layers_per_rebalance is None:
+            layer_limit = min(config.first_rebalance_layers, base.layers)
+        elif config.first_rebalance_layers > layer_limit:
+            layer_limit = min(config.first_rebalance_layers, base.layers)
     candidates = []
     before_costs = [objective(scoring[:, layer], base.physical_to_logical[layer], base.ranks)
                     for layer in range(base.layers)]

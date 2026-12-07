@@ -41,6 +41,8 @@ def enabled(**kwargs):
     {"balance_drafter": True}, {"transfer_backend": "host_staged"}, {"policy": "unknown"},
     {"maintenance_workspace_bytes": -1}, {"max_maintenances_per_minute": -1},
     {"first_rebalance_layers": -1},
+    {"max_layers_per_rebalance": 0}, {"max_layers_per_rebalance": False},
+    {"max_layers_per_rebalance": 1.5},
     {"maintenance_workspace_bytes": True}, {"max_maintenances_per_minute": 1.5},
     {"layer_cooldown_rebalances": -1}, {"layer_cooldown_rebalances": True},
     {"layer_cooldown_rebalances": 1.5},
@@ -63,6 +65,16 @@ def test_role_and_topology_contract():
     with pytest.raises(ValueError, match="capacity"):
         enabled(num_redundant_experts=1).validate_topology(
             logical_experts=256, ranks=16, tp_size=4, execution_role="mixed")
+
+
+def test_default_rebalance_covers_all_layers():
+    config = enabled()
+    assert config.max_layers_per_rebalance is None
+    base = Placement.initial(layers=3, logical_experts=8, ranks=4, redundant_experts=4)
+    loads = np.full((2, 3, 8), 10.0)
+    loads[:, :, 0] = 100.0
+    plan = plan_rebalance(base, loads, config, expert_bytes=100)
+    assert plan is not None and len(plan.layers) == 3
 
 
 def test_balanced_layers_skip_search_when_the_gain_bound_cannot_pass(monkeypatch):

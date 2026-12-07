@@ -120,9 +120,12 @@ class EplbController:
             return self._ready_history is not None
 
     def _layer_limit(self) -> int:
-        limit = self.config.max_layers_per_rebalance
-        if self._placement.generation == 0 and self.config.first_rebalance_layers > limit:
-            return min(self.config.first_rebalance_layers, self._placement.layers)
+        limit = self.config.max_layers_per_rebalance or self._placement.layers
+        if self._placement.generation == 0 and self.config.first_rebalance_layers:
+            if self.config.max_layers_per_rebalance is None:
+                return min(self.config.first_rebalance_layers, self._placement.layers)
+            if self.config.first_rebalance_layers > limit:
+                return min(self.config.first_rebalance_layers, self._placement.layers)
         return limit
 
     def validate_base(self, plan: RebalancePlan) -> None:
