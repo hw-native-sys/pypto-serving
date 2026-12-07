@@ -1,4 +1,4 @@
-# DeepSeek V4.1-Flash prefill windows and drafter RoPE tables
+# DeepSeek V4.1-Flash prefill and decode optimizations
 
 ## Sliding-window indices during prefill
 
@@ -21,3 +21,10 @@ When recurrent decode receives those same two host tensor objects, it binds
 the resident device tables directly. If either input is a custom tensor, or
 resident DSpark buffers are unavailable, decode binds both supplied inputs.
 Both optimizations are selected automatically when their conditions hold.
+
+## Input reuse during full prefill
+
+The full prefill graph binds its own embedding buffer. For each chunk the
+worker maps packed request tokens to input rows and selects the final row
+of each request in request order. It skips allocating, filling and uploading
+the segmented FP32 residual and pre-mix buffers for this path.

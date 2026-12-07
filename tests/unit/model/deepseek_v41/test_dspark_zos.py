@@ -1048,6 +1048,44 @@ def test_full_prefill_rejects_invalid_embeddings_before_staging(tp, invalid):
         host.stage_full(step, embeddings)
 
 
+def test_full_prefill_stages_only_row_mapping(monkeypatch):
+    from pypto_serving.model.deepseek_v41 import metadata
+
+    topo = metadata.SegmentTopology(dp=2, tp=1, local_capacity=16)
+    rope = (torch.ones(128, 32), torch.zeros(128, 32))
+    host = metadata.PrefillMetadataResources(
+        topo, max_seq_len=128, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=rope, compressed_rope_tables=rope, full_hidden_size=16,
+    )
+    indices = torch.empty(2, 4, dtype=torch.int32).share_memory_()
+    final_host = SimpleNamespace(logit_row_indices=indices, logits=torch.empty(1), sampled_ids=torch.empty(1))
+    resources = SimpleNamespace(
+        closed=False, _step=None, _prefill_binding=(object(),), _activate_prefill=lambda: None,
+        supports_device_prefill_embedding=False, prefill_host_slot=lambda slot: host, engram_host=None, final=SimpleNamespace(host=final_host),
+    )
+    ledger = RequestLedger(max_requests=4, max_seq_len=128, partitions=2, sliding_groups=("window",))
+
+    def pages(i):
+        return {name: (i,) for name in ("window", "c2a", "c1a")}
+
+    step = ledger.begin_prefill([
+        ("a", 1, 0, (1, 2), 2, pages(0)),
+        ("b", 0, 0, (3,), 1, pages(1)),
+        ("c", 1, 0, (4,), 1, pages(2)),
+    ])
+    embeddings = torch.arange(64, dtype=torch.bfloat16).reshape(4, 16)
+    monkeypatch.setattr(metadata, "prepare_segment_inputs", lambda *a: pytest.fail("segmented input packing"))
+    host.fields["full_embedding"].fill_(7)
+    # No segmented input runtime is available on this fixture.
+    assert V41ResidentResources.begin_step(resources, embeddings, step) is None
+    assert resources._output_rows.locations == ((1, 0), (0, 0), (1, 1))
+    assert indices.tolist() == [[0, -1, -1, -1], [1, 2, -1, -1]]
+    torch.testing.assert_close(host.fields["full_embedding"][1, :3], embeddings[[0, 1, 3]])
+    torch.testing.assert_close(host.fields["full_embedding"][0, 0], embeddings[2])
+    assert not host.fields["full_embedding"][1, 3:].any()
+    assert not host.fields["full_embedding"][0, 1:].any()
+
+
 def test_v41_prefill_stage_full_history_and_main_plans():
     from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
 
