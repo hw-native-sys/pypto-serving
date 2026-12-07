@@ -36,7 +36,6 @@ from pypto_serving.model.deepseek_v41.dspark_resources import (
     DSparkResourceLayout,
     allocate_dspark_host_resources,
 )
-from pypto_serving.model.deepseek_v41.dspark_runtime import DSparkStageRunner, V41DSparkRuntime
 from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 from pypto_serving.model.deepseek_v41.npu_runner import (
     V41ModelRunner,
@@ -320,7 +319,6 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
     res.cache = SimpleNamespace(
         plan=SimpleNamespace(family_groups=V41CacheGroups("window", "c2a", "c1a")),
     )
-    res.dspark = V41DSparkRuntime(DSparkStageRunner(res.dispatch_dspark), max_seq_len=max_seq_len)
     res.dspark_programs = {"decode": SimpleNamespace(compiled="fake_dspark_decode")}
     res.dspark_param_names = {
         "decode": (
@@ -331,14 +329,10 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
             "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
         )
     }
-    res._dspark_generations = {}
     res._dspark_decode_arg_cache = {}
     res._dspark_decode_arg_cache_key = None
     res._first_dispatches = set()
     res.ledger = None
-    res.release_request = lambda key: (
-        res.dspark.release([key]) if key in res.dspark.states.requests else None
-    )
     res._build_dspark_target_model = lambda resources, *, slot_buffers=None: {
         "embedding_weight": res.dspark_embedding.tensor,
         "attention_num_tokens": (slot_buffers.workspace if slot_buffers else resources.decode_workspace)["attention_num_tokens"],
@@ -355,7 +349,7 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
         cache_groups=groups,
         wait=lambda _r: None,
         close=lambda _r: None,
-        reset_request=lambda r, k, _o: r.release_request(k),
+        reset_request=lambda r, k, _o: None,
     )
     runner = object.__new__(V41ModelRunner)
     runner.plan = SimpleNamespace(placement=SimpleNamespace(dp_size=dp_size, ep_size=dp_size, tp_size=1))
@@ -455,15 +449,15 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
     res1 = executor.reclaim_prepared_decode(pending1)
     assert res1.accepted_token_ids == [[11, 12]]
     assert runner.ledger.owners["r1"].length == 6  # 4 + 2 (actual, not optimistic)
-    assert res.dspark.states.get("r1").anchor == 6
-    assert res.dspark.states.get("r1").anchor_token == 12
+    assert res.ledger.owners["r1"].length == 6
+    assert res.ledger.owners["r1"].anchor_token == 12
 
     worker.events[1].set()
     res2 = executor.reclaim_prepared_decode(pending2)
     assert res2.accepted_token_ids == [[13, 14, 15]]
     assert runner.ledger.owners["r1"].length == 9  # 6 + 3
-    assert res.dspark.states.get("r1").anchor == 9
-    assert res.dspark.states.get("r1").anchor_token == 15
+    assert res.ledger.owners["r1"].length == 9
+    assert res.ledger.owners["r1"].anchor_token == 15
     assert runner._in_flight_decodes == 0
 
     # Argument tuple is cached per buffer_slot on subsequent steps.
@@ -781,13 +775,12 @@ def test_v41_zos_boundary_decode_span_matches_device_width_and_validates_before_
     worker2.events[0].set()
     from pypto_serving.config.types import ExecutorFatalError
 
-    state_before = runner2.resources.dspark.states.get("a")
-    anchor_before = state_before.anchor
+    state_before = runner2.ledger.owners["a"]
+    anchor_before = state_before.length
     with pytest.raises(ExecutorFatalError, match="accepted counts must fit") as exc_info:
         runner2.reclaim_prepared_decode(pending_edge)
     assert isinstance(exc_info.value.__cause__, ValueError)
-    assert state_before.anchor == anchor_before
-    assert "a" not in runner2.resources.dspark.states.requests
+    assert state_before.length == anchor_before
     assert "a" not in runner2.ledger.owners
 
 
@@ -1025,6 +1018,36 @@ def test_v41_packed_qkv_layer_mapping_and_abi():
     assert len(qkv_l2) == 1 and qkv_l2[0].slot == 0 and qkv_l2[0].value.dtype == torch.uint8
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("invalid", ["rows", "width", "dtype", "device", "ndim", "nan", "inf"])
+def test_full_prefill_rejects_invalid_embeddings_before_staging(tp, invalid):
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    ledger = RequestLedger(max_requests=1, max_seq_len=128, partitions=1, sliding_groups=("window",))
+    pages = {name: (0,) for name in ("window", "c2a", "c1a")}
+    step = ledger.begin_prefill([("r", 0, 0, (1, 2), 2, pages)])
+    host = object.__new__(PrefillMetadataResources)
+    host.full_hidden_size = 16
+    host.topology = SegmentTopology(dp=4 // tp, tp=tp, local_capacity=128)
+    host.stage = lambda *_: pytest.fail("invalid embeddings reached metadata and Engram staging")
+    embeddings = torch.zeros((2, 16), dtype=torch.bfloat16)
+    if invalid == "rows":
+        embeddings = embeddings[:1]
+    elif invalid == "width":
+        embeddings = embeddings[:, :8]
+    elif invalid == "dtype":
+        embeddings = embeddings.float()
+    elif invalid == "device":
+        embeddings = embeddings.to("meta")
+    elif invalid == "ndim":
+        embeddings = embeddings.flatten()
+    else:
+        embeddings[0, 0] = float(invalid)
+    with pytest.raises(ValueError, match="embedding"):
+        host.stage_full(step, embeddings)
+
+
 def test_v41_prefill_stage_full_history_and_main_plans():
     from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
 
@@ -1054,6 +1077,33 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     # Tail-only SWA store for encoder (160 tokens -> first 32 are -1, last 128 are >= 0).
     ws = meta.fields["full_window_slots"][0, 0]
     assert (ws[:32] == -1).all() and (ws[32:160] >= 0).all() and (ws[160:] == -1).all()
+
+
+def test_v41_zos_prepare_ahead_of_dispatch_then_partial_reclaim():
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+    first = _make_decode_batch("a", seq_len=5, pages=pages)
+    second = _make_decode_batch("a", seq_len=11, pages=pages)
+    ticket1 = runner.prepare_decode(model, first, buffer_slot=0)
+    ticket2 = runner.prepare_decode(model, second, buffer_slot=1)
+    assert "a" not in ticket2.predecessor_upper_bounds
+
+    worker.next_outputs.append((0, 0, 6, [31, 32], 32))
+    pending = runner.dispatch_prepared_decode(model, first, ticket1)
+    worker.events[0].set()
+    runner.reclaim_prepared_decode(pending)
+    assert runner.ledger.owners["a"].length == 6
+
+    beyond = _make_decode_batch("a", seq_len=12, pages=pages)
+    with pytest.raises(ValueError, match="committed position"):
+        runner.dispatch_prepared_decode(model, beyond, runner.prepare_decode(model, beyond, buffer_slot=0))
+
+    worker.next_outputs.append((0, 0, 6, [41, 42, 43], 43))
+    pending = runner.dispatch_prepared_decode(model, second, ticket2)
+    assert pending.step.requests[0].start == 6
+    worker.events[1].set()
+    runner.reclaim_prepared_decode(pending)
+    assert runner.ledger.owners["a"].length == 9
 
 
 def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():

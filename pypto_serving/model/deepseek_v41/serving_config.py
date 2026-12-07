@@ -34,7 +34,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     from pypto_serving.model.deepseek_v41.npu_runner import (
         MAX_PREFILL_TOKENS_PER_DP, MissingCompositeInterface, SegmentTopology, load_composite_bindings,
     )
-    from pypto_serving.model.deepseek_v41.weight_loader import RankPlacement, plan_layers
+    from pypto_serving.model.deepseek_v41.weight_loader import RankPlacement
 
     runtime = options.runtime
     text = V41TextConfig.from_dict(options.checkpoint)
@@ -73,7 +73,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     bindings = load_composite_bindings(
         options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
     )
-    bindings.require(plan_layers(options.checkpoint), RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
+    bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
     if bindings.segment_topology is None:
         raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
     groups = tuple(bindings.cache_groups)

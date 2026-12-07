@@ -340,28 +340,10 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         )
 
     def run_decode(self, model, batch):
-        return self.runners[model.config.model_id].run_decode(model, batch)
-
-    def run_dspark_decode_batch(self, batch: DecodeBatch) -> DecodeResult:
-        """Dispatch one serving-owned DSpark verification round."""
-        if not self.runners:
-            raise RuntimeError("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise RuntimeError("V4.1 DSpark batch dispatch requires one registered model")
-        result = next(iter(self.runners.values())).run_dspark_decode_batch(batch)
-        if not isinstance(result, DecodeResult):
-            raise TypeError("V4.1 DSpark runner must return DecodeResult")
-        return result
-
-    def lower_dspark_decode_batch(self, model: RuntimeModel, batch: DecodeBatch):
-        """Create a complete DSpark decode payload through the resident provider."""
-        if not self.runners:
-            raise MissingCompositeInterface("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark lowering requires one registered model"
-            )
-        return next(iter(self.runners.values())).lower_dspark_decode_batch(model, batch)
+        runner = self.runners[model.config.model_id]
+        if runner.runtime.num_speculative_tokens == 5:
+            return runner.run_dspark_decode_batch(model, batch)
+        return runner.run_decode(model, batch)
 
     def release_finished_requests(self, request_ids):
         for runner in self.runners.values():
