@@ -43,6 +43,7 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
     owners = [Owner(failed and i == 0) for i in range(tp)]
     backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}),
                              tp*4*PAGESIZE)
+    assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
     assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
     future = backend.store(1, ('idx', 0, 0))
     if failed:
@@ -77,7 +78,7 @@ def test_v41_packed_history_and_owner_layout(ranks):
     plan = DecodeCachePlan(3, family, {"c2a": 15, "c1a": 15}, {"c2a": 16, "c1a": 16},
                            sources, specs, 1, 2)
     owners = [Owner() for _ in range(ranks)]
-    backend = SimplerBackend(owners, dict(tp=1, groups=history_regions(plan)), 1 << 20, a5=True)
+    backend = SimplerBackend(owners, dict(tp=1, groups=history_regions(plan)), 1 << 20)
     try:
         for group, producers, rows, size in (("c2a", 3, 64, 74496), ("c1a", 1, 128, 49664)):
             destination = (group, ranks - 1, 15)
@@ -96,6 +97,21 @@ def test_v41_packed_history_and_owner_layout(ranks):
             backend.plan(("c1a", 0, 16))
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("platform,windows,batch_copy",
+                         [("a5", (None,), True), ("a5", (None, 128), False), ("a2a3", (None,), False)])
+def test_native_copy_defaults(monkeypatch, platform, windows, batch_copy):
+    from pypto_serving.serving.memory.tiering import native
+
+    commands = []
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/unused")
+    monkeypatch.setattr(native.subprocess, "run", lambda command, **_: commands.append(command))
+    groups = tuple(SimpleNamespace(sliding_window=window) for window in windows)
+    library, limits = native.build_copy_library(platform=platform, groups=groups)
+    with library:
+        assert ("-DPYPTO_A5_DDR_COPY" in commands[0]) is batch_copy
+        assert limits == ({"store": 4 << 20, "load": 16 << 20} if batch_copy else None)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

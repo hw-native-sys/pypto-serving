@@ -38,7 +38,7 @@ class Session:
     def __init__(self, core):
         self.core = core
         config = core.config
-        self.a5 = config.executor_cls == "PyptoDeepSeekV41Executor"
+        self.is_v41 = config.executor_cls == "PyptoDeepSeekV41Executor"
         if (config.executor_cls not in ("PyptoDeepSeekV4DSparkExecutor", "PyptoDeepSeekV41Executor")
                 or config.runtime_config.kv_offload_backend != "simpler"
                 or not config.enable_prefix_cache):
@@ -59,7 +59,9 @@ class Session:
         self._notify_lock = threading.Lock()
         self._notified = False
         from .simpler import descriptor_wire
-        self.copy_library = build_copy_library(a5=self.a5)
+        self.offload_groups = tuple(group for group in config.runtime_config.kv_cache_groups
+                                    if not self.is_v41 or group.prefix_cacheable)
+        self.copy_library, self.batch_bytes = build_copy_library(platform=config.platform, groups=self.offload_groups)
         try:
             self.pool = allocate_pool(capacity)
         except BaseException:
@@ -71,7 +73,7 @@ class Session:
     def configure(self, config):
         kwargs = dict(config.executor_kwargs)
         options = dict(endpoints=self.owners, metadata=self.metadata, pool=self.pool_wire)
-        if self.a5:
+        if self.is_v41:
             from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
             kwargs["cache_offload_factory"] = partial(V41CacheOffload, **options)
         else:
@@ -88,14 +90,14 @@ class Session:
             owner.child.close()
         geometry = await asyncio.to_thread(self.metadata.get, timeout=30)
         manager = self.core.kv_cache_manager
-        expected = ({spec.name for spec in self.core.config.runtime_config.kv_cache_groups if spec.prefix_cacheable}
-                    if self.a5 else set(manager.group_names))
+        expected = {group.name for group in self.offload_groups} if self.is_v41 else set(manager.group_names)
         if (geometry["ranks"] != len(self.owners) or geometry["tp"] <= 0
                 or manager.group_partition_count * geometry["tp"] != len(self.owners)
                 or set(geometry["groups"]) != expected):
             raise RuntimeError("offload worker/cache-manager geometry mismatch")
         self.trace = OffloadTrace.from_env()
-        backend = SimplerBackend(self.owners, geometry, self.pool.nbytes, trace=self.trace, a5=self.a5)
+        backend = SimplerBackend(self.owners, geometry, self.pool.nbytes, trace=self.trace,
+                                 batch_bytes=self.batch_bytes)
         self._loop = asyncio.get_running_loop()
         self._failure = self._loop.create_future()
         self.cache = TieredCache(manager, backend, self.pool.nbytes, trace=self.trace, notify=self._notify)

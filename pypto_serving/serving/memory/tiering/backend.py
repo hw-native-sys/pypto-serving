@@ -25,8 +25,6 @@ from .pool import Extents
 # batching rationale: a tested large-payload default and a 1.5 MiB compact table.
 BATCH_BYTES = 256 << 20
 BATCH_SPANS = 32768
-# A5's small STORE slices bound the wait for LOAD behind an active native batch.
-A5_BATCH_BYTES = {"store": 4 << 20, "load": 16 << 20}
 _STOP_ONLY = 1
 _UNKNOWN = 2
 logger = logging.getLogger(__name__)
@@ -127,10 +125,10 @@ class Job:
 
 
 class SimplerBackend:
-    def __init__(self, owners, geometry, capacity, *, trace=None, a5=False):
+    def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None):
         self.owners, self.geometry = owners, geometry
         self.tp = geometry["tp"]
-        self.batch_bytes = A5_BATCH_BYTES if a5 else dict.fromkeys(("store", "load"), BATCH_BYTES)
+        self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
         minimum = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < minimum:
             raise ValueError(f"DDR pool capacity {capacity} is smaller than the largest page footprint {minimum}")

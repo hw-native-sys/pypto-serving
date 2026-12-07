@@ -14,7 +14,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def build_copy_library(*, a5=False):
+def build_copy_library(*, platform, groups):
+    # 1D and Batch over imported VMM were validated for full-history pages on A5.
+    batch_copy = platform == "a5" and bool(groups) and all(group.sliding_window is None for group in groups)
     toolkit = Path(os.environ["ASCEND_HOME_PATH"])
     directory = TemporaryDirectory(prefix="pypto-kv-copy-")
     try:
@@ -23,7 +25,7 @@ def build_copy_library(*, a5=False):
             "-I" + str(toolkit / "include"), "-L" + str(toolkit / "lib64"), "-lascendcl",
             "-o", str(Path(directory.name) / "libcache_copy.so"),
         ]
-        if a5:
+        if batch_copy:
             command.append("-DPYPTO_A5_DDR_COPY")
         subprocess.run(command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as error:
@@ -32,4 +34,5 @@ def build_copy_library(*, a5=False):
     except BaseException:
         directory.cleanup()
         raise
-    return directory
+    # Smaller STORE slices bound the wait for LOAD behind an active batch.
+    return directory, {"store": 4 << 20, "load": 16 << 20} if batch_copy else None
