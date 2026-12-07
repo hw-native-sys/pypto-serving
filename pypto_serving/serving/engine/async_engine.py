@@ -136,8 +136,10 @@ class EngineConfig:
     def resolve_runtime_config(self) -> RuntimeConfig:
         """Return runtime settings with executor requirements resolved."""
         runtime = self.runtime_config or RuntimeConfig()
-        if runtime.chip_runtime != "tensormap_and_ringbuffer" and self.executor_cls != "PyptoQwen14BExecutor":
-            raise ValueError("host_build_graph serving currently requires PyptoQwen14BExecutor")
+        if runtime.chip_runtime == "host_build_graph" and self.executor_cls not in {
+            "PyptoQwen14BExecutor", "PyptoDeepSeekV41Executor",
+        }:
+            raise ValueError("HBG requires a Qwen3-14B or DeepSeek V4.1 executor")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
         is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
         homogeneous_prefill_decode = (

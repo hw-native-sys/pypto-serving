@@ -1324,6 +1324,33 @@ def _bind_engram_window_arguments(arguments, param_names, engram, *, phase):
     arguments.update(engram_scales=engram.scales, engram_payload=engram.payload)
 
 
+def bind_routed_weight_panels(worker, program, param_names, arguments):
+    """Borrow native FP4 panel views without changing the prefill weight bank."""
+    from pypto.ir.compiled_program import _to_torch_dtype
+    from pypto.runtime import StackedDeviceTensor
+
+    result = dict(arguments)
+    infos, _, _ = program.compiled._get_metadata()
+    for name, info in zip(param_names, infos, strict=True):
+        if name not in ("routed_w1", "routed_w2", "routed_w3"):
+            continue
+        base = arguments[name]
+        expected = tuple(info.shape)
+        if base.dtype != torch.uint8 or _to_torch_dtype(info.dtype) != torch.uint8:
+            raise ValueError(f"{name}: incompatible resident FP4 panel view dtype {base.dtype} -> {info.dtype}")
+        if tuple(base.shape) == expected:
+            continue
+        if (len(base.shape) != 4 or len(expected) != 4
+                or tuple(base.shape[:2]) != expected[:2]
+                or base.shape[-1] != 128 or expected[-1] != 32768
+                or base.shape[-2] != expected[-2] * 256):
+            raise ValueError(f"{name}: incompatible resident FP4 panel view {base.shape} -> {expected}")
+        shards = tuple(worker.view_tensor(shard, expected[1:], byte_offset=0, worker_id=rank)
+                       for rank, shard in zip(base.worker_ids, base.shards, strict=True))
+        result[name] = StackedDeviceTensor(shards, expected, base.worker_ids)
+    return result
+
+
 class DecodeForwardSegment:
     """Bind one full-backbone dispatch to resident weights, caches and metadata."""
 
@@ -1349,6 +1376,7 @@ class DecodeForwardSegment:
         self.metadata = metadata
         self.arguments = self.bind_arguments(param_names, weights, cache, metadata, engram,
                                              counts_are_tensor=counts_are_tensor)
+        self.arguments = bind_routed_weight_panels(worker, program, param_names, self.arguments)
         self.failed = False
 
     @classmethod
@@ -1450,6 +1478,8 @@ class V41ModelRunner:
     """
     def __init__(self, plan: V41ExecutionPlan, bindings: CompositeBindings, *, device_ids, runtime,
                  build_options: BuildOptions = BuildOptions()):
+        if runtime.chip_runtime != "host_build_graph":
+            raise ValueError("V4.1 requires chip_runtime='host_build_graph'")
         self.plan, self.bindings = plan, bindings
         self.device_ids = tuple(device_ids)
         if len(self.device_ids) != plan.placement.ep_size or len(set(self.device_ids)) != len(self.device_ids):
@@ -5064,9 +5094,7 @@ def _sources(layers):
 def _check_runtime_binaries(platform):
     from simpler_setup.runtime_builder import RuntimeBuilder
 
-    builder = RuntimeBuilder(platform=platform)
-    for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
-        builder.get_binaries(runtime)
+    RuntimeBuilder(platform=platform).get_binaries("host_build_graph")
 
 
 def prefill_ring_heap(capacity):
@@ -5218,9 +5246,10 @@ def make_production_bindings(
                 platform=options.platform,
                 device_ids=device_ids,
                 pypto_build_dir=options.pypto_build_dir,
+                runtime=runtime.chip_runtime,
             ),
-            ring_heap=(runtime.ring_heap if runtime.ring_heap is not None
-                       else prefill_ring_heap(prefill_topology.capacity)),
+            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [8 << 30, 0, 0, 0],
+            ring_task_window=runtime.ring_task_window,
             # DP4's 8K prefill can exhaust ring 2's default dependency pool.
             ring_dep_pool=(runtime.ring_dep_pool if runtime.ring_dep_pool is not None else
                            ((16384, 16384, 32764, 16384) if topology.dp == 4 else None)),

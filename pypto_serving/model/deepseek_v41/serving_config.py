@@ -100,7 +100,10 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         parallel=parallel,
         executor_kwargs={"lm_head_tp_size": lm_head_tp},
         runtime=replace(
-            runtime, kv_cache_groups=groups,
+            runtime,
+            chip_runtime="host_build_graph",
+            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [8 << 30, 0, 0, 0],
+            kv_cache_groups=groups,
             max_batch_size=global_max_seqs,
             max_num_batched_tokens=step_tokens,
             max_num_batched_tokens_per_partition=per_dp_tokens,

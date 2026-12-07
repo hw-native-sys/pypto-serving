@@ -80,7 +80,10 @@ class DeepSeekV41DirectoryLoader(SafetensorsDirectoryLoader):
         )
         runtime = request.runtime_config or RuntimeConfig(
             page_size=128, max_seq_len=min(text.max_position_embeddings, 8192 + 128),
+            chip_runtime="host_build_graph", ring_heap=[8 << 30, 0, 0, 0],
         )
+        if runtime.chip_runtime != "host_build_graph":
+            raise ValueError("V4.1 requires chip_runtime='host_build_graph'")
         if runtime.device != "cpu":
             raise ValueError("V4.1 metadata and checkpoint preparation require runtime.device='cpu'")
         if not 0 < runtime.max_seq_len <= text.max_position_embeddings:
