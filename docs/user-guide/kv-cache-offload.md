@@ -1,9 +1,11 @@
 # DDR prefix-cache offload
 
-DSpark can retain immutable prefix-cache pages and their matching compression
-state in host DDR. Ordinary serving, Prefill and Decode use the same cache
-manager and offload implementation. The default is disabled. Contents are volatile
-and are not recovered after a process restart.
+DeepSeek V4 DSpark can retain immutable prefix-cache pages and their matching
+compression state in host DDR in ordinary serving and PD. DeepSeek V4.1 Flash on
+A5 supports DDR offload in ordinary serving for complete C1A and C2A history
+pages, including KV, index and scale. The existing 128-token replay rebuilds
+its sliding-window cache and compressor state. Offload is disabled by default.
+The DDR pool lasts for the lifetime of the model process.
 
 Add these options when starting each model process:
 
@@ -96,20 +98,21 @@ New immutable full-history pages enter a metadata queue with their source HBM
 references held. Rolling KV and compression state enter only as members of a
 confirmed joint checkpoint; overlapping checkpoint windows share their pages.
 Decode-only PD retains its shareable history, while active final state stays request-local.
-An idle owner immediately batches available pages, up to 256 MiB of useful payload
-and 32768 compact component spans. Its command table is allocated once at startup;
-layer rows are expanded and planned inside the native helper. There is one batch in flight per owner. A batch has one final native
+An idle owner immediately batches available pages within the configured limits.
+Its command table is allocated once at startup. Layer rows are expanded and
+planned inside the native helper. There is one batch in flight per owner. A batch has one final native
 completion; a logical page becomes ready only after all required components and
 TP copies complete. An index page includes both index KV and scale data.
-The native planner compares layer rows within a page with regular runs across
-pages, using the plan with fewer copy commands. STORE and LOAD both submit
-contiguous and strided spans through `aclrtMemcpy2dAsync`. Each command writes
-directly to its destination pages. Only the copy process waits for stream
-completion, once per batch, before reporting the native result.
+On A3, the native planner compares layer rows within a page with regular runs
+across pages, using the plan with fewer `aclrtMemcpy2dAsync` commands. On A5,
+adjacent spans are merged. Batches up to 1 MiB and single contiguous spans use
+`aclrtMemcpyAsync`. Larger fragmented batches use `aclrtMemcpyBatchAsync`.
+Each copy process waits for its stream once per batch before reporting completion.
 
 ### Batch limits and native execution
 
-The **256 MiB** payload cap is a software default per owner/batch, not a hardware
+The A5 per-owner payload caps are **4 MiB for STORE** and **16 MiB for LOAD**.
+The A3 **256 MiB** payload cap is a software default per owner/batch, not a hardware
 or SDK limit. It was selected from exploratory 1/4/16/64/256 MiB Ascend A3 DSpark
 page-layout sweeps as a useful large batch that amortizes RPC/submission work.
 It is the largest tested default in that sweep, not a global optimum. Owners

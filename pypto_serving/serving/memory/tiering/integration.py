@@ -38,10 +38,11 @@ class Session:
     def __init__(self, core):
         self.core = core
         config = core.config
-        if (config.executor_cls != "PyptoDeepSeekV4DSparkExecutor"
+        self.a5 = config.executor_cls == "PyptoDeepSeekV41Executor"
+        if (config.executor_cls not in ("PyptoDeepSeekV4DSparkExecutor", "PyptoDeepSeekV41Executor")
                 or config.runtime_config.kv_offload_backend != "simpler"
                 or not config.enable_prefix_cache):
-            raise ValueError("DDR offload requires DSpark prefix caching and the simpler backend")
+            raise ValueError("DDR offload requires V4 DSpark or V4.1 prefix caching and the simpler backend")
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
         check_buffer_exports()
         capacity = config.runtime_config.kv_offload_bytes // PAGESIZE * PAGESIZE
@@ -58,7 +59,7 @@ class Session:
         self._notify_lock = threading.Lock()
         self._notified = False
         from .simpler import descriptor_wire
-        self.copy_library = build_copy_library()
+        self.copy_library = build_copy_library(a5=self.a5)
         try:
             self.pool = allocate_pool(capacity)
         except BaseException:
@@ -68,11 +69,15 @@ class Session:
         self.pool_wire["copy_library"] = str(Path(self.copy_library.name) / "libcache_copy.so")
 
     def configure(self, config):
-        from pypto_serving.model.deepseek_dspark.cache_offload import CacheOffloadExtension
         kwargs = dict(config.executor_kwargs)
-        previous = kwargs.get("runner_extension_factory")
-        kwargs["runner_extension_factory"] = partial(CacheOffloadExtension,
-            endpoints=self.owners, metadata=self.metadata, pool=self.pool_wire, previous=previous)
+        options = dict(endpoints=self.owners, metadata=self.metadata, pool=self.pool_wire)
+        if self.a5:
+            from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
+            kwargs["cache_offload_factory"] = partial(V41CacheOffload, **options)
+        else:
+            from pypto_serving.model.deepseek_dspark.cache_offload import CacheOffloadExtension
+            previous = kwargs.get("runner_extension_factory")
+            kwargs["runner_extension_factory"] = partial(CacheOffloadExtension, previous=previous, **options)
         return replace(config, executor_kwargs=kwargs)
 
     def worker_starting(self):
@@ -83,12 +88,14 @@ class Session:
             owner.child.close()
         geometry = await asyncio.to_thread(self.metadata.get, timeout=30)
         manager = self.core.kv_cache_manager
+        expected = ({spec.name for spec in self.core.config.runtime_config.kv_cache_groups if spec.prefix_cacheable}
+                    if self.a5 else set(manager.group_names))
         if (geometry["ranks"] != len(self.owners) or geometry["tp"] <= 0
                 or manager.group_partition_count * geometry["tp"] != len(self.owners)
-                or set(geometry["groups"]) != set(manager.group_names)):
+                or set(geometry["groups"]) != expected):
             raise RuntimeError("offload worker/cache-manager geometry mismatch")
         self.trace = OffloadTrace.from_env()
-        backend = SimplerBackend(self.owners, geometry, self.pool.nbytes, trace=self.trace)
+        backend = SimplerBackend(self.owners, geometry, self.pool.nbytes, trace=self.trace, a5=self.a5)
         self._loop = asyncio.get_running_loop()
         self._failure = self._loop.create_future()
         self.cache = TieredCache(manager, backend, self.pool.nbytes, trace=self.trace, notify=self._notify)
@@ -152,7 +159,7 @@ class Session:
         if self.cache is None:
             if self._worker_started:
                 await asyncio.gather(*(asyncio.to_thread(owner.stop) for owner in self.owners
-                                       if not owner.stopped.value))
+                                       if owner.started.value and not owner.stopped.value))
             self.pool.close()
             self.copy_library.cleanup()
             return

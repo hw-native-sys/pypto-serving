@@ -159,7 +159,8 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def __init__(self, kv_cache_manager=None, *, platform="a5", device_ids=tuple(range(8)),
                  pypto_build_dir=None, bindings=None,
                  lm_head_tp_size: int | None = None,
-                 dspark_lowering_provider: DSparkLoweringProvider | None = None):
+                 dspark_lowering_provider: DSparkLoweringProvider | None = None,
+                 cache_offload_factory=None):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
@@ -171,10 +172,14 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         self.platform = platform
         self.pypto_build_dir = pypto_build_dir
         self.dspark_lowering_provider = dspark_lowering_provider
+        self.cache_offload_factory = cache_offload_factory
+        self._cache_offload = None
 
     def register_model(self, model_id, record):
         if model_id in self.runners:
             raise ValueError("model already registered")
+        if self._cache_offload is not None:
+            raise ValueError("V4.1 DDR offload supports one model per worker")
         dp_size = (record.runtime.kv_cache_groups[0].num_partitions
                    if record.runtime.kv_cache_groups else len(self.device_ids))
         request_slots = (record.runtime.kv_cache_groups[0].max_requests_per_partition
@@ -210,11 +215,17 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             record.runtime_model.extra["model_dir"],
             RankPlacement(0, tp_size=1, dp_size=rank_count, ep_size=rank_count),
         )
+        build_options = BuildOptions(self.platform, self.pypto_build_dir)
+        if self.cache_offload_factory is not None:
+            from .cache_offload import HISTORY_BACKINGS
+
+            build_options = replace(build_options, exportable_cache_fields=frozenset(HISTORY_BACKINGS))
         runner = V41ModelRunner(
-            plan, bindings, device_ids=self.device_ids, runtime=record.runtime,
-            build_options=BuildOptions(self.platform, self.pypto_build_dir),
+            plan, bindings, device_ids=self.device_ids, runtime=record.runtime, build_options=build_options,
         )
         try:
+            if self.cache_offload_factory is not None:
+                self._cache_offload = self.cache_offload_factory(runner=runner)
             pages = runner.preflight()
         except Exception:
             if not runner.closed:
@@ -226,6 +237,9 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             runner.resources.dspark_lowering_provider = self.dspark_lowering_provider
         self.runners[model_id] = runner
         return pages
+
+    def runtime_extensions(self):
+        return () if self._cache_offload is None else (self._cache_offload,)
 
     def lookup_embeddings(self, model, token_ids):
         return self.runners[model.config.model_id].lookup_embeddings(token_ids)
@@ -368,6 +382,9 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             runner.release_finished_requests(request_ids)
 
     def close(self):
+        if self._cache_offload is not None:
+            self._cache_offload.close()
+            self._cache_offload = None
         for runner in (*self.runners.values(), *self._failed_runners):
             runner.close()
         self.runners.clear()

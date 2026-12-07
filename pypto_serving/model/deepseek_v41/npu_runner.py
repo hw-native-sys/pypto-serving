@@ -215,14 +215,19 @@ def make_post_resident_cache_planner(layers, groups, *, max_seq_len, abi,
     return choose
 
 
-def allocate_cache_with_retry(worker, requested_slots, plan_for_slots, state_reset, page_resets):
+def allocate_cache_with_retry(worker, requested_slots, plan_for_slots, state_reset, page_resets, *,
+                              exportable_fields=frozenset()):
     """Release every cache family before retrying a smaller shared slot count."""
     if type(requested_slots) is not int or requested_slots <= 0:
         raise ValueError("requested cache slots must be positive")
     slots = requested_slots
     while True:
         try:
-            return DecodeCachePools(worker, plan_for_slots(slots), state_reset, page_resets)
+            plan = plan_for_slots(slots)
+            if exportable_fields:
+                return DecodeFullCachePools(worker, plan, state_reset, page_resets,
+                                            exportable_fields=exportable_fields)
+            return DecodeCachePools(worker, plan, state_reset, page_resets)
         except (MemoryError, RuntimeError) as exc:
             if slots == 1:
                 raise RuntimeError("V4.1 cache allocation failed at the one-slot minimum") from exc
@@ -496,7 +501,7 @@ class DecodeCachePools:
 class DecodeFullCachePools(DecodeCachePools):
     """One packed pool per field, with source views shared by prefill."""
 
-    def __init__(self, worker, plan, state_reset, page_resets):
+    def __init__(self, worker, plan, state_reset, page_resets, *, exportable_fields=frozenset()):
         from pypto.runtime import StackedDeviceTensor
 
         self.worker, self.plan = worker, plan
@@ -508,7 +513,8 @@ class DecodeFullCachePools(DecodeCachePools):
                 if sum(math.prod(shape) for shape in shapes) != math.prod(spec.shape[1:]):
                     raise ValueError(f"{spec.name} packed cache source geometry is invalid")
                 self.source_counts[spec.name] = len(shapes)
-                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True)
+                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True,
+                                           exportable=spec.name in exportable_fields)
                 self._full[spec.name] = base
                 offset = 0
                 for source, shape in enumerate(shapes):
@@ -579,6 +585,7 @@ class BuildOptions:
     """Worker-selected compilation settings passed unchanged to the adapter."""
     platform: str = "a5"
     pypto_build_dir: str | None = None
+    exportable_cache_fields: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -3862,7 +3869,7 @@ class V41ResidentResources:
                  prefill_program=None, prefill_param_names=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
-                 dspark_host_resources=None):
+                 dspark_host_resources=None, exportable_cache_fields=frozenset()):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
@@ -3987,9 +3994,11 @@ class V41ResidentResources:
             if callable(cache_plan):
                 slots, plan_for_slots = cache_plan(self.worker)
                 cache = allocate_cache_with_retry(
-                    self.worker, slots, plan_for_slots, state_reset, page_resets)
+                    self.worker, slots, plan_for_slots, state_reset, page_resets,
+                    exportable_fields=exportable_cache_fields)
             else:
-                cache = DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets)
+                cache = DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets,
+                                             exportable_fields=exportable_cache_fields)
             self.cache = self._own(cache)
             plan = cache.plan
             prefill_host.window_pages = plan.physical_group_blocks[plan.family_groups.window]
@@ -5376,6 +5385,7 @@ def make_production_bindings(
             dspark_weight_contract=dspark_weight_contract,
             dspark_lowering_provider=dspark_lowering_provider,
             dspark_host_resources=dspark_host,
+            exportable_cache_fields=options.exportable_cache_fields,
             decode_head_program=decode_head,
             decode_head_param_names=decode_head_param_names,
         )

@@ -14,7 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def build_copy_library():
+def build_copy_library(*, a5=False):
     toolkit = Path(os.environ["ASCEND_HOME_PATH"])
     directory = TemporaryDirectory(prefix="pypto-kv-copy-")
     try:
@@ -23,6 +23,8 @@ def build_copy_library():
             "-I" + str(toolkit / "include"), "-L" + str(toolkit / "lib64"), "-lascendcl",
             "-o", str(Path(directory.name) / "libcache_copy.so"),
         ]
+        if a5:
+            command.append("-DPYPTO_A5_DDR_COPY")
         subprocess.run(command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as error:
         directory.cleanup()

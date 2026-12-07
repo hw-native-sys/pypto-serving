@@ -8,14 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """DSpark cache geometry and native Buffer leases for independent copy processes."""
 
-from dataclasses import asdict
-import multiprocessing
-import logging
 from math import prod
 
-from pypto_serving.serving.memory.tiering.simpler import serve_copy
-
-logger = logging.getLogger(__name__)
+from pypto_serving.serving.memory.tiering.owners import CacheCopyOwners
 
 
 COMPONENTS = {
@@ -25,13 +20,11 @@ COMPONENTS = {
 }
 
 
-class CacheOffloadExtension:
+class CacheOffloadExtension(CacheCopyOwners):
     def __init__(self, runner, endpoints, metadata, pool, previous=None):
-        self.runner, self.endpoints, self.metadata = runner, endpoints, metadata
-        self.pool = pool
+        super().__init__(endpoints, metadata, pool)
+        self.runner = runner
         self.previous = previous(runner=runner) if previous is not None else None
-        self.exports = []
-        self.processes = []
 
     def __getattr__(self, name):
         return getattr(self.previous, name)
@@ -52,18 +45,10 @@ class CacheOffloadExtension:
     def worker_ready(self):
         if self.previous is not None:
             self.previous.worker_ready()
-        context = multiprocessing.get_context("spawn")
-        devices = self.runner._shared_l3_worker().dc.device_ids
-        for rank, (endpoint, device) in enumerate(zip(self.endpoints, devices, strict=True)):
-            process = context.Process(target=serve_copy, name=f"cache-copy-{rank}",
-                                      args=(device, endpoint.child, self.pool, endpoint.stopped))
-            process.start()
-            self.processes.append(process)
-            endpoint.child.close()
-            endpoint.call("ready")
+        worker = self.runner._shared_l3_worker()
+        self.start(worker, worker.dc.device_ids)
 
     def model_ready(self):
-        worker = self.runner._shared_l3_worker()
         tensors = self.runner._materialize_decode_device_cache()
         plan = self.runner._compiled.layer_plan
         layers = {
@@ -87,39 +72,11 @@ class CacheOffloadExtension:
                 page_bytes = shard.nbytes // (count * blocks)
                 if prod(shape) <= 0 or page_bytes * count * blocks != shard.nbytes:
                     raise ValueError("invalid DSpark offload extent")
-                regions.append((name, count, blocks, page_bytes))
-                for rank, endpoint in enumerate(self.endpoints):
-                    from simpler.buffer_export import BufferExportError
-                    try:
-                        exported = worker.export_buffer(tensor.shards[rank], worker_id=rank)
-                    except BufferExportError as error:
-                        self.exports.append(error.exported)
-                        raise
-                    self.exports.append(exported)
-                    endpoint.call("register", (name, asdict(exported)))
+                regions.append((name, count, blocks, page_bytes, 0))
             groups[group] = tuple(regions)
-        self.metadata.put(dict(groups=groups, ranks=len(self.endpoints),
-                               tp=self.runner._compiled.layout.tp_size))
+        self.register(tensors, groups, self.runner._compiled.layout.tp_size)
 
     def close(self):
-        owners = tuple(zip(self.endpoints, self.processes))
-        for endpoint, process in owners:
-            if not endpoint.stopped.value:
-                try:
-                    endpoint.stop()
-                except (RuntimeError, OSError, EOFError):
-                    # A failed startup may finish rolling back after the ready
-                    # deadline. It must publish retirement before exiting.
-                    process.join(10)
-                    if process.exitcode != 0 or not endpoint.stopped.value:
-                        raise
-        for endpoint, process in owners:
-            process.join(10)
-            if process.exitcode != 0 or not endpoint.stopped.value:
-                raise RuntimeError("cache copy process did not retire normally")
-        worker = self.runner._shared_l3_worker()
-        while self.exports:
-            worker.release_export(self.exports[0])
-            self.exports.pop(0)
+        super().close()
         if self.previous is not None:
             self.previous.close()
