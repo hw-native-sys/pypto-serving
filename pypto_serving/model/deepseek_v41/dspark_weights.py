@@ -26,7 +26,11 @@ import torch
 from pypto_serving.model.common.weights.nz import pack_nz
 
 from .dspark_resources import DSPARK_DRAFT_LAYERS
-from .weight_loader import pack_native_expert, stack_expert_scales
+from .weight_loader import (
+    pack_megamoe_shared_panels,
+    pack_native_expert,
+    stack_expert_scales,
+)
 from .weight_spec import fp8_input_major, pack_fp4_tiles, pack_grouped_wo_a
 
 
@@ -373,13 +377,17 @@ class V41DSparkWeightContract:
             value = source(suffix)
             if suffix in (
                 "attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight",
-                "attn.wo_b.weight", "ffn.shared_experts.w1.weight",
+                "ffn.shared_experts.w1.weight",
                 "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight",
             ):
                 scale_suffix = suffix.removesuffix(".weight") + ".scale"
                 weight, scale = fp8_input_major(value, source(scale_suffix))
                 if suffix.startswith("attn.") or self.loader.native_moe:
                     weight = pack_nz(weight)
+                    if self.loader.native_moe and suffix.startswith("ffn.shared_experts."):
+                        weight = pack_megamoe_shared_panels(
+                            weight, is_w2=suffix.endswith(".w2.weight"),
+                        )
                 result[abi_name] = weight
                 result[abi_name + "_scale"] = scale
             elif suffix == "attn.wo_a.weight":
@@ -387,7 +395,13 @@ class V41DSparkWeightContract:
                     value, source("attn.wo_a.scale"),
                     int(self.loader.text["o_groups"]),
                 )
-                result[abi_name] = pack_nz(weight)
+                result[abi_name] = weight
+                result[abi_name + "_scale"] = scale
+            elif suffix == "attn.wo_b.weight":
+                from .weight_spec import pack_wo_b
+
+                weight, scale = pack_wo_b(value, source("attn.wo_b.scale"))
+                result[abi_name] = weight
                 result[abi_name + "_scale"] = scale
             elif suffix == "ffn.gate.weight":
                 result[abi_name] = value.to(torch.bfloat16).contiguous()
@@ -419,7 +433,9 @@ class V41DSparkWeightContract:
                 if self.loader.native_moe:
                     if suffix.endswith(".weight"):
                         scale = expert_raw[f"mtp.{layer}.ffn.experts.{expert}.{suffix.removesuffix('.weight')}.scale"]
-                        packed, packed_scale = pack_native_expert(value, scale)
+                        packed, packed_scale = pack_native_expert(
+                            value, scale, is_w2=suffix == "w2.weight",
+                        )
                         routed_values[abi_name].append(packed)
                         routed_values[abi_name + "_scale"].append(packed_scale)
                 elif suffix.endswith(".weight"):

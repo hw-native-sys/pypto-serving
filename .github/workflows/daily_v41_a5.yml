@@ -56,8 +56,8 @@ jobs:
           checkout-path: v41-perf-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # Use the same compiler as the existing A5 K5 guard.
-          pypto-revision: cbf43c32e829b7470c6ecafdc69cc4cafbc784b1
+          # Use the same compiler as the existing A5 K3 guard.
+          pypto-revision: 547800dda46acb7e89c27c4086ff4044685f99db
           toolchain: bundle
           build-namespace: pypto-serving-v41-daily
           pip-cache-name: pip-pypto-serving-v41-daily

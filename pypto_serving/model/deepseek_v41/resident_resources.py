@@ -156,7 +156,7 @@ class DecodeForwardSegment:
     """Bind one full-backbone dispatch to resident weights, caches and metadata."""
 
     _METADATA = {
-        "freqs_cos": "full_freqs_cos", "freqs_sin": "full_freqs_sin",
+        "qkv_rope_tables": "qkv_rope_tables",
         "token_to_req_indices": "c2a_request_ids",
         "position_ids": "c2a_position_ids",
         "c2a_index_block_table": "c2a_index_block_table",
@@ -192,8 +192,11 @@ class DecodeForwardSegment:
         arguments.update({name: metadata.fields[source]
                           for name, source in cls._METADATA.items()})
         arguments.update({name: metadata.fields[name] for name in (
-            "window_slots", "window_indices", "c2a_compressed_slots", "c1a_compressed_slots",
+            "window_indices", "c2a_compressed_slots", "c1a_compressed_slots",
         )})
+        arguments["window_slots"] = metadata.fields.get(
+            "decode_window_slots", metadata.fields["window_slots"],
+        )
         if engram is not None and "engram_ids" in param_names:
             arguments.update(engram_ids=metadata.fields["engram_ids"],
                             engram_wkv=engram.wkv,
@@ -412,7 +415,7 @@ class PrefillForwardSegment:
         try:
             self.residual = alloc_device_buffer(
                 worker, (topology.world, topology.local_capacity, 4,
-                         final.host.head_weight.shape[1]), torch.float32, stacked=True)
+                         final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
             self._owned.append(self.residual)
             self.pre_mix = alloc_device_buffer(
                 worker, (topology.world, topology.local_capacity, 4),
@@ -1588,8 +1591,7 @@ class V41ResidentResources:
                 bound = dict(arguments)
                 bound["state_tokens"] = self.dspark_buffers.state.tokens
                 bound["state_meta"] = self.dspark_buffers.state.meta
-                bound["draft_cos"] = self.dspark_buffers.rope_tables["draft_cos"]
-                bound["draft_sin"] = self.dspark_buffers.rope_tables["draft_sin"]
+                bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
             with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
@@ -1651,8 +1653,7 @@ class V41ResidentResources:
             c2a_index_block_table=slot_buffers.cache_tables["target_c2a"],
             c1a_index_block_table=slot_buffers.cache_tables["target_c1a"],
             draft_table=slot_buffers.cache_tables["draft"],
-            draft_cos=resources.rope_tables["draft_cos"],
-            draft_sin=resources.rope_tables["draft_sin"],
+            draft_rope_table=resources.rope_tables["draft_rope_table"],
             attention_num_tokens=target["attention_num_tokens"],
             moe_num_tokens=target["moe_num_tokens"],
         )
@@ -1661,8 +1662,7 @@ class V41ResidentResources:
         if self.dspark_buffers is not None:
             arguments["state_tokens"] = self.dspark_buffers.state.tokens
             arguments["state_meta"] = self.dspark_buffers.state.meta
-            arguments["draft_cos"] = self.dspark_buffers.rope_tables["draft_cos"]
-            arguments["draft_sin"] = self.dspark_buffers.rope_tables["draft_sin"]
+            arguments["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
             for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                 arguments[name] = self.dspark_buffers.decode_workspace[name]
         missing = [name for name in param_names if name not in arguments]
@@ -1739,11 +1739,15 @@ class V41ResidentResources:
                 count = int(self._dspark_output_row(
                     counts_tensor, rank=rank, row=row, kind="accepted_counts"))
                 if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(f"DSpark accepted count for {request_id!r} is outside [1, 6]")
+                    raise ValueError(
+                        f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                    )
                 width = int(self._dspark_output_row(
                     widths_tensor, rank=rank, row=row, kind="active_widths"))
                 if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(f"DSpark active width for {request_id!r} is outside [1, 6]")
+                    raise ValueError(
+                        f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                    )
                 if count > width:
                     raise ValueError(
                         f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
@@ -1794,10 +1798,9 @@ class V41ResidentResources:
         """Bind the Lib proposal-first decode composite without rebuilding its device graph."""
         target = lowered.target_model
         rope = lowered.rope_tables
-        # The provider's immutable RoPE tables were uploaded at worker startup.
-        if self.dspark_buffers is not None and all(
-                rope[name] is self.dspark_buffers.host.rope_tables[name]
-                for name in ("draft_cos", "draft_sin")):
+        # The provider's immutable RoPE table was uploaded at worker startup.
+        if (self.dspark_buffers is not None
+                and rope["draft_rope_table"] is self.dspark_buffers.host.rope_tables["draft_rope_table"]):
             rope = self.dspark_buffers.rope_tables
         arguments = dict(lowered.workspace)
         arguments.update({name: value for name, value in target.items() if name not in (
@@ -1813,7 +1816,7 @@ class V41ResidentResources:
             c2a_index_block_table=lowered.cache_tables["target_c2a"],
             c1a_index_block_table=lowered.cache_tables["target_c1a"],
             draft_table=lowered.cache_tables["draft"],
-            draft_cos=rope["draft_cos"], draft_sin=rope["draft_sin"],
+            draft_rope_table=rope["draft_rope_table"],
             attention_num_tokens=target["attention_num_tokens"], moe_num_tokens=target["moe_num_tokens"],
         )
         arguments.update({"draft_" + name: value for name, value in lowered.draft_model.items()})
@@ -1936,11 +1939,15 @@ class V41ResidentResources:
                 count = int(self._dspark_output_row(
                     counts_tensor, rank=rank, row=row, kind="accepted_counts"))
                 if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(f"DSpark accepted count for {request_id!r} is outside [1, 6]")
+                    raise ValueError(
+                        f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                    )
                 width = int(self._dspark_output_row(
                     widths_tensor, rank=rank, row=row, kind="active_widths"))
                 if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(f"DSpark active width for {request_id!r} is outside [1, 6]")
+                    raise ValueError(
+                        f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                    )
                 if count > width:
                     raise ValueError(
                         f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"

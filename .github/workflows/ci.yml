@@ -125,7 +125,7 @@ jobs:
           runtime-platform: a2a3
           # PyPTO #3642 pins the runtime with initialized TMR arena reuse
           # and resolves the HBG percounter binding headers.
-          pypto-revision: ${{ inputs.pypto-revision || '4cfbeb15cbdfbc66bd66d3392c1bf3c4c5020c78' }}
+          pypto-revision: ${{ inputs.pypto-revision || '547800dda46acb7e89c27c4086ff4044685f99db' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -295,15 +295,15 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || 'cbf43c32e829b7470c6ecafdc69cc4cafbc784b1' }}
+          pypto-revision: ${{ inputs.pypto-revision || '547800dda46acb7e89c27c4086ff4044685f99db' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
           pip-cache-name: pip-pypto-serving-v41-a5
 
-      - name: Run V4.1 DSpark HTTP guard (K=5, one 4-card server)
+      - name: Run V4.1 DSpark HTTP guard (K=3, one 4-card server)
         env:
-          # Cold K5 startup compiles the draft programs and stages real weights.
+          # Cold K3 startup compiles the draft programs and stages real weights.
           PYPTO_WORKER_INIT_TIMEOUT: '3600'
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
@@ -316,7 +316,7 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
-            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 5 \
+            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 3 \
             --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
@@ -331,7 +331,7 @@ jobs:
             printf -v sidecar '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
             run_cmd="$run_cmd PYPTO_V41_PREPACKED_WEIGHTS=$sidecar"
           fi
-          run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s"
+          run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k3]' -q -s"
           task-submit --device auto --device-num 4 \
             --timeout 4500 --max-time 4500 --run "$run_cmd"
 

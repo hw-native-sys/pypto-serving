@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -328,14 +329,24 @@ class HostEngramResources:
             scale_values.append(pack_mx_scale(scale.view(torch.uint8).t().repeat_interleave(32, dim=1))
                                  .view(torch.float8_e8m0fnu))
             gate_values.append((q * k).to(torch.float32))
-        def shared(value):
-            return value.unsqueeze(0).expand(topology.world, *value.shape).contiguous().share_memory_()
-        self.wkv = shared(torch.stack(wkv_values))
+        raw_wkv = torch.stack(wkv_values)
         # The Engram ABI flattens the two layer scale matrices along the
         # group axis: [2 * (ENGRAM_K // 32), KV_OUT].  The weight and gate
         # tensors keep an explicit layer dimension, so their layouts cannot
         # be handled by the same stack operation.
-        self.wkv_scale = shared(torch.cat(scale_values, dim=0))
+        raw_wkv_scale = torch.cat(scale_values, dim=0)
+        try:
+            pack_engram_projection = importlib.import_module(
+                "models.deepseek_v4_1_flash.engram"
+            ).pack_engram_projection
+        except (ImportError, AttributeError):
+            pack_engram_projection = None
+        if pack_engram_projection is not None:
+            raw_wkv, raw_wkv_scale = pack_engram_projection(raw_wkv, raw_wkv_scale)
+        def shared(value):
+            return value.unsqueeze(0).expand(topology.world, *value.shape).contiguous().share_memory_()
+        self.wkv = shared(raw_wkv)
+        self.wkv_scale = shared(raw_wkv_scale)
         self.weight = shared(torch.stack(gate_values))
         self.token_map = self.host.token_map.to(torch.int32).contiguous().share_memory_()
         self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
@@ -395,7 +406,7 @@ class ResidentEngramWeights:
                         workspace_engines=(),
                         window_sources=sources,
                     )
-                self.scales = self._domain.tensor("engram_scale")
+                self.scales = self._domain.tensor("engram_scales")
                 self.payload = self._domain.tensor("engram_payload")
         except BaseException:
             self.close()
@@ -743,7 +754,7 @@ def make_input_host_resources(topology: SegmentTopology, hidden_size: int) -> In
     if not isinstance(topology, SegmentTopology) or type(hidden_size) is not int or hidden_size <= 0:
         raise ValueError("input staging requires a topology and positive hidden size")
     residual = torch.empty((topology.world, topology.local_capacity, 4, hidden_size),
-                           dtype=torch.float32).share_memory_()
+                           dtype=torch.bfloat16).share_memory_()
     pre_mix = torch.empty((topology.world, topology.local_capacity, 4),
                           dtype=torch.float32).share_memory_()
     return InputHostResources(topology, residual, pre_mix)
@@ -755,11 +766,11 @@ class InputStateRuntime:
     def __init__(self, worker, host: InputHostResources):
         if not isinstance(host, InputHostResources):
             raise ValueError("input state requires pre-fork host resources")
-        for tensor in host.inherited_host_tensors:
+        for tensor, expected_dtype in ((host.residual, torch.bfloat16), (host.pre_mix, torch.float32)):
             if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
-                    or tensor.dtype != torch.float32
+                    or tensor.dtype != expected_dtype
                     or not tensor.is_shared() or not tensor.is_contiguous()):
-                raise ValueError("input staging must be contiguous shared CPU FP32")
+                raise ValueError("input staging must be contiguous shared CPU BF16 residual and FP32 pre_mix")
         topology = host.topology
         if (host.residual.shape[:3] != (topology.world, topology.local_capacity, 4)
                 or host.pre_mix.shape != host.residual.shape[:-1]):
@@ -768,7 +779,7 @@ class InputStateRuntime:
         self.failed = False
         self._resident = []
         try:
-            self.residual = alloc_device_buffer(worker, host.residual.shape, torch.float32, stacked=True)
+            self.residual = alloc_device_buffer(worker, host.residual.shape, torch.bfloat16, stacked=True)
             self._resident.append(self.residual)
             self.pre_mix = alloc_device_buffer(worker, host.pre_mix.shape, torch.float32, stacked=True)
             self._resident.append(self.pre_mix)
@@ -899,6 +910,14 @@ class PrefillMetadataResources:
                             (world, 2, max_seq_len, width), torch.float32)
             tables[:, 0].copy_(base[:max_seq_len])
             tables[:, 1].copy_(compressed[:max_seq_len])
+        qkv_rope = shared("qkv_rope_tables", (world, 2, max_seq_len, 2 * width), torch.float32)
+        qkv_rope[:, 0].copy_(torch.cat(
+            (rope_tables[0][:max_seq_len], rope_tables[1][:max_seq_len]), dim=-1,
+        ))
+        qkv_rope[:, 1].copy_(torch.cat(
+            (compressed_rope_tables[0][:max_seq_len], compressed_rope_tables[1][:max_seq_len]), dim=-1,
+        ))
+        shared("decode_window_slots", (world, tokens), torch.int32, -1)
         if full_hidden_size is not None:
             shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
             embedding_ids = shared("full_embedding_ids", (world, tokens), torch.int64)
@@ -947,6 +966,7 @@ class PrefillMetadataResources:
                 step, self.topology, cache_pages=self.window_pages, max_prepare_bytes=64 << 20,
                 scratch_base=self.window_scratch_base if step.phase == "prefill" else None)
             self.fields["window_slots"].copy_(swa.window_slots)
+            self.fields["decode_window_slots"].copy_(swa.window_slots)
             self.fields["window_indices"].copy_(swa.window_indices)
             self.fields["window_restore_slots"].copy_(swa.window_restore_slots)
             if self.full_hidden_size is None:

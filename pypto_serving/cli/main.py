@@ -225,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-num-seqs", type=int, default=None,
         help=(
             "Max concurrent requests per DP partition "
-            "(default: 16; V4.1: 12; V4: 4; PD decode: 72)."
+            "(default: 16; V4.1: 16; V4: 4; PD decode: 72)."
         ),
     )
     parser.add_argument(

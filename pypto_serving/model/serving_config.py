@@ -84,7 +84,7 @@ def select_model(
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
         tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-        return SelectedModel(configure, tokens, default_token_budget=1024, default_max_requests=12)
+        return SelectedModel(configure, tokens, default_token_budget=1024, default_max_requests=16)
     if family == "deepseek_v4":
         from pypto_serving.model.deepseek.serving_config import configure, resolve_speculation
 

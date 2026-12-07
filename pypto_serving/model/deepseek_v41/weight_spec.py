@@ -61,8 +61,19 @@ def fp8_input_major(payload, scale):
     )
 
 
+def _pack_o_proj_scale(logical_codes: torch.Tensor) -> torch.Tensor:
+    """Pack logical [..., K/32, N] uint8 E8M0 codes into [..., K/64, N] INT16 pairs."""
+    return (
+        logical_codes.transpose(-1, -2)
+        .contiguous()
+        .view(torch.int16)
+        .transpose(-1, -2)
+        .contiguous()
+    )
+
+
 def pack_grouped_wo_a(payload, scale, groups):
-    """Keep checkpoint Wo-A in the grouped FP8/scale layout used by lib."""
+    """Pack checkpoint Wo-A into NT [groups, O_LORA, O_GROUP_IN] + INT16 scales."""
     n, k = payload.shape
     if n % groups or n % 32 or k % 64 or (n // groups) % 32:
         raise ValueError("wo_a requires complete output groups and 32x32 quantization blocks")
@@ -70,13 +81,34 @@ def pack_grouped_wo_a(payload, scale, groups):
     if tuple(codes.shape) != (n // 32, k // 32):
         raise ValueError("wo_a scales do not match the projection")
     group_width = n // groups
-    weight = payload.reshape(groups, group_width, k).transpose(-1, -2).contiguous()
-    logical_scale = codes.repeat_interleave(32, dim=0).T.contiguous()
-    packed_scale = torch.stack([
-        pack_mx_scale(logical_scale[:, group * group_width:(group + 1) * group_width])
-        for group in range(groups)
-    ])
-    return weight, packed_scale.view(torch.float8_e8m0fnu)
+    weight = payload.reshape(groups, group_width, k).contiguous()
+    packed_scale = (
+        codes.repeat_interleave(32, dim=0)
+        .reshape(groups, group_width, k // 32)
+        .contiguous()
+        .view(torch.int16)
+        .transpose(-1, -2)
+        .contiguous()
+    )
+    return weight, packed_scale
+
+
+def pack_wo_b(payload, scale):
+    """Pack checkpoint Wo-B into NT [D, LOCAL_O_WIDTH] + INT16 scales [K/64, D]."""
+    n, k = payload.shape
+    if k % 64 or n % 32:
+        raise ValueError("wo_b requires K divisible by 64 and N by 32")
+    codes = scale.contiguous().view(torch.uint8)
+    if tuple(codes.shape) != (n // 32, k // 32):
+        raise ValueError("wo_b scales do not match the projection")
+    weight = payload.contiguous()
+    packed_scale = (
+        codes.repeat_interleave(32, dim=0)
+        .contiguous()
+        .view(torch.int16)
+        .T.contiguous()
+    )
+    return weight, packed_scale
 
 
 # weight_spec
@@ -247,6 +279,13 @@ def _unpack_mx_b_scale(scale: torch.Tensor) -> torch.Tensor:
         *leading_axes, len(leading) + 1, len(leading) + 3, len(leading), len(leading) + 2,
     )
     return logical.contiguous().reshape(*leading, k_groups, output_dim)
+
+
+def unpack_legacy_o_proj(weight: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert legacy NZ [..., K, N] + MX_B_NN E8M0 [..., K/32, N] wo_a/wo_b to NT + INT16."""
+    nt_weight = _unpack_fp8_nz(weight).transpose(-1, -2).contiguous()
+    logical_codes = _unpack_mx_b_scale(scale.view(torch.uint8))
+    return nt_weight, _pack_o_proj_scale(logical_codes)
 
 
 def pack_qkv_proj_weights(
