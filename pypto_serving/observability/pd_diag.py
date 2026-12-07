@@ -26,6 +26,11 @@ _PARTS = contextvars.ContextVar("pd_diag_schedule_parts", default=None)
 _WORKER_STEP = contextvars.ContextVar("pd_diag_worker_step", default=None)
 _SAMPLED = contextvars.ContextVar("pd_diag_sampled", default=None)
 ROUTER_DURATION_HEADER = "x-pypto-pd-router-duration-ns"
+ROUTER_ENTRY_MONO_HEADER = "x-pypto-pd-router-entry-mono-ns"
+ROUTER_ENTRY_UNIX_HEADER = "x-pypto-pd-router-entry-unix-ns"
+ROUTER_ENTRY_HOST_HEADER = "x-pypto-pd-router-entry-host"
+ROUTER_HEADERS = (ROUTER_DURATION_HEADER, ROUTER_ENTRY_MONO_HEADER, ROUTER_ENTRY_UNIX_HEADER,
+                  ROUTER_ENTRY_HOST_HEADER)
 
 
 def enabled():
@@ -36,9 +41,22 @@ def now_ns():
     return time.perf_counter_ns() if enabled() else None
 
 
-def set_router_duration(headers, start_ns):
+def now_ns_paired():
+    """Sample the monotonic and wall clocks together (router entry origin)."""
+    return (time.perf_counter_ns(), time.time_ns()) if enabled() else (None, None)
+
+
+def _valid_int_header(value):
+    return 0 < len(value) <= 19 and value.isascii() and value.isdecimal() and int(value) < 2**63
+
+
+def set_router_duration(headers, start_ns, entry_unix_ns=None):
     if start_ns is not None:
         headers[ROUTER_DURATION_HEADER] = str(time.perf_counter_ns() - start_ns)
+        headers[ROUTER_ENTRY_MONO_HEADER] = str(start_ns)
+        if entry_unix_ns is not None:
+            headers[ROUTER_ENTRY_UNIX_HEADER] = str(entry_unix_ns)
+        headers[ROUTER_ENTRY_HOST_HEADER] = _HOST
 
 
 def record_router_duration(headers, request_id, role):
@@ -46,9 +64,19 @@ def record_router_duration(headers, request_id, role):
     if not enabled():
         return
     value = headers.get(ROUTER_DURATION_HEADER, "")
-    if 0 < len(value) <= 19 and value.isascii() and value.isdecimal() and int(value) < 2**63:
-        _emit({"span": "router", "request_id": request_id, "role": role, "scope": "router_dispatch",
-               "duration_ns": int(value), "status": "ok"})
+    if _valid_int_header(value):
+        fields = {"span": "router", "request_id": request_id, "role": role,
+                  "scope": "router_dispatch", "duration_ns": int(value), "status": "ok"}
+        entry_mono = headers.get(ROUTER_ENTRY_MONO_HEADER, "")
+        if _valid_int_header(entry_mono):
+            fields["entry_mono_ns"] = int(entry_mono)
+        entry_unix = headers.get(ROUTER_ENTRY_UNIX_HEADER, "")
+        if _valid_int_header(entry_unix):
+            fields["entry_unix_ns"] = int(entry_unix)
+        entry_host = headers.get(ROUTER_ENTRY_HOST_HEADER, "")
+        if entry_host:
+            fields["entry_host"] = entry_host
+        _emit(fields)
 
 
 def has_generated_content(value):
