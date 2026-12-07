@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import dataclasses
 from contextlib import contextmanager
-import inspect
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -150,8 +149,4 @@ class KernelCompiler:
             aicpu_thread_num=target_dc.aicpu_thread_num,
         )
         spec.param_names = callable_param_names(spec)
-        if not spec.param_names:
-            fn = getattr(jit_fn, "_fn", jit_fn)
-            if callable(fn):
-                spec.param_names = tuple(inspect.signature(fn).parameters)
         return spec

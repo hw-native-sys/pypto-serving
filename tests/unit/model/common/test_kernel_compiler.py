@@ -283,4 +283,4 @@ def test_compiler_records_host_parameter_order(source):
     else:
         del program._get_metadata
     spec = _make_compiler().compile("host", jit)
-    assert spec.param_names == (("b", "a") if source == "metadata" else ("a", "b"))
+    assert spec.param_names == (("b", "a") if source == "metadata" else ())
