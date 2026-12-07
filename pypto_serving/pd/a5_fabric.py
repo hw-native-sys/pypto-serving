@@ -18,10 +18,6 @@ from time import perf_counter
 
 from .transfer import TransferError
 
-_BATCH_SIZE = 16
-_RUNTIME = "tensormap_and_ringbuffer"
-
-
 def acl_function(lib, name, *argtypes):
     function = getattr(lib, name)
     function.argtypes = argtypes
@@ -38,15 +34,8 @@ def _build_dir():
     return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"])
 
 
-def _callable(root):
-    from simpler.task_interface import ArgDirection, ChipCallable, CoreCallable
-
-    core = CoreCallable.build(signature=[ArgDirection.IN] * 3, binary=(root / "pd-fabric-core.bin").read_bytes())
-    return ChipCallable.build(
-        signature=[ArgDirection.IN] * (1 + 3 * _BATCH_SIZE),
-        func_name="pd_fabric_store", config_name="pd_fabric_store_config",
-        binary=(root / "pd-fabric-orch.bin").read_bytes(), children=[(0, core)],
-    )
+class CopyRange(ct.Structure):
+    _fields_ = [("source", ct.c_size_t), ("destination", ct.c_size_t), ("length", ct.c_size_t)]
 
 
 class NativeFabric:
@@ -58,6 +47,7 @@ class NativeFabric:
         self.authorize = acl_function(library, "pd_fabric_authorize", ptr, ct.POINTER(ct.c_int32), size)
         self.map = acl_function(library, "pd_fabric_map", ptr, ct.POINTER(ptr), ct.POINTER(size), ct.POINTER(ptr))
         self.unmap = acl_function(library, "pd_fabric_unmap", ptr)
+        self.copy = acl_function(library, "pd_fabric_memcpy", ct.POINTER(CopyRange), size)
         self.failed_mapping = None
 
     def require_clean_rollback(self):
@@ -95,7 +85,6 @@ class FabricOwner:
         from pypto.language import tpush_to_aiv
         from pypto.runtime import DistributedWorker
         from simpler import worker as simpler_worker
-        from simpler_setup.runtime_builder import RuntimeBuilder
 
         if "aiv_subblockid" not in signature(tpush_to_aiv).parameters:
             raise RuntimeError("A5 Fabric with the pinned Lib requires PyPTO #3611")
@@ -104,8 +93,6 @@ class FabricOwner:
                 or context is None or not hasattr(context(bytes(16), 0), "allocate_exportable")):
             raise RuntimeError("prepare the A5 Fabric SDK overlay before serving")
         NativeFabric()
-        _callable(_build_dir())
-        RuntimeBuilder("a5").get_binaries(_RUNTIME)
 
     def __init__(self):
         self.native = NativeFabric()
@@ -153,27 +140,24 @@ def _range(region, offset, length):
 
 class FabricStore:
     def __init__(self, rank, device):
-        from simpler.task_interface import CallConfig
-        from simpler.worker import Worker
-
         self.rank, self.device = rank, device
         self.native = NativeFabric()
         self.local = {}
         self.remote = {}
         self.target_maps = {}
-        # Each Prefill card gets its own data process and AIV submission lane.
-        self.worker = Worker(level=2, platform="a5", runtime=_RUNTIME, device_id=device)
-        self.handle = self.worker.register(_callable(_build_dir()))
-        self.config = CallConfig()
-        self.config.runtime_env.ring_heap = [16 << 20] * 4
-        self.worker.init()
-
-    @staticmethod
-    def bare_pid():
+        # Imports and synchronous copies use the same ACL context in the data process.
         acl = ct.CDLL("libascendcl.so")
-        pid = ct.c_int32()
-        check_acl(acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))(ct.byref(pid)), "data PID")
-        return pid.value
+        self.finalize = acl_function(acl, "aclFinalize")
+        check_acl(acl_function(acl, "aclInit", ct.c_char_p)(None), "initialize Fabric ACL")
+        try:
+            check_acl(acl_function(acl, "aclrtSetDevice", ct.c_int32)(device), "set Fabric device")
+            pid = ct.c_int32()
+            bare_pid = acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))
+            check_acl(bare_pid(ct.byref(pid)), "get Fabric data PID")
+            self.pid = pid.value
+        except Exception:
+            check_acl(self.finalize(), "finalize Fabric ACL")
+            raise
 
     def prepare(self, regions):
         # Hold local imports for the lifetime of the sender. The compute owner holds the allocation.
@@ -193,8 +177,6 @@ class FabricStore:
         return address + offset
 
     def write(self, peer, copies):
-        from simpler.task_interface import TaskArgs
-
         segments = []
         targets = self.target_maps
         started = perf_counter()
@@ -205,26 +187,20 @@ class FabricStore:
                 src = _range(self.regions[copy.component], copy.source_offset, copy.length)
                 dst = _range(self.remote[peer, copy.destination_rank, copy.component],
                              copy.destination_offset, copy.length)
-                segments.append((self._address(self.local, *src), self._address(targets, *dst), copy.length))
+                segments.append(CopyRange(self._address(self.local, *src), self._address(targets, *dst),
+                                          copy.length))
+            ranges = (CopyRange * len(segments))(*segments)
         except Exception:
             self.native.close(targets)
             raise
         mapped = perf_counter()
 
-        for begin in range(0, len(segments), _BATCH_SIZE):
-            batch = segments[begin:begin + _BATCH_SIZE]
-            args = TaskArgs()
-            args.add_scalar(len(batch))
-            for segment in batch:
-                for value in segment:
-                    args.add_scalar(value)
-            for _ in range(3 * (_BATCH_SIZE - len(batch))):
-                args.add_scalar(0)
-            try:
-                self.worker.run(self.handle, args=args, config=self.config)
-            except Exception as exc:
-                # Keep the imports live until native completion can be proved.
-                raise TransferError(f"Fabric TSTORE completion unknown: {exc}", uncertain=True) from exc
+        # A failed call can follow earlier writes. Keep the imports live on either error path.
+        try:
+            status = self.native.copy(ranges, len(ranges))
+        except Exception as exc:
+            raise TransferError(f"Fabric copy completion unknown: {exc}", uncertain=True) from exc
+        check_acl(status, "copy Fabric V2", uncertain=True)
         completed = perf_counter()
         self.native.close(targets)
         return dict(native_ms=(completed - mapped) * 1000, map_ms=(mapped - started) * 1000,
@@ -240,14 +216,14 @@ class FabricStore:
 
     def stop(self):
         self.release()
-        self.worker.close()
+        check_acl(self.finalize(), "finalize Fabric ACL", uncertain=True)
 
 
 def _serve_data(channel, rank, device):
     with channel:
         try:
             store = FabricStore(rank, device)
-            channel.send((store.bare_pid(), None, False))
+            channel.send((store.pid, None, False))
         except Exception as exc:
             channel.send((None, str(exc), False))
             return

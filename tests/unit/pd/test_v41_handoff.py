@@ -18,7 +18,7 @@ from msgspec.structs import replace as revise
 
 from pypto_serving.model.deepseek_v41.engram import HostEngram
 from pypto_serving.model.deepseek_v41.npu_runner import plan_decode_cache_pools
-from pypto_serving.model.deepseek_v41.pd import V41Adapter, cache_regions
+from pypto_serving.model.deepseek_v41.pd import V41Adapter, V41Extension, cache_regions
 from pypto_serving.model.deepseek_v41.task_args import RequestLedger, build_cache_groups
 from pypto_serving.pd import a5_fabric
 from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, NativeFabric
@@ -36,7 +36,44 @@ def test_v41_fabric_accepts_supported_device_counts(ranks):
     runtime = SimpleNamespace(num_speculative_tokens=0, kv_offload_bytes=0)
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
                              runtime_config=runtime, enable_prefix_cache=False)
-    assert V41Adapter.deployment(engine, SimpleNamespace(provider="fabric_tstore"), "prefill") == (0, {})
+    assert V41Adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "prefill") == (0, {})
+
+
+def test_v41_pd_executor_publishes_after_terminal_prefill_and_retires_transport_first(monkeypatch):
+    from pypto_serving.model.deepseek_v41 import npu_executor
+
+    extension = Mock(exportable_cache_fields=V41Extension.exportable_cache_fields)
+    factories = {rank: object() for rank in range(4)}
+    extension.chip_service_factories.return_value = factories
+    runner = Mock()
+
+    def preflight():
+        assert runner.build_options.chip_service_factories == factories
+        assert runner.build_options.exportable_cache_fields == V41Extension.exportable_cache_fields
+        extension.transfer.worker_ready.assert_not_called()
+        return 16
+
+    runner.preflight.side_effect = preflight
+    monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
+    monkeypatch.setattr(npu_executor, "V41ModelRunner", lambda *args, **kwargs: runner)
+    groups = (SimpleNamespace(num_partitions=4, max_requests_per_partition=1),)
+    bindings = SimpleNamespace(cache_groups=groups, segment_topology=SimpleNamespace(dp=4))
+    model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})
+    record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=groups, max_batch_size=4),
+                             runtime_model=model)
+    executor = npu_executor.DeepSeekV41PyptoExecutor(
+        device_ids=range(4), bindings=bindings, runner_extension_factory=Mock(return_value=extension))
+    assert executor.register_model("m", record) == 16
+    extension.transfer.worker_ready.assert_called_once_with()
+    executor.run_prefill_in_slot(model, None, buffer_slot=1)
+    extension.prefill_complete.assert_not_called()
+    executor.finalize_prefill(model, ("r",), (7,))
+    runner.finalize_prefill.assert_called_once_with(("r",), (7,), None)
+    extension.prefill_complete.assert_called_once_with(("r",))
+    extension.transfer.close.side_effect = RuntimeError("transport completion unknown")
+    with pytest.raises(RuntimeError, match="transport completion unknown"):
+        executor.close()
+    runner.close.assert_not_called()
 
 
 def geometry(slots):
@@ -64,7 +101,7 @@ def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state():
     adapter = V41Adapter()
     assert adapter.state_slot_capacity(source) == 1 and adapter.state_slot_capacity(destination) == 2
     topology = Topology.for_tp(4, 1)
-    prefill, decode = (Node(name, role, name, name_contract, name + "-reg", topology, "fabric_tstore")
+    prefill, decode = (Node(name, role, name, name_contract, name + "-reg", topology, "fabric_v2")
                        for name, role, name_contract in (
                            ("p", "prefill", adapter.contract("m", source)),
                            ("d", "decode", adapter.contract("m", destination))))
@@ -72,7 +109,7 @@ def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state():
     cache = KvCacheManager(enable_prefix_cache=False)
     cache.init_groups(tuple(replace(g, num_blocks=g.max_blocks_per_seq * 2) for g in d_groups),
                       max_batch_size=8)
-    config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_tstore")
+    config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
     service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter,
                       SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True), None)
     service.node, service.geometry = decode, destination
@@ -123,7 +160,8 @@ def test_v41_import_keeps_slot_and_continues_at_first_generated_token():
     reset = Mock()
     ledger.release(("r",), reset)
     reset.assert_called_once_with("r", owner)
-    assert ledger.reserve_import("next", 3, 129).slot == owner.slot
+    next_owner = ledger.reserve_import("next", 3, 129)
+    assert next_owner.slot == owner.slot and next_owner.generation > owner.generation
 
 
 def test_engram_imported_tail_matches_a_local_history():
@@ -204,24 +242,13 @@ def test_fabric_owner_shutdown_is_idempotent():
     owner.channel.call.assert_called_once_with("stop")
 
 
-@pytest.mark.parametrize("failed", [False, True])
-def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(monkeypatch, failed):
-    from simpler import task_interface
-
-    class Args:
-        def __init__(self):
-            self.scalars = []
-
-        def add_scalar(self, value):
-            self.scalars.append(value)
-
-    monkeypatch.setattr(task_interface, "TaskArgs", Args)
+@pytest.mark.parametrize("status", [0, 17])
+def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(status):
     store = FabricStore.__new__(FabricStore)
     store.rank, store.device = 0, 5
-    store.handle, store.config = object(), object()
     store.native = Mock()
     store.native.import_region.return_value = (8192, 512, "destination")
-    store.worker = Mock()
+    store.native.copy.return_value = status
     store.regions = {"kv": Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32})}
     store.local = {b"p0": (4096, 512, "source")}
     store.remote = {}
@@ -229,14 +256,47 @@ def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(monkeypatc
     store.install((Region("d", 0, "kv", 256, {"fabric": b"d0", "offset": 0}),
                    Region("d", 1, "kv", 256, {"fabric": b"d1", "offset": 64})))
     copy = Copy("kv", 0, 1, 32, 0, 64)
-    if failed:
-        store.worker.run.side_effect = RuntimeError("device wait failed")
-        with pytest.raises(TransferError, match="completion unknown") as error:
-            store.write("d", (copy,))
+    for invalid in (Copy("kv", 1, 1, 0, 0, 64), Copy("kv", 0, 1, 0, 224, 64)):
+        with pytest.raises(ValueError):
+            store.write("d", (invalid,))
+        store.native.copy.assert_not_called()
+    store.native.close.reset_mock()
+    if status:
+        with pytest.raises(TransferError, match="returned 17") as error:
+            store.write("d", (copy, copy))
         assert error.value.uncertain and store.target_maps[b"d1"][2] == "destination"
+        with pytest.raises(TransferError, match="still holds target mappings"):
+            store.release()
         store.native.close.assert_not_called()
     else:
-        assert store.write("d", (copy,))["executor_device"] == 5
+        assert store.write("d", (copy, copy))["executor_device"] == 5
         store.native.close.assert_called_once()
     store.native.import_region.assert_called_once_with(b"d1")
-    assert store.worker.run.call_args.kwargs["args"].scalars[:4] == [1, 4160, 8256, 64]
+    ranges, count = store.native.copy.call_args.args
+    assert count == 2
+    assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
+
+
+@pytest.mark.parametrize("status", [0, 17])
+def test_fabric_acl_context_finalizes_after_imports_or_startup_failure(monkeypatch, status):
+    runtime = Mock()
+    runtime.aclInit.return_value = runtime.aclFinalize.return_value = 0
+    runtime.aclrtSetDevice.return_value = status
+
+    def pid(out):
+        ct.cast(out, ct.POINTER(ct.c_int32))[0] = 137
+        return 0
+
+    runtime.aclrtDeviceGetBareTgid.side_effect = pid
+    monkeypatch.setattr(a5_fabric.ct, "CDLL", lambda _: runtime)
+    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: runtime.fabric)
+    if status:
+        with pytest.raises(TransferError, match="set Fabric device"):
+            FabricStore(0, 5)
+        assert [call[0] for call in runtime.mock_calls] == ["aclInit", "aclrtSetDevice", "aclFinalize"]
+    else:
+        runtime.fabric.require_clean_rollback.return_value = None
+        store = FabricStore(0, 5)
+        assert store.pid == 137
+        store.stop()
+        assert [call[0] for call in runtime.mock_calls][-2:] == ["fabric.close", "aclFinalize"]

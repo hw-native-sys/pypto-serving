@@ -141,15 +141,17 @@ available launch option does not establish end-to-end correctness or speedup.
 ## DeepSeek V4.1 Flash on Ascend A5
 
 Use separate Prefill and Decode hosts in the same SuperPoD and set
-`"provider": "fabric_tstore"` in the shared PD configuration. Each instance
+`"provider": "fabric_v2"` in the shared PD configuration. Each instance
 uses TP1 with matching DP and EP sizes of 4 or 8, greedy K0, and disabled
 Prefix Cache and DDR offload.
 
 Compute ranks own the exportable Fabric V2 pools. A data process on each
-Prefill device uses that device's AIV to write into reserved Decode pages.
+Prefill device imports both windows into its ACL context and issues
+synchronous device-to-device copies in slices of up to 512 KiB.
+Prefill can schedule further chunks while the data process copies.
 Decode starts after native completion of the final chunk and state commit.
 
-Build the Fabric helper and AIV callable on each host before allocating devices.
+Build the Fabric mapping and copy helper on each host before allocating devices.
 Use matching A5 CANN, PyPTO, Simpler and PTOAS builds with the V4.1
 [Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582),
 [Indexer support](https://github.com/hw-native-sys/pypto/pull/3611) and
@@ -267,7 +269,7 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
 
-HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_tstore` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
 chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
