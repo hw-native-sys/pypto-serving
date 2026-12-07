@@ -206,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Speculative decoding configuration as JSON. DeepSeek V4 supports "
             "method='mtp' with a positive num_speculative_tokens, or method='dspark'. "
+            "V4 DSpark K=5 with TP8/DP1/EP1 selects single-batch lowlat. "
             "V4.1 DSpark requires num_speculative_tokens=3."
         ),
     )
