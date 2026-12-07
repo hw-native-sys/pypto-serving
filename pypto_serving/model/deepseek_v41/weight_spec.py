@@ -225,3 +225,58 @@ def backbone_weight_specs(config: Mapping[str, Any]) -> dict[str, TensorSpec]:
                 add(prefix + ".wk.weight", (index_dim, head_dim), "BF16")
                 add(prefix + ".k_norm.weight", (index_dim,), "BF16")
     return specs
+
+
+def _unpack_fp8_nz(weight: torch.Tensor) -> torch.Tensor:
+    """Restore NZ FP8 bytes to logical [..., K, N] weights."""
+    *leading, k, n = weight.shape
+    if k % 16 or n % 32:
+        raise ValueError("NZ FP8 weight requires K divisible by 16 and N divisible by 32")
+    blocked = weight.reshape(*leading, n // 32, k // 16, 16, 32)
+    return blocked.movedim(-4, -2).contiguous().reshape(weight.shape)
+
+
+def _unpack_mx_b_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Restore Cube MX_B_NN scale order to logical [..., K/32, N] rows."""
+    *leading, k_groups, output_dim = scale.shape
+    if k_groups % 2 or output_dim % 16:
+        raise ValueError("MX_B_NN requires an even K-group count and N divisible by 16")
+    logical = scale.reshape(*leading, output_dim // 16, k_groups // 2, 16, 2)
+    leading_axes = list(range(len(leading)))
+    logical = logical.permute(
+        *leading_axes, len(leading) + 1, len(leading) + 3, len(leading), len(leading) + 2,
+    )
+    return logical.contiguous().reshape(*leading, k_groups, output_dim)
+
+
+def pack_qkv_proj_weights(
+    wq_a: torch.Tensor,
+    wq_a_scale: torch.Tensor,
+    wq_b: torch.Tensor,
+    wq_b_scale: torch.Tensor,
+    wkv: torch.Tensor,
+    wkv_scale: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    index_wq_b: torch.Tensor | None = None,
+    index_wq_b_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack one layer of decode QKV weights into the lib's fused uint8 byte buffer."""
+    def _weight_bytes(weight: torch.Tensor) -> torch.Tensor:
+        return _unpack_fp8_nz(weight).transpose(0, 1).contiguous().view(torch.uint8)
+
+    def _scale_bytes(scale: torch.Tensor) -> torch.Tensor:
+        logical = _unpack_mx_b_scale(scale.view(torch.uint8))
+        return torch.stack((logical[::2], logical[1::2]), dim=-1)
+
+    down = torch.cat((_weight_bytes(wq_a), _weight_bytes(wkv)))
+    down_scale = torch.cat((_scale_bytes(wq_a_scale), _scale_bytes(wkv_scale)), dim=1)
+    gamma = (q_norm_weight * 0.5).contiguous().view(torch.uint8)
+    up = _weight_bytes(wq_b)
+    up_scale = _scale_bytes(wq_b_scale)
+    if index_wq_b is not None:
+        if index_wq_b_scale is None:
+            raise ValueError("indexed QKV packing requires both index_wq_b and index_wq_b_scale")
+        up = torch.cat((up, _weight_bytes(index_wq_b)))
+        up_scale = torch.cat((up_scale, _scale_bytes(index_wq_b_scale)), dim=1)
+    parts = (down, down_scale, up, up_scale, gamma)
+    return torch.cat(tuple(part.flatten() for part in parts))

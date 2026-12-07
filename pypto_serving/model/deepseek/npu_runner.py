@@ -38,6 +38,7 @@ from pypto_serving.config.types import (
     RuntimeModel,
     SamplingParams,
 )
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     copy_shared,
     share_cpu_tensor,
@@ -140,6 +141,7 @@ def build_deepseek_v4_cache_group_specs(
     decode_batch: int = DEEPSEEK_V4_DECODE_TOKENS,
     enable_mtp: bool = False,
     max_seq_len: int = DEEPSEEK_V4_MAX_SEQ_LEN,
+    max_requests_per_partition: int | None = None,
 ) -> tuple[KVCacheGroupSpec, ...]:
     """Describe cache namespaces independently from their runtime pool sizes.
 
@@ -256,6 +258,7 @@ def build_deepseek_v4_cache_group_specs(
             max_blocks_per_seq=blocks_per_request,
             num_partitions=DEEPSEEK_V4_RANKS,
             sliding_window=sliding_window,
+            max_requests_per_partition=max_requests_per_partition,
             is_eagle_group=is_eagle_group,
             prefill_tail_tokens=DEEPSEEK_V4_PREFILL_SEQ if is_eagle_group else None,
         )
@@ -434,26 +437,30 @@ class DeepSeekV4CacheLayout:
     decode_csa_state_table_blocks: int = DEEPSEEK_V4_DECODE_CSA_STATE_TABLE_BLOCKS
     decode_csa_inner_state_table_blocks: int = DEEPSEEK_V4_DECODE_CSA_INNER_STATE_TABLE_BLOCKS
 
-    def validate_runtime(self, config: ModelConfig, runtime: RuntimeConfig, device_ids: Sequence[int]) -> None:
-        """Validate serving/runtime options against kernel-fixed dimensions."""
-        if len(device_ids) != self.ranks:
-            raise ValueError(f"DeepSeekV4 requires exactly {self.ranks} devices, got {len(device_ids)}")
+    def validate_serving_limits(self, runtime: RuntimeConfig) -> None:
+        """Check the CLI and worker capacities against the selected decode layout."""
         if runtime.page_size != self.block_size:
-            raise ValueError(f"DeepSeekV4 kernels require page_size={self.block_size}, got {runtime.page_size}")
+            raise ValueError(f"DeepSeekV4 kernels require --block-size {self.block_size}, got {runtime.page_size}")
         global_decode_capacity = self.ranks * self.decode_batch
         if runtime.max_batch_size > global_decode_capacity:
             raise ValueError(
                 f"DeepSeekV4 decode kernels support at most {global_decode_capacity} global active rows "
                 f"({self.decode_batch} per rank x {self.ranks} ranks), "
-                f"got max_batch_size={runtime.max_batch_size}"
+                f"got --max-num-seqs {runtime.max_batch_size}"
             )
         decode_state_capacity = self.decode_csa_state_table_blocks * self.c4_state_block_size
         if runtime.max_seq_len > decode_state_capacity:
             raise ValueError(
                 "DeepSeekV4 pypto-lib decode CSA state tables currently support at most "
-                f"max_seq_len={decode_state_capacity}, got {runtime.max_seq_len}. "
+                f"--max-model-len {decode_state_capacity}, got {runtime.max_seq_len}. "
                 "Increase the decode CSA state table depth in pypto-lib before serving longer contexts."
             )
+
+    def validate_runtime(self, config: ModelConfig, runtime: RuntimeConfig, device_ids: Sequence[int]) -> None:
+        """Validate serving/runtime options against kernel-fixed dimensions."""
+        if len(device_ids) != self.ranks:
+            raise ValueError(f"DeepSeekV4 requires exactly {self.ranks} devices, got {len(device_ids)}")
+        self.validate_serving_limits(runtime)
         if self.decode_tokens != self.decode_batch * self.decode_seq:
             raise ValueError("DeepSeekV4 layout decode_tokens must equal decode_batch * decode_seq")
         expected = {
@@ -2532,10 +2539,9 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": max(inputs.actual_tokens)},
             ):
-                self._run_l3(
-                    self._require_prefill_callable(),
-                    *args,
-                )
+                program = self._require_prefill_callable()
+                args = align_positional_args(program, self._prefill_task_args.names, args)
+                self._run_l3(program, *args)
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed prefill dispatch failed "
@@ -3105,10 +3111,10 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": num_tokens},
             ):
-                self._run_l3(
-                    self._require_decode_callable(),
-                    *args,
-                )
+                program = self._require_decode_callable()
+                if callable_param_names(program):
+                    args = align_positional_args(program, ta.names, args)
+                self._run_l3(program, *args)
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed decode dispatch failed "
@@ -3308,11 +3314,11 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             cat="executor",
             args={"actual_tokens": n, "produce_draft": produce_draft},
         ):
-            self._run_l3(
-                self._require_mtp_prefill_callable(),
-                *self._mtp_prefill_args(),
-                self._int32_scalar(n),
+            program = self._require_mtp_prefill_callable()
+            args = align_positional_args(
+                program, (*ta.names, "num_tokens"), (*self._mtp_prefill_args(), self._int32_scalar(n)),
             )
+            self._run_l3(program, *args)
         if not produce_draft:
             return None
         with profile_span(
@@ -3441,19 +3447,27 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
 
         mtp_ta = self._mtp_decode_task_args[inputs.buffer_slot]
         mtp_args = mtp_ta.build()
-        mtp_only = tuple(
-            arg
+        mtp_only = {
+            name: arg
             for name, arg in zip(mtp_ta.names, mtp_args, strict=True)
             if name not in _FUSED_MTP_SHARED_TENSORS
-        )
+        }
         staged = self._decode_input_slots[inputs.buffer_slot]
-        return (
+        args = (
             *main_args,
             staged["mtp_tail_token_ids"],
             staged["mtp_tail_positions"],
-            *mtp_only,
+            *mtp_only.values(),
             self._int32_scalar(active_tokens),
         )
+
+        if not callable_param_names(getattr(self._compiled, "decode", None)):
+            return args
+        names = (
+            *self._decode_task_args[inputs.buffer_slot].names, "mtp_tail_token_ids", "mtp_tail_positions",
+            *(f"mtp_{name}" for name in mtp_only), "mtp_num_tokens",
+        )
+        return align_positional_args(self._require_decode_callable(), names, args)
 
     def _bind_prepared_mtp_dispatch(
         self,
@@ -3741,11 +3755,12 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 cat="executor",
                 args={"actual_tokens": 1},
             ):
-                self._run_l3(
-                    self._require_mtp_decode_callable(),
-                    *self._mtp_decode_args(),
-                    self._int32_scalar(1),
-                )
+                program = self._require_mtp_decode_callable()
+                args = (*self._mtp_decode_args(), self._int32_scalar(1))
+                if callable_param_names(program):
+                    names = (*self._mtp_decode_task_args[0].names, "num_tokens")
+                    args = align_positional_args(program, names, args)
+                self._run_l3(program, *args)
 
             for rank, request_index in wave_items:
                 next_tokens[request_index] = int(

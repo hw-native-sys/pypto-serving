@@ -66,7 +66,7 @@ Changes to request scheduling or cache allocation should include focused unit te
 
 ### Qwen Program chip runtime
 
-For Qwen3-14B Program execution, `EngineConfig(runtime_config=RuntimeConfig(chip_runtime="host_build_graph"))` selects HBG. The default is `"tensormap_and_ringbuffer"`. This is the chip scheduler policy, independent of the compiler backend and onboard/simulation execution mode. Other model executors currently reject HBG configuration at engine construction.
+For Qwen3-14B Program execution, `EngineConfig(runtime_config=RuntimeConfig(chip_runtime="host_build_graph"))` selects HBG. The default is `"tensormap_and_ringbuffer"`. This is the chip scheduler policy, independent of the compiler backend and onboard/simulation execution mode. HBG support is validated against the selected model executor at engine construction.
 
 The existing replica configuration, worker model loader and `RuntimeModel.runtime` carry this value. Qwen configures its shared compiler from the loaded model before compiling all three stages; the shared run-config builder passes the selection into `DistributedConfig.runtime`. The existing compiled-program worker consumes that configuration. No additional engine, executor or process environment selection is involved.
 
@@ -75,6 +75,15 @@ HBG prefill uses the `qwen3_prefill_hbg_host` entry from pypto-lib, which takes 
 For Qwen3-14B on one A3, use chunked prefill and set both `RuntimeConfig.max_num_batched_tokens` and `EngineConfig.max_num_scheduled_tokens` to 80 for the validated long-prompt setup. The worker partitions prefill into single-request calls to bound graph scratch. Decode continues to use the configured batch size.
 
 The Qwen serving CI guard runs the same single-request, multi-batch, chunked-prefill and prefix-cache cases for both runtimes. The HBG invocation sets `PYPTO_QWEN3_RUNTIME=host_build_graph` for the test harness and selects a pinned Lib checkout through `PYPTO_LIB_ROOT`.
+
+### DeepSeek V4.1 chip runtime
+
+DeepSeek V4.1 serving on A5 selects HBG in its model adapter by default; no CLI
+runtime switch is required. The adapter also supplies the default ring heap of
+8 GiB in ring zero, while an explicit ring heap remains unchanged. The V4.1
+runner passes the selected runtime to the shared PyPTO run-config builder and
+reuses native FP4 routed panel storage for decode bindings. Engine validation
+allows HBG only for the Qwen3-14B and DeepSeek V4.1 executors.
 
 The shared `KernelCompiler` activates the selected chip runtime through PyPTO's
 public `PassContext` before JIT cache lookup and code generation. The same value

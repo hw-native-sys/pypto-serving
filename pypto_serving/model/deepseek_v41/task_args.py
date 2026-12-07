@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
@@ -148,6 +149,95 @@ class ForwardStep:
         return tuple(request.end == request.prompt_length for request in self.requests)
 
 
+@dataclass(frozen=True)
+class DecoderTailPlan:
+    """Describe the decoder rows needed to finish one prefill request.
+
+    ``replay_rows`` are indices into the request's current encoder chunk. The
+    final replay interval is split naturally across chunks; each invocation
+    contributes only its intersection with that interval.
+    """
+
+    terminal: bool
+    replay_start: int
+    positions: tuple[int, ...]
+    replay_rows: tuple[int, ...]
+    cross_chunk_positions: tuple[int, ...]
+
+    @property
+    def decoder_count(self) -> int:
+        return len(self.positions)
+
+    @property
+    def has_cross_chunk_prefix(self) -> bool:
+        """Whether earlier chunks contribute rows to this replay interval."""
+        return bool(self.cross_chunk_positions)
+
+
+def plan_decoder_tail(request: RequestSlice, *, window: int = 128) -> DecoderTailPlan:
+    """Build the absolute decoder tail for a request's current prefill chunk.
+
+    Each chunk contributes its overlap with the last ``window`` source
+    positions. Later chunks continue from the Decoder SWA state established
+    by earlier chunks in that interval.
+    """
+    if type(window) is not int or window <= 0:
+        raise ValueError("decoder tail window must be a positive integer")
+    if (request.start < 0 or request.end <= request.start or
+            request.prompt_length < request.end):
+        raise ValueError("request extent is invalid for decoder tail planning")
+    terminal = request.end == request.prompt_length
+    tail_start = max(0, request.prompt_length - window)
+    end = min(request.end, request.prompt_length)
+    start = max(request.start, tail_start)
+    positions = tuple(range(start, end)) if start < end else ()
+    replay_rows = tuple(position - request.start for position in positions)
+    cross_chunk = tuple(range(tail_start, min(request.start, end))) if request.start > tail_start else ()
+    return DecoderTailPlan(terminal, tail_start, positions, replay_rows, cross_chunk)
+
+
+@dataclass(frozen=True)
+class DecoderReplayBatchPlan:
+    """Packed per-rank decoder replay metadata for one forward step."""
+
+    encoder_counts: tuple[int, ...]
+    decoder_counts: tuple[int, ...]
+    replay_rows: tuple[tuple[int, ...], ...]
+    request_plans: tuple[DecoderTailPlan, ...]
+
+    @property
+    def has_cross_chunk_prefix(self) -> bool:
+        return any(plan.has_cross_chunk_prefix for plan in self.request_plans)
+
+
+def plan_decoder_replay_batch(
+    requests: tuple[RequestSlice, ...] | list[RequestSlice],
+    partitions: int,
+    *,
+    window: int = 128,
+) -> DecoderReplayBatchPlan:
+    """Pack tail rows in request order, preserving each DP partition's layout."""
+    if type(partitions) is not int or partitions <= 0:
+        raise ValueError("decoder replay partitions must be positive")
+    encoder_counts = [0] * partitions
+    decoder_counts = [0] * partitions
+    packed_rows = [[] for _ in range(partitions)]
+    plans = []
+    for request in requests:
+        if type(request.partition) is not int or not 0 <= request.partition < partitions:
+            raise ValueError("request partition is outside decoder replay layout")
+        offset = encoder_counts[request.partition]
+        plan = plan_decoder_tail(request, window=window)
+        plans.append(plan)
+        packed_rows[request.partition].extend(offset + row for row in plan.replay_rows)
+        encoder_counts[request.partition] += len(request.token_ids)
+        decoder_counts[request.partition] += plan.decoder_count
+    return DecoderReplayBatchPlan(
+        tuple(encoder_counts), tuple(decoder_counts),
+        tuple(tuple(rows) for rows in packed_rows), tuple(plans),
+    )
+
+
 @dataclass
 class RequestProgress:
     partition: int
@@ -156,20 +246,57 @@ class RequestProgress:
     length: int = 0
     pages: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
     shared_prefix_tokens: int = 0
+    generation: int = 1
+    anchor_token: int | None = None
 
 
 class RequestLedger:
-    """One synchronous in-flight batch; slots survive omission and reordering."""
+    """Bounded FIFO in-flight batch ledger; slots survive omission and reordering."""
     def __init__(self, *, max_requests, max_seq_len, partitions=8, sliding_groups=()):
         if any(type(v) is not int or v <= 0 for v in (max_requests, max_seq_len, partitions)):
             raise ValueError("request capacities must be positive integers")
         self.max_seq_len = max_seq_len
         self.owners = {}
+        self._generations = [[1] * max_requests for _ in range(partitions)]
         self.free = [list(range(max_requests - 1, -1, -1)) for _ in range(partitions)]
-        self.pending = None
+        self._in_flight: deque[ForwardStep] = deque()
         self.epoch = 1
         self.poisoned = False
         self.sliding_groups = frozenset(sliding_groups)
+
+    @property
+    def pending(self) -> ForwardStep | None:
+        return self._in_flight[0] if self._in_flight else None
+
+    @property
+    def in_flight(self) -> tuple[ForwardStep, ...]:
+        return tuple(self._in_flight)
+
+    def _in_flight_request_ids(self) -> set[str]:
+        return {request.request_id for step in self._in_flight for request in step.requests}
+
+    def _in_flight_max_advance(self, request_id: str) -> int:
+        return sum(
+            len(request.token_ids)
+            for step in self._in_flight
+            for request in step.requests
+            if request.request_id == request_id
+        )
+
+    def _in_flight_min_advance(self, request_id: str) -> int:
+        return sum(
+            1
+            for step in self._in_flight
+            for request in step.requests
+            if request.request_id == request_id
+        )
+
+    def _latest_pages(self, request_id: str, owner: RequestProgress) -> Mapping[str, tuple[int, ...]]:
+        for step in reversed(self._in_flight):
+            for request in step.requests:
+                if request.request_id == request_id:
+                    return request.pages
+        return owner.pages
 
     def _validate_page_ownership(self, slices):
         """Retain full-history pages even when their owner is absent this step.
@@ -188,10 +315,26 @@ class RequestLedger:
                 for index, page in enumerate(pages):
                     immutable = group not in self.sliding_groups and (index + 1) * 128 <= max(owner.length, owner.shared_prefix_tokens)
                     occupied.setdefault((owner.partition, group, page), []).append((key, immutable, index))
+        for step in self._in_flight:
+            for in_flight_req in step.requests:
+                for group, pages in in_flight_req.pages.items():
+                    if in_flight_req.request_id in scheduled and group in self.sliding_groups:
+                        continue
+                    for index, page in enumerate(pages):
+                        immutable = (
+                            group not in self.sliding_groups
+                            and (index + 1) * 128 <= max(
+                                in_flight_req.shared_prefix_tokens, in_flight_req.start
+                            )
+                        )
+                        occupied.setdefault((in_flight_req.partition, group, page), []).append(
+                            (in_flight_req.request_id, immutable, index)
+                        )
         for request in slices:
             owner = self.owners.get(request.request_id)
             if owner is not None:
-                for group, previous in owner.pages.items():
+                latest_pages = self._latest_pages(request.request_id, owner)
+                for group, previous in latest_pages.items():
                     if group in self.sliding_groups:
                         continue
                     current = request.pages.get(group, ())
@@ -220,7 +363,7 @@ class RequestLedger:
         """
         if self.poisoned:
             raise RuntimeError("session requires recovery after device reset failure")
-        if self.pending is not None:
+        if self._in_flight:
             raise RuntimeError("a request batch is already in flight")
         if not requests or len({r[0] for r in requests}) != len(requests):
             raise ValueError("batch must contain distinct request IDs")
@@ -252,8 +395,10 @@ class RequestLedger:
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
                 if not available[partition]:
                     raise ValueError("compressor state slot capacity exhausted")
-                owner = RequestProgress(partition, available[partition].pop(), prompt_length,
-                                        length=start, shared_prefix_tokens=shared)
+                slot = available[partition].pop()
+                owner = RequestProgress(partition, slot, prompt_length, length=start,
+                                        shared_prefix_tokens=shared,
+                                        generation=self._generations[partition][slot] + 1)
                 additions[key] = owner
             if owner.shared_prefix_tokens != shared:
                 raise ValueError("request prefix boundary changed")
@@ -267,15 +412,21 @@ class RequestLedger:
         self._validate_page_ownership(slices)
         self.free = available
         self.owners.update(additions)
-        self.pending = ForwardStep("prefill", tuple(slices), self.epoch,
-                                   sampling_params=MappingProxyType(dict(sampling_params or {})))
-        return self.pending
+        step = ForwardStep("prefill", tuple(slices), self.epoch,
+                           sampling_params=MappingProxyType(dict(sampling_params or {})))
+        self._in_flight.append(step)
+        return step
 
-    def begin_decode(self, requests, *, drafts=None, sampling_params=None):
+    def begin_decode(self, requests, *, drafts=None, sampling_params=None,
+                     max_in_flight: int = 1, optimistic: bool = False):
         if self.poisoned:
             raise RuntimeError("session requires recovery after device reset failure")
-        if self.pending is not None:
+        if type(max_in_flight) is not int or max_in_flight < 1:
+            raise ValueError("max_in_flight must be a positive integer")
+        if len(self._in_flight) >= max_in_flight:
             raise RuntimeError("a request batch is already in flight")
+        if any(step.phase != "decode" for step in self._in_flight):
+            raise RuntimeError("cannot pipeline decode behind an in-flight prefill")
         if not requests or len({r[0] for r in requests}) != len(requests):
             raise ValueError("batch must contain distinct request IDs")
         slices = []
@@ -283,21 +434,33 @@ class RequestLedger:
             owner = self.owners.get(key)
             if owner is None or owner.length < owner.prompt_length:
                 raise ValueError("decode requires a completed prefill for the same request")
-            if type(start) is not int or owner.length != start or owner.partition != partition:
+            if type(start) is not int or owner.partition != partition:
+                raise ValueError("decode must continue at the committed position and DP partition")
+            if optimistic:
+                max_advance = self._in_flight_max_advance(key)
+                if not owner.length <= start <= owner.length + max_advance:
+                    raise ValueError("decode must continue at the committed position and DP partition")
+            elif owner.length != start:
                 raise ValueError("decode must continue at the committed position and DP partition")
             tokens = (token, *(() if drafts is None else drafts[key]))
-            if start + len(tokens) > self.max_seq_len:
+            if optimistic:
+                min_anchor = owner.length + self._in_flight_min_advance(key)
+                if start >= self.max_seq_len or min_anchor + len(tokens) > self.max_seq_len:
+                    raise ValueError("decode exceeds sequence capacity")
+            elif start + len(tokens) > self.max_seq_len:
                 raise ValueError("decode exceeds sequence capacity")
             slices.append(RequestSlice(key, partition, owner.slot, start, tokens, owner.prompt_length,
                                        MappingProxyType({name: tuple(ids) for name, ids in pages.items()}),
                                        owner.shared_prefix_tokens))
         self._validate_page_ownership(slices)
-        self.pending = ForwardStep("decode", tuple(slices), self.epoch,
-                                   sampling_params=MappingProxyType(dict(sampling_params or {})))
-        return self.pending
+        step = ForwardStep("decode", tuple(slices), self.epoch,
+                           sampling_params=MappingProxyType(dict(sampling_params or {})))
+        self._in_flight.append(step)
+        return step
 
-    def commit(self, step, *, accepted_counts=None):
-        if step is not self.pending:
+    def validate_commit(self, step, *, accepted_counts=None):
+        """Validate a FIFO step completion without mutating ledger state."""
+        if not self._in_flight or step is not self._in_flight[0]:
             raise ValueError("stale or foreign forward completion")
         counts = ([len(request.token_ids) for request in step.requests]
                   if accepted_counts is None else list(accepted_counts))
@@ -306,19 +469,33 @@ class RequestLedger:
             for request, count in zip(step.requests, counts)
         ):
             raise ValueError("accepted counts must fit each dispatched token span")
+        updates = []
         for request, count in zip(step.requests, counts):
             owner = self.owners[request.request_id]
+            next_length = (
+                request.start + count if step.phase == "prefill" else owner.length + count
+            )
+            if next_length > self.max_seq_len:
+                raise ValueError("committed decode exceeds sequence capacity")
+            updates.append((owner, next_length, request.pages))
+        return updates
+
+    def commit(self, step, *, accepted_counts=None):
+        updates = self.validate_commit(step, accepted_counts=accepted_counts)
+        for owner, next_length, pages in updates:
             # Rejected proposals still wrote the reserved pages. Retain all
             # ownership until release, but advance only the accepted prefix.
-            owner.length, owner.pages = request.start + count, request.pages
-        self.pending = None
+            owner.length, owner.pages = next_length, pages
+        self._in_flight.popleft()
         self.epoch += 1
 
     def release(self, request_ids, reset):
         """reset is synchronous; failed reset retains ownership and poisons reuse."""
-        if self.pending is not None:
+        in_flight_ids = self._in_flight_request_ids()
+        ordered_ids = tuple(dict.fromkeys(request_ids))
+        if any(key in in_flight_ids for key in ordered_ids):
             raise RuntimeError("cannot release an in-flight batch")
-        for key in dict.fromkeys(request_ids):
+        for key in ordered_ids:
             owner = self.owners.get(key)
             if owner is None:
                 continue
@@ -327,19 +504,29 @@ class RequestLedger:
             except Exception:
                 self.poisoned = True
                 raise
+            self._generations[owner.partition][owner.slot] = owner.generation + 1
             del self.owners[key]
             self.free[owner.partition].append(owner.slot)
 
     def abort(self, step, reset):
-        if step is not self.pending:
+        idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
+        if idx is None:
             raise ValueError("stale or foreign failed forward")
+        del self._in_flight[idx]
         for request in step.requests:
             owner = self.owners[request.request_id]
             names = owner.pages.keys() | request.pages.keys()
             owner.pages = MappingProxyType({name: tuple(dict.fromkeys(
                 (*owner.pages.get(name, ()), *request.pages.get(name, ())))) for name in names})
-        self.pending = None
-        # All layer/cache writes are potentially partial. Invalidate the whole
-        # affected request, including its previously committed prefix.
-        self.release([r.request_id for r in step.requests], reset)
+        # All layer/cache writes are potentially partial. Release requests no
+        # longer referenced by remaining in-flight steps immediately, and defer
+        # only those still in flight while poisoning the ledger.
+        still_in_flight = self._in_flight_request_ids()
+        affected = [r.request_id for r in step.requests]
+        deferred = [key for key in affected if key in still_in_flight]
+        releasable = [key for key in affected if key not in still_in_flight]
+        if releasable:
+            self.release(releasable, reset)
+        if deferred:
+            self.poisoned = True
         self.epoch += 1

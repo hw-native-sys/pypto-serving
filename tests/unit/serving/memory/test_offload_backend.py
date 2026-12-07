@@ -40,23 +40,36 @@ class Owner:
 
 @pytest.mark.parametrize('tp,failed', [(1, False), (4, False), (4, True)])
 def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
-    owners = [Owner(failed and i == 0) for i in range(tp)]
+    owners = [Owner(failed and i == 0) for i in range(2 * tp)]
     backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128), ('scale', 2, 7, 4))}),
                              tp*4*PAGESIZE)
-    assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
-    future = backend.store(1, ('idx', 0, 0))
-    if failed:
-        with pytest.raises(RuntimeError, match='unknown'):
-            future.result(2)
-        with pytest.raises(RuntimeError, match='uncertain'):
+    try:
+        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
+        future = backend.store(1, ('idx', 0, 0))
+        if failed:
+            with pytest.raises(RuntimeError, match='unknown'):
+                future.result(2)
+        else:
+            assert future.result(2)['bytes'] == tp*264
+            loaded, = backend.load(((1, ('idx', 1, 2)),), request='r')
+            assert loaded.result(2)['native_completed']
+            assert list(backend.pop_completed('load')) == [(1, 1)]
+            for owner, extent in zip(owners[tp:], backend.records[1].extents):
+                load, = [payload for op, payload in owner.calls if op == 'copy_batch']
+                direction, ((handle, offset, size, spans),) = load
+                assert (direction, handle, (offset, size)) == ('load', 1, extent)
+                assert [(span[0], span[1]) for span in spans] == [('k', 256), ('scale', 8)]
+            backend.release(1).result(2)
+            assert backend.extents.free == [(0, tp*4*PAGESIZE)]
+    finally:
+        if failed:
+            with pytest.raises(RuntimeError, match='uncertain'):
+                backend.close()
+        else:
             backend.close()
+    if failed:
         assert backend.records and not any(op == 'stop' for o in owners for op, _ in o.calls)
     else:
-        assert future.result(2)['bytes'] == tp*264
-        assert backend.load(1, ('idx', 0, 1), request='r').result(2)['native_completed']
-        backend.release(1).result(2)
-        assert backend.extents.free == [(0, tp*4*PAGESIZE)]
-        backend.close()
         assert all(o.calls[-1][0] == 'stop' for o in owners)
 
 

@@ -117,7 +117,10 @@ class Server(ServingServer):
 
     @staticmethod
     async def capacity_exhausted(request, exc):
-        return JSONResponse(dict(object="error", code="capacity_exhausted", message=str(exc)), status_code=503)
+        body = dict(object="error", code="capacity_exhausted", message=str(exc))
+        if exc.stage is not None:
+            body["stage"] = exc.stage
+        return JSONResponse(body, status_code=503)
 
     @staticmethod
     async def unavailable(request, exc):
@@ -237,18 +240,19 @@ class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
-        if self.adapter.requires_speculative_pd and engine_config.runtime_config.num_speculative_tokens <= 0:
+        draft_tokens = engine_config.runtime_config.num_speculative_tokens
+        if self.adapter.requires_speculative_pd and draft_tokens <= 0:
             raise ValueError("PD deployment requires speculative decoding")
+        if self.adapter.requires_speculative_pd and role == "decode" and draft_tokens not in (5, 7):
+            raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}")
         self.config = config
-        progress = channel = None
-        if role == "prefill":
-            parent, channel = socket.socketpair()
-            progress = Progress(parent, config.handoff_timeout, config.capacity)
+        parent, channel = socket.socketpair()
+        progress = Progress(parent, config.handoff_timeout, config.capacity)
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
                                   config.handoff_timeout)
-        tokens = 0 if role == "prefill" else engine_config.runtime_config.num_speculative_tokens
+        tokens = 0 if role == "prefill" else draft_tokens
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,
@@ -258,7 +262,8 @@ class Application:
                                                       settings=settings, progress_channel=channel)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(
             PrefillCore if role == "prefill" else ReplicaEngineCore,
-            scheduler_factory=PrefillScheduler if role == "prefill" else Scheduler,
+            scheduler_factory=(partial(PrefillScheduler, waiting_window=config.prefill_waiting_window)
+                               if role == "prefill" else Scheduler),
             worker_factory=partial(spawn_worker, services_factory=Services)))
         self.core = self.engine.single_core()
         self.service = Service(config, endpoint, role, self.adapter, self.core, progress)

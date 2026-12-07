@@ -191,6 +191,10 @@ def _pypto_lib_l3_arg_names(module_name: str, function_name: str) -> tuple[str, 
     return tuple(arg.arg for arg in function.args.args)
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[4] / "pypto-lib/models/deepseek_v4_flash_mtp").is_dir(),
+    reason="optional pinned MTP kernel ABI check",
+)
 def test_deepseek_decode_task_arg_orders_match_pypto_lib_abis():
     assert _pypto_lib_l3_arg_names("decode_fwd", "l3_decode_fwd") == _DECODE_FWD_TENSOR_ORDER
     assert _pypto_lib_l3_arg_names("decode_mtp", "l3_decode_mtp") == (
@@ -232,7 +236,10 @@ def test_deepseek_decode_metadata_allows_shared_prefix_pages_across_requests():
         )
 
 
-def test_deepseek_rope_profiles_keep_swa_and_compressed_layers_distinct():
+def test_deepseek_rope_profiles_keep_swa_and_compressed_layers_distinct(monkeypatch, tmp_path):
+    monkeypatch.setattr(npu_executor, "_find_pypto_lib_deepseek_v4_dir", lambda: tmp_path)
+    monkeypatch.setattr(npu_executor, "load_deepseek_v4_serving_contract", _deepseek_serving_contract)
+
     class Utils:
         @staticmethod
         def build_rope_tables(_config, compress_ratio, *, dtype):
@@ -325,7 +332,7 @@ def test_deepseek_mtp_proposer_reuses_recurrent_hidden_for_configured_depth(monk
     torch.testing.assert_close(calls[1][2], torch.ones((1, 4, 1)))
 
 
-def test_deepseek_mtp_token_step_runs_one_request_per_rank_wave(monkeypatch):
+def test_deepseek_mtp_token_step_runs_one_request_per_rank_wave(monkeypatch, kernel_signature):
     runner, model = _runner_for_prepared_inputs()
     layout = deepseek_v4_decode_layout(3)
     runner._compiled.layout = layout
@@ -373,7 +380,7 @@ def test_deepseek_mtp_token_step_runs_one_request_per_rank_wave(monkeypatch):
         "sampling_positions": torch.empty((layout.ranks, layout.decode_tokens), dtype=torch.int32),
     }
     runner._mtp_buffers = SimpleNamespace()
-    runner._mtp_decode_task_args = [SimpleNamespace(tensors=mtp_slots)]
+    runner._mtp_decode_task_args = [SimpleNamespace(tensors=mtp_slots, names=_MTP_DECODE_TENSOR_ORDER)]
     indices_by_rank = ((0, 1),) + ((),) * (layout.ranks - 1)
     assignment = SimpleNamespace(
         ranks=(0, 0),
@@ -389,8 +396,12 @@ def test_deepseek_mtp_token_step_runs_one_request_per_rank_wave(monkeypatch):
         "prepare_mtp_target_inputs",
         lambda *_args, **_kwargs: pytest.fail("recurrent MTP must not build full decode metadata"),
     )
-    monkeypatch.setattr(runner, "_mtp_decode_args", lambda: ())
-    monkeypatch.setattr(runner, "_require_mtp_decode_callable", lambda: object())
+    names = kernel_signature(
+        (*_MTP_DECODE_TENSOR_ORDER, "num_tokens"), inout=("kv_cache",),
+        outputs=("hidden_out", "next_pre_hc_hidden", "logits", "sampled_ids"), scalars=("num_tokens",),
+    )
+    runner._compiled.mtp_decode = DeepSeekV4L3Callable(object(), "mtp_decode", param_names=names)
+    monkeypatch.setattr(runner, "_mtp_decode_args", lambda: _MTP_DECODE_TENSOR_ORDER)
     monkeypatch.setattr(
         runner,
         "_write_mtp_tail_hidden",
@@ -399,7 +410,8 @@ def test_deepseek_mtp_token_step_runs_one_request_per_rank_wave(monkeypatch):
     active_tokens = []
 
     def fake_run_l3(callable_spec, *args):
-        active_tokens.append(int(args[-1]))
+        assert args == tuple(1 if name == "num_tokens" else name for name in names)
+        active_tokens.append(int(args[names.index("num_tokens")]))
         call_index = len(active_tokens)
         mtp_slots["sampled_ids"][0, 0, 0] = 10 + 10 * (call_index - 1)
         mtp_slots["next_pre_hc_hidden"][0, 0].fill_(call_index)
@@ -731,7 +743,8 @@ def test_deepseek_mtp_exhausted_context_verifies_single_target_column(monkeypatc
     assert prepared_chunks[0].token_rows.tolist() == [[9] * 8]
 
 
-def test_cli_selects_deepseek_executor_and_configures_mtp_depth(tmp_path):
+def test_cli_selects_deepseek_executor_and_configures_mtp_depth(tmp_path, monkeypatch):
+    monkeypatch.setattr(npu_executor, "load_deepseek_v4_serving_contract", _deepseek_serving_contract)
     model_dir = _write_deepseek_model_dir(tmp_path)
     args = cli.build_parser().parse_args(
         [
@@ -754,7 +767,7 @@ def test_cli_selects_deepseek_executor_and_configures_mtp_depth(tmp_path):
             "--speculative-config",
             '{"method":"mtp","num_speculative_tokens":4}',
             "--max-num-seqs",
-            "16",
+            "2",
         ]
     )
 
@@ -790,7 +803,8 @@ def test_deepseek_async_decode_prepare_excludes_arbitrary_mtp_depth(
     assert executor.supports_async_decode_prepare is expected
 
 
-def test_cli_keeps_deepseek_autoregressive_decode_when_mtp_is_disabled(tmp_path):
+def test_cli_keeps_deepseek_autoregressive_decode_when_mtp_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(npu_executor, "load_deepseek_v4_serving_contract", _deepseek_serving_contract)
     model_dir = _write_deepseek_model_dir(tmp_path)
     args = cli.build_parser().parse_args(
         [
@@ -820,24 +834,23 @@ def test_cli_keeps_deepseek_autoregressive_decode_when_mtp_is_disabled(tmp_path)
         ({"method": "mtp", "num_speculative_tokens": 0}, "must be positive"),
     ],
 )
-def test_cli_rejects_invalid_deepseek_speculative_config(config, message):
-    args = SimpleNamespace(
-        speculative_config=config,
-        num_speculative_tokens=None,
-    )
+def test_cli_rejects_invalid_deepseek_speculative_config(tmp_path, config, message):
+    (tmp_path / "config.json").write_text('{"model_type":"deepseek_v4"}')
+    args = cli.build_parser().parse_args(["--model", str(tmp_path), "--speculative-config", json.dumps(config)])
 
     with pytest.raises(ValueError, match=message):
-        cli._resolve_num_speculative_tokens(args)
+        cli.build_serving_engine_config(args)
 
 
-def test_cli_rejects_speculative_config_with_num_speculative_tokens_alias():
-    args = SimpleNamespace(
-        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
-        num_speculative_tokens=2,
-    )
+def test_cli_rejects_speculative_config_with_num_speculative_tokens_alias(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type":"deepseek_v4"}')
+    args = cli.build_parser().parse_args([
+        "--model", str(tmp_path), "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
+        "--num-speculative-tokens", "2",
+    ])
 
     with pytest.raises(ValueError, match="cannot be combined"):
-        cli._resolve_num_speculative_tokens(args)
+        cli.build_serving_engine_config(args)
 
 
 def test_tokenizer_falls_back_when_deepseek_config_fails_strict_validation(tmp_path, monkeypatch):
@@ -3960,3 +3973,99 @@ def test_deepseek_fused_mtp_write_only_outputs_are_device_resident():
     slot_one_mtp.allocate_device(worker, None)
     slot_one_args = slot_one_mtp.build()
     assert slot_one_args[slot_one_mtp.names.index("ori_block_table")] is block_tables[1]
+
+
+_MAIN_CACHE_PARAMS = (
+    "kv_cache", "hca_compress_state", "csa_compress_state", "csa_inner_compress_state",
+    "hca_cmp_kv", "csa_cmp_kv", "idx_kv_cache", "idx_kv_scale",
+)
+_MAIN_OUTPUTS = ("pre_hc_hidden_out", "hidden_out", "logits")
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_main_dispatch_signature(kernel_signature, phase, monkeypatch):
+    runner, model = _runner_for_prepared_inputs()
+    legacy = _PREFILL_FWD_TENSOR_ORDER if phase == "prefill" else _DECODE_FWD_TENSOR_ORDER
+    outputs = _MAIN_OUTPUTS if phase == "prefill" else (*_MAIN_OUTPUTS, "sampled_ids")
+    signature = kernel_signature(legacy, inout=_MAIN_CACHE_PARAMS, outputs=outputs)
+    spec = DeepSeekV4L3Callable(object(), phase, param_names=signature)
+    setattr(runner._compiled, phase, spec)
+    inputs = SimpleNamespace(actual_tokens=(1,), kernel_tokens=1, per_rank_counts=(1,), buffer_slot=0)
+
+    class Dispatched(Exception):
+        pass
+
+    def dispatch(program, *args):
+        assert program is spec and args == signature
+        raise Dispatched
+
+    monkeypatch.setattr(runner, "_run_l3", dispatch)
+    with pytest.raises(Dispatched):
+        if phase == "prefill":
+            runner._ensure_l3_shared_buffers = lambda model: None
+            runner.prepare_prefill_inputs = lambda model, batch: inputs
+            runner._stage_prefill_fwd_inputs = lambda inputs: None
+            runner._prefill_task_args = SimpleNamespace(
+                names=_PREFILL_FWD_TENSOR_ORDER, clear_outputs=lambda: None,
+                tensors={"pre_hc_hidden_out": None, "logits": None},
+                build_for_tokens=lambda n: _PREFILL_FWD_TENSOR_ORDER,
+            )
+            runner.run_prefill(model, None)
+        else:
+            runner._decode_task_args = [SimpleNamespace(names=_DECODE_FWD_TENSOR_ORDER,
+                                                        build=lambda: _DECODE_FWD_TENSOR_ORDER)]
+            runner._execute_main_decode(model, inputs, active_seq=1)
+
+
+def test_fused_mtp_signature(kernel_signature):
+    runner, _ = _runner_for_prepared_inputs(num_speculative_tokens=1)
+    runner._decode_task_args = [SimpleNamespace(names=_DECODE_FWD_TENSOR_ORDER)]
+    mtp_only = tuple(f"mtp_{name}" for name in _FUSED_MTP_DECODE_TENSOR_ORDER
+                     if name not in task_args_module._FUSED_MTP_SHARED_TENSORS)
+    tail = ("mtp_tail_token_ids", "mtp_tail_positions")
+    sampling = ("sampling_temperatures", "sampling_top_ks", "sampling_seeds", "sampling_positions")
+    names = kernel_signature(
+        (*_DECODE_FWD_TENSOR_ORDER, *tail, *mtp_only, "mtp_num_tokens"),
+        inout=(*_MAIN_CACHE_PARAMS, "position_ids", "kv_seq_lens", "input_ids", *sampling, *tail,
+               "mtp_tail_pre_hc_pool", "mtp_state_tokens", "mtp_state_meta", "mtp_kv_cache",
+               *(f"mtp_{name}" for name in sampling)),
+        outputs=(*_MAIN_OUTPUTS, "sampled_ids", "mtp_accepted_counts", "mtp_position_ids", "mtp_input_ids",
+                 "mtp_hidden_out", "mtp_next_pre_hc_hidden", "mtp_logits", "mtp_sampled_ids"),
+        scalars=("mtp_num_tokens",),
+    )
+    runner._compiled.decode = DeepSeekV4L3Callable(object(), "mtp", param_names=names)
+    runner._mtp_decode_task_args = [SimpleNamespace(
+        names=_FUSED_MTP_DECODE_TENSOR_ORDER,
+        build=lambda: tuple(f"mtp_{name}" for name in _FUSED_MTP_DECODE_TENSOR_ORDER),
+    )]
+    runner._decode_input_slots = [{"mtp_tail_token_ids": "mtp_tail_token_ids",
+                                   "mtp_tail_positions": "mtp_tail_positions"}]
+    inputs = SimpleNamespace(buffer_slot=0)
+    args = runner._fused_mtp_decode_args(_DECODE_FWD_TENSOR_ORDER, inputs, 3)
+    assert args == tuple(3 if name == "mtp_num_tokens" else name for name in names)
+
+
+def test_standalone_mtp_prefill_signature(kernel_signature):
+    runner, _ = _runner_for_prepared_inputs(num_speculative_tokens=3)
+    names = kernel_signature(
+        (*_MTP_PREFILL_TENSOR_ORDER, "num_tokens"), inout=("kv_cache",),
+        outputs=_MAIN_OUTPUTS, scalars=("num_tokens",),
+    )
+    runner._compiled.mtp_prefill = DeepSeekV4L3Callable(object(), "mtp_prefill", param_names=names)
+    runner._mtp_buffers = object()
+    runner._compiled.layout = replace(runner._compiled.layout, prefill_seq=1, ranks=1)
+    tensors = {name: torch.zeros((1, 1), dtype=torch.long) for name in (
+        "input_ids", "position_ids", "ori_block_table", "ori_slot_mapping", "logit_row_indices",
+    )}
+    tensors.update(hidden_states=torch.zeros(1, 1, 1), prev_hidden_states=torch.zeros(1, 1, 1, 1))
+    runner._mtp_prefill_task_args = SimpleNamespace(
+        names=_MTP_PREFILL_TENSOR_ORDER, build=lambda: _MTP_PREFILL_TENSOR_ORDER, tensors=tensors,
+    )
+    calls = []
+    runner._run_l3 = lambda program, *args: calls.append(args)
+    row = torch.zeros(1, dtype=torch.long)
+    runner._run_mtp_prefill_rows(
+        rank=0, hidden_states=row.view(1, 1), prev_hidden_states=row.view(1, 1, 1), input_ids=row,
+        position_ids=row, block_table=row, slot_mapping=row, produce_draft=False,
+    )
+    assert calls == [tuple(1 if name == "num_tokens" else name for name in names)]

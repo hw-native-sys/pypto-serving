@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pypto_serving.config.types import GenerateConfig
+from pypto_serving.model.deepseek.encoding import encode_messages
 from pypto_serving.model.tokenizer import DeepSeekV4TokenizerAdapter
 from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, EngineConfig, ReplicaEngineCore
 from pypto_serving.serving.reasoning.deepseek_v4_tools import TOOL_END, TOOL_START
@@ -313,6 +314,24 @@ def _assert_released(server, count):
     assert server.engine._route_extra_load == [0]
 
 
+@pytest.mark.parametrize(("options", "thinking", "effort"), [
+    ({}, True, "max"),
+    ({"reasoning_effort": "high"}, True, "max"),
+    ({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}}, False, None),
+    ({"chat_template_kwargs": {"enable_thinking": False, "thinking_mode": "thinking"}}, False, None),
+])
+def test_v4_chat_effort_controls_prompt_and_stream_reasoning(options, thinking, effort):
+    messages = [{"role": "user", "content": "Question"}]
+    text = ("Reason</think>" if thinking else "") + "Answer<eos>"
+    server = _replay_server((text, "FINISHED_EOS"), chunk_size=3)
+    with TestClient(server.app) as client:
+        response = client.post("/v1/chat/completions", json={"messages": messages, "stream": True, **options})
+        message, reason, _ = _collect_chat(response, True)
+    assert server.engine.tokenizer.prompts == [encode_messages(messages, thinking=thinking, reasoning_effort=effort)]
+    assert message["reasoning"] == ("Reason" if thinking else None)
+    assert message["content"] == "Answer" and reason == "stop"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("chunk_size", [1, 7, 100000])
 @pytest.mark.parametrize("tokenizer_class", [_ChatTokenizer, _SplitChatTokenizer])
@@ -389,6 +408,7 @@ def test_http_truncation_never_claims_tool_success(stream, complete, reason):
     with TestClient(server.app) as client:
         message, finish_reason, _ = _collect_chat(client.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": "Question"}], "stream": stream, "tools": TOOLS,
+            "reasoning_effort": "none",
         }), stream)
     assert finish_reason == ("length" if reason == "FINISHED_LENGTH" else "aborted")
     arguments = message["tool_calls"][0]["function"]["arguments"]
@@ -410,6 +430,7 @@ def test_model_tool_name_outside_request_is_returned_for_client_validation(strea
             "messages": [{"role": "user", "content": "Read notes"}],
             "tools": TOOLS,
             "stream": stream,
+            "reasoning_effort": "none",
         })
         message, reason, _ = _collect_chat(response, stream)
     assert reason == "tool_calls"
@@ -426,7 +447,8 @@ def test_model_tool_name_outside_request_is_returned_for_client_validation(strea
 ])
 def test_parser_error_is_request_local_and_next_request_succeeds(stream, invalid, error):
     server = _replay_server((invalid, "FINISHED_EOS"), ("Healthy<eos>", "FINISHED_EOS"))
-    payload = {"messages": [{"role": "user", "content": "Question"}], "tools": TOOLS, "stream": stream}
+    payload = {"messages": [{"role": "user", "content": "Question"}], "tools": TOOLS,
+               "stream": stream, "reasoning_effort": "none"}
     with TestClient(server.app) as client:
         response = client.post("/v1/chat/completions", json=payload)
         if stream:
@@ -452,7 +474,7 @@ def test_closing_http_stream_releases_active_tool_request_once(monkeypatch, cons
         tools = [{"type": "function", "function": {
             **TOOLS[0]["function"], "strict": True,
         }}] if constrained else TOOLS
-        request = _request(tools=tools, stream=True,
+        request = _request(tools=tools, stream=True, reasoning_effort="none",
                            tool_choice="required" if constrained else "auto")
         response = await server._chat_completions(request)
         chunks = response.body_iterator

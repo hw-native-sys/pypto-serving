@@ -11,6 +11,7 @@
 """Basic configuration, routing and request lifecycle checks for PD."""
 
 import asyncio
+from dataclasses import replace
 import json
 
 import httpx
@@ -18,7 +19,8 @@ import msgspec
 import pytest
 from starlette.requests import Request
 
-from pypto_serving.pd.protocol import Binding, Component, Contract, Node, Topology
+from pypto_serving.pd.protocol import DECODE_RESERVATION, Binding, Component, Contract, Node, Topology
+from pypto_serving.pd.reservation_queue import ReservationQueue, ReservationWaiter
 from pypto_serving.router.app import ServingRouter
 from pypto_serving.router.config import ReplicaSpec, RouterConfig
 
@@ -30,9 +32,15 @@ def config(p=1, d=1):
         observability={"enabled": False}, health_interval_seconds=60)
 
 
-def request(payload):
+def request(payload, disconnect=None):
+    body = json.dumps(payload).encode()
     async def receive():
-        return {"type": "http.request", "body": json.dumps(payload).encode()}
+        nonlocal body
+        if body is not None:
+            message, body = {"type": "http.request", "body": body}, None
+            return message
+        await (disconnect if disconnect is not None else asyncio.Event()).wait()
+        return {"type": "http.disconnect"}
     return Request({"type": "http", "method": "POST", "path": "/v1/completions",
                     "headers": [(b"x-session-id", b"conversation")]}, receive)
 
@@ -43,17 +51,21 @@ class Peers:
         self.nodes = {r.name: Node(r.name, r.role, "boot-" + r.name, contract, "registry-" + r.name,
                                   Topology.for_tp(4, 1)) for r in cfg.replicas}
         self.calls, self.requests, self.errors = [], [], {}
+        self.timeouts = {}
         self.p_hold = self.d_stream = self.stream_body = None
+        self.abort_status = 200
 
     async def handle(self, req):
         name, path = req.url.host, req.url.path
         self.calls.append((name, path))
+        if name in self.timeouts:
+            raise self.timeouts[name]
         if path.endswith("descriptor"):
             return httpx.Response(200, json=msgspec.to_builtins(self.nodes[name]))
         if path.endswith("abort"):
             if self.p_hold is not None:
                 self.p_hold.set()
-            return httpx.Response(200, json={"accepted": True})
+            return httpx.Response(self.abort_status, json={"accepted": True})
         self.requests.append(req)
         context = json.loads(req.headers["x-pd-context"])
         binding = msgspec.convert(context["binding"], Binding)
@@ -81,6 +93,97 @@ def assert_idle(router):
     assert all(s.outstanding == 0 for s in router.registry.states)
 
 
+def test_default_pd_client_reaches_nodes_despite_ambient_proxy(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from pypto_serving.router.app import default_client_factory
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"direct":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    async def run():
+        async with default_client_factory(config()) as client:
+            response = await client.post(f"http://127.0.0.1:{server.server_port}/v1/completions", json={})
+            assert response.status_code == 200 and response.json() == {"direct": True}
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+@pytest.mark.parametrize("outcome", ["release", "cancel", "unconfirmed"])
+def test_decode_retry_retires_the_attempt_before_requeue(outcome):
+    async def run():
+        cfg = config()
+        cfg.pd_options["reservation_retry_position"] = 1
+        peers = Peers(cfg)
+        peers.errors = {name: httpx.Response(503, json={"code": "capacity_exhausted", "stage": DECODE_RESERVATION})
+                        for name in peers.nodes}
+        if outcome == "unconfirmed":
+            peers.abort_status = 503
+        router = peers.router(cfg)
+        disconnect = asyncio.Event()
+        async with router.app.router.lifespan_context(router.app):
+            queue = router.proxy.reservations
+            task = asyncio.create_task(router.proxy.forward(request({}, disconnect), "/v1/completions"))
+            if outcome in ("release", "cancel"):
+                while not queue.pending and not task.done():
+                    await asyncio.sleep(0)
+                assert queue.pending and all(state.outstanding == 0 for state in router.registry.states)
+                if outcome == "release":
+                    peers.errors.clear()
+                    queue.released()
+                else:
+                    disconnect.set()
+            response = await asyncio.wait_for(task, 3)
+            attempts = [json.loads(req.headers["x-pd-context"])["binding"]["request"]
+                        for req in peers.requests if req.url.host == "d0"]
+            assert sorted(host for host, path in peers.calls if path.endswith("/abort")) == ["d0", "p0"]
+            assert len(set(attempts)) == len(attempts) == (2 if outcome == "release" else 1)
+            assert response.status_code == {"release": 200, "cancel": 499, "unconfirmed": 503}[outcome]
+            if outcome == "unconfirmed":
+                assert json.loads(response.body)["code"] == "pd_retirement_unconfirmed"
+            assert not queue
+            assert_idle(router)
+    asyncio.run(run())
+
+
+def test_retry_priority_advances_to_a_protected_head():
+    async def run():
+        queue = ReservationQueue(8, 5)
+        waiter = ReservationWaiter()
+        ahead = [ReservationWaiter() for _ in range(5)]
+        for other in ahead:
+            queue.put(other)
+        for position in range(5, 0, -1):
+            queue.put(waiter, rejected=True)
+            assert queue.pending[position - 1] is waiter
+            if position > 1:
+                queue.leave(waiter)
+        assert queue.take(waiter) and not queue.take(ahead[0])
+        queue.leave(waiter)
+        assert queue.take(ahead[0])
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_json_and_sse_generation(stream):
     async def run():
@@ -102,6 +205,64 @@ def test_json_and_sse_generation(stream):
                 assert json.loads(response.body)["choices"][0]["text"] == "answer"
             assert_idle(router)
             assert not any(path.endswith("abort") for _, path in peers.calls)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout", [
+    pytest.param(httpx.ReadTimeout("busy with a long-input burst"), id="httpx-read-timeout"),
+    pytest.param(asyncio.TimeoutError(), id="probe-deadline"),
+])
+def test_busy_node_probe_read_timeout_keeps_the_last_good_snapshot(timeout):
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            peers.timeouts["p0"] = timeout
+            await router.health.probe_once()
+            assert router.proxy.nodes.get("p0") is not None
+            assert any(p is not None and p.node_id == "p0" for p, _ in router.proxy.pairs())
+            # A refused connection is proof of death, not evidence of load.
+            peers.timeouts["p0"] = httpx.ConnectError("gone")
+            await router.health.probe_once()
+            assert router.proxy.nodes.get("p0") is None
+            assert not any(pair is not None for pair in router.proxy.pairs())
+    asyncio.run(run())
+
+
+def test_busy_node_is_evicted_once_the_grace_period_expires(monkeypatch):
+    from pypto_serving.pd import coordinator as coordinator_module
+
+    monkeypatch.setattr(coordinator_module, "PROBE_READ_TIMEOUT_GRACE_SECONDS", -1.0)
+
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            peers.timeouts["p0"] = httpx.ReadTimeout("busy")
+            await router.health.probe_once()
+            assert router.proxy.nodes.get("p0") is None
+    asyncio.run(run())
+
+
+def test_health_cycle_is_bounded_when_a_probe_hangs(monkeypatch):
+    from pypto_serving.router import routing
+
+    monkeypatch.setattr(routing, "HEALTH_CYCLE_DEADLINE_SECONDS", 0.05)
+    cfg = replace(config(), health_interval_seconds=0.01)
+    peers = Peers(cfg)
+    router = peers.router(cfg)
+
+    async def run():
+        async def hang(*_args):
+            await asyncio.sleep(3600)
+
+        monkeypatch.setattr(router.health, "_probe", hang)
+        started = asyncio.get_event_loop().time()
+        await router.health.probe_once()
+        assert asyncio.get_event_loop().time() - started < 1.0
+
     asyncio.run(run())
 
 
@@ -131,13 +292,15 @@ def test_pool_rotation_health_and_new_boot():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("prefill_error", [False, True])
+@pytest.mark.parametrize("prefill_error", [False, True, "capacity"])
 def test_sse_error_keeps_stream_boundary(prefill_error):
     async def run():
         cfg = config()
         peers = Peers(cfg)
         peers.p_hold = asyncio.Event()
-        if prefill_error:
+        if prefill_error == "capacity":
+            peers.errors["p0"] = httpx.Response(503, json={"code": "capacity_exhausted", "stage": DECODE_RESERVATION})
+        elif prefill_error:
             peers.errors["p0"] = httpx.Response(422, json={"detail": "prefill failed"})
         else:
             peers.stream_body = 'data: {"error":{"message":"decode failed"}}\n\ndata: [DONE]\n\n'
@@ -151,6 +314,7 @@ def test_sse_error_keeps_stream_boundary(prefill_error):
             errors = [json.loads(line[6:])["error"] for line in body.splitlines()
                       if line.startswith("data: {") and "error" in json.loads(line[6:])]
             assert len(errors) == 1 and body.endswith("data: [DONE]\n\n")
+            assert len(peers.requests) == 2
             if prefill_error:
                 assert errors[0]["source"] == "upstream"
             else:

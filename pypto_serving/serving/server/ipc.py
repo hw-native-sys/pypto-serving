@@ -64,6 +64,8 @@ class NewRequestData(msgspec.Struct):
     # Tokens committed before this worker request was registered (PD adoption).
     initial_output_token_ids: tuple[int, ...] = ()
     sampler_state: bytes | None = None
+    # A successor may use the device result only when Host cannot replace it.
+    allow_token_feedback: bool = False
 
 
 class PrefillRequest(msgspec.Struct):
@@ -174,6 +176,7 @@ class StepResult(msgspec.Struct, tag="step"):
     # Echoes the originating StepCommand.step_id (pipeline ordering guard).
     step_id: int = 0
     num_draft_tokens: dict[str, int] = msgspec.field(default_factory=dict)
+    executor_fatal: bool = False
 
 
 class ReleaseResult(msgspec.Struct, tag="release"):

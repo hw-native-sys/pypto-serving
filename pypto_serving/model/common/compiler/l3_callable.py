@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 
@@ -33,3 +35,58 @@ class L3Callable:
     aicpu_thread_num: int = 4
     block_dim: int | None = None
     dispatch_args: tuple[Any, ...] = ()
+    param_names: tuple[str, ...] = ()
+
+
+def callable_param_names(callable_spec: Any) -> tuple[str, ...]:
+    """Read the HOST parameter order, normalizing names from post-SSA metadata."""
+    names = getattr(callable_spec, "param_names", ())
+    if isinstance(names, Iterable):
+        explicit_names = tuple(names)
+        if explicit_names:
+            return explicit_names
+    compiled = getattr(callable_spec, "compiled", None)
+    metadata = getattr(compiled, "_get_metadata", None)
+    if callable(metadata):
+        try:
+            result = metadata()
+        except AttributeError as exc:
+            # Partially initialized handles may have no metadata storage yet.
+            if exc.obj is compiled:
+                return ()
+            raise
+        if isinstance(result, Sequence) and result:
+            return tuple(info.name.partition("__ssa_v")[0] for info in result[0])
+    return ()
+
+
+@lru_cache(maxsize=128)
+def _param_order_permutation(
+    legacy_names: tuple[str, ...], target_names: tuple[str, ...],
+) -> tuple[int, ...] | None:
+    positions = {name: i for i, name in enumerate(legacy_names)}
+    target = set(target_names)
+    if len(positions) != len(legacy_names) or len(target) != len(target_names):
+        raise ValueError(f"Duplicate L3 parameter names: legacy={legacy_names}, target={target_names}")
+    if legacy_names == target_names:
+        return None
+    if positions.keys() != target:
+        raise ValueError(
+            f"L3 signature mismatch: missing from arguments={sorted(target - positions.keys())}, "
+            f"extra arguments={sorted(positions.keys() - target)}"
+        )
+    return tuple(positions[name] for name in target_names)
+
+
+def align_positional_args(
+    callable_spec: Any, legacy_names: Sequence[str], args: Sequence[Any],
+) -> tuple[Any, ...]:
+    """Put arguments assembled in serving order into the compiled HOST signature order."""
+    if len(legacy_names) != len(args):
+        raise ValueError(f"Expected {len(legacy_names)} named L3 arguments, got {len(args)} values")
+    target_names = callable_param_names(callable_spec)
+    if target_names:
+        permutation = _param_order_permutation(tuple(legacy_names), target_names)
+        if permutation is not None:
+            return tuple(args[i] for i in permutation)
+    return tuple(args)

@@ -60,6 +60,8 @@ Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build
 | `--data-parallel-size`, `--dp` | `1` | Data-parallel size. |
 | `--tensor-parallel-size`, `--tp` | `1` | Tensor-parallel group size. |
 | `--expert-parallel-size`, `--ep` | `1` | Expert-parallel size where supported by the model. |
+| `--enable-eplb` | disabled | Enable DSpark expert load balancing on TP4/EP8 or TP4/EP16 deployments, including PD nodes; PD Decode also accepts TP1 with independent head TP4. |
+| `--eplb-config` | unset | JSON configuration for EPLB; requires `--enable-eplb` and a positive `max_migration_bytes`. See [DSpark EPLB](../models/deepseek-v4/dspark.md#expert-load-balancing). |
 | `--data-parallel-routing` | `least_pending_tokens` | DP request routing policy. |
 
 Device count and the meaning of each parallel axis depend on the model's placement mode. Replica placement uses `dp * tp` devices; overlapped placement can reuse ranks across parallel axes. See [Parallelism and Scaling](../user-guide/parallel.md) and the model guide for supported topologies.
@@ -71,8 +73,8 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 | `--max-model-len` | `1024` | Maximum prompt plus generated token length. |
 | `--block-size` | `128` | KV cache block size. |
 | `--npu-memory-utilization` | `0.90` | Fraction of NPU memory available to the server. |
-| `--max-num-seqs` | `16`; PD decode: `72` | Maximum concurrent requests and cache-planning capacity. PD prefill defaults to `16`; explicit values override the default. |
-| `--max-num-batched-tokens` | `4096` | Maximum scheduled tokens per iteration. |
+| `--max-num-seqs` | `16`; V4.1: `12`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
+| `--max-num-batched-tokens` | `4096`; V4.1: `1024` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
 | `--long-prefill-token-threshold` | `2048` | Chunked-prefill threshold in serving mode. |
 | `--prefix-cache-retention-interval` | `8192` | DSpark sparse checkpoint cadence in source tokens, independent of chunk size. Must align to the common cache-page boundary (128 tokens); `0` retains only replay/shared boundaries. |
 | `--ring-dep-pool` | runtime default | Simpler ring dependency-edge pool capacity. A single integer broadcasts to all scope-depth rings; a comma-separated four-integer list sizes rings 0..3, with `0` leaving that ring at its default. |
@@ -83,7 +85,7 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 
 Continuous batching keeps multiple requests active across engine iterations. Requests move through waiting, prefill, decode, and finished states while the scheduler allocates KV cache pages and dispatches work that fits the configured request and token limits.
 
-`--max-num-seqs` bounds the number of active requests. `--max-num-batched-tokens` bounds the scheduled tokens in one engine iteration. For the generic paged KV cache, capacity depends on `--max-model-len`, `--block-size`, active request count, cache dtype, and available NPU memory.
+`--max-num-seqs` bounds the active requests per DP partition and `--max-num-batched-tokens` bounds the scheduled tokens per DP partition in one engine iteration (matching DeepInfer, vLLM DP, and multi-replica DP). For overlapped DP/EP models (DeepSeek V4, V4 DSpark, and V4.1), global scheduler capacity scales by DP size while per-partition request and token budgets keep every partition within its compiled graph and cache capacity. For the generic paged KV cache, capacity depends on `--max-model-len`, `--block-size`, active request count, cache dtype, and available NPU memory.
 
 Cache layout and capacity constraints depend on the model executor. Some models use the generic paged KV cache; others allocate model-specific cache pools. Check the model guide when sizing `--max-model-len`, `--block-size`, and concurrent requests.
 

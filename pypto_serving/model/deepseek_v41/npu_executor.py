@@ -22,6 +22,8 @@ from pypto_serving.config.types import (
     DecodeResult,
     LoadedModel,
     ModelConfig,
+    PrefillBatch,
+    PrefillResult,
     RuntimeConfig,
     RuntimeModel,
 )
@@ -80,7 +82,10 @@ class DeepSeekV41DirectoryLoader(SafetensorsDirectoryLoader):
         )
         runtime = request.runtime_config or RuntimeConfig(
             page_size=128, max_seq_len=min(text.max_position_embeddings, 8192 + 128),
+            chip_runtime="host_build_graph", ring_heap=[8 << 30, 0, 0, 0],
         )
+        if runtime.chip_runtime != "host_build_graph":
+            raise ValueError("V4.1 requires chip_runtime='host_build_graph'")
         if runtime.device != "cpu":
             raise ValueError("V4.1 metadata and checkpoint preparation require runtime.device='cpu'")
         if not 0 < runtime.max_seq_len <= text.max_position_embeddings:
@@ -112,12 +117,21 @@ class DeepSeekV41DirectoryLoader(SafetensorsDirectoryLoader):
                 ),
             )
         if len(layers) == 40:
-            capacity = MAX_PREFILL_TOKENS_PER_DP
+            partitions = runtime.kv_cache_groups[0].num_partitions if runtime.kv_cache_groups else 1
+            per_partition = min(
+                runtime.max_num_batched_tokens_per_partition
+                if runtime.max_num_batched_tokens_per_partition is not None
+                else min(runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
+                MAX_PREFILL_TOKENS_PER_DP,
+            )
             runtime = replace(
                 runtime,
-                max_num_batched_tokens=min(runtime.max_num_batched_tokens, capacity),
+                max_num_batched_tokens=min(
+                    runtime.max_num_batched_tokens, per_partition * partitions,
+                ),
+                max_num_batched_tokens_per_partition=per_partition,
                 max_prefill_tokens_per_request=min(
-                    runtime.max_prefill_tokens_per_request or capacity, capacity),
+                    runtime.max_prefill_tokens_per_request or per_partition, per_partition),
                 requires_homogeneous_prefill_decode=True,
             )
         placeholder = torch.empty((0, text.hidden_size), dtype=torch.bfloat16)
@@ -146,12 +160,14 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     """Shared worker interface with a synchronous, collective V4.1 runner."""
     def __init__(self, kv_cache_manager=None, *, platform="a5", device_ids=tuple(range(8)),
                  pypto_build_dir=None, bindings=None,
+                 lm_head_tp_size: int | None = None,
                  dspark_lowering_provider: DSparkLoweringProvider | None = None):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
         self.device_ids = tuple(device_ids)
         self.bindings = bindings
+        self.lm_head_tp_size = lm_head_tp_size
         self.runners = {}
         self._failed_runners = []
         self.platform = platform
@@ -171,6 +187,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         bindings = self.bindings or load_composite_bindings(
             record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
             tokenizer=record.tokenizer, dp_size=dp_size,
+            lm_head_tp=self.lm_head_tp_size,
             dspark_lowering_provider=self.dspark_lowering_provider,
             request_slots=request_slots)
         if not bindings.cache_groups:
@@ -184,6 +201,12 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             raise ValueError(
                 "V4.1 DSpark topology mismatch: set PYPTO_DSV41_DP_SIZE "
                 f"to {rank_count} before creating bindings"
+            )
+        if (self.lm_head_tp_size is not None
+                and bindings.segment_topology.lm_head_tp != self.lm_head_tp_size):
+            raise ValueError(
+                f"V4.1 LM-head TP mismatch: expected {self.lm_head_tp_size}, "
+                f"got {bindings.segment_topology.lm_head_tp}"
             )
         plan = V41ExecutionPlan(
             record.runtime_model.extra["model_dir"],
@@ -217,6 +240,93 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return True
 
     @property
+    def supports_device_embedding(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_device_embedding for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_prefill_reclaim(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_prefill_reclaim for runner in self.runners.values()
+        )
+
+    def prepare_prefill(self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0):
+        return self.runners[model.config.model_id].prepare_prefill(
+            model, batch, buffer_slot=buffer_slot,
+        )
+
+    def dispatch_prepared_prefill(self, model: RuntimeModel, batch: PrefillBatch, prepared):
+        return self.runners[model.config.model_id].dispatch_prepared_prefill(model, batch, prepared)
+
+    def reclaim_prepared_prefill(self, pending) -> PrefillResult:
+        if not self.runners:
+            raise RuntimeError("V4.1 runner is not registered")
+        model_id = getattr(pending, "model_id", None)
+        if model_id is not None and model_id in self.runners:
+            return self.runners[model_id].reclaim_prepared_prefill(pending)
+        if len(self.runners) != 1:
+            raise RuntimeError(
+                "V4.1 prefill reclaim requires one registered model or a model-tagged pending handle"
+            )
+        return next(iter(self.runners.values())).reclaim_prepared_prefill(pending)
+
+    def run_prefill_in_slot(
+        self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0, prepared=None,
+    ) -> PrefillResult:
+        return self.runners[model.config.model_id].run_prefill_in_slot(
+            model, batch, buffer_slot=buffer_slot, prepared=prepared,
+        )
+
+    @property
+    def supports_device_decode_embedding(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_device_decode_embedding for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_decode_prepare(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_decode_prepare for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_decode_reclaim(self) -> bool:
+        return bool(self.runners) and all(
+            runner.supports_async_decode_reclaim for runner in self.runners.values()
+        )
+
+    def prepared_decode_requires_token(self, prepared) -> bool:
+        if not self.runners:
+            return True
+        if len(self.runners) == 1:
+            return next(iter(self.runners.values())).prepared_decode_requires_token(prepared)
+        return any(runner.prepared_decode_requires_token(prepared) for runner in self.runners.values())
+
+    def prepare_decode(self, model: RuntimeModel, batch: DecodeBatch, *, buffer_slot: int = 0):
+        return self.runners[model.config.model_id].prepare_decode(
+            model, batch, buffer_slot=buffer_slot,
+        )
+
+    def run_prepared_decode(self, model: RuntimeModel, batch: DecodeBatch, prepared) -> DecodeResult:
+        return self.runners[model.config.model_id].run_prepared_decode(model, batch, prepared)
+
+    def dispatch_prepared_decode(self, model: RuntimeModel, batch: DecodeBatch, prepared):
+        return self.runners[model.config.model_id].dispatch_prepared_decode(model, batch, prepared)
+
+    def reclaim_prepared_decode(self, pending) -> DecodeResult:
+        if not self.runners:
+            raise RuntimeError("V4.1 DSpark runner is not registered")
+        model_id = getattr(pending, "model_id", None)
+        if model_id is not None and model_id in self.runners:
+            return self.runners[model_id].reclaim_prepared_decode(pending)
+        if len(self.runners) != 1:
+            raise RuntimeError(
+                "V4.1 DSpark reclaim requires one registered model or a model-tagged pending handle"
+            )
+        return next(iter(self.runners.values())).reclaim_prepared_decode(pending)
+
+    @property
     def max_prefill_batch_size(self) -> int | None:
         if not self.runners:
             return None
@@ -226,18 +336,38 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def max_prefill_requests_per_partition(self) -> int:
         return 16
 
+    @staticmethod
+    def _runner_per_partition_tokens(runner) -> int:
+        per_partition = runner.runtime.max_num_batched_tokens_per_partition
+        if per_partition is None:
+            per_partition = runner.runtime.max_num_batched_tokens
+        return min(per_partition, MAX_PREFILL_TOKENS_PER_DP)
+
+    @staticmethod
+    def _runner_dp_size(runner) -> int:
+        groups = runner.runtime.kv_cache_groups
+        return groups[0].num_partitions if groups else 1
+
     @property
     def max_prefill_tokens(self) -> int:
         if not self.runners:
             return MAX_PREFILL_TOKENS_PER_DP
         return min(
-            min(runner.runtime.max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP)
+            min(
+                runner.runtime.max_num_batched_tokens,
+                self._runner_per_partition_tokens(runner) * self._runner_dp_size(runner),
+            )
             for runner in self.runners.values()
         )
 
     @property
     def max_prefill_tokens_per_partition(self) -> int:
-        return self.max_prefill_tokens
+        if not self.runners:
+            return MAX_PREFILL_TOKENS_PER_DP
+        return min(
+            self._runner_per_partition_tokens(runner)
+            for runner in self.runners.values()
+        )
 
     def finalize_prefill(
         self,
@@ -251,28 +381,10 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         )
 
     def run_decode(self, model, batch):
-        return self.runners[model.config.model_id].run_decode(model, batch)
-
-    def run_dspark_decode_batch(self, batch: DecodeBatch) -> DecodeResult:
-        """Dispatch one serving-owned DSpark verification round."""
-        if not self.runners:
-            raise RuntimeError("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise RuntimeError("V4.1 DSpark batch dispatch requires one registered model")
-        result = next(iter(self.runners.values())).run_dspark_decode_batch(batch)
-        if not isinstance(result, DecodeResult):
-            raise TypeError("V4.1 DSpark runner must return DecodeResult")
-        return result
-
-    def lower_dspark_decode_batch(self, model: RuntimeModel, batch: DecodeBatch):
-        """Create a complete DSpark decode payload through the resident provider."""
-        if not self.runners:
-            raise MissingCompositeInterface("V4.1 DSpark runner is not registered")
-        if len(self.runners) != 1:
-            raise MissingCompositeInterface(
-                "V4.1 DSpark lowering requires one registered model"
-            )
-        return next(iter(self.runners.values())).lower_dspark_decode_batch(model, batch)
+        runner = self.runners[model.config.model_id]
+        if runner.runtime.num_speculative_tokens == 5:
+            return runner.run_dspark_decode_batch(model, batch)
+        return runner.run_decode(model, batch)
 
     def release_finished_requests(self, request_ids):
         for runner in self.runners.values():

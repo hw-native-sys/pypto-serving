@@ -123,9 +123,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # DeepSeek DSpark HC-pre uses the compact-accumulator lowering
-          # introduced by PyPTO PR #3489. This revision also pins PTOAS 0.74.
-          pypto-revision: ${{ inputs.pypto-revision || '707d1c35f5ef24801a73ccdc6b42be7416ea998d' }}
+          # PyPTO #3642 pins the runtime with initialized TMR arena reuse
+          # and resolves the HBG percounter binding headers.
+          pypto-revision: ${{ inputs.pypto-revision || '4cfbeb15cbdfbc66bd66d3392c1bf3c4c5020c78' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -144,7 +144,8 @@ jobs:
             tests/unit/test_ci_runtime_build.py \
             tests/unit/model/common/test_kernel_compiler.py \
             tests/unit/model/common/test_kernel_compiler_codegen.py \
-            tests/unit/model/qwen/test_npu_executor.py
+            tests/unit/model/qwen/test_npu_executor.py \
+            tests/unit/model/qwen/test_npu_runner_inputs.py
 
       - name: Run Serving scheduler and worker CPU guards
         env:
@@ -164,8 +165,18 @@ jobs:
           run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
           run_cmd="$run_cmd PYTHONPATH=$PYTHONPATH"
           run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$PYPTO_QWEN3_MODEL_DIR"
-          run_cmd="$run_cmd python -m pytest tests/test_qwen3_accuracy.py -q -s"
+          printf -v diagnostics '%q' "$GITHUB_WORKSPACE/dist-checkout/qwen-ci-diagnostics/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          run_cmd="$run_cmd bash .github/scripts/qwen-accuracy-guard.sh $diagnostics"
           task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
+
+      - name: Preserve Qwen accuracy failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen-accuracy-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist-checkout/qwen-ci-diagnostics/${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Run Qwen3 serving guard (prefix cache, chunked prefill, multi-batch)
         env:
@@ -180,18 +191,10 @@ jobs:
           run_cmd="$run_cmd python -m pytest tests/test_qwen3_serving.py -q -s"
           task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
 
-      - name: Fetch Qwen HBG model kernels
-        uses: actions/checkout@v4
-        with:
-          repository: hw-native-sys/pypto-lib
-          ref: 51ef4b74e985f960b597947534af6877e8f62aac
-          path: qwen-hbg-lib
-          persist-credentials: false
-
       - name: Run Qwen3 HBG serving guard (prefix cache, chunked prefill, multi-batch)
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
-          printf -v lib_root '%q' "$GITHUB_WORKSPACE/qwen-hbg-lib"
+          printf -v lib_root '%q' "$GITHUB_WORKSPACE/dist-checkout/pypto-lib"
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
@@ -248,6 +251,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}
     timeout-minutes: 180
     env:
+      PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
       PTO_ISA_ROOT: ${{ github.workspace }}/dist-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
@@ -291,7 +295,7 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || 'cb8de0ecc7bc2175e00150d577924cc469f1aba8' }}
+          pypto-revision: ${{ inputs.pypto-revision || 'cbf43c32e829b7470c6ecafdc69cc4cafbc784b1' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
@@ -305,13 +309,23 @@ jobs:
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
           # Keep kernels from different compiler revisions in separate caches.
           pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
-          printf -v cache_dir '%q' "$CI_CACHE_ROOT/jit-pypto-serving-v41-$RUNNER_NAME/$pypto_commit"
+          cache_dir_raw="$CI_CACHE_ROOT/jit-pypto-serving-v41-$RUNNER_NAME/$pypto_commit"
+          printf -v cache_dir '%q' "$cache_dir_raw"
+          # Precompile V4.1 programs on CPU into the shared JIT cache before
+          # acquiring 4 A5 NPU cards so cold builds do not hold devices idle.
+          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
+            PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
+            python -m pypto_serving.model.deepseek_v41.precompile \
+            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 5 \
+            --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
           run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd PYPTO_DSV41_MODEL_DIR=$PYPTO_DSV41_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
+          printf -v diagnostics '%q' "$PYPTO_DSV41_DIAGNOSTICS_DIR"
+          run_cmd="$run_cmd PYPTO_DSV41_DIAGNOSTICS_DIR=$diagnostics"
           run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_dir"
           if [ -n "${PYPTO_V41_PREPACKED_WEIGHTS:-}" ]; then
             printf -v sidecar '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
@@ -320,6 +334,15 @@ jobs:
           run_cmd="$run_cmd python -m pytest 'tests/test_deepseek_v41_serving.py::test_v41_dp4_http_answer[k5]' -q -s"
           task-submit --device auto --device-num 4 \
             --timeout 4500 --max-time 4500 --run "$run_cmd"
+
+      - name: Upload V4.1 failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v41-a5-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v41-ci-diagnostics/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Kill orphaned task-submit tasks
         if: always()

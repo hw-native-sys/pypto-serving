@@ -18,12 +18,13 @@ import msgspec
 
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.constraints import ConstraintSpec
+from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
-from .protocol import (Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
+from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
                        decode, digest, receive, send)
 from .session import PeerPool, Session
 from .transfer import TransferError
@@ -74,6 +75,7 @@ class Request:
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
+    transfer_permit: str | None = None
 
 
 class Service:
@@ -99,11 +101,12 @@ class Service:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
                   encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            response = (await self.progress.call(operation, payload) if operation in ("submit", "source_state")
+            independent = operation in ("submit", "source_state", "reserve_write", "release_write")
+            response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
-        if operation in ("submit", "source_state"):
-            if "error" in result:
+        if independent:
+            if isinstance(result, dict) and "error" in result:
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
             return result["job"]
@@ -121,6 +124,7 @@ class Service:
         self.node = Node(self.endpoint.node_id, self.role, boot, contract, digest(self.registry),
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
+            self.drafter_capacity = self.adapter.drafter_capacity(self.geometry)
             self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
@@ -179,7 +183,8 @@ class Service:
             if not create:
                 raise ValueError("unknown PD request")
             if len(self.requests) >= self.config.capacity:
-                raise CapacityExhausted("PD request capacity exhausted. Retry later.")
+                raise CapacityExhausted("PD request capacity exhausted. Retry later.",
+                                        stage=DECODE_RESERVATION if self.role == "decode" else None)
             entry = self.requests[binding.request] = Request(binding)
         if entry.binding != binding:
             raise ValueError("request binding changed")
@@ -225,6 +230,83 @@ class Service:
         self.observe("finished", entry, cancelled=entry.cancelled, error=entry.error,
                      p_hit=entry.p_hit, d_hit=entry.reservation.prefix_hit_tokens
                      if entry.reservation is not None else 0)
+
+    def _decode_partitions(self, excluded):
+        leases = [0] * self.cache.group_partition_count
+        active = 0
+        for entry in self.requests.values():
+            if entry.reservation is not None:
+                active += 1
+                if not entry.worker_release_ack.is_set():
+                    leases[entry.reservation.partition] += 1
+        if not self.admission.accepts(active, self.core.config.max_num_running_reqs):
+            return ()
+        return tuple(group for group, used in enumerate(leases)
+                     if used < self.drafter_capacity and group not in excluded)
+
+    async def _reserve_decode(self, entry, prompt_tokens, max_new_tokens):
+        request = entry.binding.request
+        requirements = None
+        excluded = set()
+        while partitions := self._decode_partitions(excluded):
+            if entry.cancelled:
+                raise ValueError("request cancelled before resource reservation")
+            if not self.is_ready():
+                raise NodeUnavailable("PD node is unavailable")
+            if requirements is None:
+                entry.prefix = self.adapter.prefix_spec(entry.continuation.tokens, self.cache)
+                requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
+            restored_partition = None
+            if self.cache.tiering is not None:
+                restored_partition = await self.cache.tiering.restore(
+                    request, requirements["prefix_block_hashes"], prompt_tokens,
+                    maximum=prompt_tokens, groups=requirements["shareable_group_names"], partitions=partitions,
+                    cancelled=lambda: entry.cancelled or not self.is_ready())
+                if restored_partition is not None:
+                    # Waiting for LOAD may have changed both the slot and page budgets.
+                    partitions = self._decode_partitions(excluded)
+                    if not partitions:
+                        break
+                    if restored_partition not in partitions:
+                        excluded.add(restored_partition)
+                        continue
+            try:
+                reservation = self.cache.reserve_group_cache(
+                    request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
+            except KVCacheCapacityError as exc:
+                raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
+            entry.reservation = reservation
+            state = dict(request=request, partition=reservation.partition, prompt_len=prompt_tokens)
+            if self.adapter.needs_prompt_history:
+                state["tokens"] = entry.continuation.tokens
+            if self.adapter.partial_pages:
+                tail_blocks = {}
+                for group in self.cache.group_specs:
+                    page, tail = divmod(prompt_tokens, group.spec.token_capacity)
+                    if tail:
+                        block = physical(group, reservation.block_ids_by_group[group.name], page)
+                        if block not in reservation.writable_block_ids_by_group[group.name]:
+                            raise ValueError("partial prompt page must belong to the reservation")
+                        tail_blocks[group.name] = block
+                state["tail_blocks"] = tail_blocks
+            entry.state_task = asyncio.create_task(self.worker("reserve_state", state))
+            slots = await asyncio.shield(entry.state_task)
+            if entry.cancelled:
+                raise ValueError("request cancelled during state reservation")
+            if not self.is_ready():
+                raise NodeUnavailable("PD node is unavailable")
+            if slots != {"capacity_exhausted": True}:
+                if not isinstance(slots, dict) or not slots:
+                    raise RuntimeError("Worker returned an invalid state reservation")
+                entry.state_slots = slots
+                return reservation
+            # The Worker explicitly confirmed no lease was taken. No source
+            # has received this allocation or been authorized to write to it.
+            self.cache.release_group_cache(request)
+            self.cache.retire_group_cache_reservation(request)
+            entry.reservation = entry.state_task = None
+            excluded.add(reservation.partition)
+        raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
     async def connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
@@ -277,6 +359,8 @@ class Service:
                     reply = dict(id=message["id"], error=str(exc))
                     if isinstance(exc, CapacityExhausted):
                         reply["code"] = "capacity_exhausted"
+                        if exc.stage is not None:
+                            reply["stage"] = exc.stage
                 async with write_lock:
                     await send(writer, reply)
             while True:
@@ -334,46 +418,14 @@ class Service:
             continuation = decode(payload["continuation"], Continuation)
             config = GenerateConfig(**continuation.config)
             self.adapter.validate(config)
-            prefix = self.adapter.prefix_spec(continuation.tokens, self.cache)
             if not continuation.tokens or config.max_new_tokens <= 0:
                 raise ValueError("invalid continuation tokens or generation limit")
             if len(continuation.tokens) + config.max_new_tokens > self.core.config.runtime_config.max_seq_len:
                 raise ValueError("request exceeds model context capacity")
             entry.continuation = continuation
-            entry.prefix = prefix
-            entry.normalized_digest = digest(continuation)
             try:
-                requirements = self.admission.requirements(len(continuation.tokens), config.max_new_tokens, prefix)
-                if self.cache.tiering is not None:
-                    await self.cache.tiering.restore(
-                        request, requirements["prefix_block_hashes"], len(continuation.tokens),
-                        maximum=len(continuation.tokens), groups=requirements["shareable_group_names"],
-                        cancelled=lambda: entry.cancelled or not self.is_ready())
-                if not self.is_ready():
-                    raise NodeUnavailable("PD node is unavailable")
-                if not self.admission.accepts(sum(r.reservation is not None for r in self.requests.values()),
-                                              self.core.config.max_num_running_reqs):
-                    raise CapacityExhausted("Decode active reservation capacity exhausted. Retry later.")
-                reservation = self.cache.reserve_group_cache(
-                    request, request, **requirements)
-                entry.reservation = reservation
-                state = dict(request=request, partition=reservation.partition, prompt_len=len(continuation.tokens))
-                if self.adapter.needs_prompt_history:
-                    state["tokens"] = continuation.tokens
-                if self.adapter.partial_pages:
-                    tail_blocks = {}
-                    for group in self.cache.group_specs:
-                        page, tail = divmod(len(continuation.tokens), group.spec.token_capacity)
-                        if tail:
-                            block = physical(group, reservation.block_ids_by_group[group.name], page)
-                            if block not in reservation.writable_block_ids_by_group[group.name]:
-                                raise ValueError("partial prompt page must belong to the reservation")
-                            tail_blocks[group.name] = block
-                    state["tail_blocks"] = tail_blocks
-                entry.state_task = asyncio.create_task(self.worker("reserve_state", state))
-                entry.state_slots = await asyncio.shield(entry.state_task)
-                if entry.cancelled:
-                    raise ValueError("request cancelled during state reservation")
+                reservation = await self._reserve_decode(entry, len(continuation.tokens), config.max_new_tokens)
+                entry.normalized_digest = digest(continuation)
                 entry.prepared.set()
                 self.observe("reservation", entry, state=reservation.state.value,
                              partition=reservation.partition, d_hit=reservation.prefix_hit_tokens)
@@ -398,6 +450,16 @@ class Service:
                     self.validate_plan(entry, plan, geometry, p_hit, peer.topology)
                 with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
                     plan_digest = digest(plan)
+            if plan.copies:
+                key = "in:" + plan_digest
+                decision = await self.worker("reserve_write", dict(key=key))
+                if not decision["admitted"]:
+                    return dict(retry=True)
+                if (entry.cancelled or not self.is_ready() or entry.pending is not None
+                        or entry.transfer_permit is not None):
+                    await self.worker("release_write", dict(key=key))
+                    raise NodeUnavailable("PD request stopped before write authorization")
+                entry.transfer_permit = key
             if plan.copies or plan.final:
                 self.cache.authorize_group_cache_write(request)
             entry.pending = plan
@@ -418,6 +480,7 @@ class Service:
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
+            await self.release_transfer_permit(entry)
             entry.pending = None
             entry.pending_digest = None
             entry.chunk += 1
@@ -456,6 +519,11 @@ class Service:
             await self.abort(entry, stopped=stopped)
             return {}
         raise ValueError("unknown handoff operation")
+
+    async def release_transfer_permit(self, entry):
+        if entry.transfer_permit is not None:
+            await self.worker("release_write", dict(key=entry.transfer_permit))
+            entry.transfer_permit = None
 
     def validate_plan(self, entry, plan, geometry, p_hit, source_topology):
         if (entry.reservation is None or entry.pending is not None or plan.binding != entry.binding
@@ -590,6 +658,8 @@ class Service:
         if reservation is None or not reservation.write_authorized:
             stopped = True
             entry.source_done.set()
+        if stopped:
+            await self.release_transfer_permit(entry)
         if reservation is not None:
             if (reservation.write_authorized and not stopped
                     and (entry.pending is not None or entry.end < reservation.prompt_token_count)):
@@ -617,6 +687,26 @@ class Service:
                 entry.worker_release_ack.set()
             entry.state_task = None
 
+    async def authorize_plan(self, entry, call, plan, p_hit, plan_digest):
+        """Reserve P before asking D; return both permits on a busy receiver."""
+        deadline = asyncio.get_running_loop().time() + self.config.handoff_timeout
+        key = "out:" + plan_digest
+        while True:
+            if entry.cancelled:
+                raise ValueError("request cancelled while waiting for transfer admission")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("PD transfer admission deadline")
+            admitted = not plan.copies or (await self.worker("reserve_write", dict(key=key)))["admitted"]
+            if admitted:
+                result = await call("plan", plan=plan, p_hit=p_hit)
+                if result == plan_digest:
+                    return
+                if plan.copies:
+                    await self.worker("release_write", dict(key=key))
+                if result != {"retry": True}:
+                    raise ValueError("destination acknowledged a different plan")
+            await asyncio.sleep(.01)
+
     async def prefill(self, entry, continuation, peer):
         entry.normalized_digest = digest(continuation)
         request = entry.binding.request
@@ -633,6 +723,7 @@ class Service:
         drain = None
         inflight = None
         submitted = False
+        source_permit = None
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             entry.continuation = continuation
 
@@ -692,8 +783,8 @@ class Service:
                     entry.pending = plan
                     entry.pending_digest = plan_digest
                     submitted = False
-                    if await call("plan", plan=plan, p_hit=p_hit) != plan_digest:
-                        raise ValueError("destination acknowledged a different plan")
+                    source_permit = "out:" + plan_digest if plan.copies else None
+                    await self.authorize_plan(entry, call, plan, p_hit, plan_digest)
                     job = None
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.
@@ -754,6 +845,8 @@ class Service:
                     self.fail(entry, exc if isinstance(exc, Exception) else ValueError("request cancelled"))
                     if request in self.pins.active:
                         self.pins.release(request)
+                    if source_permit is not None:
+                        await self.worker("release_write", dict(key=source_permit))
                     await self.core.abort_request(request)
                     if drain is not None:
                         # The task may already carry the Prefill error we are

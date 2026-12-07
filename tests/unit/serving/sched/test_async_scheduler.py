@@ -404,6 +404,31 @@ def test_scheduler_does_not_readmit_an_async_preemption_in_the_same_step():
     assert restarted.scheduled_requests[0].num_computed_tokens == 0
 
 
+@pytest.mark.parametrize("speculative", [0, 7])
+def test_replay_chunk_reclaim_preserves_the_later_terminal_placeholder(speculative):
+    scheduler = _prefill_scheduler(
+        num_blocks=32, block_size=2, max_num_scheduled_tokens=16,
+        long_prefill_token_threshold=2, async_scheduling=True,
+        num_speculative_tokens=speculative, supports_chunked_prefill_with_speculation=True,
+    )
+    request = Request("replay", [1, 2], max_new_tokens=6,
+                      output_token_ids=[3, 4], num_replay_tokens=2)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    scheduler.advance_after_schedule(first)
+    assert request.num_output_placeholders == 0
+    terminal = scheduler.schedule()
+    scheduler.advance_after_schedule(terminal)
+    assert request.num_output_placeholders == 1
+    assert scheduler.update_from_output(first, {}) == []
+    assert request.num_output_placeholders == 1
+    assert request.output_token_ids == [3, 4]
+    emitted = scheduler.update_from_output(terminal, {"replay": [5]})
+    assert [output.new_token_id for output in emitted] == [5]
+    assert request.num_output_placeholders == 0
+    assert request.output_token_ids == [3, 4, 5]
+
+
 def _scheduled_tuple(item):
     return item.request.request_id, item.num_computed_tokens, item.num_new_tokens
 
@@ -1387,7 +1412,7 @@ def test_grouped_prefix_hit_falls_back_to_an_idle_partition_when_suffix_does_not
 
 
 @pytest.mark.parametrize("busy, spare", [(False, True), (True, True), (True, False)])
-def test_pd_prefill_uses_idle_partition_when_prefix_partition_is_busy(busy, spare):
+def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy, spare):
     from pypto_serving.pd.scheduler import PrefillScheduler
 
     cache = KvCacheManager(block_size=2, enable_prefix_cache=True)
@@ -1397,8 +1422,8 @@ def test_pd_prefill_uses_idle_partition_when_prefix_partition_is_busy(busy, spar
     ),), max_batch_size=2)
     prompt = [1, 2, 3, 4, 5, 6]
     hashes = cache.compute_group_block_hashes(prompt)
-    cache.ensure_group_blocks("warm", 4, partition=0)
-    cache.cache_group_blocks("warm", hashes, 4, {})
+    cache.ensure_group_blocks("warm", 2, partition=0)
+    cache.cache_group_blocks("warm", hashes, 2, {})
     cache.release_all_group_requests("warm")
     scheduler = PrefillScheduler(config=SchedulerConfig(
         max_num_scheduled_tokens=8, max_prefill_tokens_per_request=4, async_scheduling=True,
@@ -1418,12 +1443,13 @@ def test_pd_prefill_uses_idle_partition_when_prefix_partition_is_busy(busy, spar
     scheduled = [item for item in output.scheduled_requests if item.request.request_id == "replay"]
     if spare:
         replay, = scheduled
-        assert (replay.cache_partition, replay.num_computed_tokens) == ((1, 0) if busy else (0, 4))
+        assert (replay.cache_partition, replay.num_computed_tokens) == ((1, 0) if busy else (0, 2))
     else:
-        assert not scheduled and scheduler.waiting[0].request_id == "replay"
-        assert cache.group_request_partition("replay") is None
-    assert output.prefix_cache_hits == (0 if busy else 4)
-    assert cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=4, partition=0)[1] == 4
+        assert not scheduled and not scheduler.waiting
+        assert scheduler.num_waiting_reqs == 1
+        assert cache.group_request_partition("replay") == 0
+    assert output.prefix_cache_hits == (0 if busy else 2)
+    assert cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=4, partition=0)[1] == 2
 
 
 def test_grouped_prefix_metrics_count_reused_tokens():

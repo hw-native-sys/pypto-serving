@@ -27,7 +27,7 @@ import torch
 
 from pypto_serving.model.common.weights.store import LazySafetensorsStore
 from pypto_serving.model.common.weights.nz import pack_nz
-from pypto_serving.model.deepseek.weight_loader import (
+from pypto_serving.model.common.weights.sidecar import (
     _map_shared_prepacked_tensors,
     _sample_file_page_cache_residency,
 )
@@ -39,6 +39,7 @@ from .weight_spec import (
     pack_grouped_wo_a,
     pack_fp4_tiles,
     pack_mx_scale,
+    pack_qkv_proj_weights,
 )
 
 # weight_loader
@@ -488,20 +489,7 @@ class V41ExecutionPlan:
             raise ValueError("invalid backbone layer_id")
         return self.layers[layer_id]
 
-    def weight_names(self, layer_id):
-        """One projection name per bundle, owned experts only; scales load with payloads.
 
-        Reuse layers consume shared cache state, not their producer's weights.
-        Keep checkpoint names until a specific composite binding is validated.
-        """
-        self.layer(layer_id)
-        return tuple(name for name in self.weights.names(layer_id) if not name.endswith(".scale"))
-
-    def load_weight(self, layer_id, name):
-        """Load one owned CPU bundle; the eventual runner owns upload/residency limits."""
-        if name not in self.weight_names(layer_id):
-            raise ValueError("weight is not owned by the selected layer and rank")
-        return self.weights.load(name)
 
     def for_rank(self, rank):
         """Create metadata-only owned weight access for one collective participant."""
@@ -566,7 +554,7 @@ def _legacy_mxfp4_pair_lut():
 
 
 def load_prefill_layer_weights(model_dir, layer_id, topology, *, max_bundle_bytes=32 << 30,
-                               loaders=None, parallel_experts=False):
+                               loaders=None, parallel_experts=False, executor=None):
     """Load this layer's real Attention/MoE weights for the prefill SP entries.
 
     Full modes own compressor and index-key weights; Reindex owns only index
@@ -575,7 +563,8 @@ def load_prefill_layer_weights(model_dir, layer_id, topology, *, max_bundle_byte
     the loader. Index heads are replicated, matching lib's global INDEX_H.
     """
     return _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes,
-                               swa_only=False, loaders=loaders, parallel_experts=parallel_experts)
+                               swa_only=False, loaders=loaders, parallel_experts=parallel_experts,
+                               executor=executor)
 
 
 def _load_routed_projection(loader, layer_id, rank, ep_size, name):
@@ -658,7 +647,7 @@ def _routed_projection_reservation(loader, layer_id, rank, ep_size, name):
 
 
 def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_only,
-                        include_moe=True, loaders=None, parallel_experts=False):
+                        include_moe=True, loaders=None, parallel_experts=False, executor=None):
     if type(max_bundle_bytes) is not int or max_bundle_bytes <= 0:
         raise ValueError("max_bundle_bytes must be positive")
     attention, moe = [], []
@@ -703,12 +692,19 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
             finally:
                 budget.release(reservation)
 
-        with ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) as executor:
+        if executor is not None:
             for rank, name, weight, scale, held in executor.map(load_routed, jobs):
                 fields, prior = routed[rank]
                 fields["routed_" + name] = weight
                 fields["routed_" + name + "_scale"] = scale
                 routed[rank] = fields, prior + held
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) as pool:
+                for rank, name, weight, scale, held in pool.map(load_routed, jobs):
+                    fields, prior = routed[rank]
+                    fields["routed_" + name] = weight
+                    fields["routed_" + name + "_scale"] = scale
+                    routed[rank] = fields, prior + held
     for rank, loader in enumerate(loaders):
         prefix = f"layers.{layer_id}."
         a, m = {}, {}
@@ -817,6 +813,33 @@ class DecodeWeightSlice:
     value: torch.Tensor
 
 
+def _qkv_replicated_across_ranks(tensors: tuple[torch.Tensor, ...]) -> bool:
+    """Return whether every EP-stacked QKV tensor is identical across ranks (TP1)."""
+    world = int(tensors[0].shape[0])
+    if world <= 1:
+        return True
+    for tensor in tensors:
+        first = tensor[0].view(torch.uint8)
+        for rank in range(1, world):
+            if not torch.equal(first, tensor[rank].view(torch.uint8)):
+                return False
+    return True
+
+
+def _pack_stacked_qkv_layer(attention, *, indexed: bool = False) -> torch.Tensor:
+    """Pack one EP-stacked layer of decode QKV weights into [world, bytes] uint8."""
+    world = int(attention["wq_a"].shape[0])
+    keys = ("wq_a", "wq_a_scale", "wq_b", "wq_b_scale", "wkv", "wkv_scale", "q_norm_weight")
+    if indexed:
+        keys = (*keys, "index_wq_b", "index_wq_b_scale")
+    stacked = tuple(attention[k] for k in keys)
+    if world > 1 and _qkv_replicated_across_ranks(stacked):
+        packed0 = pack_qkv_proj_weights(*(t[0] for t in stacked))
+        return packed0.unsqueeze(0).expand(world, -1).contiguous()
+    rows = [pack_qkv_proj_weights(*(t[rank] for t in stacked)) for rank in range(world)]
+    return torch.stack(rows, dim=0).contiguous()
+
+
 def bind_decode_layer_weights(layer, attention, moe, *, kv_sources, index_sources, c2a_sources):
     """Map one loaded layer to the lib's layer/source axes without copying data."""
     if not attention or not moe:
@@ -852,7 +875,11 @@ def bind_decode_layer_weights(layer, attention, moe, *, kv_sources, index_source
             DecodeWeightSlice("index_wq_b", slot, attention["index_wq_b"]),
             DecodeWeightSlice("index_wq_b_scale", slot, attention["index_wq_b_scale"]),
             DecodeWeightSlice("index_weights_proj", slot, attention["index_weights_proj"]),
+            DecodeWeightSlice("wqkv_indexed", slot, _pack_stacked_qkv_layer(attention, indexed=True)),
         ))
+    else:
+        qkv_slot = layer.layer_id - sum(1 for src in index_sources if src < layer.layer_id)
+        result.append(DecodeWeightSlice("wqkv", qkv_slot, _pack_stacked_qkv_layer(attention, indexed=False)))
     return tuple(result)
 
 
@@ -875,17 +902,22 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
         ep_size=topology.world, ep_rank=rank, max_load_bytes=512 << 20,
         native_moe=native_moe,
     ) for rank in range(topology.world))
-    for layer in layers:
-        attention, moe = load_prefill_layer_weights(
-            model_dir, layer.layer_id, topology, max_bundle_bytes=max_bundle_bytes,
-            loaders=loaders, parallel_experts=parallel_experts,
-        )
-        slices = bind_decode_layer_weights(
-            layer, attention, moe, kv_sources=kv_sources, index_sources=index_sources,
-            c2a_sources=c2a_sources,
-        )
-        yield from slices
-        del attention, moe, slices
+    pool = ThreadPoolExecutor(max_workers=min(8, topology.world * 3)) if parallel_experts else None
+    try:
+        for layer in layers:
+            attention, moe = load_prefill_layer_weights(
+                model_dir, layer.layer_id, topology, max_bundle_bytes=max_bundle_bytes,
+                loaders=loaders, parallel_experts=parallel_experts, executor=pool,
+            )
+            slices = bind_decode_layer_weights(
+                layer, attention, moe, kv_sources=kv_sources, index_sources=index_sources,
+                c2a_sources=c2a_sources,
+            )
+            yield from slices
+            del attention, moe, slices
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     # decode_fwd reserves one key/norm slot per index source, although only KV
     # producers have these checkpoint tensors. The trailing four slots are not
     # read by the current graph; initialize them deterministically nonetheless.
@@ -914,9 +946,18 @@ _FLAT_KV = frozenset({"compressor_norm_weight"})
 _FLAT_INDEX = frozenset({"index_norm_weight", "index_wq_b_scale"})
 _AXIS_INDEX = frozenset({"index_wk", "index_wq_b", "index_weights_proj"})
 _AXIS_C2A = frozenset({"c2a_compressor_wkv", "c2a_compressor_wgate"})
+_AXIS_QKV = frozenset({"wqkv"})
+_AXIS_INDEX_QKV = frozenset({"wqkv_indexed"})
+_PACKED_QKV_FIELDS = _AXIS_QKV | _AXIS_INDEX_QKV
+_UNPACKED_QKV_FIELDS = frozenset({
+    "wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale",
+    "wkv", "wkv_scale", "index_wq_b", "index_wq_b_scale",
+})
 _SINGLE = frozenset({"c1a_compressor_wkv"})
 _ALL = (_FLAT_LAYER | _AXIS_LAYER | _FLAT_KV | _FLAT_INDEX |
-        _AXIS_INDEX | _AXIS_C2A | _SINGLE)
+        _AXIS_INDEX | _AXIS_C2A | _SINGLE | _PACKED_QKV_FIELDS)
+_DECODE_WEIGHT_FIELDS = _ALL - _UNPACKED_QKV_FIELDS
+_PREFILL_WEIGHT_FIELDS = _ALL - _PACKED_QKV_FIELDS
 _LAYER_ABI_ALIASES = {
     "c2a_compressor_wkv": "compressor_wkv",
     "c2a_compressor_wgate": "compressor_wgate",
@@ -934,15 +975,6 @@ def _destination_shape(layout, name, source_shape):
     return (slots, *source_shape)
 
 
-def estimate_decode_weight_bytes(layout, geometry):
-    """Budget all 40-layer shared tensors before reading checkpoint payloads."""
-    if set(geometry) != _ALL:
-        raise ValueError("decode weight geometry must cover exactly the lib weight fields")
-    total = 0
-    for name, (shape, dtype) in geometry.items():
-        destination = _destination_shape(layout, name, shape)
-        total += torch.Size(destination).numel() * torch.empty((), dtype=dtype).element_size()
-    return total
 
 
 @dataclass(frozen=True)
@@ -977,6 +1009,10 @@ class DecodeWeightLayout:
     def slots(self, name):
         if name in _FLAT_LAYER | _AXIS_LAYER:
             return self.layers
+        if name in _AXIS_QKV:
+            return max(1, self.layers - self.index_sources)
+        if name in _AXIS_INDEX_QKV:
+            return self.index_sources
         if name in _FLAT_KV:
             return self.kv_sources
         if name in _FLAT_INDEX | _AXIS_INDEX:
@@ -1047,22 +1083,6 @@ class DecodeWeightBank:
         self.allocated_bytes = total
         _LOG.info("V4.1 shared weight bank preallocation %.2fs", elapsed)
 
-    def prepare_rank_major_uploads(self, *, max_field_bytes=4 << 30):
-        """Coalesce small slot-major fields into one contiguous upload per rank."""
-        if self.rank_major_uploads:
-            return
-        for name, source in self.tensors.items():
-            if name in _SINGLE or self.layout.slots(name) < 2:
-                continue
-            if source.numel() * source.element_size() > max_field_bytes:
-                continue
-            slots = self.layout.slots(name)
-            if source.shape[:2] != (slots, self.layout.world):
-                raise ValueError(f"{name} weight bank has the wrong slot/rank axes")
-            target = torch.empty((self.layout.world, slots, *source.shape[2:]),
-                                 dtype=source.dtype).share_memory_()
-            target.view(torch.uint8).copy_(source.transpose(0, 1).view(torch.uint8))
-            self.rank_major_uploads[name] = target
 
     def append(self, item: DecodeWeightSlice):
         if not isinstance(item, DecodeWeightSlice) or item.name not in _ALL:
@@ -1104,76 +1124,19 @@ class DecodeWeightBank:
     @staticmethod
     def validate_abi(parameter_names):
         names = set(parameter_names)
-        absent = {name for name in _ALL
+        required = _DECODE_WEIGHT_FIELDS if "wqkv" in names else _PREFILL_WEIGHT_FIELDS
+        absent = {name for name in required
                   if name not in names and _LAYER_ABI_ALIASES.get(name) not in names}
         if absent:
             raise ValueError("lib decode ABI omits checkpoint weight fields: " + ", ".join(sorted(absent)))
 
 
-class ResidentDecodeWeights:
-    """Upload the verified shared bank once and release every handle on close."""
-
-    def __init__(self, worker, bank: DecodeWeightBank, parameter_names):
-        if not isinstance(bank, DecodeWeightBank):
-            raise TypeError("decode weight upload requires a completed host bank")
-        bank.finish(parameter_names)
-        if not bank.prepacked and any(not tensor.is_shared() for tensor in bank.tensors.values()):
-            raise ValueError("decode weights must be shared before worker startup")
-        self.worker = worker
-        self.layout = bank.layout
-        self.tensors = {}
-        try:
-            for name, tensor in bank.tensors.items():
-                slots = self.layout.slots(name)
-                for slot in range(slots):
-                    host = tensor if name in _SINGLE else tensor[slot]
-                    self.tensors[name, slot] = worker.alloc_stacked_tensor(host)
-        except BaseException:
-            self.close()
-            raise
-
-    def view(self, name, slot):
-        """Borrow one layer/source slice without a second device allocation."""
-        slots = self.layout.slots(name)
-        if type(slot) is not int or not 0 <= slot < slots:
-            raise ValueError("decode weight view slot is outside its source axis")
-        return self.tensors[name, slot]
-
-    def prefill_weights(self, layer, *, kv_sources, index_sources, c2a_sources):
-        """Bind real producer weights to the existing half-layer ABI names."""
-        if not 0 <= layer.layer_id < self.layout.layers:
-            raise ValueError("prefill layer is outside the resident decode bank")
-        attention = {source: self.view(target, layer.layer_id)
-                     for target, source in _ATTENTION.items()}
-        moe = {source: self.view(target, layer.layer_id)
-               for target, source in _MOE.items()}
-        if layer.layer_id in kv_sources:
-            source = kv_sources.index(layer.layer_id)
-            attention["compressor_norm_weight"] = self.view("compressor_norm_weight", source)
-            attention["index_wk"] = self.view("index_wk", index_sources.index(layer.layer_id))
-            attention["index_norm_weight"] = self.view("index_norm_weight", index_sources.index(layer.layer_id))
-            if layer.mode == "c2a_full":
-                slot = c2a_sources.index(layer.layer_id)
-                attention["compressor_wkv"] = self.view("c2a_compressor_wkv", slot)
-                attention["compressor_wgate"] = self.view("c2a_compressor_wgate", slot)
-            elif layer.mode == "c1a_full":
-                attention["compressor_wkv"] = self.view("c1a_compressor_wkv", 0)
-            else:
-                raise ValueError("KV producer must be a C1A/C2A Full layer")
-        if layer.layer_id in index_sources:
-            slot = index_sources.index(layer.layer_id)
-            for name in ("index_wq_b", "index_wq_b_scale", "index_weights_proj"):
-                attention[name] = self.view(name, slot)
-        return attention, moe
-
-    def close(self):
-        for tensor in reversed(tuple(self.tensors.values())):
-            self.worker.free_stacked_tensor(tensor)
-        self.tensors.clear()
 
 
-class ResidentFullDecodeWeights(ResidentDecodeWeights):
+class ResidentFullDecodeWeights:
     """Upload contiguous per-rank banks and alias their layer slices for prefill."""
+
+    _PARALLEL_COPY_MIN_BYTES = 64 << 10
 
     def __init__(self, worker, layout, parameter_names, slices):
         from pypto.runtime import StackedDeviceTensor
@@ -1186,18 +1149,24 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
         self._slot_shapes = {}
         self._stacked_tensor = StackedDeviceTensor
         pending = {name: set(range(layout.slots(name))) for name in _ALL}
+        copy_pool = ThreadPoolExecutor(max_workers=layout.world) if layout.world > 1 else None
         try:
             for item in slices:
-                self._upload_slice(item, pending)
+                self._upload_slice(item, pending, copy_pool=copy_pool)
             missing = {name: sorted(slots) for name, slots in pending.items() if slots}
             if missing:
                 raise ValueError(f"decode weight upload is missing slots: {missing}")
             self.layout_names = tuple(self._full)
         except BaseException:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
             self.close()
             raise
+        finally:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
 
-    def _upload_slice(self, item, pending):
+    def _upload_slice(self, item, pending, *, copy_pool=None):
         name, slot, host = item.name, item.slot, item.value
         if slot not in pending.get(name, ()):
             raise ValueError(f"unexpected or duplicate decode weight slice {name}[{slot}]")
@@ -1228,11 +1197,23 @@ class ResidentFullDecodeWeights(ResidentDecodeWeights):
             if self._slot_shapes[name] != slot_shape or target.shards[0].dtype != host.dtype:
                 raise ValueError(f"{name} weight slices disagree on shape or dtype")
             slot_bytes = host[0].nbytes
-            for rank, shard in enumerate(target.shards):
-                self.worker.copy_to(
-                    shard.data_ptr, host[rank].data_ptr(), slot_bytes,
-                    dst_offset=slot * slot_bytes, worker_id=rank,
-                )
+            dst_offset = slot * slot_bytes
+            if copy_pool is not None and slot_bytes >= self._PARALLEL_COPY_MIN_BYTES:
+                def _copy_rank(rank_and_shard):
+                    rank, shard = rank_and_shard
+                    self.worker.copy_to(
+                        shard.data_ptr, host[rank].data_ptr(), slot_bytes,
+                        dst_offset=dst_offset, worker_id=rank,
+                    )
+
+                for _ in copy_pool.map(_copy_rank, enumerate(target.shards)):
+                    pass
+            else:
+                for rank, shard in enumerate(target.shards):
+                    self.worker.copy_to(
+                        shard.data_ptr, host[rank].data_ptr(), slot_bytes,
+                        dst_offset=dst_offset, worker_id=rank,
+                    )
         pending[name].remove(slot)
 
     def full(self, name):
@@ -1295,6 +1276,51 @@ def source_fingerprint(model_dir, layout):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _derive_packed_qkv_from_bank(tensors, model_dir, layout):
+    """Derive packed decode QKV banks from an existing v2 sidecar's unpacked QKV fields."""
+    raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    index_sources = tuple(int(v) for v in raw["text_config"]["index_source_layer_ids"])
+    if len(index_sources) != layout.index_sources:
+        raise ValueError("V4.1 sidecar index_source_layer_ids disagree with decode layout")
+    index_set = set(index_sources)
+    ordinary_layers = [layer for layer in range(layout.layers) if layer not in index_set]
+    if len(ordinary_layers) != layout.slots("wqkv"):
+        raise ValueError("V4.1 sidecar ordinary QKV layer count disagrees with decode layout")
+    world = layout.world
+
+    def _pack_layer(layer_id, *, indexed: bool):
+        index_slot = index_sources.index(layer_id) if indexed else None
+        layer_tensors = (
+            tensors["wq_a"][layer_id],
+            tensors["wq_a_scale"][layer_id],
+            tensors["wq_b"][layer_id],
+            tensors["wq_b_scale"][layer_id],
+            tensors["wkv"][layer_id],
+            tensors["wkv_scale"][layer_id],
+            tensors["q_norm_weight"][layer_id],
+        )
+        if indexed:
+            layer_tensors = (
+                *layer_tensors,
+                tensors["index_wq_b"][index_slot],
+                tensors["index_wq_b_scale"][index_slot],
+            )
+        if world > 1 and _qkv_replicated_across_ranks(layer_tensors):
+            packed0 = pack_qkv_proj_weights(*(t[0] for t in layer_tensors))
+            return packed0.unsqueeze(0).expand(world, -1).contiguous()
+        rows = [pack_qkv_proj_weights(*(t[rank] for t in layer_tensors)) for rank in range(world)]
+        return torch.stack(rows, dim=0)
+
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=min(8, max(1, layout.layers))) as pool:
+        ordinary_rows = list(pool.map(lambda lid: _pack_layer(lid, indexed=False), ordinary_layers))
+        indexed_rows = list(pool.map(lambda lid: _pack_layer(lid, indexed=True), index_sources))
+    wqkv = torch.stack(ordinary_rows, dim=0).contiguous().share_memory_()
+    wqkv_indexed = torch.stack(indexed_rows, dim=0).contiguous().share_memory_()
+    _LOG.info("Derived packed V4.1 decode QKV banks from v2 sidecar in %.2fs", time.perf_counter() - started)
+    return wqkv, wqkv_indexed
+
+
 def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
     path = sidecar_path(model_dir) if path is None else Path(path)
     if not path.is_file():
@@ -1314,7 +1340,9 @@ def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
                 return None
             names = frozenset(reader.keys())
             legacy_lut = "mxfp4_pair_lut"
-            if names not in (_ALL, _ALL | {legacy_lut}):
+            has_packed_qkv = _PACKED_QKV_FIELDS.issubset(names)
+            expected_fields = _ALL if has_packed_qkv else _PREFILL_WEIGHT_FIELDS
+            if names not in (expected_fields, expected_fields | {legacy_lut}):
                 _LOG.warning("Ignoring V4.1 weight sidecar with wrong fields: %s", path)
                 return None
             if legacy_lut in names:
@@ -1326,9 +1354,9 @@ def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
                     raise ValueError("V4.1 sidecar has invalid legacy MXFP4 LUT values")
                 _LOG.info("Skipping verified legacy MXFP4 LUT in V4.1 v2 sidecar %s", path)
             float8_fields = json.loads(metadata.get("float8_fields", "{}"))
-            if any(name not in _ALL or dtype not in _FLOAT8 for name, dtype in float8_fields.items()):
+            if any(name not in expected_fields or dtype not in _FLOAT8 for name, dtype in float8_fields.items()):
                 raise ValueError("V4.1 weight sidecar has invalid float8 metadata")
-            for name in _ALL:
+            for name in expected_fields:
                 source = reader.get_slice(name)
                 shape = tuple(source.get_shape())
                 if (shape[0] != (layout.world if name in _SINGLE else layout.slots(name))
@@ -1336,7 +1364,7 @@ def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
                     raise ValueError(f"V4.1 sidecar weight has invalid rank/slot shape: {name}")
                 if name in float8_fields and source.get_dtype() != "U8":
                     raise ValueError(f"V4.1 sidecar float8 weight is not byte-backed: {name}")
-        tensors = _map_shared_prepacked_tensors(fd, _ALL)
+        tensors = _map_shared_prepacked_tensors(fd, expected_fields)
         for name, dtype in float8_fields.items():
             tensors[name] = tensors[name].view(_FLOAT8[dtype])
         gate_weight = tensors["gate_weight"]
@@ -1344,6 +1372,10 @@ def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
             tensors["gate_weight"] = gate_weight.to(torch.bfloat16).share_memory_()
         elif gate_weight.dtype != torch.bfloat16:
             raise ValueError("V4.1 sidecar router weights must be FP32 or BF16")
+        if not has_packed_qkv:
+            tensors["wqkv"], tensors["wqkv_indexed"] = _derive_packed_qkv_from_bank(
+                tensors, model_dir, layout,
+            )
         bank = DecodeWeightBank(layout)
         bank.tensors = tensors
         bank.allocated_bytes = sum(value.numel() * value.element_size() for value in tensors.values())

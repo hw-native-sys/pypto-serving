@@ -70,6 +70,93 @@ def install(report_dir):
         with (destination / f"pages.{os.getpid()}.jsonl").open("a", encoding="utf-8") as output:
             output.write(json.dumps(record) + "\n")
 
+    def record_prefill_replay(runner, requests, *, prefill_slot=0):
+        slot_fn = getattr(runner.resources, "prefill_host_slot", None)
+        prefill_host = (
+            slot_fn(prefill_slot)
+            if callable(slot_fn)
+            else getattr(runner.resources, "prefill_host", None)
+        )
+        if prefill_host is None or "full_counts" not in prefill_host.fields:
+            return
+        fields = prefill_host.fields
+        counts = fields["full_counts"].tolist()
+        encoder_counts = [int(pair[0]) for pair in counts]
+        decoder_counts = [int(pair[1]) for pair in counts]
+        replay_rows = fields["full_replay_rows"]
+        logit_rows = fields["full_logit_rows"]
+        draft_counts = (
+            [int(value[0]) for value in fields["draft_num_tokens"].tolist()]
+            if "draft_num_tokens" in fields else None
+        )
+        draft_slots = fields.get("draft_context_slots")
+        non_identity_ranks = []
+        for rank, (enc, dec) in enumerate(zip(encoder_counts, decoder_counts, strict=True)):
+            assert 0 <= dec <= enc, f"rank {rank} decoder count {dec} exceeds encoder count {enc}"
+            active_replay = replay_rows[rank, :dec].tolist()
+            assert all(0 <= row < enc for row in active_replay), (
+                f"rank {rank} replay_rows outside encoder range [0, {enc}): {active_replay[:8]}"
+            )
+            assert all(row == -1 for row in replay_rows[rank, dec:].tolist()), (
+                f"rank {rank} trailing replay_rows not padded with -1"
+            )
+            if dec > 0 and active_replay != list(range(dec)):
+                non_identity_ranks.append(rank)
+            active_logits = [int(value) for value in logit_rows[rank].tolist() if int(value) >= 0]
+            if dec == 0:
+                assert not active_logits, (
+                    f"rank {rank} staged logit_rows {active_logits} with decoder_count=0"
+                )
+            else:
+                assert all(0 <= value < dec for value in active_logits), (
+                    f"rank {rank} logit_rows {active_logits} outside decoder range [0, {dec})"
+                )
+            if draft_counts is not None and draft_slots is not None:
+                dcount = draft_counts[rank]
+                assert 0 <= dcount <= dec, (
+                    f"rank {rank} draft_num_tokens {dcount} exceeds decoder_count {dec}"
+                )
+                valid_draft_rows = (
+                    (draft_slots[rank, 0] >= 0).nonzero(as_tuple=False).flatten().tolist()
+                )
+                assert len(valid_draft_rows) == dcount, (
+                    f"rank {rank} draft_context_slots count {len(valid_draft_rows)} != {dcount}"
+                )
+                assert all(0 <= row < dec for row in valid_draft_rows), (
+                    f"rank {rank} draft_context_slots outside decoder range [0, {dec})"
+                )
+        record = {
+            "bounded_decoder_replay": bool(getattr(prefill_host, "bounded_decoder_replay", False)),
+            "encoder_counts": encoder_counts,
+            "decoder_counts": decoder_counts,
+            "draft_counts": draft_counts,
+            "non_identity_ranks": non_identity_ranks,
+            "requests": [
+                {"id": r.request_id, "partition": r.partition, "start": r.start,
+                 "end": r.end, "prompt_length": r.prompt_length, "hit": r.shared_prefix_tokens}
+                for r in requests
+            ],
+        }
+        with (destination / f"replay.{os.getpid()}.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps(record) + "\n")
+
+    def _requests_from_prepared(runner, prepared):
+        from types import SimpleNamespace
+
+        owners = getattr(getattr(runner, "ledger", None), "owners", {}) or {}
+        items = []
+        for item in prepared.requests:
+            key, partition, start, tokens, prompt_length, pages = item[:6]
+            owner = owners.get(key)
+            hit = prepared.prefix_hits.get(key, 0 if owner is None else owner.shared_prefix_tokens)
+            items.append(SimpleNamespace(
+                request_id=key, partition=partition, start=start,
+                end=start + len(tokens), prompt_length=prompt_length,
+                pages=pages, shared_prefix_tokens=hit,
+            ))
+        return items
+
+    pending_prefill_snapshots = {}
     original_transaction = V41ModelRunner._run_transaction
 
     def transaction(runner, step, embeddings, **kwargs):
@@ -77,6 +164,8 @@ def install(report_dir):
         warm = [r for r in step.requests if r.shared_prefix_tokens]
         before = snapshot(runner, warm, padding=step.phase == "prefill")
         result = original_transaction(runner, step, embeddings, **kwargs)
+        if step.phase == "prefill":
+            record_prefill_replay(runner, step.requests)
         if warm:
             after = snapshot(runner, warm, padding=step.phase == "prefill")
             report(step.phase, warm, before, after)
@@ -84,6 +173,49 @@ def install(report_dir):
             counter += 1
             torch.save({"requests": [{"id": r.request_id, "start": r.start, "end": r.end,
                                       "hit": r.shared_prefix_tokens} for r in step.requests],
+                        "logits": result.logits.detach().clone()},
+                       destination / f"logits.{os.getpid()}.{counter}.pt")
+        return result
+
+    original_dispatch_prefill = V41ModelRunner.dispatch_prepared_prefill
+    original_reclaim_prefill = V41ModelRunner.reclaim_prepared_prefill
+    original_run_prefill_in_slot = V41ModelRunner.run_prefill_in_slot
+
+    def dispatch_prefill(runner, model, batch, prepared):
+        reqs = _requests_from_prepared(runner, prepared)
+        warm = [r for r in reqs if r.shared_prefix_tokens]
+        before = snapshot(runner, warm, padding=True) if warm else {}
+        pending = original_dispatch_prefill(runner, model, batch, prepared)
+        pending_prefill_snapshots[id(pending)] = (warm, before)
+        return pending
+
+    def reclaim_prefill(runner, pending):
+        warm, before = pending_prefill_snapshots.pop(id(pending), ([], {}))
+        result = original_reclaim_prefill(runner, pending)
+        record_prefill_replay(runner, pending.step.requests, prefill_slot=pending.prepared.buffer_slot)
+        if warm:
+            after = snapshot(runner, warm, padding=True)
+            report("prefill", warm, before, after)
+        return result
+
+    def run_prefill_in_slot(runner, model, batch, *, buffer_slot=0, prepared=None):
+        nonlocal counter
+        if prepared is None:
+            return original_run_prefill_in_slot(runner, model, batch, buffer_slot=buffer_slot, prepared=None)
+        reqs = _requests_from_prepared(runner, prepared)
+        warm = [r for r in reqs if r.shared_prefix_tokens]
+        before = snapshot(runner, warm, padding=True) if warm else {}
+        result = original_run_prefill_in_slot(
+            runner, model, batch, buffer_slot=buffer_slot, prepared=prepared,
+        )
+        record_prefill_replay(runner, reqs, prefill_slot=prepared.buffer_slot)
+        if warm:
+            after = snapshot(runner, warm, padding=True)
+            report("prefill", warm, before, after)
+        if any(r.end == r.prompt_length for r in reqs):
+            counter += 1
+            torch.save({"requests": [{"id": r.request_id, "start": r.start, "end": r.end,
+                                      "hit": r.shared_prefix_tokens} for r in reqs],
                         "logits": result.logits.detach().clone()},
                        destination / f"logits.{os.getpid()}.{counter}.pt")
         return result
@@ -98,4 +230,7 @@ def install(report_dir):
         return result
 
     V41ModelRunner._run_transaction = transaction
+    V41ModelRunner.dispatch_prepared_prefill = dispatch_prefill
+    V41ModelRunner.reclaim_prepared_prefill = reclaim_prefill
+    V41ModelRunner.run_prefill_in_slot = run_prefill_in_slot
     V41ModelRunner._reset_request = reset

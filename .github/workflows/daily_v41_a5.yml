@@ -57,7 +57,7 @@ jobs:
           needs-device: 'true'
           runtime-platform: a5
           # Use the same compiler as the existing A5 K5 guard.
-          pypto-revision: cb8de0ecc7bc2175e00150d577924cc469f1aba8
+          pypto-revision: cbf43c32e829b7470c6ecafdc69cc4cafbc784b1
           toolchain: bundle
           build-namespace: pypto-serving-v41-daily
           pip-cache-name: pip-pypto-serving-v41-daily

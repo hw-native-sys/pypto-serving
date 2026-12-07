@@ -17,7 +17,7 @@ verified payload builder for the selected lib revision.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import torch
@@ -52,14 +52,31 @@ _STATE_ANCHOR = 2
 _STATE_COMMITTED = 3
 _STATE_DRAFT_COUNT = 4
 _STATE_LIMIT = 5
-_STATE_HEADER_WIDTH = 6
+_STATE_ENGRAM_HISTORY_START = 6
+_STATE_ENGRAM_HISTORY_WIDTH = DSPARK_ENGRAM_HISTORY
+_STATE_HEADER_WIDTH = _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH
+_DECODE_PIPELINE_SLOTS = 2
+_DSPARK_PER_STEP_WORKSPACE_KEYS = (
+    "active_widths",
+    "accepted_ids",
+    "accepted_counts",
+    "last_sampled",
+    "state_block_table",
+    "attention_num_tokens",
+    "moe_num_tokens",
+    "sampling_temperatures",
+    "sampling_top_ks",
+    "sampling_top_ps",
+    "sampling_seeds",
+    "sampling_positions",
+    "engram_history",
+)
 
 # Non-workspace arguments consumed by the proposal-first DSpark decode entry.
 _DRAFT_MODEL_KEYS = frozenset({
     "embedding_weight", "main_proj_weight", "main_proj_scale", "main_norm_weight",
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight",
-    "wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale",
-    "wkv", "wkv_scale", "kv_norm_weight", "attn_sink", "wo_a", "wo_a_scale",
+    "wqkv", "wkv", "wkv_scale", "kv_norm_weight", "attn_sink", "wo_a", "wo_a_scale",
     "wo_b", "wo_b_scale", "window_cache",
     "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_weight",
     "gate_weight", "correction_bias", "routed_w1", "routed_w1_scale",
@@ -114,8 +131,8 @@ class DSparkResourceLayout:
             raise ValueError("V4.1 DSpark target hidden size must be 15360")
         if type(self.vocab_size) is not int or self.vocab_size <= 0:
             raise ValueError("DSpark vocab_size must be a positive integer")
-        if type(self.engram_history) is not int or self.engram_history <= 0:
-            raise ValueError("DSpark engram_history must be a positive integer")
+        if type(self.engram_history) is not int or self.engram_history != DSPARK_ENGRAM_HISTORY:
+            raise ValueError(f"DSpark engram_history must be {DSPARK_ENGRAM_HISTORY}")
 
     @property
     def state_shapes(self) -> Mapping[str, tuple[int, ...]]:
@@ -209,6 +226,24 @@ class DSparkResourceLayout:
 
 
 @dataclass
+class DSparkDecodeSlotBuffers:
+    """One ping-pong Host I/O buffer slot for async DSpark decode pipelining."""
+
+    slot_ids: torch.Tensor
+    generations: torch.Tensor
+    workspace: dict[str, torch.Tensor]
+    cache_tables: dict[str, torch.Tensor]
+
+    def host_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.slot_ids,
+            self.generations,
+            *self.workspace.values(),
+            *self.cache_tables.values(),
+        )
+
+
+@dataclass
 class DSparkHostResources:
     """Shared host tensors retained until the worker and provider are closed."""
 
@@ -217,10 +252,45 @@ class DSparkHostResources:
     decode_workspace: dict[str, torch.Tensor]
     cache_tables: dict[str, torch.Tensor]
     rope_tables: dict[str, torch.Tensor]
+    decode_slots: tuple[DSparkDecodeSlotBuffers, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.decode_slots:
+            slot0 = DSparkDecodeSlotBuffers(
+                slot_ids=self.state.slot_ids,
+                generations=self.state.generations,
+                workspace=self.decode_workspace,
+                cache_tables=self.cache_tables,
+            )
+            self.decode_slots = (slot0,)
 
     @property
     def workspace(self) -> Mapping[str, torch.Tensor]:
         return self.decode_workspace
+
+    def decode_slot(self, buffer_slot: int = 0) -> DSparkDecodeSlotBuffers:
+        if type(buffer_slot) is not int or not 0 <= buffer_slot < len(self.decode_slots):
+            raise ValueError(
+                f"DSpark decode buffer_slot {buffer_slot!r} is outside [0, {len(self.decode_slots)})"
+            )
+        return self.decode_slots[buffer_slot]
+
+    def inherited_host_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return all unique shared Host tensors that must be inherited before fork."""
+        seen: set[int] = set()
+        tensors: list[torch.Tensor] = []
+        for tensor in (
+            *self.state.values(),
+            *self.decode_workspace.values(),
+            *self.cache_tables.values(),
+            *self.rope_tables.values(),
+            *(t for slot in self.decode_slots for t in slot.host_tensors()),
+        ):
+            tid = id(tensor)
+            if tid not in seen:
+                seen.add(tid)
+                tensors.append(tensor)
+        return tuple(tensors)
 
     def for_phase(self, phase: str) -> dict[str, torch.Tensor]:
         if phase == "decode":
@@ -270,6 +340,10 @@ class DSparkHostState:
             raise ValueError("DSpark state slot or generation is invalid")
         self.tokens[rank, slot].zero_()
         self.meta[rank, slot, :_STATE_HEADER_WIDTH].zero_()
+        self.meta[
+            rank, slot,
+            _STATE_ENGRAM_HISTORY_START : _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH,
+        ].fill_(-1)
         self.meta[rank, slot, _STATE_GENERATION] = generation
 
     def initialize_slot(
@@ -281,6 +355,7 @@ class DSparkHostState:
         prompt_length: int,
         anchor_token: int,
         position_limit: int,
+        engram_history: tuple[int, ...] | list[int] | None = None,
     ) -> None:
         """Publish a completed prefill anchor directly for proposal-first decode."""
         if any(type(value) is not int for value in (
@@ -295,6 +370,14 @@ class DSparkHostState:
             raise ValueError("DSpark prefill anchor or position limit is invalid")
         if int(self.meta[rank, slot, _STATE_VALID]) != 0:
             raise ValueError("DSpark prefill state slot is already active")
+        if engram_history is None:
+            history = (-1,) * _STATE_ENGRAM_HISTORY_WIDTH
+        else:
+            history = tuple(int(value) for value in engram_history)
+            if len(history) != _STATE_ENGRAM_HISTORY_WIDTH:
+                raise ValueError(
+                    f"DSpark engram_history must contain {_STATE_ENGRAM_HISTORY_WIDTH} entries"
+                )
         self.tokens[rank, slot].zero_()
         self.tokens[rank, slot, 0] = anchor_token
         self.meta[rank, slot, :_STATE_HEADER_WIDTH].zero_()
@@ -304,6 +387,8 @@ class DSparkHostState:
         self.meta[rank, slot, _STATE_COMMITTED] = prompt_length
         self.meta[rank, slot, _STATE_DRAFT_COUNT] = 0
         self.meta[rank, slot, _STATE_LIMIT] = position_limit
+        for offset, token in enumerate(history):
+            self.meta[rank, slot, _STATE_ENGRAM_HISTORY_START + offset] = token
 
 
 def _shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -312,13 +397,19 @@ def _shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     return value
 
 
-def allocate_dspark_host_resources(layout: DSparkResourceLayout) -> DSparkHostResources:
+def allocate_dspark_host_resources(
+    layout: DSparkResourceLayout,
+    *,
+    pipeline_slots: int = _DECODE_PIPELINE_SLOTS,
+) -> DSparkHostResources:
     """Allocate only bounded, zeroed host state/workspace buffers.
 
     Weight tensors, device handles and cache page contents deliberately do not
     belong here.  A provider must bind those from a verified checkpoint/runtime
     contract before returning a dispatch.
     """
+    if type(pipeline_slots) is not int or pipeline_slots < 1:
+        raise ValueError("DSpark pipeline_slots must be a positive integer")
     state = DSparkHostState(
         slot_ids=_shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"]),
         generations=_shared(layout.state_shapes["generations"], layout.state_dtypes["generations"]),
@@ -327,25 +418,59 @@ def allocate_dspark_host_resources(layout: DSparkResourceLayout) -> DSparkHostRe
     )
     state.slot_ids.fill_(-1)
     state.meta.zero_()
+    state.meta[
+        :, :,
+        _STATE_ENGRAM_HISTORY_START : _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH,
+    ].fill_(-1)
     state.tokens.zero_()
     decode = {name: _shared(shape, layout.decode_dtypes[name]) for name, shape in layout.decode_shapes.items()}
     for name in ("position_ids", "request_ids", "window_slots", "window_indices",
                  "c2a_slots", "c1a_slots", "engram_history"):
         decode[name].fill_(-1)
     table_pages = (layout.max_seq_len + DSPARK_WINDOW - 1) // DSPARK_WINDOW
-    cache_tables = {
-        "target_window": _shared(
-            (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, min(3, table_pages)), torch.int32),
-        "target_c2a": _shared(
-            (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
-        "target_c1a": _shared(
-            (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
-        "draft": _shared(
-            (layout.dp_size, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH_PER_DP, 3),
-            torch.int32),
-    }
-    for value in cache_tables.values():
-        value.fill_(-1)
+
+    def _alloc_cache_tables() -> dict[str, torch.Tensor]:
+        tables = {
+            "target_window": _shared(
+                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, min(3, table_pages)), torch.int32),
+            "target_c2a": _shared(
+                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
+            "target_c1a": _shared(
+                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
+            "draft": _shared(
+                (layout.dp_size, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH_PER_DP, 3),
+                torch.int32),
+        }
+        for value in tables.values():
+            value.fill_(-1)
+        return tables
+
+    cache_tables = _alloc_cache_tables()
+    decode_slots: list[DSparkDecodeSlotBuffers] = [
+        DSparkDecodeSlotBuffers(
+            slot_ids=state.slot_ids,
+            generations=state.generations,
+            workspace=decode,
+            cache_tables=cache_tables,
+        )
+    ]
+    for _slot_index in range(1, pipeline_slots):
+        slot_ids = _shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"])
+        slot_ids.fill_(-1)
+        generations = _shared(layout.state_shapes["generations"], layout.state_dtypes["generations"])
+        slot_workspace = dict(decode)
+        for name in _DSPARK_PER_STEP_WORKSPACE_KEYS:
+            if name in layout.decode_shapes:
+                tensor = _shared(layout.decode_shapes[name], layout.decode_dtypes[name])
+                if name in ("state_block_table", "engram_history"):
+                    tensor.fill_(-1)
+                slot_workspace[name] = tensor
+        decode_slots.append(DSparkDecodeSlotBuffers(
+            slot_ids=slot_ids,
+            generations=generations,
+            workspace=slot_workspace,
+            cache_tables=_alloc_cache_tables(),
+        ))
     # Geometry uses the same full precision RoPE convention as the target
     # metadata resources.  The provider fills these from decode_host's tables.
     rope_tables = {
@@ -354,7 +479,10 @@ def allocate_dspark_host_resources(layout: DSparkResourceLayout) -> DSparkHostRe
         "draft_sin": _shared(
             (layout.dp_size, layout.max_seq_len, DSPARK_ROPE_HALF), torch.float32),
     }
-    return DSparkHostResources(layout, state, decode, cache_tables, rope_tables)
+    return DSparkHostResources(
+        layout, state, decode, cache_tables, rope_tables,
+        decode_slots=tuple(decode_slots),
+    )
 
 
 def validate_resource_mapping(resources: DSparkHostResources, phase: str = "decode") -> None:
@@ -381,7 +509,7 @@ def validate_resource_mapping(resources: DSparkHostResources, phase: str = "deco
 
 
 def _validate_complete_lowered(lowered: DSparkLoweredInputs, resources: DSparkHostResources) -> None:
-    validate_resource_mapping(resources, "decode")
+    lowered.validate(phase="decode")
     if lowered.state is not resources.state:
         raise ValueError("DSpark lowered state must be owned by the resident resource allocator")
     if lowered.workspace is not resources.decode_workspace:
@@ -521,7 +649,7 @@ class V41DSparkLoweringProvider:
         if len(ranks) != len(request_ids):
             raise ValueError("DSpark request ranks must match decode request order")
         return DSparkDecodeDispatch(
-            request_ids=request_ids, stages=(), lowered=lowered, request_ranks=tuple(ranks),
+            request_ids=request_ids, lowered=replace(lowered, request_ranks=tuple(ranks)),
         )
 
 

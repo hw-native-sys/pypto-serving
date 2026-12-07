@@ -87,3 +87,48 @@ def test_live_window_page_cannot_be_reused(schedule_owner):
 
     assert ledger.pending is None
     assert list(ledger.owners) == ["a"]
+
+
+@pytest.mark.parametrize("runner_failed, resource_failed", [(True, False), (False, True)])
+def test_failed_v41_resources_reject_followup_work_as_executor_fatal(runner_failed, resource_failed):
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import ExecutorFatalError
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = runner_failed
+    runner.closed = False
+    runner.resources = SimpleNamespace(failed=resource_failed)
+    runner.num_pages = 1
+    with pytest.raises(ExecutorFatalError, match="close the session"):
+        runner.preflight()
+
+
+def test_fatal_transaction_retains_ledger_and_does_not_reset_device_buffers():
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import ExecutorFatalError
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.ledger = RequestLedger(max_requests=1, max_seq_len=128, partitions=1)
+    step = runner.ledger.begin_prefill([("r", 0, 0, [1], 1, {})])
+    unexpected = []
+    runner.bindings = SimpleNamespace(wait=lambda _: unexpected.append("wait"))
+    runner._reset_request = lambda *_: unexpected.append("reset")
+    runner.resources = SimpleNamespace(failed=True)
+    error = ExecutorFatalError("communication release unconfirmed")
+
+    def execute(*_):
+        raise error
+
+    runner._execute_step = execute
+    with pytest.raises(ExecutorFatalError) as caught:
+        runner._run_transaction(step, None)
+    assert caught.value is error
+    assert runner.failed and runner.ledger.poisoned
+    assert runner.ledger.pending is step
+    assert "r" in runner.ledger.owners
+    assert not unexpected

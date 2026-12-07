@@ -8,7 +8,7 @@ P and D require identical model weights and compatible cache layouts. The DeepSe
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. No owner-service SDK patch is required. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
-Control protocol version 3 separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
+Control protocol version 4 adds source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
@@ -25,6 +25,10 @@ export HCCL_NPU_SOCKET_PORT_RANGE=auto
 ```
 
 Automatic HCCL ports let the compute communicator coexist with the AscendDirect transfer process on each device. AscendDirect can use a rank-table device port, so check the actual listeners and complete a P-to-D request before sending production traffic. Buffer export and mapping are independent of the network transport.
+
+The PD Router connects directly to configured node endpoints, ignoring ambient
+HTTP proxy variables for its node clients. Health, generation and cancellation
+must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
 
@@ -54,6 +58,112 @@ A full page holds 128 source tokens. Prefix reuse covers C2A and C1A.
 On the final chunk, P also hands off the rolling window, recurrent state and
 first token. D rebuilds the request's Engram history and continues decoding.
 Use `--no-async-scheduling` on both nodes for a synchronous run.
+
+## Expert load balancing
+
+See the [PD EPLB design assessment](../developer-guide/pd-eplb.md) for the
+maintenance transaction, capacity policy and remaining acceptance gates.
+
+DSpark PD nodes can independently enable `--enable-eplb` and configure
+`--eplb-config`. Enabled P nodes use TP4 with EP8 or EP16. Enabled D nodes use TP1 or TP4
+with EP8 or EP16, retaining independent LM-head TP4. Both
+launchers still specify K7: P internally runs target-only Prefill, while D uses
+K7 Decode and its existing bootstrap. Drafter experts keep their fixed layout.
+
+For example, add the following options to the appropriate node command:
+
+```bash
+# P: extra expert slots, Prefill-only load collection.
+--enable-eplb --eplb-config '{"num_redundant_experts":8,"max_migration_bytes":17179869184}'
+
+# D: pure rearrangement, Decode-only load collection.
+--enable-eplb --eplb-config '{"num_redundant_experts":0,"max_migration_bytes":8589934592}'
+```
+
+These examples require EP8 on P. At EP16, a nonzero redundant count must also
+be divisible by 16. Omitted `load_collection_phase` resolves from the role;
+an explicit conflicting phase is rejected. Bootstrap does not contribute to D's
+normal Decode load window. Budgets, windows and generation counters remain local
+to each node. The common model/cache contract contains no expert placement or
+EPLB generation, and maintenance keeps registered cache/hidden backing stable.
+
+Every native transfer now reserves a source permit before destination plan
+admission. The destination closes admission during maintenance and returns a
+retry response without authorizing a write. P returns its source permit before
+retrying. Already accepted writes continue through the independent progress
+channel on both roles. Destination permits retire only on validated completion
+or confirmed source stop; disconnects, timeouts and unknown native completion do
+not retire them. This covers incoming writes from every connected Prefill node.
+
+Maintenance drains local compute/reclaim, then holds exclusive DMA admission
+through expert migration and mapping publication. The wait budget and cooldown
+are described in [DSpark deployment](../models/deepseek-v4/dspark.md#expert-load-balancing).
+Timeout before installation postpones the candidate. Installation failures stop
+new compute and DMA admission and make the engine unhealthy; confirmed cleanup
+remains available. Unknown transfers retain their existing pin/quarantine rules.
+This implementation serializes migration with KV DMA; it does not claim safe or
+profitable overlap of these two operations.
+
+Reserve additional HBM for expert replicas, maintenance receive windows, rings,
+provider resources and bootstrap buffers before sizing cache capacity. Resident
+expert tables and maintenance windows are prepared before the cache free-memory
+snapshot. Do not borrow space from registered or leased cache allocations.
+The current implementation retains the existing provider and owner-service APIs.
+
+A bounded local integration driver allocates two EP8 groups from sixteen task
+submit devices and defaults to P TP4 / D TP1. Use `--decode-tp 4` for the
+homogeneous layout, or `--ep-size 16` with 32 allocated devices for two EP16 groups. It records node logs, descriptors, responses, layout generations,
+and request wall times. Supply the normal source-built PD environment and run:
+
+```bash
+task-submit --device auto --device-num 16 --max-time 0 --timeout 0 --run \
+  'python examples/pd_eplb_check.py --devices "$TASK_DEVICE" \
+    --model /path/to/dsv4-flash-dspark-w8a8 --output /tmp/pd-eplb-check'
+```
+
+The default modes are disabled, P-only, D-only and both; later modes compare
+responses with the disabled baseline. `--modes both` runs only the combined check.
+The optional `frozen` mode stops after one learned placement on each node; this
+is a one-rebalance control, not an all-layer optimized layout. The driver uses
+aggressive windows and intervals to exercise maintenance, not production tuning
+parameters. Request wall times are diagnostics rather than a TTFT/TPOT benchmark.
+Full performance acceptance requires production traffic and includes maintenance
+pauses, handoff time, TTFT, TPOT tails, throughput and memory peaks.
+
+To reuse nodes on separate hosts, supply their URLs, shared PD configuration,
+and readable node logs. This mode starts only a Router and leaves both model
+processes running when the check finishes:
+
+```bash
+python examples/pd_eplb_check.py \
+  --prefill-url http://PREFILL_HOST:19111 --decode-url http://DECODE_HOST:19112 \
+  --pd-config /shared/pd.json \
+  --prefill-log /shared/prefill.log --decode-log /shared/decode.log \
+  --modes both --ep-size 16 --decode-tp 1 \
+  --requests 24 --concurrency 2 --exercise-lifecycle --collect-metrics \
+  --startup-timeout 7200 --output /shared/pd-eplb-check
+```
+
+The mode must match the existing nodes' configuration; the driver does not
+change it. Generation requirements count commits during this check, excluding
+older log entries. Use a fresh output directory for each run. Add
+`--reference-responses /shared/disabled/responses.json` to compare with a prior
+disabled run using the same prompts, token limit, model and sampling settings.
+`--exercise-lifecycle` checks streamed output, disconnect after the first
+nonempty chunk, source-pin/destination-reservation retirement, and recovery.
+Stream records include client TTFT and mean time per output token using the
+server's completion-token count. K7 can emit several tokens in a chunk, so these
+records do not measure individual token intervals. Latency summaries include
+sample counts, means and nearest-rank p50/p95/p99; TPOT percentiles summarize
+request means. The throughput field covers
+the main request loop, excluding startup and the cancellation/recovery probe.
+Optional metrics snapshots preserve the nodes' acceptance and latency counters;
+their cumulative values must be compared as deltas. Retain PD handoff logs and
+EPLB maintenance logs alongside the client results for a performance comparison.
+
+TP1 kernel ABI and host lifecycle tests cover the asymmetric configuration.
+Physical dual-node EPLB acceptance remains in progress; a passing host test or
+available launch option does not establish end-to-end correctness or speedup.
 
 ## Configure and start
 
@@ -142,6 +252,27 @@ Completion/chat, streaming, tools and optional constraints reuse Serving's ordin
 
 HTTP, control (HTTP port + 10000 by default), and Mooncake's dynamic RPC/RoCE endpoints must be reachable. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (currently `mooncake`), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
 
+`pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
+chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
+compute work. Assignment removes the request from the global queue. A request
+that needs DDR restores its prefix asynchronously in the selected group.
+Once all its KV and state are ready, it joins the tail of that group's compute
+queue. An already-ready request joins the compute queue immediately.
+
+When the global queue head cannot be placed, the scheduler can assign one
+later request per round and reduces the head's remaining lookahead by one.
+When the head leaves the queue, the lookahead resets. Set the window to 1 to
+assign new Prefill requests in queue order.
+
+`pd.reservation_retry_position` sets the initial position in the Router's
+Decode reservation wait queue and defaults to 5. Each temporary Decode
+reservation failure moves that request one position closer to the front.
+At position 1 it keeps priority until reservation, cancellation or timeout.
+Set the position to 1 for immediate priority. The queue holds at most
+`pd.capacity` requests and uses one `request_timeout` for admission and retries.
+After that deadline, already-dispatched JSON requests still use their existing
+execution timeout when Decode reservation status could not be confirmed.
+
 `handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. Non-streaming JSON response headers also wait under `request_timeout`, because they follow generation; streaming setup headers retain `handoff_timeout`. Expiry still follows the normal abort and lease-retirement rules.
 
 An SSE response whose body iterator has not started within `handoff_timeout` is
@@ -169,7 +300,7 @@ The Router always constructs its own PD context.
 
 | Router error code | HTTP status | Meaning |
 | --- | --- | --- |
-| `capacity_exhausted` | 503 | Compatible pairs exist but their per-node request slots are full. The request was not dispatched; `Retry-After` suggests a delay before resubmission. |
+| `capacity_exhausted` | 503 | The Router's node slots or Decode reservation wait queue are full, or the reservation wait expired. `Retry-After` suggests a delay before resubmission. |
 | `no_available_backend` | 503 | No healthy compatible pair; also used for an unseen model while node discovery is incomplete. |
 | `model_not_found` | 404 | Every configured node has supplied a valid descriptor and the model is unknown. |
 | `invalid_request` | 400 | Invalid JSON, object or model field. Model-specific validation stays on the nodes. |
@@ -177,6 +308,7 @@ The Router always constructs its own PD context.
 | `http_pool_exhausted` | 503 | The Router's local HTTP pool could not supply a connection; this does not mark a node unhealthy. |
 | `pd_operation_timeout` | 503 | A PD coordination wait or HTTP operation timed out; the message identifies the wait or HTTP failure. |
 | `pd_protocol_error` | 503 | Invalid handoff confirmation or response protocol. |
+| `pd_retirement_unconfirmed` | 503 | The previous reservation attempt could not be confirmed retired. |
 | `router_closing` | 503 | The Router is shutting down. |
 | `response_retired` | 503 | The unstarted-body guard retired the response before iteration began. After SSE headers this is a stream error. |
 
@@ -186,15 +318,16 @@ existing `error.message` and `error.type` fields and add `error.code` and
 check error events: HTTP 200 and `[DONE]` alone do not prove generation succeeded.
 HTTP disconnects and Router counter release do not prove native transfers stopped.
 
-PD admission does not add a Router waiting queue. Selection follows fixed
-configured P/D-pair positions, skipping unhealthy, draining, incompatible or full
+PD selection follows fixed configured P/D-pair positions, skipping unhealthy, draining, incompatible or full
 nodes. Selection and counter reservation do not yield; P/D POSTs still run
 concurrently. Both modes use the common Registry's per-node outstanding counts,
 with one idempotent release for each admitted request. P capacity returns when its handoff task finishes, independently
 of D headers or output; D capacity returns after response cleanup. The nodes
-retain their own capacity and safe-retirement checks. Only `capacity_exhausted`
-guarantees rejection before either POST; other errors may require cleanup of
-already-started work. The Router never retries or rebinds a started request.
+retain their own capacity and safe-retirement checks. Decode chooses the
+longest legal prefix among groups with both cache pages and a drafter slot.
+On a temporary Decode capacity error before placement, the Router retires the
+attempt and queues the original request. A later attempt gets a fresh binding.
+Confirmed placement keeps the binding for the rest of the request.
 
 `capacity` limits in-flight requests, not model batch size or available HBM.
 Increasing it can increase queueing latency and KV/state pressure; a node can

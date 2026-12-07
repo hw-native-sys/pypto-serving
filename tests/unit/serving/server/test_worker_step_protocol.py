@@ -31,6 +31,7 @@ from pypto_serving.serving.sched.scheduler import (
 )
 from pypto_serving.serving.server import serving_worker
 from pypto_serving.serving.server.ipc import (
+    ControlCommand,
     DecodeRequest,
     NewRequestData,
     PrefillRequest,
@@ -39,10 +40,11 @@ from pypto_serving.serving.server.ipc import (
     StepResult,
     ShutdownCommand,
     decode_command,
+    decode_control_result,
     decode_result,
     encode_command,
 )
-from pypto_serving.config.types import DecodeResult
+from pypto_serving.config.types import DecodeResult, StaleDecodeMetadata
 from pypto_serving.serving.server.serving_worker import WorkerProcess
 
 from ..device_sampling_fakes import _FixedSampler, _ImmediateEosExecutor, _model
@@ -288,6 +290,161 @@ def test_worker_releases_preempted_state_before_same_command_reregistration():
     assert released == ["req"]
     assert worker._req_cache["req"] == replacement
     assert [type(decode_result(result)) for result in results] == [ReleaseResult, StepResult]
+
+
+def test_reregistration_resets_last_token_and_sampler_state():
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(release_finished_requests=lambda _: None)
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None)}
+    worker._last_tokens = {"req": [7]}
+    released = []
+    worker.sampler = SimpleNamespace(release_requests=released.extend)
+    replacement = NewRequestData("req", [2], 0.0, 1.0, None)
+    worker._apply_command_lifecycle(StepCommand([replacement], [], [], []))
+    assert "req" not in worker._last_tokens
+    assert released == ["req"]
+
+
+def test_resumed_registration_preserves_retained_seeded_sampler_state():
+    from pypto_serving.config.types import SamplingParams
+    from pypto_serving.model.common.executor.sampler import Sampler
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(release_finished_requests=lambda _: None)
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.8, 1.0, None, seed=41)}
+    worker._last_tokens = {"req": [7]}
+    worker.sampler = Sampler()
+    control = Sampler()
+    logits = torch.tensor([0.5, 1.5, 0.7, -0.2, 0.8])
+    params = SamplingParams(temperature=0.8, top_p=1.0, seed=41)
+    for _ in range(3):
+        assert worker.sampler.sample(logits, params, "req") == control.sample(logits, params, "req")
+    state = worker.sampler._generators["req"][2].get_state().clone()
+    replacement = NewRequestData("req", [1, 2, 3, 4], 0.8, 1.0, None, seed=41, initial_output_tokens=3)
+    worker._apply_command_lifecycle(StepCommand([replacement], [], [], []))
+    assert torch.equal(worker.sampler._generators["req"][2].get_state(), state)
+    assert worker.sampler.sample(logits, params, "req") == control.sample(logits, params, "req")
+
+
+def test_reregistration_waits_for_older_output_policy_commit():
+    model = _model(max_batch_size=1, eos_token_id=0)
+    reclaim_entered, release_reclaim, published = (threading.Event() for _ in range(3))
+    temperatures = []
+
+    class Cache(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if value.temperature == 1.0:
+                published.set()
+
+    class Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = True
+        supports_device_decode_embedding = True
+        supports_device_sampling = False
+        device_topk_sampling_k = 0
+
+        def prepare_decode(self, _model, _batch, *, buffer_slot):
+            return buffer_slot
+
+        def prepared_decode_requires_token(self, _prepared):
+            return False
+
+        def dispatch_prepared_decode(self, *_args):
+            return object()
+
+        def reclaim_prepared_decode(self, _pending):
+            reclaim_entered.set()
+            assert release_reclaim.wait(5)
+            return DecodeResult(hidden_states=None, logits=torch.ones(1, 2))
+
+    def sample(_logits, params, _request_id):
+        temperatures.append(params.temperature)
+        return 11
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = Queue(), Queue()
+    worker.profile_output_queue = None
+    worker.executor = Executor()
+    worker.model_record = SimpleNamespace(runtime_model=model)
+    worker.sampler = SimpleNamespace(sample=sample)
+    worker._req_cache = Cache(req=NewRequestData("req", [1], 0.0, 1.0, None))
+    worker._last_tokens = {"req": [10]}
+    thread = threading.Thread(target=worker.busy_loop)
+    thread.start()
+    try:
+        worker.input_queue.put(encode_command(StepCommand([], [], [DecodeRequest("req", 10, 2, [])], [], 1)))
+        assert reclaim_entered.wait(5)
+        replacement = NewRequestData("req", [2], 1.0, 1.0, None)
+        worker.input_queue.put(encode_command(StepCommand([replacement], [], [], ["req"], 2)))
+        assert not published.wait(0.1), "new policy published before older output committed"
+        release_reclaim.set()
+        first = decode_result(worker.output_queue.get(timeout=5))
+        second = decode_result(worker.output_queue.get(timeout=5))
+        assert first.error is None and second.error is None
+        assert temperatures == [0.0]
+        assert worker._req_cache["req"].temperature == 1.0
+    finally:
+        release_reclaim.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def test_early_sampling_policy_conservatively_falls_back_before_lifecycle_registration():
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(supports_device_sampling=True)
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None, min_tokens=2, eos_token_id=0)}
+    worker._accepted_output_lengths = {}
+    worker._sampling_capabilities = serving_worker._DEFAULT_SAMPLING_CAPABILITIES
+    request = DecodeRequest("req", -1, 3, [])
+    assert worker._needs_host_stop_token_mask([request], "decode")
+    assert not worker._allow_device_sampled_ids([request], phase="decode")
+    worker._accepted_output_lengths["req"] = 0
+    assert worker._needs_host_stop_token_mask([request], "decode")
+    worker._accepted_output_lengths["req"] = 2
+    assert not worker._needs_host_stop_token_mask([request], "decode")
+
+
+def test_reregistered_policy_invalidates_old_accepted_length_before_preparation():
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = Queue(), Queue()
+    worker.profile_output_queue = None
+    worker.executor = SimpleNamespace(
+        supports_async_decode_prepare=True, supports_async_decode_reclaim=False,
+        supports_device_decode_embedding=True, supports_device_sampling=True,
+    )
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None)}
+    worker._last_tokens = {"req": [7]}
+    worker._accepted_output_lengths = {"req": 5}
+    prepared = []
+
+    def prepare(_command, *, buffer_slot=None):
+        assert "req" not in worker._accepted_output_lengths
+        assert worker._needs_host_stop_token_mask([DecodeRequest("req", -1, 2, [])], "decode")
+        prepared.append(True)
+        return None
+
+    worker._prepare_step_command = prepare
+    worker._execute_step = lambda cmd, **_: StepResult(new_tokens={}, step_id=cmd.step_id)
+    thread = threading.Thread(target=worker.busy_loop)
+    thread.start()
+    try:
+        replacement = NewRequestData("req", [2], 0.0, 1.0, None, min_tokens=2, eos_token_id=0)
+        worker.input_queue.put(encode_command(StepCommand([replacement], [], [], [], 1)))
+        result = decode_result(worker.output_queue.get(timeout=5))
+        assert result.error is None and prepared == [True]
+        assert worker._accepted_output_lengths["req"] == 0
+    finally:
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(5)
+        assert not thread.is_alive()
+
 
 
 def test_worker_release_does_not_remove_a_later_same_id_registration():
@@ -661,6 +818,51 @@ def test_constrained_dispatch_binds_live_state_after_early_prepare():
         worker._late_bind_prepared_decode_batch(prepared, scheduled)
 
 
+def test_host_token_fallback_waits_for_the_required_output_commit():
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.serving.server.ipc import PLACEHOLDER_TOKEN
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(prepared_decode_requires_token=lambda _: True)
+    worker.model_record = SimpleNamespace(runtime_model=SimpleNamespace(runtime=SimpleNamespace(device="cpu")))
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None)}
+    worker._last_tokens = {"req": [7]}
+    worker._pending_decode_condition = threading.Condition()
+    worker._pending_decode_request_counts = {"req": 1}
+    worker._stop_token_mask = lambda _: None
+    batch = DecodeBatch(request_ids=["req"], token_ids=torch.tensor([[0]]), hidden_states=None,
+                        seq_lens=torch.tensor([2]))
+    prepared = SimpleNamespace(batch=batch, prepared=object())
+    scheduled = (DecodeRequest("req", PLACEHOLDER_TOKEN, 2, []),)
+    entered, completed = threading.Event(), threading.Event()
+    results, errors = [], []
+
+    def bind():
+        entered.set()
+        try:
+            results.append(worker._late_bind_prepared_decode_batch(prepared, scheduled))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    thread = threading.Thread(target=bind)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert not completed.wait(0.05), "fallback consumed the stale Host token"
+        worker._last_tokens["req"] = [11]
+        worker._finish_pending_decode_reclaims(scheduled)
+        assert completed.wait(2)
+        assert not errors
+        assert results[0].token_ids.item() == 11
+    finally:
+        with worker._pending_decode_condition:
+            worker._pending_decode_request_counts.clear()
+            worker._pending_decode_condition.notify_all()
+        thread.join(2)
+
+
 def test_worker_does_not_prepare_host_embedding_decode_asynchronously():
     worker = WorkerProcess.__new__(WorkerProcess)
     worker._services = None
@@ -697,6 +899,8 @@ def test_worker_prepares_device_embedding_metadata_then_resolves_real_token():
     worker.model_record = SimpleNamespace(runtime_model=model)
     worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None)}
     worker._last_tokens = {}
+    worker._pending_decode_condition = threading.Condition()
+    worker._pending_decode_request_counts = {}
     command = StepCommand(
         new_requests=[], prefill_requests=[],
         decode_requests=[DecodeRequest("req", -1, 2, [0])],
@@ -740,6 +944,7 @@ def test_decode_prepare_defers_stop_policy_until_fifo_registration():
     registration = NewRequestData("req", [1], 0.0, 1.0, None, eos_token_id=0, min_tokens=2)
     # The receive lane publishes metadata before the device lane applies lifecycle.
     worker._req_cache = {"req": registration}
+    worker._last_tokens = {}
     worker._accepted_output_lengths = {}
     command = StepCommand(
         new_requests=[], prefill_requests=[],
@@ -799,6 +1004,25 @@ def test_worker_routes_decode_failures_through_device_fifo():
     assert isinstance(second, serving_worker._CompletedStepOutput)
     assert second.result.error == "malformed"
     assert isinstance(output_work_queue.get_nowait(), ShutdownCommand)
+
+
+def test_pd_host_reservation_bypasses_the_output_reclaim_lane():
+    from pypto_serving.pd.worker import Services
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = Services.__new__(Services)
+    worker._services.handle_command = lambda operation, _: operation.encode()
+    worker.profile_output_queue = Queue()
+    commands = Queue()
+    commands.put((ControlCommand(1, "reserve_state"), None, {}))
+    commands.put((ShutdownCommand(), None, {}))
+
+    def publish(output):
+        assert isinstance(output, ShutdownCommand), "reservation must not wait on an output barrier"
+
+    worker._device_execution_loop(commands, SimpleNamespace(put=publish))
+    reply = decode_control_result(worker.profile_output_queue.get_nowait())
+    assert (reply.command_id, reply.payload, reply.error) == (1, b"reserve_state", None)
 
 
 def test_worker_reclaims_device_accepted_tokens_after_request_cache_release():
@@ -969,3 +1193,176 @@ def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypat
         with pytest.raises(ValueError):
             serving_worker.spawn_worker(config, on_starting=lambda: events.append('starting'))
     assert events == ([] if stage == 'setup' else ['starting', 'start'])
+
+
+def test_sync_prepared_worker_waits_for_committed_tokens_and_slot_release(monkeypatch):
+    running, finish, second_prepared, third_prepared = (threading.Event() for _ in range(4))
+    publishing, publish, third_acquire = (threading.Event() for _ in range(3))
+    real_semaphore = threading.Semaphore
+
+    class ObservedSemaphore(real_semaphore):
+        acquisitions = 0
+
+        def acquire(self, *args, **kwargs):
+            ObservedSemaphore.acquisitions += 1
+            if ObservedSemaphore.acquisitions == 3:
+                third_acquire.set()
+            return super().acquire(*args, **kwargs)
+
+    monkeypatch.setattr(serving_worker.threading, "Semaphore", ObservedSemaphore)
+    prepared_slots, bound_tokens = [], []
+
+    class OutputQueue(Queue):
+        def put(self, item):
+            if not publishing.is_set():
+                publishing.set()
+                assert publish.wait(timeout=5)
+            super().put(item)
+
+    class Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = False
+        supports_device_decode_embedding = True
+        supports_device_sampling = True
+        device_topk_sampling_k = 0
+
+        @staticmethod
+        def prepare_decode(_model, batch, *, buffer_slot):
+            prepared_slots.append(buffer_slot)
+            assert batch.token_ids.item() == 0
+            if len(prepared_slots) == 2:
+                second_prepared.set()
+            elif len(prepared_slots) == 3:
+                third_prepared.set()
+            return buffer_slot
+
+        @staticmethod
+        def run_prepared_decode(_model, batch, _prepared):
+            token = batch.token_ids.item()
+            bound_tokens.append(token)
+            if len(bound_tokens) == 1:
+                running.set()
+                assert finish.wait(timeout=5)
+            return DecodeResult(hidden_states=None, logits=None, accepted_token_ids=[[token + 1]])
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = Queue(), OutputQueue()
+    worker.profile_output_queue = None
+    worker.executor = Executor()
+    worker.sampler = _FixedSampler(token_id=0)
+    worker.model_record = SimpleNamespace(runtime_model=_model(max_batch_size=1, eos_token_id=0))
+    worker._req_cache = {"req": NewRequestData("req", [1], 0.0, 1.0, None)}
+    worker._last_tokens = {"req": [99]}
+    thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    thread.start()
+    try:
+        for step in range(1, 4):
+            worker.input_queue.put(encode_command(StepCommand(
+                new_requests=[], prefill_requests=[],
+                decode_requests=[DecodeRequest("req", 10 if step == 1 else -1, step + 1, [])],
+                finished_request_ids=[], step_id=step,
+            )))
+        assert running.wait(timeout=5) and second_prepared.wait(timeout=5)
+        assert third_acquire.wait(timeout=5)
+        assert not third_prepared.is_set()
+        finish.set()
+        assert publishing.wait(timeout=5)
+        assert not third_prepared.is_set()
+        publish.set()
+        for expected in (11, 12, 13):
+            result = decode_result(worker.output_queue.get(timeout=5))
+            assert result.error is None
+            assert result.new_tokens == {"req": [expected]}
+        assert third_prepared.is_set()
+        assert prepared_slots == [1, 0, 1]
+        assert bound_tokens == [10, 11, 12]
+    finally:
+        finish.set()
+        publish.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_stale_metadata_rebuild_preserves_slot_and_committed_token():
+    model = _model(max_batch_size=1)
+    registration = NewRequestData("req", [1], 0.0, 1.0, None)
+    rebuilt = []
+
+    class Executor:
+        supports_device_decode_embedding = True
+        supports_device_sampling = True
+        device_topk_sampling_k = 0
+
+        def prepare_decode(self, _model, batch, *, buffer_slot):
+            assert buffer_slot == 1
+            assert batch.prepared_step_id == 9
+            assert batch.request_generations == (registration,)
+            assert batch.token_ids.tolist() == [[12]]
+            rebuilt.append(object())
+            return rebuilt[-1]
+
+        def run_prepared_decode(self, _model, batch, plan):
+            if not rebuilt:
+                raise StaleDecodeMetadata("page snapshot changed")
+            assert plan is rebuilt[-1]
+            return DecodeResult(hidden_states=None, logits=None, accepted_token_ids=[[13]])
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.executor = Executor()
+    worker._req_cache = {"req": registration}
+    worker._last_tokens = {"req": [12]}
+    worker._accepted_output_lengths = {"req": 1}
+    worker._decode_metrics = None
+    output = {}
+    worker._batch_decode(
+        [DecodeRequest("req", -1, 3, [0])], model, output,
+        prepared_decode=serving_worker._PreparedDecodeWork(prepared=object(), buffer_slot=1),
+        step_id=9,
+    )
+    assert output == {"req": [13]}
+    assert len(rebuilt) == 1
+
+
+def test_feedback_fatal_failure_marks_executor_unavailable_but_stale_is_retryable():
+    from pypto_serving.config.types import ExecutorFatalError, StaleDecodeMetadata
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    stale = worker._step_failure(StaleDecodeMetadata("retry token binding"), 1)
+    assert not stale.executor_fatal and getattr(worker, "_executor_fatal_error", None) is None
+    fatal = worker._step_failure(ExecutorFatalError("uncertain device publication"), 2)
+    assert fatal.executor_fatal and worker._executor_fatal_error == fatal.error
+
+
+def test_feedback_reclaim_failure_reaches_worker_fatal_result():
+    from pypto_serving.config.types import ExecutorFatalError
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+
+    def fail(_pending):
+        raise ExecutorFatalError("device completion is uncertain")
+
+    worker.executor = SimpleNamespace(reclaim_prepared_decode=fail)
+    work = SimpleNamespace(cmd=SimpleNamespace(step_id=23), pending=object())
+    result = worker._reclaim_pending_decode(work)
+    assert result.executor_fatal and result.step_id == 23
+    assert worker._executor_fatal_error == result.error
+
+
+def test_feedback_submit_failure_reaches_synchronous_worker_fatal_result():
+    from pypto_serving.config.types import ExecutorFatalError
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._apply_command_lifecycle = lambda _cmd: None
+
+    def fail(*_args, **_kwargs):
+        raise ExecutorFatalError("uncertain device submission")
+
+    worker._execute_step = fail
+    result = worker._run_step_command(SimpleNamespace(step_id=24), None)
+    assert result.executor_fatal and worker._executor_fatal_error == result.error
