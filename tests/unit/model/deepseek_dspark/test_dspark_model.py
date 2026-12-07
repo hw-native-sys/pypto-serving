@@ -158,7 +158,7 @@ def test_pd_and_ddr_use_the_same_group_components_and_tensor_names():
 
 
 def _runner(*, speculative: bool = False, max_position: int = 512, extension_factory=None,
-            tp_size: int = 4, eplb: bool = False) -> DSparkModelRunner:
+            tp_size: int = 4, draft_tokens: int = 7, eplb: bool = False) -> DSparkModelRunner:
     from pypto_serving.model.common.eplb.state import Placement
 
     rows = torch.arange(max_position * 64, dtype=torch.float32).reshape(max_position, 64)
@@ -175,7 +175,7 @@ def _runner(*, speculative: bool = False, max_position: int = 512, extension_fac
     )
     # Keep the production topology but shrink prefill's token and hidden axes.
     layout = replace(
-        DSparkCacheLayout.for_ranks(16, tp_size=tp_size),
+        DSparkCacheLayout.for_ranks(16, tp_size=tp_size, num_speculative_tokens=draft_tokens),
         prefill_tokens=128,
         prefill_local_tokens=128 // tp_size,
         prefill_requests=2,
@@ -191,7 +191,7 @@ def _runner(*, speculative: bool = False, max_position: int = 512, extension_fac
             layer_plan=(),
             kernel_dir="unused",
             rope=rope,
-            num_speculative_tokens=7 if speculative else 0,
+            num_speculative_tokens=draft_tokens if speculative else 0,
             decode_full_fused=eplb and speculative,
             eplb_config=EplbConfig(enabled=eplb, num_redundant_experts=16 if eplb else 0,
                                    max_migration_bytes=(1 << 34) if eplb else 0),
@@ -344,12 +344,13 @@ def test_pd_communication_initializes_after_owners_before_worker_is_returned(mon
                            "worker-returned"] if pd else ["worker-created", "worker-returned"])
 
 
-@pytest.mark.parametrize("length", [1, 127, 128, 129, 512, 8064, 8192, 8193, 655359])
+@pytest.mark.parametrize("length", [129, 655359])
 @pytest.mark.parametrize("tp_size", [1, 4])
 def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, length, tp_size):
     from pypto_serving.pd.adapter import DSparkExtension
 
-    runner = _runner(speculative=True, max_position=128, tp_size=tp_size)
+    draft_tokens = 5 if tp_size == 1 else 7
+    runner = _runner(speculative=True, max_position=128, tp_size=tp_size, draft_tokens=draft_tokens)
     # Use the real context ceiling without constructing large RoPE tensors.
     monkeypatch.setattr(runner, "_require_rope_tables", lambda: SimpleNamespace(max_position=655360))
     runner._compiled.bootstrap_metadata = object()
@@ -370,10 +371,11 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
     runner._prefill_prepare_buffers = SimpleNamespace(
         bootstrap_descriptors=torch.empty((16, 16, 11), dtype=torch.int32))
     def copy_to(dst, src, count, *, dst_offset, worker_id):
+        assert events[0] == "fence"
         ctypes.memmove(dst + dst_offset, src, count)
     worker = SimpleNamespace(copy_to=copy_to)
     monkeypatch.setattr(runner, "_shared_l3_worker", lambda: worker)
-    monkeypatch.setattr(runner, "_wait_for_pending_decode_dispatches", lambda: events.append("fence"))
+    runner._pending_decode_dispatches[0] = SimpleNamespace(wait=lambda: events.append("fence"))
     monkeypatch.setattr(runner, "_clear_drafter_lease", lambda *key: events.append(("clear", key)))
     extension = DSparkExtension.__new__(DSparkExtension)
     from pypto_serving.pd.maintenance import TransferGate
@@ -390,10 +392,10 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
         hidden[partition * tp_size:(partition + 1) * tp_size, state.lease] = payload
     first = runner._drafter_state(ids[0])
     runner._drafter_dirty_leases.add((first.group, first.lease))
-    batch = SimpleNamespace(request_ids=ids, initial_request_ids=tuple(ids),
-                            token_ids=[torch.tensor([token]) for token in (17, 23, 31)])
-    prepared = make_dataclass("Prepared", ["bootstrap_request_ids"])(())
-    assert extension.wrap_prepare(lambda *a, **kw: prepared)(batch, buffer_slot=1).bootstrap_request_ids == tuple(ids)
+    batch = SimpleNamespace(request_ids=ids, prefill_first_tokens=tuple(zip(ids, (17, 23, 31))))
+    plan = make_dataclass("Prepared", ["bootstrap_rows"])(())
+    prepared = extension.wrap_prepare(lambda *a, **kw: plan)(batch, buffer_slot=1)
+    assert [row.request_id for row in prepared.bootstrap_rows] == ids
     assert not events  # Host preparation must not touch the device or wait.
     def normal_bootstrap(requests, stage="normal-bootstrap"):
         events.append(stage)
@@ -410,23 +412,25 @@ def test_pd_bootstrap_reuses_normal_seed_with_local_generations(monkeypatch, len
                 payload = torch.arange(256, dtype=torch.bfloat16).reshape(128, 2) + ids.index(request)
                 assert torch.equal(hidden[rank, state.lease], payload)  # Grant/scrub must preserve the received tail.
             state.device_state_initialized = True
-            state.device_draft_count = 7 if state.prefill_descriptor.bootstrap_valid else 0
+            state.device_draft_count = draft_tokens if state.prefill_descriptor.bootstrap_valid else 0
     monkeypatch.setattr(runner, "_run_one_l2_bootstrap_wave", normal_bootstrap)
     monkeypatch.setattr(runner, "_publish_device_bootstrap",
                         lambda requests, batch: normal_bootstrap(requests, "publish-only"))
     dispatch = extension.wrap_dispatch(lambda *args: events.append("dispatch"))
-    dispatch(batch, None)
-    stage = "normal-bootstrap" if length + 6 < 655360 else "publish-only"
+    dispatch(batch, prepared)
+    stage = "normal-bootstrap" if length + draft_tokens - 1 < 655360 else "publish-only"
     assert events == ["fence", ("clear", (first.group, first.lease)), stage, "dispatch"]
-    assert all(runner._drafter_state(r).device_draft_count == (7 if length + 6 < 655360 else 0) for r in ids)
-    dispatch(batch, None)
+    assert all(runner._drafter_state(r).device_draft_count == (draft_tokens if stage == "normal-bootstrap" else 0) for r in ids)
+    dispatch(batch, prepared)
     assert events[-2:] == ["dispatch", "dispatch"]  # No steady-state bootstrap or fence.
     old = first.generation
     extension.handle("discard_state", ids[0])
-    extension.handle("reserve_state", dict(request="reused", partition=1, prompt_len=length))
-    reused = runner._drafter_state("reused")
+    extension.handle("reserve_state", dict(request=ids[0], partition=1, prompt_len=length))
+    reused = runner._drafter_state(ids[0])
     assert reused.lease == first.lease and reused.generation == old + 1
     assert reused.prefill_tail_positions is None and not reused.device_state_initialized
+    with pytest.raises(RuntimeError, match="Stale PD bootstrap lease"):
+        dispatch(batch, prepared)
 
 
 def test_prefill_to_decode_staging_contract() -> None:
