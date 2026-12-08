@@ -54,6 +54,7 @@ class SchedulerConfig:
     max_prefill_tokens_per_request: int | None = None
     prefill_chunk_alignment: int = 1
     prefill_chunk_size_choices: tuple[int, ...] = ()
+    preserve_prefill_chunks: bool = False
     max_seq_len: int = 4096
     # Feature flags
     enable_prefix_cache: bool = True
@@ -939,6 +940,11 @@ class Scheduler:
         limit = token_budget
         if is_prefill:
             chunk_limit = self._prefill_chunk_limit()
+            if self.config.preserve_prefill_chunks:
+                full_chunk = self._single_prefill_dispatch_limit()
+                if needed >= full_chunk > token_budget:
+                    # A short tail must not fragment another owner's fused chunk.
+                    return 0
             if chunk_limit is not None:
                 limit = min(limit, chunk_limit)
             if self._requires_single_prefill_dispatch() and needed > limit:
@@ -952,18 +958,15 @@ class Scheduler:
         return scheduled
 
     def _is_tail_held(self, request: Request) -> bool:
-        """True when an in-flight base decode token already reaches max_new_tokens.
-
-        ``num_output_placeholders`` counts the guaranteed base output plus any
-        speculative slots that may all be rejected. Only the base token is
-        guaranteed, so a request is tail-held when the in-flight base output
-        alone reaches the limit; subtracting the speculative placeholders keeps
-        the pipeline full while drafts may still be rejected.
-        """
+        """True when guaranteed in-flight outputs can reach the length limit."""
+        if request.is_prefill or request.num_output_placeholders == 0:
+            return False
+        if not self.config.num_speculative_tokens:
+            return len(request.output_token_ids) + request.num_output_placeholders >= request.max_new_tokens
+        # Speculative placeholders include drafts that may be rejected.
+        # Count only the guaranteed base token so lookahead can keep running.
         return (
-            not request.is_prefill
-            and request.num_output_placeholders > 0
-            and request.num_computed_tokens + 2 - request.num_output_placeholders
+            request.num_computed_tokens + 2 - request.num_output_placeholders
             >= request.num_prompt_tokens + request.max_new_tokens
         )
 

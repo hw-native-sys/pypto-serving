@@ -105,4 +105,8 @@ def select_model(
         from pypto_serving.model.glm53.kernel_api import configure_serving
 
         return SelectedModel(configure_serving)
+    if family == "qwen3_8_27b":
+        from pypto_serving.model.qwen3_8_27b.serving_config import configure
+
+        return SelectedModel(configure)
     return SelectedModel(_configure_qwen)

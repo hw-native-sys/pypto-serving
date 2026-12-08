@@ -309,6 +309,7 @@ class ReplicaEngineCore:
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
             prefill_chunk_size_choices=runtime.prefill_chunk_size_choices,
+            preserve_prefill_chunks=runtime.preserve_prefill_chunks,
             max_seq_len=runtime.max_seq_len,
             enable_prefix_cache=self.config.enable_prefix_cache,
             enable_chunk_prefill=self.config.enable_chunk_prefill,

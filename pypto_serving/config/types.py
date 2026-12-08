@@ -337,6 +337,9 @@ class RuntimeConfig:
     prefill_chunk_size_choices: tuple[int, ...] = ()
     # V4.1: run Decoder Prefill only over the bounded final SWA replay interval.
     bounded_decoder_replay: bool = True
+    # Keep full prefill chunks intact when another request leaves a smaller
+    # step budget. Short final spans can still share a step.
+    preserve_prefill_chunks: bool = False
     # Whether speculative decoding can safely consume a prompt produced by
     # more than one prefill dispatch.
     supports_chunked_prefill_with_speculation: bool = True
