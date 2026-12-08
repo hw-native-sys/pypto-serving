@@ -67,7 +67,10 @@ class PrefillCore(ReplicaEngineCore):
             request.scheduling_held = not (
                 entry is not None and not entry.cancelled and entry.error is None
                 and queue is not None and queue.qsize() + pending[request_id] < queue.maxsize)
-        return super()._try_dispatch_step()
+        dispatched = super()._try_dispatch_step()
+        if dispatched:
+            self.scheduler.prepare_after_dispatch()
+        return dispatched
 
     def _process_step_output(self, output, tokens, drafts=None):
         # Transfer the dispatch snapshot before generic reconciliation releases
