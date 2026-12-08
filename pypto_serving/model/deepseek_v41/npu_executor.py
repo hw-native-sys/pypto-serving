@@ -182,6 +182,8 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             raise ValueError("model already registered")
         if self._cache_offload is not None:
             raise ValueError("V4.1 DDR offload supports one model per worker")
+        if self.cache_offload_factory is not None and self._failed_runners:
+            raise RuntimeError("failed V4.1 runners must be closed before DDR registration")
         dp_size = (record.runtime.kv_cache_groups[0].num_partitions
                    if record.runtime.kv_cache_groups else len(self.device_ids))
         request_slots = (record.runtime.kv_cache_groups[0].max_requests_per_partition
@@ -226,9 +228,9 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             plan, bindings, device_ids=self.device_ids, runtime=record.runtime, build_options=build_options,
         )
         try:
+            pages = runner.preflight()
             if self.cache_offload_factory is not None:
                 self._cache_offload = self.cache_offload_factory(runner=runner)
-            pages = runner.preflight()
         except Exception:
             if not runner.closed:
                 self._failed_runners.append(runner)

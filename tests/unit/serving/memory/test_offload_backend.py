@@ -12,6 +12,7 @@ import ctypes
 from mmap import PAGESIZE
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -135,15 +136,15 @@ def test_v41_executor_offload_assembly(monkeypatch, enabled):
 
     events = []
     model_runner = SimpleNamespace(preflight=lambda: 16, close=lambda: events.append("model"))
+    failed_runner = SimpleNamespace(preflight=Mock(side_effect=RuntimeError("preflight failed")), closed=True)
+    runners = iter((failed_runner, model_runner))
     offload = SimpleNamespace(close=lambda: events.append("offload"))
 
     def create_runner(*args, build_options, **kwargs):
         assert build_options.exportable_cache_fields == (frozenset(HISTORY_BACKINGS) if enabled else frozenset())
-        return model_runner
+        return next(runners)
 
-    def create_offload(*, runner):
-        assert runner is model_runner
-        return offload
+    create_offload = Mock(return_value=offload)
 
     monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
     monkeypatch.setattr(npu_executor, "V41ModelRunner", create_runner)
@@ -153,8 +154,12 @@ def test_v41_executor_offload_assembly(monkeypatch, enabled):
                              runtime_model=SimpleNamespace(extra={"model_dir": "model"}))
     executor = npu_executor.DeepSeekV41PyptoExecutor(
         device_ids=range(4), bindings=bindings, cache_offload_factory=create_offload if enabled else None)
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        executor.register_model("model", record)
+    assert executor.runtime_extensions() == () and not create_offload.called
     assert executor.register_model("model", record) == 16
     assert executor.runtime_extensions() == ((offload,) if enabled else ())
+    assert create_offload.call_args_list == ([call(runner=model_runner)] if enabled else [])
     executor.close()
     assert events == (["offload", "model"] if enabled else ["model"])
 
