@@ -554,31 +554,6 @@ class PrefillForwardSegment:
         self._owned.clear()
 
 
-class _DSparkProjectionWeights(StackedDeviceTensor):
-    """Resolve the compiler's singleton rank slice to one resident NZ shard."""
-
-    def __init__(self, worker, shards, shape, worker_ids):
-        from pypto.ir.param_info import block_nz_shape
-
-        super().__init__(shards, shape, worker_ids)
-        blocked_shape = tuple(block_nz_shape(shape[1:], self.dtype))
-        self._blocked_views = tuple(
-            worker.view_tensor(shard, blocked_shape, worker_id=rank)
-            for shard, rank in zip(self.shards, self.worker_ids, strict=True)
-        )
-
-    def __getitem__(self, index):
-        if isinstance(index, tuple) and index and isinstance(index[0], slice):
-            rank = index[0]
-            if (type(rank.start) is int and 0 <= rank.start < len(self.shards)
-                    and rank.stop == rank.start + 1 and rank.step in (None, 1)):
-                view = self._blocked_views[rank.start]
-                full_axes = tuple(slice(0, size) for size in view.shape[1:])
-                if index[1:] == full_axes:
-                    return view
-        return super().__getitem__(index)
-
-
 class ResidentDSparkWeights:
     """Upload deferred DSpark weights one EP rank and layer at a time.
 
@@ -613,10 +588,7 @@ class ResidentDSparkWeights:
                     shards.append(shard)
                 self._copy_all_ranks(worker, shards, value, copy_pool=copy_pool)
                 shape, worker_ids = (world, *value.shape), tuple(range(world))
-                if name == "main_proj_weight":
-                    self.tensors[name] = _DSparkProjectionWeights(worker, shards, shape, worker_ids)
-                else:
-                    self.tensors[name] = StackedDeviceTensor(shards, shape, worker_ids)
+                self.tensors[name] = StackedDeviceTensor(shards, shape, worker_ids)
 
             layer_shapes = {}
             layer_handles = {}

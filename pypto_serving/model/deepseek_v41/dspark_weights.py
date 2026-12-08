@@ -195,8 +195,9 @@ class V41DSparkWeightContract:
     def load_heads(self) -> V41DSparkHeadWeights:
         """Load only the replicated head tensors and normalize main-proj layout.
 
-        The checkpoint stores ``main_proj`` as ``[D, 3D]`` while the current
-        lib ABI consumes NZ-packed FP8 ``[3D, D]`` plus block32 E8M0 scales.
+        The checkpoint stores ``main_proj`` as K-contiguous FP8 ``[D, 3D]``,
+        matching the current lib ABI, while ``main_proj_scale`` is packed as
+        ``MX_B_NN`` block32 E8M0 scales ``[3D // 32, D]``.
         """
         values = self.loader.store.load_many(tuple(DSPARK_HEAD_SOURCE_TO_ABI))
         main_proj = values["mtp.0.main_proj.weight"]
@@ -239,8 +240,8 @@ class V41DSparkWeightContract:
         scale = values["mtp.0.main_proj.scale"]
         if scale.dtype != torch.float8_e8m0fnu or bool((scale.contiguous().view(torch.uint8) == 255).any()):
             raise ValueError("DSpark main_proj.scale must contain finite E8M0 scales")
-        weight, packed_scale = fp8_input_major(main_proj, scale)
-        result["main_proj_weight"] = pack_nz(weight)
+        _, packed_scale = fp8_input_major(main_proj, scale)
+        result["main_proj_weight"] = main_proj.contiguous()
         result["main_proj_scale"] = packed_scale
         result["confidence_weight"] = confidence.float().contiguous()
         return V41DSparkHeadWeights(result)
