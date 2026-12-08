@@ -1063,14 +1063,36 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     assert "window_restore_slots" not in full_args
 
     ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
-    pages = {"window": (0, 1, 2), "c2a": (0, 1, 2), "c1a": (0, 1, 2)}
+    for name, view in meta.dynamic_full_arguments().items():
+        assert full_args[name] is view
+        assert view.shape[-1] == 1
+    pages = {"window": (0, 1, 2), "c2a": (5, 2, 9), "c1a": (5, 2, 9)}
     step1 = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 360, pages)])
     meta.stage_full(step1, torch.zeros((200, 16), dtype=torch.bfloat16))
+    first = meta.dynamic_full_arguments()
+    assert first["c1a_index_block_table"][0, 0].tolist() == [5, 2]
+    assert first["main_map"].shape[-1] == 768
     ledger.commit(step1)
 
     step2 = ledger.begin_prefill([("r1", 0, 200, tuple(range(160)), 360, pages)])
     meta.stage_full(step2, torch.zeros((160, 16), dtype=torch.bfloat16))
     dyn = meta.dynamic_full_arguments()
+    for name in ("c1a_index_block_table", "c2a_index_block_table"):
+        assert dyn[name].is_contiguous()
+        assert dyn[name][0, 0].tolist() == [5, 2, 9]
+        assert (dyn[name][1:] == -1).all()
+    assert dyn["main_map"].shape[-1] == 1280
+    for name, view in dyn.items():
+        assert meta.full_arguments()[name] is view
+    for family, (page_rows, count) in enumerate(((64, 180), (128, 360))):
+        physical = [page * page_rows + offset for page in (5, 2, 9) for offset in range(page_rows)][:count]
+        slots = dyn["main_slots"][0, 0, family]
+        assert slots[:count].tolist() == physical
+        assert (slots[count:] == -1).all()
+        inverse = torch.full_like(dyn["main_map"][0, 0, family], -1)
+        inverse[physical] = torch.arange(count, dtype=inverse.dtype)
+        assert torch.equal(dyn["main_map"][0, 0, family], inverse)
+    assert (dyn["main_map"][1:] == -1).all()
     assert dyn["history_slots"].shape == (4, 2, 127)
     assert dyn["main_slots"].shape == (4, 2, 2, 360)
     assert (dyn["history_slots"][0, 0] >= 0).all()
