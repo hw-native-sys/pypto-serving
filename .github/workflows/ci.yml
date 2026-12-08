@@ -248,7 +248,7 @@ jobs:
     if: inputs.platform == '' || inputs.platform == 'a5'
     # The A5 runner must provide PYPTO_DSV41_MODEL_DIR.
     # It may also provide PYPTO_V41_PREPACKED_WEIGHTS for the same DP4 checkpoint.
-    runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}
+    runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "pr"]') }}
     timeout-minutes: 180
     env:
       PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics
