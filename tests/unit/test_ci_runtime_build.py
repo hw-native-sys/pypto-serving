@@ -244,7 +244,7 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
 
 @pytest.mark.parametrize("ci_job,guard_name", [
     ("unit-tests", "Run DSpark HTTP guard (K=7, one 8-card server)"),
-    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=5, one 4-card server)"),
+    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=3, one 4-card server)"),
 ])
 def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
     # Both DSpark guards consume the repository's pypto-lib submodule directly.
