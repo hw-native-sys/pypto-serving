@@ -29,6 +29,17 @@ spec.loader.exec_module(diag)
 
 
 class TestDiagnosticContext(unittest.TestCase):
+    def test_batch_members_keep_independent_request_steps(self):
+        a = SimpleNamespace(request_id="a", diag_request_step=0, diag_queue_enter_ns=None)
+        b = SimpleNamespace(request_id="b", diag_request_step=0, diag_queue_enter_ns=None)
+        with patch.object(diag, "interval") as emit:
+            for batch_id, members in [(41, [a]), (45, [a, b]), (46, [b])]:
+                rows = [SimpleNamespace(request=r) for r in members]
+                output = SimpleNamespace(diag_step_id=batch_id, scheduled_requests=rows)
+                diag.record_schedule(output, 100, 120, [], engine_index=0)
+        self.assertEqual([c.kwargs["request_steps"] for c in emit.call_args_list],
+                         [{"a": 1}, {"a": 2, "b": 1}, {"b": 2}])
+
     def test_router_dispatch_uses_two_elapsed_intervals_from_one_clock(self):
         with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
             with patch.object(diag.time, "perf_counter_ns", side_effect=[115, 125]):

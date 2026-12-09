@@ -241,9 +241,13 @@ def schedule_parts(active):
 
 def record_schedule(output, start_ns, end_ns, parts, *, engine_index):
     requests = [row.request for row in output.scheduled_requests]
+    request_steps = {}
+    for request in requests:
+        request.diag_request_step += 1
+        request_steps[request.request_id] = request.diag_request_step
     fields = dict(step_id=output.diag_step_id, engine_index=engine_index,
                   request_ids=[request.request_id for request in requests])
-    interval("schedule", start_ns, end_ns=end_ns, **fields)
+    interval("schedule", start_ns, end_ns=end_ns, request_steps=request_steps, **fields)
     for name, start, end in sorted(parts, key=lambda part: part[1]):
         interval(f"schedule.{name}", start, end_ns=end, **fields)
     for request in requests:

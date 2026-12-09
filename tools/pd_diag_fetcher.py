@@ -64,7 +64,21 @@ def adapt(collector):
     def emit(doc, version, closed):
         rows = collector.reqs[doc["request_id"]].data["line"]
         details = [r for r in rows if "pypto_span" in r]
-        doc["pypto_spans"] = [r["pypto_span"] for r in details]
+        # The scheduler owns request-local ordinals. Resolve shared worker events
+        # after collection so the order in which processes were polled is irrelevant.
+        rid = doc["request_id"]
+        ordinals = {}
+        for row in details:
+            span = row["pypto_span"]
+            if span["span"] == "schedule" and rid in span.get("request_steps", {}):
+                ordinals[row["instance"], span["step_id"]] = span["request_steps"][rid]
+        spans = []
+        for row in details:
+            span = row["pypto_span"]
+            ordinal = (span.get("decode_step") if span.get("role") == "decode"
+                       else ordinals.get((row["instance"], span.get("step_id"))))
+            spans.append(dict(span, request_step=ordinal) if ordinal is not None else span)
+        doc["pypto_spans"] = spans
         intervals = []
         steps = set()
         for row in details:

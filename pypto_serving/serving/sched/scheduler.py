@@ -167,6 +167,7 @@ class Request:
     group_cache_valid_from: dict[str, int] = field(default_factory=dict)
     prefix_cache_metrics_recorded: bool = False
     diag_queue_enter_ns: int | None = field(default=None, init=False, repr=False, compare=False)
+    diag_request_step: int = field(default=0, init=False, repr=False, compare=False)
     # Async scheduling: tokens scheduled optimistically but not yet sampled.
     # Stands in for output tokens still in flight so the next schedule() advances
     # correctly; decremented as real tokens are applied in update_from_output.
