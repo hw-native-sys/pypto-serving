@@ -100,8 +100,8 @@ def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
 
 @pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
     ([], 0, 1024, 4),
-    (["--speculative-config", '{"method":"dspark","num_speculative_tokens":5}',
-      "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 5, 512, 2),
+    (["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}',
+      "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 3, 512, 2),
 ])
 def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypatch, flags, tokens, budget, head_tp):
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
@@ -128,7 +128,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     args = _parse_cli_args(["--model", str(alias), "--platform", "a5", "--devices", "4,5,6,7",
                             "--dp", "4", "--ep", "4", "--async-scheduling", *flags])
     config = cli.build_serving_engine_config(args)
-    load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=12)
+    load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=16)
     assert config.model_id == alias.name and config.model_dir == str(model)
     assert config.executor_cls == "PyptoDeepSeekV41Executor"
     assert config.runtime_config.chip_runtime == "host_build_graph"
@@ -139,7 +139,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.num_speculative_tokens == tokens
     assert config.runtime_config.max_num_batched_tokens_per_partition == budget
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
-    assert config.async_scheduling is (tokens == 5)
+    assert config.async_scheduling is (tokens == 3)
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(

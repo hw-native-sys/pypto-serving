@@ -98,7 +98,7 @@ def precompile_v41_programs(
     platform: str = "a5",
     dp: int = 4,
     max_num_batched_tokens: int = 1024,
-    num_speculative_tokens: int = 5,
+    num_speculative_tokens: int = 3,
     chip_runtime: str = "tensormap_and_ringbuffer",
     lm_head_tp: int | None = None,
     lib_root: str | Path | None = None,
@@ -148,7 +148,10 @@ def precompile_v41_programs(
         "--moe-tokens", str(decode_topology.local_capacity),
     ]
     try:
-        head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
+        decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
+        head_entry = getattr(decode_mod, "l3_generation_head", None)
+        if head_entry is None:
+            head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
     finally:
         sys.argv = old_argv
     compiled["generation_head"] = compiler.compile("v41_generation_head", head_entry)
@@ -204,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", default="a5", choices=("a5", "a5sim"))
     parser.add_argument("--dp", type=int, default=4, choices=(4, 8))
     parser.add_argument("--max-num-batched-tokens", type=int, default=1024)
-    parser.add_argument("--num-speculative-tokens", type=int, default=5)
+    parser.add_argument("--num-speculative-tokens", type=int, default=3)
     parser.add_argument(
         "--chip-runtime",
         default="tensormap_and_ringbuffer",

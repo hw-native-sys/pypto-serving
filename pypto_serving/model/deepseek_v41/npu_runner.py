@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from pathlib import Path
@@ -91,6 +91,7 @@ class BuildOptions:
     """Worker-selected compilation settings passed unchanged to the adapter."""
     platform: str = "a5"
     pypto_build_dir: str | None = None
+    exportable_cache_fields: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -437,20 +438,36 @@ def load_segment_modules(lib_root, topology):
         sys.argv = old_argv
 
 
+@contextmanager
+def _engram_projection_codegen():
+    """Apply the lib's Engram projection PTOAS codegen context when available."""
+    try:
+        engram_mod = importlib.import_module("models.deepseek_v4_1_flash.engram")
+    except ImportError:
+        engram_mod = None
+    codegen = getattr(engram_mod, "engram_projection_codegen", None) if engram_mod is not None else None
+    if codegen is None:
+        yield
+    else:
+        with codegen():
+            yield
+
+
 def compile_decode_fwd(compiler, entry, topology):
     """Compile the complete 40-layer backbone from its validated lib entry."""
     import pypto.language as pl
 
     annotation = inspect.signature(entry._func).parameters["attention_num_tokens"].annotation
     shape = tuple(getattr(annotation, "shape", ()))
-    if shape == (topology.world,):
-        program = compiler.compile("v41_decode_fwd", entry)
-        counts_are_tensor = True
-    elif not shape:
-        program = compiler.compile("v41_decode_fwd", entry, attention_num_tokens=pl.RUNTIME)
-        counts_are_tensor = False
-    else:
-        raise ValueError(f"unsupported decode attention_num_tokens shape: {shape}")
+    with _engram_projection_codegen():
+        if shape == (topology.world,):
+            program = compiler.compile("v41_decode_fwd", entry)
+            counts_are_tensor = True
+        elif not shape:
+            program = compiler.compile("v41_decode_fwd", entry, attention_num_tokens=pl.RUNTIME)
+            counts_are_tensor = False
+        else:
+            raise ValueError(f"unsupported decode attention_num_tokens shape: {shape}")
     return program, counts_are_tensor
 
 
@@ -461,7 +478,8 @@ def compile_decode_fwd_dspark(compiler, lib_root, topology):
     load_segment_modules(lib_root, topology)
     module = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd_dspark")
     entry = module.l3_decode_fwd_dspark
-    program = compiler.compile("v41_decode_fwd_dspark", entry)
+    with _engram_projection_codegen():
+        program = compiler.compile("v41_decode_fwd_dspark", entry)
     return {"decode": program}, {"decode": tuple(entry.param_names)}
 
 
@@ -582,12 +600,12 @@ class V41ModelRunner:
 
     @property
     def supports_device_decode_embedding(self) -> bool:
-        return self.runtime.num_speculative_tokens == 5
+        return self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
 
     @property
     def supports_async_decode_prepare(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == 5
+            self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_prepare", False))
         )
@@ -595,7 +613,7 @@ class V41ModelRunner:
     @property
     def supports_async_decode_reclaim(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == 5
+            self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_reclaim", False))
         )
@@ -1010,8 +1028,10 @@ class V41ModelRunner:
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
         if self.runtime.num_speculative_tokens == 0:
             return
-        if self.runtime.num_speculative_tokens != 5:
-            raise ValueError("V4.1 DSpark requires num_speculative_tokens=5")
+        if self.runtime.num_speculative_tokens != DSPARK_SPECULATIVE_TOKENS:
+            raise ValueError(
+                f"V4.1 DSpark requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}"
+            )
         if len(request_ids) != len(sampled_token_ids):
             raise ValueError("DSpark prefill finalization request and token counts must match")
         with self._lock:
@@ -1110,8 +1130,10 @@ class V41ModelRunner:
     def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
         """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
         with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
-            if self.runtime.num_speculative_tokens != 5:
-                raise ValueError("V4.1 prepared decode requires num_speculative_tokens=5")
+            if self.runtime.num_speculative_tokens != DSPARK_SPECULATIVE_TOKENS:
+                raise ValueError(
+                    f"V4.1 prepared decode requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}"
+                )
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
             self._wait_for_in_flight_prefills()
@@ -1383,7 +1405,8 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
         raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
     entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
     name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
-    return compiler.compile(name, entry), tuple(entry.param_names)
+    with _engram_projection_codegen():
+        return compiler.compile(name, entry), tuple(entry.param_names)
 
 
 def _lib_root():
@@ -1429,12 +1452,12 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
     batch = values.get("DECODE_BATCH")
     spec = values.get("DSPARK_SPEC_TOKENS")
     rows = values.get("DECODE_SEQ")
-    if (not isinstance(batch, ast.Constant) or type(batch.value) is not int or batch.value != 12
-            or not isinstance(spec, ast.Constant) or type(spec.value) is not int or spec.value != 5
-            or not isinstance(rows, ast.BinOp) or not isinstance(rows.op, ast.Add)
-            or not isinstance(rows.left, ast.Name) or rows.left.id != "DSPARK_SPEC_TOKENS"
-            or not isinstance(rows.right, ast.Constant) or rows.right.value != 1):
-        raise MissingCompositeInterface("V4.1 serving requires the lib's 12-request, six-row decode ABI")
+    if (not isinstance(batch, ast.Constant) or type(batch.value) is not int or batch.value != 16
+            or not isinstance(rows, ast.Constant) or type(rows.value) is not int or rows.value != 4
+            or not isinstance(spec, ast.BinOp) or not isinstance(spec.op, ast.Sub)
+            or not isinstance(spec.left, ast.Name) or spec.left.id != "DECODE_SEQ"
+            or not isinstance(spec.right, ast.Constant) or spec.right.value != 1):
+        raise MissingCompositeInterface("V4.1 serving requires the lib's 16-request, four-row decode ABI")
     if dp_size is None:
         dp_size = int(os.environ.get("PYPTO_DSV41_DP_SIZE", "8"))
     if dp_size not in (4, 8):
@@ -1483,7 +1506,7 @@ def prefill_ring_heap(capacity):
     attention_heap = max(2 << 30, capacity * (1 << 20))
     if capacity <= 2048:
         return (2 << 30, attention_heap, 2 << 30, 2 << 30)
-    return (4 << 30, attention_heap, 4 << 30, (6 << 30) - attention_heap)
+    return (8 << 30, attention_heap, 4 << 30, (6 << 30) - attention_heap)
 
 
 def _prefetch_layer_slices(slices_iterable, *, max_buffered_slices=64):
@@ -1655,7 +1678,10 @@ def make_production_bindings(
         prefill, prefill_names = compile_prefill_fwd(
             compiler, root, prefill_topology, dspark=use_dspark,
         )
-        head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
+        decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
+        head_entry = getattr(decode_mod, "l3_generation_head", None)
+        if head_entry is None:
+            head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
         decode_head_param_names = tuple(head_entry.param_names)
         decode_head = compiler.compile("v41_generation_head", head_entry)
         _LOG.info("V4.1 kernel preparation %.2fs", time.perf_counter() - startup_started)
@@ -1728,9 +1754,13 @@ def make_production_bindings(
                 engram_history=engram_history,
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
-            # uses the same 32-wide adjacent-pair table as the target.
-            dspark_host.rope_tables["draft_cos"].copy_(decode_host.fields["full_freqs_cos"][:, 0])
-            dspark_host.rope_tables["draft_sin"].copy_(decode_host.fields["full_freqs_sin"][:, 0])
+            # uses the same contiguous [cos | sin] table as the target.
+            dspark_host.rope_tables["draft_rope_table"].copy_(
+                torch.cat(
+                    (decode_host.fields["full_freqs_cos"][:, 0], decode_host.fields["full_freqs_sin"][:, 0]),
+                    dim=-1,
+                ),
+            )
         programs_by_id = {}
         for program in (prefill, decode, decode_head, *dspark_programs.values()):
             if program is not None:
@@ -1755,6 +1785,7 @@ def make_production_bindings(
             dspark_weight_contract=dspark_weight_contract,
             dspark_lowering_provider=dspark_lowering_provider,
             dspark_host_resources=dspark_host,
+            exportable_cache_fields=options.exportable_cache_fields,
             decode_head_program=decode_head,
             decode_head_param_names=decode_head_param_names,
         )

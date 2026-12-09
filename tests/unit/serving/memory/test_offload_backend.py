@@ -12,6 +12,7 @@ import ctypes
 from mmap import PAGESIZE
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -41,9 +42,10 @@ class Owner:
 @pytest.mark.parametrize('tp,failed', [(1, False), (4, False), (4, True)])
 def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
     owners = [Owner(failed and i == 0) for i in range(2 * tp)]
-    backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128), ('scale', 2, 7, 4))}),
+    backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}),
                              tp*4*PAGESIZE)
     try:
+        assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
         assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
         future = backend.store(1, ('idx', 0, 0))
         if failed:
@@ -73,6 +75,95 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
         assert all(o.calls[-1][0] == 'stop' for o in owners)
 
 
+@pytest.mark.parametrize("ranks", [4, 8])
+def test_v41_packed_history_and_owner_layout(ranks):
+    import torch
+
+    from pypto_serving.model.deepseek_v41.cache_offload import HISTORY_BACKINGS, history_regions
+    from pypto_serving.model.deepseek_v41.cache_pools import CacheBufferSpec, DecodeCachePlan
+    from pypto_serving.model.deepseek_v41.task_args import V41CacheGroups
+
+    widths = dict(zip(HISTORY_BACKINGS, (320, 64, 4), strict=True))
+    family = V41CacheGroups("window", "c2a", "c1a")
+    sources = {"c2a": {"compressed": (0, 1, 2), "index": (0, 1, 2)},
+               "c1a": {"compressed": (3,), "index": (3,)}}
+    specs = tuple(CacheBufferSpec(name, (ranks, 80, 64, 1, width), torch.uint8)
+                  for name, width in widths.items())
+    plan = DecodeCachePlan(3, family, {"c2a": 15, "c1a": 15}, {"c2a": 16, "c1a": 16},
+                           sources, specs, 1, 2)
+    owners = [Owner() for _ in range(ranks)]
+    backend = SimplerBackend(owners, dict(tp=1, groups=history_regions(plan)), 1 << 20)
+    try:
+        for group, producers, rows, size in (("c2a", 3, 64, 74496), ("c1a", 1, 128, 49664)):
+            destination = (group, ranks - 1, 15)
+            route, spans, actual = backend.plan(destination)
+            assert route == (ranks - 1,) and actual == size
+            for name, device, _, page_bytes, layers, pitch in spans:
+                base = 0 if group == "c2a" else 3 * 16 * 64 * widths[name]
+                assert (device, page_bytes, layers, pitch) == (
+                    base + 15 * rows * widths[name], rows * widths[name], producers, 16 * rows * widths[name])
+            assert backend.reserve(1, destination)
+            assert backend.store(1, destination).result(2)["bytes"] == size
+            loaded, = backend.load(((1, (group, ranks - 1, 1)),))
+            assert loaded.result(2)["bytes"] == size
+            backend.release(1).result(2)
+        assert all(not owner.calls for owner in owners[:-1])
+        with pytest.raises(ValueError, match="outside physical region"):
+            backend.plan(("c1a", 0, 16))
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("platform,windows,batch_copy",
+                         [("a5", (None,), True), ("a5", (None, 128), False), ("a2a3", (None,), False)])
+def test_native_copy_defaults(monkeypatch, platform, windows, batch_copy):
+    from pypto_serving.serving.memory.tiering import native
+
+    commands = []
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/unused")
+    monkeypatch.setattr(native.subprocess, "run", lambda command, **_: commands.append(command))
+    groups = tuple(SimpleNamespace(sliding_window=window) for window in windows)
+    library, limits = native.build_copy_library(platform=platform, groups=groups)
+    with library:
+        assert ("-DPYPTO_A5_DDR_COPY" in commands[0]) is batch_copy
+        assert limits == ({"store": 4 << 20, "load": 16 << 20} if batch_copy else None)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_v41_executor_offload_assembly(monkeypatch, enabled):
+    from pypto_serving.model.deepseek_v41 import npu_executor
+    from pypto_serving.model.deepseek_v41.cache_offload import HISTORY_BACKINGS
+
+    events = []
+    model_runner = SimpleNamespace(preflight=lambda: 16, close=lambda: events.append("model"))
+    failed_runner = SimpleNamespace(preflight=Mock(side_effect=RuntimeError("preflight failed")), closed=True)
+    runners = iter((failed_runner, model_runner))
+    offload = SimpleNamespace(close=lambda: events.append("offload"))
+
+    def create_runner(*args, build_options, **kwargs):
+        assert build_options.exportable_cache_fields == (frozenset(HISTORY_BACKINGS) if enabled else frozenset())
+        return next(runners)
+
+    create_offload = Mock(return_value=offload)
+
+    monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
+    monkeypatch.setattr(npu_executor, "V41ModelRunner", create_runner)
+    cache_groups = (SimpleNamespace(num_partitions=4, max_requests_per_partition=1),)
+    bindings = SimpleNamespace(cache_groups=cache_groups, segment_topology=SimpleNamespace(dp=4))
+    record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=cache_groups, max_batch_size=4),
+                             runtime_model=SimpleNamespace(extra={"model_dir": "model"}))
+    executor = npu_executor.DeepSeekV41PyptoExecutor(
+        device_ids=range(4), bindings=bindings, cache_offload_factory=create_offload if enabled else None)
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        executor.register_model("model", record)
+    assert executor.runtime_extensions() == () and not create_offload.called
+    assert executor.register_model("model", record) == 16
+    assert executor.runtime_extensions() == ((offload,) if enabled else ())
+    assert create_offload.call_args_list == ([call(runner=model_runner)] if enabled else [])
+    executor.close()
+    assert events == (["offload", "model"] if enabled else ["model"])
+
+
 def test_completion_releases_copy_refs_before_model_result_and_ignores_late_notifications():
     async def run():
         cache, tier, backend = fixture()
@@ -99,14 +190,14 @@ def test_timeout_quarantines_endpoint_before_any_later_send():
     sent = []
     pipe = SimpleNamespace(send=sent.append, poll=lambda timeout: False)
     endpoint = Endpoint(pipe, None, SimpleNamespace(value=0), threading.Lock(),
-                        SimpleNamespace(value=False), SimpleNamespace(value=False))
+                        SimpleNamespace(value=False), SimpleNamespace(value=False), SimpleNamespace(value=True))
     with pytest.raises(RuntimeError, match='response timeout'):
         endpoint.call('copy_batch')
     with pytest.raises(RuntimeError, match='quarantined'):
         endpoint.stop()
     assert len(sent) == 1 and not endpoint.stopped.value
     with pytest.raises(ValueError, match='largest page footprint'):
-        SimplerBackend([], dict(tp=4, groups={'idx': (('k', 2, 7, 128),)}), PAGESIZE)
+        SimplerBackend([], dict(tp=4, groups={'idx': (('k', 2, 7, 128, 0),)}), PAGESIZE)
 
 
 @pytest.mark.parametrize("poisoned", [False, True])
@@ -115,7 +206,7 @@ def test_registration_error_only_allows_confirmed_cleanup(poisoned):
     replies = iter(((1, False, ("partial import", poisoned)), (2, True, None)))
     pipe = SimpleNamespace(send=sent.append, poll=lambda _: True, recv=lambda: next(replies))
     endpoint = Endpoint(pipe, None, SimpleNamespace(value=0), threading.Lock(),
-                        SimpleNamespace(value=False), SimpleNamespace(value=False))
+                        SimpleNamespace(value=False), SimpleNamespace(value=False), SimpleNamespace(value=True))
     with pytest.raises(RuntimeError, match="partial import"):
         endpoint.call("register")
     with pytest.raises(RuntimeError, match="quarantined"):
@@ -131,21 +222,21 @@ def test_registration_error_only_allows_confirmed_cleanup(poisoned):
 
 @pytest.mark.parametrize("poisoned", [False, True])
 def test_export_is_released_only_after_cache_stop_ack(poisoned):
-    from pypto_serving.model.deepseek_dspark.cache_offload import CacheOffloadExtension
+    from pypto_serving.serving.memory.tiering.owners import CacheCopyOwners
 
     sent, released = [], []
     replies = iter(((1, False, ("partial import", False)),
                     (2, False, ("unmap failed", poisoned)), (3, True, None)))
     pipe = SimpleNamespace(send=sent.append, poll=lambda _: True, recv=lambda: next(replies))
     endpoint = Endpoint(pipe, None, SimpleNamespace(value=0), threading.Lock(),
-                        SimpleNamespace(value=False), SimpleNamespace(value=False))
+                        SimpleNamespace(value=False), SimpleNamespace(value=False), SimpleNamespace(value=True))
 
     def release(export):
         assert endpoint.stopped.value
         released.append(export)
 
-    worker = SimpleNamespace(release_export=release)
-    extension = CacheOffloadExtension(SimpleNamespace(_shared_l3_worker=lambda: worker), (endpoint,), None, None)
+    extension = CacheCopyOwners((endpoint,), None, None)
+    extension.worker = SimpleNamespace(release_export=release)
     extension.exports.append("lease")
     extension.processes.append(SimpleNamespace(join=lambda _: None, exitcode=0))
     with pytest.raises(RuntimeError, match="partial import"):
@@ -159,8 +250,9 @@ def test_export_is_released_only_after_cache_stop_ack(poisoned):
         assert len(sent) == 3 and released == ["lease"] and not extension.exports
 
 
-@pytest.mark.parametrize('started,failed', [(False, False), (True, False), (True, True)])
-def test_partial_startup_releases_pool_only_after_owner_ack(started, failed):
+@pytest.mark.parametrize('started,spawned,failed',
+                         [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
+def test_partial_startup_releases_pool_only_after_owner_ack(started, spawned, failed):
     async def run():
         _, tier, _ = fixture()
         session, events = attach(tier), []
@@ -169,7 +261,8 @@ def test_partial_startup_releases_pool_only_after_owner_ack(started, failed):
             if failed:
                 raise RuntimeError('stop unknown')
         session.cache, session._worker_started = None, started
-        session.owners = [SimpleNamespace(stopped=SimpleNamespace(value=False), stop=stop)]
+        session.owners = [SimpleNamespace(started=SimpleNamespace(value=spawned),
+                                         stopped=SimpleNamespace(value=False), stop=stop)]
         session.pool.close = lambda: events.append('pool')
         session.copy_library.cleanup = lambda: events.append('helper')
         if failed:
@@ -178,14 +271,14 @@ def test_partial_startup_releases_pool_only_after_owner_ack(started, failed):
             assert events == ['owner']
         else:
             await session.close()
-            assert events == (['owner'] if started else []) + ['pool', 'helper']
+            assert events == (['owner'] if spawned else []) + ['pool', 'helper']
     asyncio.run(run())
 
 
 def test_drain_failure_stops_progress_thread_and_retains_pool():
     async def run():
         owner = Owner(failed=True)
-        backend = SimplerBackend([owner], dict(tp=1, groups={'idx': (('k', 1, 2, 4),)}), PAGESIZE)
+        backend = SimplerBackend([owner], dict(tp=1, groups={'idx': (('k', 1, 2, 4, 0),)}), PAGESIZE)
         assert backend.reserve(1, ('idx', 0, 0))
         with pytest.raises(RuntimeError, match='unknown'):
             backend.store(1, ('idx', 0, 0)).result(2)

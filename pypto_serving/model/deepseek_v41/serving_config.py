@@ -58,9 +58,9 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError("V4.1 batch and token capacities must be positive")
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     # --max-num-seqs and --max-num-batched-tokens are per-DP-partition limits.
-    if runtime.max_batch_size > 12:
+    if runtime.max_batch_size > 16:
         raise ValueError(
-            "V4.1 supports at most 12 requests per DP partition "
+            "V4.1 supports at most 16 requests per DP partition "
             f"(--max-num-seqs is per DP, got {runtime.max_batch_size})"
         )
     if runtime.max_num_batched_tokens > MAX_PREFILL_TOKENS_PER_DP:
@@ -113,5 +113,5 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
             prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,
         ),
-        supports_async_scheduling=runtime.num_speculative_tokens == 5,
+        supports_async_scheduling=runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS,
     )
