@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from pathlib import Path
@@ -212,17 +212,24 @@ def lookup_token_embeddings(
     by_rank = {loader.tp_rank: loader for loader in shards}
     shard_size = first.config.vocab_size // first.tp_size
     start = 0
-    while start < unique.numel():
-        token = int(unique[start])
-        rank, local_row = divmod(token, shard_size)
-        stop = start + 1
-        limit = min(unique.numel(), start + max_rows_per_read, start + shard_size - local_row)
-        while stop < limit and int(unique[stop]) == token + stop - start:
-            stop += 1
-        bundle = by_rank[rank].load_rows("embed.weight", local_row, local_row + stop - start)
-        unique_rows[start:stop].copy_(bundle.weight)
-        del bundle
-        start = stop
+    with ExitStack() as stack:
+        sessions = {
+            rank: stack.enter_context(loader.store.slice_session())
+            for rank, loader in by_rank.items()
+        }
+        while start < unique.numel():
+            token = int(unique[start])
+            rank, local_row = divmod(token, shard_size)
+            stop = start + 1
+            limit = min(unique.numel(), start + max_rows_per_read, start + shard_size - local_row)
+            while stop < limit and int(unique[stop]) == token + stop - start:
+                stop += 1
+            bundle = by_rank[rank].load_rows(
+                "embed.weight", local_row, local_row + stop - start, session=sessions[rank],
+            )
+            unique_rows[start:stop].copy_(bundle.weight)
+            del bundle
+            start = stop
     return unique_rows.index_select(0, inverse).reshape(*token_ids.shape, hidden)
 
 
@@ -1570,6 +1577,7 @@ def _stream_decode_weight_slices(model_dir, layout, topology):
     try:
         slices = iter_decode_weight_slices(
             model_dir, topology, parallel_experts=True, native_moe=layout.native_moe,
+            stack_ranks=False,
         )
         with closing(_prefetch_layer_slices(slices)) as prefetched:
             for item in prefetched:

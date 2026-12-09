@@ -323,12 +323,13 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
         rank_loader = (loader if tp_rank == 0 else V41WeightLoader(
             model_dir, tp_size=lm_head_tp, tp_rank=tp_rank,
             ep_size=topology.world, ep_rank=tp_rank))
-        for start in range(0, shard_rows, chunk_rows):
-            stop = min(start + chunk_rows, shard_rows)
-            value = rank_loader.load_rows("head.weight", start, stop).weight
-            if value.dtype != torch.bfloat16 or tuple(value.shape) != (stop - start, hidden):
-                raise ValueError("checkpoint LM-head shard disagrees with the lib output ABI")
-            head[tp_rank, :, start:stop].copy_(value.t())
+        with rank_loader.store.slice_session() as session:
+            for start in range(0, shard_rows, chunk_rows):
+                stop = min(start + chunk_rows, shard_rows)
+                value = rank_loader.load_rows("head.weight", start, stop, session=session).weight
+                if value.dtype != torch.bfloat16 or tuple(value.shape) != (stop - start, hidden):
+                    raise ValueError("checkpoint LM-head shard disagrees with the lib output ABI")
+                head[tp_rank, :, start:stop].copy_(value.t())
         head[tp_rank].copy_(pack_bf16_nz(head[tp_rank]))
     for group in range(1, topology.world // lm_head_tp):
         for tp_rank in range(lm_head_tp):
@@ -595,15 +596,50 @@ class ResidentDSparkWeights:
 
             layer_shapes = {}
             layer_handles = {}
+            split_contract = all(
+                hasattr(c, "load_layer_shared_packed") and hasattr(c, "load_layer_routed_packed")
+                for c in contracts
+            )
             # Stream one draft layer at a time across EP ranks, overlapping
             # rank-local packing and per-rank H2D transfers.
             for layer in range(3):
-                if copy_pool is not None:
-                    per_rank_packed = list(copy_pool.map(
-                        lambda contract: contract.load_layer_packed(layer).tensors, contracts,
-                    ))
+                if split_contract:
+                    if copy_pool is not None:
+                        shared_future = copy_pool.submit(contracts[0].load_layer_shared_packed, layer)
+                        routed_futures = [
+                            copy_pool.submit(contract.load_layer_routed_packed, layer)
+                            for contract in contracts
+                        ]
+                        shared_packed = shared_future.result()
+                        per_rank_packed = [future.result() for future in routed_futures]
+                    else:
+                        shared_packed = contracts[0].load_layer_shared_packed(layer)
+                        per_rank_packed = [contracts[0].load_layer_routed_packed(layer)]
+                    for name, value in shared_packed.items():
+                        shape = tuple(value.shape)
+                        previous = layer_shapes.get(name)
+                        if previous is not None and previous != (shape, value.dtype):
+                            raise ValueError(f"DSpark rank/layer shape mismatch for {name}")
+                        layer_shapes[name] = (shape, value.dtype)
+                        handles = layer_handles.setdefault(name, [None] * world)
+                        for rank in range(world):
+                            if handles[rank] is None:
+                                handles[rank] = worker.alloc_tensor(
+                                    (3, *shape), value.dtype, worker_id=rank)
+                                self._owned.append((rank, handles[rank]))
+                        self._copy_all_ranks(
+                            worker, handles, value,
+                            offset=layer * value.numel() * value.element_size(),
+                            copy_pool=copy_pool,
+                        )
+                    shared_packed = None
                 else:
-                    per_rank_packed = [contracts[0].load_layer_packed(layer).tensors]
+                    if copy_pool is not None:
+                        per_rank_packed = list(copy_pool.map(
+                            lambda contract: contract.load_layer_packed(layer).tensors, contracts,
+                        ))
+                    else:
+                        per_rank_packed = [contracts[0].load_layer_packed(layer).tensors]
                 copy_jobs = []
                 for rank, packed in enumerate(per_rank_packed):
                     for name, value in packed.items():
@@ -706,15 +742,23 @@ class ResidentDSparkEmbedding:
                 self._owned.append((rank, shard))
                 shards.append(shard)
             row_bytes = hidden * 2
-            for start in range(0, vocab, chunk_rows):
-                stop = min(start + chunk_rows, vocab)
-                value = loader.load_rows("embed.weight", start, stop).weight
-                if value.dtype != torch.bfloat16:
-                    raise ValueError("DSpark target embedding must be BF16")
-                ResidentDSparkWeights._copy_all_ranks(
-                    worker, shards, value, offset=start * row_bytes, copy_pool=copy_pool,
-                )
-                del value
+            store = getattr(loader, "store", None)
+            use_session = store is not None and hasattr(store, "slice_session")
+            with ExitStack() as stack:
+                session = stack.enter_context(store.slice_session()) if use_session else None
+                for start in range(0, vocab, chunk_rows):
+                    stop = min(start + chunk_rows, vocab)
+                    value = (
+                        loader.load_rows("embed.weight", start, stop, session=session).weight
+                        if use_session
+                        else loader.load_rows("embed.weight", start, stop).weight
+                    )
+                    if value.dtype != torch.bfloat16:
+                        raise ValueError("DSpark target embedding must be BF16")
+                    ResidentDSparkWeights._copy_all_ranks(
+                        worker, shards, value, offset=start * row_bytes, copy_pool=copy_pool,
+                    )
+                    del value
         except BaseException:
             if copy_pool is not None:
                 copy_pool.shutdown(wait=True)
