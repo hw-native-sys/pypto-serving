@@ -243,7 +243,7 @@ class V41DSparkWeightContract:
         _, packed_scale = fp8_input_major(main_proj, scale)
         result["main_proj_weight"] = main_proj.contiguous()
         result["main_proj_scale"] = packed_scale
-        result["confidence_weight"] = confidence.float().contiguous()
+        result["confidence_weight"] = confidence.to(torch.bfloat16).contiguous()
         return V41DSparkHeadWeights(result)
 
 

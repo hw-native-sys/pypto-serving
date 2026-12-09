@@ -145,6 +145,7 @@ def precompile_v41_programs(
         "--ep", str(prefill_topology.world),
         "--dp", str(prefill_topology.dp),
         "--capacity", str(prefill_topology.local_capacity),
+        "--max-requests", "16",
         "--moe-tokens", str(decode_topology.local_capacity),
     ]
     try:

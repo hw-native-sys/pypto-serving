@@ -29,13 +29,17 @@ DECODE_STAGE_ORDER = ("decode",)
 # These names are the serving-to-lib handoff, rather than an implementation
 # detail of any one runner.  Keep the contract explicit so a provider cannot
 # accidentally dispatch a stage with only a subset of the six-row buffers.
-_STATE_KEYS = ("slot_ids", "generations", "tokens", "meta")
+_STATE_KEYS = (
+    "slot_ids", "generations", "tokens", "meta",
+    "mtp_token_ids_pool", "mtp_confidence_pool",
+    "mtp_logprobs_index_pool", "mtp_logprobs_pool",
+)
 _DECODE_WORKSPACE_KEYS = (
     "active_widths", "x_hc", "pre_mix", "position_ids", "request_ids",
     "window_slots", "window_indices", "c2a_slots", "c1a_slots", "query_starts",
     "engram_history", "target_hidden_padded", "target_sampled_ids",
     "accepted_ids", "accepted_counts", "num_sampled", "last_sampled",
-    "anchor_ids", "sampling_temperatures", "sampling_top_ks", "sampling_top_ps",
+    "anchor_ids", "sampling_temperatures", "sampling_top_ps",
     "sampling_seeds", "sampling_positions", "first_query_positions",
     "context_slots", "context_rope_cos", "context_rope_sin", "query_rope_cos",
     "query_rope_sin", "draft_head_hidden", "draft_ids", "confidences",
