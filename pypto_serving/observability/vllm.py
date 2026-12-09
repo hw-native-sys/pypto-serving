@@ -51,6 +51,9 @@ _REQUEST_BUCKETS = (
     0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0,
     40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0,
 )
+_QUEUE_PREFILL_BUCKETS = (
+    0.0005, 0.001, 0.002, 0.003, 0.005, 0.008, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1, 0.2,
+) + _REQUEST_BUCKETS
 
 
 def histogram_buckets(max_model_len: int) -> dict[str, tuple]:
@@ -61,7 +64,8 @@ def histogram_buckets(max_model_len: int) -> dict[str, tuple]:
         scale *= 10
     return {
         "itl": _TPOT_BUCKETS, "tpot": _TPOT_BUCKETS,
-        **{key: _REQUEST_BUCKETS for key in ("e2e", "queue", "prefill", "decode", "inference")},
+        "queue": _QUEUE_PREFILL_BUCKETS, "prefill": _QUEUE_PREFILL_BUCKETS,
+        **{key: _REQUEST_BUCKETS for key in ("e2e", "decode", "inference")},
         **{key: tuple(tokens) for key in ("prompt_tokens", "generation_tokens", "max_generation_tokens", "max_tokens")},
         "n": (1, 2, 5, 10, 20),
         "iteration_tokens": (1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384),

@@ -44,6 +44,9 @@ _LATENCY_BUCKETS = (
     2560.0,
 )
 
+_TTFT_BUCKETS = tuple(sorted((*_LATENCY_BUCKETS, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075,
+                              0.0015, 0.002, 0.003, 0.004, 0.0075, 0.015, 0.03)))
+
 _TPOT_BUCKETS = (
     0.001,
     0.005,
@@ -131,7 +134,7 @@ class _EngineMetrics:
     # Compatibility histograms retain different buckets and ITL/TPOT semantics.
     vllm_histograms: dict[str, _Histogram] = field(default_factory=dict)
     finish_reasons: dict[str, int] = field(default_factory=dict)
-    ttft: _Histogram = field(default_factory=lambda: _Histogram(_LATENCY_BUCKETS))
+    ttft: _Histogram = field(default_factory=lambda: _Histogram(_TTFT_BUCKETS))
     itl: _Histogram = field(default_factory=lambda: _Histogram(_TPOT_BUCKETS))
     tpot: _Histogram = field(default_factory=lambda: _Histogram(_TPOT_BUCKETS))
     e2e: _Histogram = field(default_factory=lambda: _Histogram(_LATENCY_BUCKETS))
