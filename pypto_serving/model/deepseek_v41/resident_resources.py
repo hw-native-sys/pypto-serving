@@ -891,7 +891,7 @@ class V41ResidentResources:
                  prefill_hosts=None, model_dir=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
-                 dspark_host_resources=None):
+                 dspark_host_resources=None, exportable_cache_fields=frozenset()):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
@@ -1009,7 +1009,8 @@ class V41ResidentResources:
                 _LOG.info("V4.1 engram host domain %.2fs", time.perf_counter() - engram_started)
                 _log_host_memory("engram host domain")
             cache_dspark_started = time.perf_counter()
-            cache = self._own(DecodeFullCachePools(self.worker, cache_plan, state_reset, page_resets))
+            cache = self._own(DecodeFullCachePools(
+                self.worker, cache_plan, state_reset, page_resets, exportable_fields=exportable_cache_fields))
             self.cache = cache
             plan = cache.plan
             self.prefill_hosts = resolved_prefill_hosts

@@ -51,6 +51,7 @@ class Endpoint:
     lock: object
     stopped: object
     failed: object
+    started: object
 
     def call(self, operation, payload=None):
         with self.lock:
@@ -97,7 +98,8 @@ def endpoints(context, ranks):
     for _ in range(ranks):
         parent, child = context.Pipe()
         result.append(Endpoint(parent, child, context.Value("Q", 0), context.Lock(),
-                               context.Value("b", False), context.Value("b", False)))
+                               context.Value("b", False), context.Value("b", False),
+                               context.Value("b", False)))
     return tuple(result)
 
 
@@ -124,9 +126,10 @@ class Job:
 
 
 class SimplerBackend:
-    def __init__(self, owners, geometry, capacity, *, trace=None):
+    def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None):
         self.owners, self.geometry = owners, geometry
         self.tp = geometry["tp"]
+        self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
         minimum = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < minimum:
             raise ValueError(f"DDR pool capacity {capacity} is smaller than the largest page footprint {minimum}")
@@ -158,7 +161,8 @@ class SimplerBackend:
 
     def size(self, source):
         group, _, _ = source
-        return self.tp * sum(layers * page_bytes for _, layers, _, page_bytes in self.geometry["groups"][group])
+        return self.tp * sum(layers * page_bytes
+                             for _, layers, _, page_bytes, _ in self.geometry["groups"][group])
 
     def footprint(self, source):
         size = self.size(source) // self.tp
@@ -169,16 +173,16 @@ class SimplerBackend:
         if not 0 <= partition < len(self.owners) // self.tp:
             raise ValueError("offload cache partition out of range")
         spans, offset = [], 0
-        for name, layers, blocks, page_bytes in self.geometry["groups"][group]:
+        for name, layers, blocks, page_bytes, base in self.geometry["groups"][group]:
             if not 0 <= page < blocks:
                 raise ValueError("offload page outside physical region")
-            spans.append((name, page * page_bytes, offset, page_bytes, layers, blocks * page_bytes))
+            spans.append((name, base + page * page_bytes, offset, page_bytes, layers, blocks * page_bytes))
             offset += layers * page_bytes
         return tuple(range(partition * self.tp, (partition + 1) * self.tp)), tuple(spans), offset
 
     def reserve(self, handle, source):
         ranks, spans, size = self.plan(source)
-        if size > BATCH_BYTES or len(spans) > BATCH_SPANS:
+        if size > min(self.batch_bytes.values()) or len(spans) > BATCH_SPANS:
             raise ValueError("cache page exceeds native batch capacity")
         with self.lock:
             if self.closing:
@@ -318,7 +322,7 @@ class SimplerBackend:
                     while queue:
                         job = queue.popleft()
                         size, count = job.storage.size, len(job.spans)
-                        if jobs and (payload_bytes + size > BATCH_BYTES
+                        if jobs and (payload_bytes + size > self.batch_bytes[direction]
                                      or descriptors + count > BATCH_SPANS):
                             queue.appendleft(job)
                             break

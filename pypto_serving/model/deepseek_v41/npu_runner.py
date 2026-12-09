@@ -91,6 +91,7 @@ class BuildOptions:
     """Worker-selected compilation settings passed unchanged to the adapter."""
     platform: str = "a5"
     pypto_build_dir: str | None = None
+    exportable_cache_fields: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1784,6 +1785,7 @@ def make_production_bindings(
             dspark_weight_contract=dspark_weight_contract,
             dspark_lowering_provider=dspark_lowering_provider,
             dspark_host_resources=dspark_host,
+            exportable_cache_fields=options.exportable_cache_fields,
             decode_head_program=decode_head,
             decode_head_param_names=decode_head_param_names,
         )
