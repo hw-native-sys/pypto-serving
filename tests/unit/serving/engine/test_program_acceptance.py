@@ -387,7 +387,8 @@ class WorkerEndpoint:
         if command.finished_request_ids:
             self.responses.put(encode_result(ReleaseResult(command.finished_request_ids, command.step_id)))
         for request in command.new_requests:
-            assert request.prompt_token_ids == [9, 8]
+            assert request.prompt_token_ids == []
+            assert request.num_prompt_tokens == 2
             self.admitted.append(request.request_id)
             self.active[request.request_id] = None
         tokens = {}

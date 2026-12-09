@@ -77,7 +77,8 @@ def test_step_command_preserves_grouped_cache_metadata_on_preempted_restart():
 
     assert [item.request_id for item in decoded.new_requests] == ["req"]
     assert decoded.finished_request_ids == ["req"]
-    assert decoded.new_requests[0].prompt_token_ids == [1, 2, 7, 8]
+    assert decoded.new_requests[0].prompt_token_ids == []
+    assert decoded.new_requests[0].prompt_length == 4
     assert decoded.new_requests[0].initial_output_tokens == 2
     assert decoded.prefill_requests[0].block_ids_by_group == {
         "ori": [3, 4],
@@ -151,7 +152,8 @@ def test_worker_replays_committed_context_without_resampling_intermediate_chunks
     first_result = worker._run_step_command(decode_command(encode_command(first_cmd)), None)
     assert first_result.error is None and first_result.new_tokens == {}
     assert released == ["replay"]
-    assert worker._req_cache["replay"].prompt_token_ids == [1, 2, 7]
+    assert worker._req_cache["replay"].prompt_token_ids == []
+    assert worker._req_cache["replay"].prompt_length == 3
     assert worker._accepted_output_lengths["replay"] == 1
     assert worker._last_tokens == {}
     assert worker._sampling_params("replay").forbidden_token_ids == (0,)

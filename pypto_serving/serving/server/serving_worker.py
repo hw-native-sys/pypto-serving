@@ -414,9 +414,21 @@ class WorkerProcess:
                 release_cache_entries: dict[str, object] = {}
                 if isinstance(cmd, StepCommand):
                     if cmd.new_requests:
-                        barrier = _RegistrationBarrier(completed=threading.Event())
-                        work_queue.put((barrier, None, {}))
-                        barrier.completed.wait()
+                        # Only drain in-flight device/output lanes when a
+                        # registration reuses an ID that is currently cached or
+                        # still in flight; brand-new IDs cannot race with prior
+                        # consumers.
+                        with self._pending_decode_condition:
+                            needs_barrier = any(
+                                new_request.request_id in self._req_cache
+                                or new_request.request_id in self._pending_decode_request_counts
+                                or new_request.request_id in self._pending_prefill_request_counts
+                                for new_request in cmd.new_requests
+                            )
+                        if needs_barrier:
+                            barrier = _RegistrationBarrier(completed=threading.Event())
+                            work_queue.put((barrier, None, {}))
+                            barrier.completed.wait()
                     # Snapshot the entries this command intends to release before
                     # publishing newer registrations. Lifecycle release remains
                     # on the FIFO device lane; the snapshots prevent it from
@@ -1253,7 +1265,7 @@ class WorkerProcess:
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
             seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
-            prompt_lens=[len(self._req_cache[pr.request_id].prompt_token_ids) for pr in scheduled],
+            prompt_lens=[self._req_cache[pr.request_id].prompt_length for pr in scheduled],
             prefix_cache_hit_tokens=[pr.prefix_cache_hit_tokens for pr in scheduled],
             chunk_starts=[pr.num_computed_tokens for pr in scheduled],
             device=device, embedding_lookup=embedding_lookup,
@@ -1324,9 +1336,9 @@ class WorkerProcess:
             completed_sampling_params: list[SamplingParams] = []
             for i, pr in enumerate(scheduled):
                 cached = self._req_cache[pr.request_id]
-                # num_prompt_tokens is len(prompt_token_ids), which we have in cache.
+                # prompt_length is the authoritative prefill length cached on registration.
                 will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
-                if will_be_computed >= len(cached.prompt_token_ids):
+                if will_be_computed >= cached.prompt_length:
                     logits = (
                         prefill_result.logits[i]
                         if prefill_result.logits.dim() > 1

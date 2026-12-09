@@ -194,3 +194,102 @@ def test_non_streaming_no_stop_skips_intermediate_detokenization():
     assert tok.decode_calls == 1
     assert ctx.queue.qsize() == 1
     assert ctx.queue.get_nowait().text == "hello world!"
+
+
+def test_new_request_data_sends_num_prompt_tokens_not_full_prompt():
+    from pypto_serving.serving.sched.scheduler import ScheduledRequest
+    from pypto_serving.serving.server.ipc import decode_command, encode_command
+
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._request_contexts = {}
+    core._worker_known_req_ids = set()
+    req = Request(request_id="long", prompt_token_ids=list(range(65536)), max_new_tokens=16)
+    sr = ScheduledRequest(request=req, num_new_tokens=1024, is_prefill=True, block_ids=[0])
+    cmd = core._build_step_command(SchedulerOutput(scheduled_requests=[sr]), finished_ids=[], step_id=1)
+    wire = encode_command(cmd)
+    decoded = decode_command(wire)
+    assert decoded.new_requests[0].prompt_token_ids == []
+    assert decoded.new_requests[0].prompt_length == 65536
+    # Wire payload contains only the 1024-token chunk, not the 65536-token prompt.
+    assert len(wire) < 8192
+
+
+def test_pipelined_worker_skips_registration_barrier_for_brand_new_request_id():
+    import queue
+    import threading
+    from types import SimpleNamespace
+    import torch
+
+    from pypto_serving.config.types import DecodeResult
+    from pypto_serving.serving.server.ipc import (
+        DecodeRequest,
+        NewRequestData,
+        ShutdownCommand,
+        StepCommand,
+        decode_result,
+        encode_command,
+    )
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    reclaim_entered = threading.Event()
+    release_reclaim = threading.Event()
+    brand_new_published = threading.Event()
+
+    class _TrackingCache(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == "brand_new":
+                brand_new_published.set()
+
+    class _Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = True
+        supports_device_decode_embedding = True
+        supports_device_sampling = False
+        device_topk_sampling_k = 0
+        supports_async_prefill_reclaim = False
+
+        def prepare_decode(self, _model, _batch, *, buffer_slot=0):
+            return object()
+
+        def prepared_decode_requires_token(self, _prepared):
+            return False
+
+        def dispatch_prepared_decode(self, *_args):
+            return object()
+
+        def reclaim_prepared_decode(self, _pending):
+            reclaim_entered.set()
+            assert release_reclaim.wait(5)
+            return DecodeResult(hidden_states=None, logits=torch.ones(1, 2))
+
+    model = SimpleNamespace(runtime=SimpleNamespace(device="cpu"))
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = queue.Queue(), queue.Queue()
+    worker.profile_output_queue = None
+    worker.executor = _Executor()
+    worker.model_record = SimpleNamespace(runtime_model=model)
+    worker.sampler = SimpleNamespace(sample=lambda *_args: 11)
+    worker._req_cache = _TrackingCache(old=NewRequestData("old", [1], 0.0, 1.0, None))
+    worker._last_tokens = {"old": [10]}
+    thread = threading.Thread(target=worker.busy_loop)
+    thread.start()
+    try:
+        worker.input_queue.put(encode_command(StepCommand([], [], [DecodeRequest("old", 10, 2, [])], [], 1)))
+        assert reclaim_entered.wait(5)
+        fresh = NewRequestData("brand_new", [], 0.0, 1.0, None, num_prompt_tokens=4)
+        worker.input_queue.put(encode_command(StepCommand([fresh], [], [], [], 2)))
+        # Brand-new request ID should publish into _req_cache immediately without waiting on reclaim!
+        assert brand_new_published.wait(2.0), "brand-new registration stalled on unrelated reclaim"
+        release_reclaim.set()
+        r1 = decode_result(worker.output_queue.get(timeout=5))
+        r2 = decode_result(worker.output_queue.get(timeout=5))
+        assert r1.error is None and r2.error is None
+    finally:
+        release_reclaim.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(5)
+        assert not thread.is_alive()

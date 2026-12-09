@@ -1162,7 +1162,7 @@ class ReplicaEngineCore:
                     receipt.clear()
                 new_requests.append(NewRequestData(
                     request_id=req_id,
-                    prompt_token_ids=list(req.prefill_token_ids),
+                    prompt_token_ids=[],
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -1177,6 +1177,7 @@ class ReplicaEngineCore:
                     initial_output_token_ids=(
                         (int(req.output_token_ids[0]),) if req.requires_initial_step else ()
                     ),
+                    num_prompt_tokens=req.num_prefill_tokens,
                 ))
                 self._worker_known_req_ids.add(req_id)
 
@@ -1415,7 +1416,7 @@ class ReplicaEngineCore:
             if req_output.prefill_finished:
                 continue
             ctx = self._request_contexts.get(req_output.request_id)
-            if ctx is None:
+            if ctx is None or getattr(ctx, "terminal_output_queued", False):
                 continue
 
             # Coalesce multiple speculative tokens accepted in one step for the

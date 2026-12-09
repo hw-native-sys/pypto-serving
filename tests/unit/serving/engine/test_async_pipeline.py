@@ -381,12 +381,14 @@ def test_preempted_generation_replays_confirmed_outputs_before_sampling(
         for registration in command.new_requests:
             registrations[registration.request_id] = registration
             assert registration.initial_output_tokens == len(request.output_token_ids)
-            assert registration.prompt_token_ids == request.prompt_token_ids + request.output_token_ids
+            assert registration.prompt_token_ids == []
+            assert registration.prompt_length == len(request.prompt_token_ids) + len(request.output_token_ids)
         sampled = {}
         for prefill in command.prefill_requests:
-            context = registrations[prefill.request_id].prompt_token_ids
+            context = request.prefill_token_ids
             end = prefill.num_computed_tokens + len(prefill.chunk_tokens)
             assert prefill.chunk_tokens == context[prefill.num_computed_tokens:end]
+            assert registrations[prefill.request_id].prompt_length == len(context)
             if end == len(context):
                 sampled[prefill.request_id] = [(sum(context) * 7 + 3) % 97]
         for decode in command.decode_requests:
