@@ -873,7 +873,8 @@ class PrefillMetadataResources:
     def __init__(self, topology, *, max_seq_len, max_requests, window_pages,
                  c2a_pages, c1a_pages, rope_tables, compressed_rope_tables,
                  full_hidden_size=None, dspark_hidden_size=None, engram_k=6144,
-                 dspark_prefill=False, bounded_decoder_replay=False):
+                 dspark_prefill=False, bounded_decoder_replay=False,
+                 allocate_full_embedding=True):
         if any(type(value) is not int or value <= 0 for value in
                (max_seq_len, max_requests, window_pages, c2a_pages, c1a_pages)):
             raise ValueError("prefill metadata capacities must be positive integers")
@@ -903,7 +904,8 @@ class PrefillMetadataResources:
 
         def shared(name, shape, dtype, fill=0):
             value = torch.empty(shape, dtype=dtype).share_memory_()
-            value.fill_(fill)
+            if fill is not None:
+                value.fill_(fill)
             self.fields[name] = value
             return value
 
@@ -952,7 +954,8 @@ class PrefillMetadataResources:
         ))
         shared("decode_window_slots", (world, tokens), torch.int32, -1)
         if full_hidden_size is not None:
-            shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
+            if allocate_full_embedding:
+                shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
             embedding_ids = shared("full_embedding_ids", (world, tokens), torch.int64)
             embedding_ids.copy_(
                 torch.arange(tokens, dtype=torch.int64).expand(world, -1))
@@ -972,12 +975,17 @@ class PrefillMetadataResources:
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
-            shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, -1)
-            shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, -1)
-            shared("full_main_map", (world, 2, 2, map_rows), torch.int32, -1)
+            # Defer faulting multi-GiB dynamic plan backing buffers until stage_full
+            # fills the active per-step slices.
+            shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, None)
+            shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, None)
+            shared("full_main_map", (world, 2, 2, map_rows), torch.int32, None)
             self._main_map_view = self.fields["full_main_map"].view(-1)[:world * 4].view(world, 2, 2, 1)
+            self._main_map_view.fill_(-1)
             self._history_slots_view = self.fields["full_history_slots_buf"][:world * 2].view(world, 2, 1)
+            self._history_slots_view.fill_(-1)
             self._main_slots_view = self.fields["full_main_slots_buf"][:world * 2 * 2].view(world, 2, 2, 1)
+            self._main_slots_view.fill_(-1)
             self._stage1_dirty_rows = [0] * world
         else:
             self._history_slots_view = None
@@ -1043,6 +1051,9 @@ class PrefillMetadataResources:
             if self.full_hidden_size is None:
                 raise ValueError("full prefill staging was not allocated before worker startup")
             if embeddings is not None:
+                fields = getattr(self, "fields", None)
+                if fields is not None and "full_embedding" not in fields:
+                    raise ValueError("full prefill host embedding buffer was not allocated")
                 if (not isinstance(embeddings, torch.Tensor) or embeddings.layout != torch.strided
                         or embeddings.device.type != "cpu" or embeddings.dtype != torch.bfloat16
                         or embeddings.ndim != 2):
@@ -1382,7 +1393,7 @@ class PrefillMetadataResources:
             raise ValueError("full prefill staging was not allocated")
         f = self.fields
         names = {
-            "embedding": "full_embedding", "embedding_ids": "full_embedding_ids",
+            "embedding_ids": "full_embedding_ids",
             "initial_pre": "full_initial_pre", "identity_rows": "full_identity_rows",
             "counts": "full_counts", "replay_rows": "full_replay_rows",
             "logit_rows": "full_logit_rows",
@@ -1395,6 +1406,8 @@ class PrefillMetadataResources:
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
         }
+        if "full_embedding" in f:
+            names["embedding"] = "full_embedding"
         for name in (
             "engram_ids", "dspark_target_hidden", "draft_num_tokens",
             "draft_context_slots", "draft_context_rope_cos", "draft_context_rope_sin",

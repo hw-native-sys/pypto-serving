@@ -1689,12 +1689,16 @@ def make_production_bindings(
         prefill, prefill_names = compile_prefill_fwd(
             compiler, root, prefill_topology, dspark=use_dspark,
         )
-        decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
-        head_entry = getattr(decode_mod, "l3_generation_head", None)
-        if head_entry is None:
-            head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
-        decode_head_param_names = tuple(head_entry.param_names)
-        decode_head = compiler.compile("v41_generation_head", head_entry)
+        if use_dspark:
+            decode_head = None
+            decode_head_param_names = ()
+        else:
+            decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
+            head_entry = getattr(decode_mod, "l3_generation_head", None)
+            if head_entry is None:
+                head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
+            decode_head_param_names = tuple(head_entry.param_names)
+            decode_head = compiler.compile("v41_generation_head", head_entry)
         _LOG.info("V4.1 kernel preparation %.2fs", time.perf_counter() - startup_started)
         _log_host_memory("JIT")
 
@@ -1731,11 +1735,13 @@ def make_production_bindings(
         prefill_host_kwargs = dict(
             host_kwargs, max_requests=_MAX_REQUESTS_PER_DP, dspark_hidden_size=None,
         )
+        allocate_full_embedding = "embedding_weight" not in prefill_names
         prefill_hosts = tuple(
             PrefillMetadataResources(
                 prefill_topology, **prefill_host_kwargs,
                 full_hidden_size=plan.weights.config.hidden_size,
                 dspark_prefill=use_dspark,
+                allocate_full_embedding=allocate_full_embedding,
             )
             for _ in range(2)
         )
