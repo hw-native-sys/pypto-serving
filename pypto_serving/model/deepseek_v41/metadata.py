@@ -192,12 +192,15 @@ def prepare_compressed_metadata(
                     states[group, batch_row, 0] = request.state_slot
                 if pages:
                     tables[group, batch_row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
-                for local, position in enumerate(range(request.start, request.end)):
-                    if (position + 1) % ratio == 0:
-                        logical = position // ratio
-                        if position >= request.shared_prefix_tokens:
-                            writes[group, offset + local] = (
-                                pages[logical // storage_rows] * storage_rows + logical % storage_rows)
+                p64 = torch.arange(request.start, request.end, dtype=torch.int64)
+                publish = (((p64 + 1) % ratio) == 0) & (p64 >= request.shared_prefix_tokens)
+                if bool(publish.any()):
+                    logical = p64[publish] // ratio
+                    pages_t = torch.tensor(pages, dtype=torch.int64)
+                    writes_section = writes[group, section]
+                    writes_section[publish] = (
+                        pages_t[logical // storage_rows] * storage_rows + (logical % storage_rows)
+                    )
         def replicate(tensor):
             if tensor is None or topology.tp == 1:
                 return tensor
@@ -440,10 +443,12 @@ def _fill_prefill_main_plan(
     end_positions: Sequence[int],
     block_table: torch.Tensor,
     ratio: int,
+    pre_filled: bool = False,
 ) -> None:
     """Populate contiguous physical compressed-cache rows and their inverse pool map."""
-    main_out.fill_(-1)
-    inverse_out.fill_(-1)
+    if not pre_filled:
+        main_out.fill_(-1)
+        inverse_out.fill_(-1)
     page = 128 // ratio
     pool_rows = int(inverse_out.shape[0])
     main_capacity = int(main_out.shape[0])
@@ -451,13 +456,15 @@ def _fill_prefill_main_plan(
     for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
         if count == 0:
             continue
-        logical_main = torch.arange(end_pos // ratio)
-        if logical_main.numel() == 0:
+        num_rows = end_pos // ratio
+        if num_rows == 0:
             continue
+        if cursor + num_rows > main_capacity:
+            raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+        logical_main = torch.arange(num_rows, dtype=torch.int64)
         ids = block_table[req_idx, logical_main // page].long()
-        physical = ids * page + logical_main % page
-        num_rows = int(physical.numel())
-        if bool((ids < 0).any()) or bool((physical >= pool_rows).any()) or cursor + num_rows > main_capacity:
+        physical = ids * page + (logical_main % page)
+        if bool((ids < 0).any()) or bool((physical >= pool_rows).any()):
             raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
         main_out[cursor:cursor + num_rows] = physical.int()
         inverse_out[physical] = torch.arange(cursor, cursor + num_rows, dtype=torch.int32)
@@ -469,10 +476,24 @@ def _make_prefill_swa_plan(
     query_lens: Sequence[int],
     retained_counts: Sequence[int],
     history_capacity: int,
+    *,
+    indices_out: torch.Tensor | None = None,
+    history_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Translate physical SWA window indices into kv_work indices and packed history slots."""
-    history = torch.full((history_capacity,), -1, dtype=torch.int32)
-    indices = torch.full_like(window_indices, -1)
+    if history_out is None:
+        history = torch.full((history_capacity,), -1, dtype=torch.int32)
+    else:
+        history = history_out
+        history.fill_(-1)
+    in_place = indices_out is not None and indices_out.data_ptr() == window_indices.data_ptr()
+    if indices_out is None:
+        indices = torch.full_like(window_indices, -1)
+    else:
+        indices = indices_out
+        if not in_place:
+            indices.fill_(-1)
+    lane = torch.arange(128, dtype=torch.int32)
     row = h = 0
     for count, retained in zip(query_lens, retained_counts, strict=True):
         if count < 0 or retained < 0 or row + count > len(indices):
@@ -481,36 +502,50 @@ def _make_prefill_swa_plan(
             continue
         if h + retained > history_capacity:
             raise ValueError("prefill history workspace is too small")
-        first_history = window_indices[row, :retained]
+        src_slice = window_indices[row:row + count]
         if retained:
+            first_history = src_slice[0, :retained]
             history[h:h + retained] = first_history
-        t = torch.arange(count)[:, None]
+        else:
+            first_history = None
+        t = torch.arange(count, dtype=torch.int32)[:, None]
         width = (retained + t + 1).clamp(max=128)
-        lane = torch.arange(128)
         relative = t - width + 1 + lane
         logical = torch.where(
-            relative < 0, h + retained + relative, history_capacity + row + relative,
+            relative < 0,
+            relative + (h + retained),
+            relative + (history_capacity + row),
         )
-        live = (lane < width) & (window_indices[row:row + count] >= 0)
-        if retained and bool((first_history < 0).any()):
-            referenced = relative[live & (relative < 0)] + retained
+        live = (lane < width) & (src_slice >= 0)
+        if retained and first_history is not None and bool((first_history < 0).any()):
+            referenced = (relative[live & (relative < 0)] + retained).long()
             if bool((first_history[referenced] < 0).any()):
                 raise ValueError("prefill query references an absent historical SWA row")
-        indices[row:row + count] = torch.where(live, logical, -1).int()
+        indices[row:row + count] = torch.where(live, logical, -1)
         row += count
         h += retained
+    if in_place and row < len(indices):
+        indices[row:] = -1
     return indices, history
 
 
 def _prefill_store_tail(slots: torch.Tensor, query_lens: Sequence[int], window: int = 128) -> torch.Tensor:
     """Keep only the last window of each request in the persistent SWA pool."""
     result = slots.clone()
+    _prefill_store_tail_inplace(result, query_lens, window=window)
+    return result
+
+
+def _prefill_store_tail_inplace(slots: torch.Tensor, query_lens: Sequence[int], window: int = 128) -> None:
+    """In-place version of _prefill_store_tail."""
     begin = 0
     for count in query_lens:
-        result[begin:begin + max(0, count - window)] = -1
+        drop = max(0, count - window)
+        if drop:
+            slots[begin:begin + drop] = -1
         begin += count
-    result[begin:] = -1
-    return result
+    if begin < len(slots):
+        slots[begin:] = -1
 
 
 def prepare_swa_window_metadata(
@@ -585,27 +620,33 @@ def prepare_swa_window_metadata(
                 if position < start and position // 128 in read_pages:
                     return read_pages[position // 128] * 128 + position % 128
                 return pages[position // 128 % len(pages)] * 128 + position % 128
-            if scratch_base is not None and count > 1:
+            if count > 1:
                 # The same cache address is visible to up to 128 consecutive queries.
                 # Construct the address stream once, then copy its causal windows.
                 section = slice(row, row + count)
                 current = torch.arange(start, start + count, dtype=torch.int64)
-                scratch = torch.arange(scratch_base * 128 + row,
-                                       scratch_base * 128 + row + count, dtype=torch.int64)
                 positions[group, section] = current
-                slots[group, section] = scratch
-                tail = min(count, 128)
-                restore[group, row + count - tail:row + count] = torch.tensor(
-                    [ring_slot(p) for p in range(start + count - tail, start + count)])
+                if scratch_base is not None:
+                    active_slots = torch.arange(
+                        scratch_base * 128 + row,
+                        scratch_base * 128 + row + count,
+                        dtype=torch.int64,
+                    )
+                    tail = min(count, 128)
+                    restore[group, row + count - tail:row + count] = torch.tensor(
+                        [ring_slot(p) for p in range(start + count - tail, start + count)])
+                else:
+                    pages_t = torch.tensor(pages, dtype=torch.int64)
+                    active_slots = pages_t[(current // 128) % len(pages)] * 128 + (current % 128)
+                slots[group, section] = active_slots
                 first = max(valid_from, start - 127)
                 history = [ring_slot(p) for p in range(first, start)]
                 stream = torch.cat((torch.tensor(history, dtype=torch.int32),
-                                    scratch[max(0, first - start):].int()))
+                                    active_slots[max(0, first - start):].int()))
                 left = max(0, first - start)
                 # Short windows at the start are left-aligned in the ABI.
                 short = min(count, max(left, first + 127 - start))
                 if short > left:
-                    n = short - left
                     width = start + short - first
                     cols = torch.arange(width)
                     lengths = current[left:short] - first + 1
@@ -837,6 +878,7 @@ class PrefillMetadataResources:
         shared("window_slots", (world, tokens), torch.int64, -1)
         shared("window_indices", (world, tokens, 128), torch.int32, -1)
         shared("window_restore_slots", (world, tokens), torch.int64, -1)
+        self._active_index_tables = {}
         for prefix in self.compressed_pages:
             block_tokens = 128
             # Columns cover one request's history; entries address the whole physical pool.
@@ -851,6 +893,11 @@ class PrefillMetadataResources:
             ):
                 if prefix == "c2a" or name in ("compressed_slots", "index_block_table"):
                     shared(prefix + "_" + name, shape, dtype, fill)
+            if full_hidden_size is not None:
+                key = prefix + "_index_block_table"
+                self._active_index_tables[key] = self.fields[key].view(-1)[:world * max_requests].view(
+                    world, max_requests, 1,
+                )
         self.tables = {"": rope_tables}
         for suffix, base, compressed in zip(("cos", "sin"), rope_tables,
                                              compressed_rope_tables):
@@ -882,6 +929,7 @@ class PrefillMetadataResources:
             shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, -1)
             shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, -1)
             shared("full_main_map", (world, 2, 2, map_rows), torch.int32, -1)
+            self._main_map_view = self.fields["full_main_map"].view(-1)[:world * 4].view(world, 2, 2, 1)
             self._history_slots_view = self.fields["full_history_slots_buf"][:world * 2].view(world, 2, 1)
             self._main_slots_view = self.fields["full_main_slots_buf"][:world * 2 * 2].view(world, 2, 2, 1)
         else:
@@ -928,31 +976,55 @@ class PrefillMetadataResources:
                 source = metadata.index_block_table
                 if source.shape[2] > table.shape[2]:
                     raise ValueError("compressed page table exceeds its pre-fork capacity")
-                table.fill_(-1)
-                table[:, :, :source.shape[2]].copy_(source)
+                if self.full_hidden_size is None:
+                    table.fill_(-1)
+                    table[:, :, :source.shape[2]].copy_(source)
+                else:
+                    last = max((req.end for req in step.requests), default=0)
+                    width = min(source.shape[2], max(1, (last + 127) // 128))
+                    active = source[:, :, :width]
+                    view = table.view(-1)[:active.numel()].view_as(active)
+                    self._active_index_tables[prefix + "_index_block_table"] = view.copy_(active)
             return swa.group_counts
 
-    def stage_full(self, step, embeddings, engram=None):
+    def stage_full(self, step, embeddings=None, engram=None):
         """Lower one chunk into the two-stage lib prefill ABI using scheduler pages."""
         with profile_span('v41.PrefillMetadataResources.stage_full', cat='v41.host', level='verbose'):
             if self.full_hidden_size is None:
                 raise ValueError("full prefill staging was not allocated before worker startup")
-            if (not isinstance(embeddings, torch.Tensor) or embeddings.layout != torch.strided
-                    or embeddings.device.type != "cpu" or embeddings.dtype != torch.bfloat16
-                    or embeddings.ndim != 2):
-                raise ValueError("embeddings must be packed CPU BF16 [active_tokens, hidden_size]")
-            if embeddings.shape[1] != self.full_hidden_size:
-                raise ValueError("full prefill embedding width disagrees with the checkpoint")
-            if self.topology.tp == 1:
-                if embeddings.shape[0] != sum(len(req.token_ids) for req in step.requests):
-                    raise ValueError("prefill embeddings do not match request rows")
-                if not bool(torch.isfinite(embeddings).all()):
-                    raise ValueError("embeddings must be finite")
-            else:
-                packed = prepare_segment_inputs(embeddings, step, self.topology)
+            if embeddings is not None:
+                if (not isinstance(embeddings, torch.Tensor) or embeddings.layout != torch.strided
+                        or embeddings.device.type != "cpu" or embeddings.dtype != torch.bfloat16
+                        or embeddings.ndim != 2):
+                    raise ValueError("embeddings must be packed CPU BF16 [active_tokens, hidden_size]")
+                if embeddings.shape[1] != self.full_hidden_size:
+                    raise ValueError("full prefill embedding width disagrees with the checkpoint")
+                if self.topology.tp == 1:
+                    if embeddings.shape[0] != sum(len(req.token_ids) for req in step.requests):
+                        raise ValueError("prefill embeddings do not match request rows")
+                    if not bool(torch.isfinite(embeddings).all()):
+                        raise ValueError("embeddings must be finite")
+                else:
+                    packed = prepare_segment_inputs(embeddings, step, self.topology)
             counts = self.stage(step, engram)
             f = self.fields
-            if self.topology.tp == 1:
+            if embeddings is None:
+                emb_ids = f["full_embedding_ids"].view(
+                    self.topology.dp, self.topology.tp, self.topology.capacity,
+                )
+                cursors = [0] * self.topology.dp
+                for request in step.requests:
+                    dp_rank = request.partition
+                    count = len(request.token_ids)
+                    start = cursors[dp_rank]
+                    emb_ids[dp_rank, :, start:start + count] = torch.tensor(
+                        request.token_ids, dtype=torch.int64,
+                    )
+                    cursors[dp_rank] = start + count
+                for dp_rank, used in enumerate(cursors):
+                    if used < self.topology.capacity:
+                        emb_ids[dp_rank, :, used:].zero_()
+            elif self.topology.tp == 1:
                 target = f["full_embedding"]
                 cursors = [0] * self.topology.world
                 source = 0
@@ -972,6 +1044,7 @@ class PrefillMetadataResources:
                 f["full_embedding"].zero_()
                 active = packed.row_indices >= 0
                 f["full_embedding"][active] = embeddings[packed.row_indices[active]]
+            self._last_group_counts = tuple(counts)
             f["full_identity_rows"].fill_(-1)
             f["full_replay_rows"].fill_(-1)
             f["full_counts"].zero_()
@@ -1029,16 +1102,26 @@ class PrefillMetadataResources:
                             f["full_position_ids"][rank, 1, target] = f["c2a_position_ids"][rank, source]
                             f["full_window_slots"][rank, 1, target] = f["window_slots"][rank, source]
                             f["full_token_requests"][rank, 1, target] = f["c2a_request_ids"][rank, source]
-                            for output_row, source_row in enumerate(source_rows, start=start):
-                                position = int(f["c2a_position_ids"][rank, source_row])
-                                window = f["window_indices"][rank, source_row]
-                                full_start = max(
-                                    0, request.shared_prefix_tokens - 128, position - 127)
-                                drop = max(0, request_plan.replay_start - full_start)
-                                valid = window[window >= 0]
-                                bounded = valid[drop:]
-                                f["full_window_indices"][rank, 1, output_row].fill_(-1)
-                                f["full_window_indices"][rank, 1, output_row, :bounded.numel()] = bounded
+                            # Copy all replay rows in one vectorized gather; only the leading rows
+                            # whose window starts before replay_start need left-clipping.
+                            src_win = f["window_indices"][rank, source]
+                            f["full_window_indices"][rank, 1, target] = src_win
+                            clip_limit = request_plan.replay_start + 127
+                            pos_slice = f["c2a_position_ids"][rank, source]
+                            need_clip = (pos_slice < clip_limit).nonzero(as_tuple=False).reshape(-1).tolist()
+                            min_origin = max(0, request.shared_prefix_tokens - 128)
+                            for rel_idx in need_clip:
+                                position = int(pos_slice[rel_idx])
+                                full_start = max(min_origin, position - 127)
+                                drop = request_plan.replay_start - full_start
+                                if drop > 0:
+                                    window = src_win[rel_idx]
+                                    valid = window[window >= 0]
+                                    bounded = valid[drop:]
+                                    out_row = start + rel_idx
+                                    f["full_window_indices"][rank, 1, out_row].fill_(-1)
+                                    if bounded.numel():
+                                        f["full_window_indices"][rank, 1, out_row, :bounded.numel()] = bounded
                     decoder_offsets[dp_rank] = end
                     encoder_offsets[dp_rank] += len(request.token_ids)
                     for rank in range(dp_rank * self.topology.tp,
@@ -1097,27 +1180,38 @@ class PrefillMetadataResources:
                 world, 2, 2, main_cap,
             )
             self._main_slots_view.fill_(-1)
-            f["full_main_map"].fill_(-1)
+            storage = f["full_main_map"]
+            c2a_end = (int(self._active_index_tables["c2a_index_block_table"].max()) + 1) * 64
+            c1a_end = (int(self._active_index_tables["c1a_index_block_table"].max()) + 1) * 128
+            rows = max(1, c2a_end, c1a_end)
+            self._main_map_view = storage.view(-1)[:world * 2 * 2 * rows].view(world, 2, 2, rows)
+            self._main_map_view.fill_(-1)
             for dp_rank in range(self.topology.dp):
                 for stage in (0, 1):
                     q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
+                    active_stage = any(q_lens)
                     for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
-                        f["full_window_slots"][rank, stage].copy_(
-                            _prefill_store_tail(f["full_window_slots"][rank, stage], q_lens, window=128)
+                        if not active_stage:
+                            f["full_window_slots"][rank, stage].fill_(-1)
+                            f["full_window_indices"][rank, stage].fill_(-1)
+                            continue
+                        _prefill_store_tail_inplace(
+                            f["full_window_slots"][rank, stage], q_lens, window=128,
                         )
-                        ws_indices, history = _make_prefill_swa_plan(
+                        _make_prefill_swa_plan(
                             f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
+                            indices_out=f["full_window_indices"][rank, stage],
+                            history_out=self._history_slots_view[rank, stage],
                         )
-                        f["full_window_indices"][rank, stage].copy_(ws_indices)
-                        self._history_slots_view[rank, stage].copy_(history)
                         for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
                             _fill_prefill_main_plan(
                                 self._main_slots_view[rank, stage, family_idx],
-                                f["full_main_map"][rank, stage, family_idx],
+                                self._main_map_view[rank, stage, family_idx],
                                 query_lens=q_lens,
                                 end_positions=end_positions,
-                                block_table=f[prefix + "_index_block_table"][rank],
+                                block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
                                 ratio=ratio,
+                                pre_filled=True,
                             )
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
@@ -1176,11 +1270,8 @@ class PrefillMetadataResources:
             "position_ids": "full_position_ids", "freqs_cos": "full_freqs_cos",
             "freqs_sin": "full_freqs_sin", "window_slots": "full_window_slots",
             "window_indices": "full_window_indices",
-            "main_map": "full_main_map",
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
-            "c2a_index_block_table": "c2a_index_block_table",
-            "c1a_index_block_table": "c1a_index_block_table",
             "c2a_compressed_slots": "c2a_compressed_slots",
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
@@ -1192,8 +1283,7 @@ class PrefillMetadataResources:
             if name in f:
                 names[name] = name
         result = {name: f[source] for name, source in names.items()}
-        result["history_slots"] = self._history_slots_view
-        result["main_slots"] = self._main_slots_view
+        result.update(self.dynamic_full_arguments())
         return result
 
     def dynamic_full_arguments(self):
@@ -1203,4 +1293,6 @@ class PrefillMetadataResources:
         return {
             "history_slots": self._history_slots_view,
             "main_slots": self._main_slots_view,
+            **self._active_index_tables,
+            "main_map": self._main_map_view,
         }

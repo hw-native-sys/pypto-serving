@@ -1063,14 +1063,36 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     assert "window_restore_slots" not in full_args
 
     ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
-    pages = {"window": (0, 1, 2), "c2a": (0, 1, 2), "c1a": (0, 1, 2)}
+    for name, view in meta.dynamic_full_arguments().items():
+        assert full_args[name] is view
+        assert view.shape[-1] == 1
+    pages = {"window": (0, 1, 2), "c2a": (5, 2, 9), "c1a": (5, 2, 9)}
     step1 = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 360, pages)])
     meta.stage_full(step1, torch.zeros((200, 16), dtype=torch.bfloat16))
+    first = meta.dynamic_full_arguments()
+    assert first["c1a_index_block_table"][0, 0].tolist() == [5, 2]
+    assert first["main_map"].shape[-1] == 768
     ledger.commit(step1)
 
     step2 = ledger.begin_prefill([("r1", 0, 200, tuple(range(160)), 360, pages)])
     meta.stage_full(step2, torch.zeros((160, 16), dtype=torch.bfloat16))
     dyn = meta.dynamic_full_arguments()
+    for name in ("c1a_index_block_table", "c2a_index_block_table"):
+        assert dyn[name].is_contiguous()
+        assert dyn[name][0, 0].tolist() == [5, 2, 9]
+        assert (dyn[name][1:] == -1).all()
+    assert dyn["main_map"].shape[-1] == 1280
+    for name, view in dyn.items():
+        assert meta.full_arguments()[name] is view
+    for family, (page_rows, count) in enumerate(((64, 180), (128, 360))):
+        physical = [page * page_rows + offset for page in (5, 2, 9) for offset in range(page_rows)][:count]
+        slots = dyn["main_slots"][0, 0, family]
+        assert slots[:count].tolist() == physical
+        assert (slots[count:] == -1).all()
+        inverse = torch.full_like(dyn["main_map"][0, 0, family], -1)
+        inverse[physical] = torch.arange(count, dtype=inverse.dtype)
+        assert torch.equal(dyn["main_map"][0, 0, family], inverse)
+    assert (dyn["main_map"][1:] == -1).all()
     assert dyn["history_slots"].shape == (4, 2, 127)
     assert dyn["main_slots"].shape == (4, 2, 2, 360)
     assert (dyn["history_slots"][0, 0] >= 0).all()
@@ -1132,3 +1154,251 @@ def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():
     res2 = runner.reclaim_prepared_decode(pending2)
     assert res2.accepted_token_ids == [[41, 42]]
     assert runner.ledger.owners["a"].length == 9
+
+
+def test_v41_vectorized_swa_window_metadata_matches_scalar_reference():
+    from pypto_serving.model.deepseek_v41.metadata import prepare_swa_window_metadata
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topology = SegmentTopology(tp=1, dp=2, local_capacity=512)
+    ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
+    pages0 = {"window": (3, 7, 11), "c2a": (0, 1, 2), "c1a": (0, 1, 2, 3)}
+    pages1 = {"window": (2, 5, 9), "c2a": (4, 5, 6), "c1a": (4, 5, 6, 7)}
+    step1 = ledger.begin_prefill([
+        ("r0", 0, 0, tuple(range(150)), 400, pages0),
+        ("r1", 1, 0, tuple(range(64)), 200, pages1),
+    ])
+    ledger.commit(step1)
+    step2 = ledger.begin_prefill([
+        ("r0", 0, 150, tuple(range(200)), 400, pages0),
+        ("r1", 1, 64, tuple(range(130)), 200, pages1),
+    ])
+
+    swa = prepare_swa_window_metadata(step2, topology, cache_pages=32, scratch_base=None)
+    for req, row_base in ((step2.requests[0], 0), (step2.requests[1], 0)):
+        group = req.partition
+        pages = req.pages["window"]
+        valid_from = max(0, req.shared_prefix_tokens - 128)
+        for local in range(len(req.token_ids)):
+            pos = req.start + local
+            assert int(swa.positions[group, row_base + local]) == pos
+            expected_slot = pages[(pos // 128) % len(pages)] * 128 + (pos % 128)
+            assert int(swa.window_slots[group, row_base + local]) == expected_slot
+            visible = [
+                pages[(p // 128) % len(pages)] * 128 + (p % 128)
+                for p in range(max(valid_from, pos - 127), pos + 1)
+            ]
+            row = swa.window_indices[group, row_base + local]
+            assert row[:len(visible)].tolist() == visible
+            assert (row[len(visible):] == -1).all()
+
+
+def test_v41_vectorized_compressed_metadata_matches_scalar_reference():
+    from pypto_serving.model.deepseek_v41.metadata import prepare_compressed_metadata
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topology = SegmentTopology(tp=1, dp=2, local_capacity=512)
+    ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
+    pages = {"window": (0, 1, 2), "c2a": (5, 9, 13), "c1a": (4, 8, 12, 16)}
+    step = ledger.begin_prefill(
+        [("r0", 0, 0, tuple(range(260)), 260, pages)],
+        prefix_cache_hits={"r0": 128},
+    )
+    for ratio, group_name in ((2, "c2a"), (1, "c1a")):
+        meta = prepare_compressed_metadata(
+            step, topology, ratio=ratio, compressed_group=group_name,
+            cache_pages=32, max_requests=4, state_blocks=4,
+        )
+        storage_rows = 128 // ratio
+        req = step.requests[0]
+        p_list = req.pages[group_name]
+        for local, pos in enumerate(range(req.start, req.end)):
+            expected = -1
+            if (pos + 1) % ratio == 0 and pos >= req.shared_prefix_tokens:
+                logical = pos // ratio
+                expected = p_list[logical // storage_rows] * storage_rows + logical % storage_rows
+            assert int(meta.compressed_slots[0, local]) == expected
+
+
+def test_v41_prefill_device_embedding_and_host_fallback():
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology(tp=1, dp=4, local_capacity=16)
+    cos = torch.zeros((64, 32), dtype=torch.float32)
+    sin = torch.zeros((64, 32), dtype=torch.float32)
+    meta = PrefillMetadataResources(
+        topo, max_seq_len=64, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=(cos, sin), compressed_rope_tables=(cos, sin), full_hidden_size=8,
+    )
+    ledger = RequestLedger(max_requests=4, max_seq_len=64, partitions=2, sliding_groups=("window",))
+    pages = {"window": (0, 1), "c2a": (0,), "c1a": (0,)}
+    step = ledger.begin_prefill([
+        ("r0", 0, 0, (11, 22, 33), 3, pages),
+        ("r1", 1, 0, (44, 55), 2, pages),
+    ])
+
+    # Device-embedding path (embeddings=None) stages token IDs into full_embedding_ids.
+    counts = meta.stage_full(step, None)
+    assert counts == (3, 2, 0, 0)
+    assert meta.fields["full_embedding_ids"][0, :5].tolist() == [11, 22, 33, 0, 0]
+    assert meta.fields["full_embedding_ids"][1, :4].tolist() == [44, 55, 0, 0]
+
+    # Host-embedding path (embeddings provided) packs BF16 rows into full_embedding.
+    embs = torch.arange(5 * 8, dtype=torch.bfloat16).reshape(5, 8)
+    counts2 = meta.stage_full(step, embs)
+    assert counts2 == (3, 2, 0, 0)
+    assert torch.equal(meta.fields["full_embedding"][0, :3], embs[:3])
+    assert torch.equal(meta.fields["full_embedding"][1, :2], embs[3:5])
+    assert (meta.fields["full_embedding"][0, 3:] == 0).all()
+
+
+def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillBatch, PrefillResult
+    from pypto_serving.model.deepseek_v41.metadata import LayerState, PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.npu_runner import (
+        CompositeBindings,
+        V41ModelRunner,
+    )
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology(tp=1, dp=4, local_capacity=16)
+    cos = torch.zeros((64, 32), dtype=torch.float32)
+    sin = torch.zeros((64, 32), dtype=torch.float32)
+    hosts = tuple(
+        PrefillMetadataResources(
+            topo, max_seq_len=64, max_requests=1, window_pages=16, c2a_pages=16, c1a_pages=16,
+            rope_tables=(cos, sin), compressed_rope_tables=(cos, sin), full_hidden_size=8,
+        )
+        for _ in range(2)
+    )
+    submitted: list[int] = []
+    ran_slots: list[int] = []
+
+    class _FakeHandle:
+        def __init__(self):
+            self.done = False
+
+        def result(self):
+            self.done = True
+
+    class _FakePrefillResources:
+        def __init__(self):
+            self.failed = False
+            self.closed = False
+            self._prefill_fwd = object()
+            self.prefill_hosts = hosts
+            self.supports_device_prefill_embedding = True
+            self._active_slot = 0
+
+        def prefill_host_slot(self, slot=0):
+            return self.prefill_hosts[slot]
+
+        def begin_step(self, embeddings, step, *, prefill_slot=0, pre_staged=False):
+            self._active_slot = prefill_slot
+            if not pre_staged:
+                self.prefill_hosts[prefill_slot].stage_full(step, embeddings, None)
+
+        def submit_prefill_fwd(self, step, *, buffer_slot=0):
+            submitted.append(buffer_slot)
+            return _FakeHandle()
+
+        def run_prefill_fwd(self, step):
+            ran_slots.append(self._active_slot)
+            return LayerState(torch.zeros(1), torch.zeros(1), "tp_local_token")
+
+        def clear_active_step(self):
+            pass
+
+        def release_request(self, key):
+            pass
+
+    resources = _FakePrefillResources()
+    cache_groups = _make_cache_groups(dp_size=4, max_seq_len=64, request_slots=1)
+    bindings = CompositeBindings(
+        revision="test",
+        allocate=lambda *a, **kw: (resources, 16),
+        initialize=lambda emb, step, res: res.begin_step(emb, step),
+        prefill_backbone=lambda step, res: res.run_prefill_fwd(step),
+        decode_backbone=lambda inp, step, res: None,
+        output=lambda state, step, res: PrefillResult(
+            last_hidden=None, logits=torch.zeros((len(step.requests), 8), dtype=torch.float32),
+        ),
+        wait=lambda res: None,
+        close=lambda res: None,
+        reset_request=lambda res, key, owner: None,
+        cache_groups=cache_groups,
+        input_layout="tp_local_token",
+        output_layout="tp_local_token",
+    )
+    plan = SimpleNamespace(
+        placement=SimpleNamespace(tp_size=1, dp_size=4, ep_size=4),
+        weights=SimpleNamespace(config=SimpleNamespace(hidden_size=8, vocab_size=8)),
+        layers=(),
+    )
+    runtime = RuntimeConfig(
+        device="cpu", chip_runtime="host_build_graph", page_size=128, max_seq_len=64,
+        max_batch_size=4, max_num_batched_tokens=16, kv_cache_groups=cache_groups,
+    )
+    runner = V41ModelRunner(plan, bindings, device_ids=(0, 1, 2, 3), runtime=runtime)
+    runner.preflight()
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_id="v41", vocab_size=8, hidden_size=8, max_position_embeddings=64),
+        handle=None,
+    )
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+
+    # Chunk 1 (non-terminal) prepared in slot 0 and dispatched asynchronously.
+    b1 = PrefillBatch(
+        request_ids=["r0"], token_ids=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+        seq_lens=[4], prompt_lens=[8], chunk_starts=[0], chunk_lens=[4], chunk_offsets=[0],
+        block_ids=[[0]], block_ids_by_group=pages, read_block_ids_by_group=[{}],
+        cache_partitions=[0], input_embeddings=None,
+    )
+    p1 = runner.prepare_prefill(model, b1, buffer_slot=0)
+    assert p1 is not None and p1.buffer_slot == 0 and p1.device_embedding is True
+    pending = runner.dispatch_prepared_prefill(model, b1, p1)
+    assert submitted == [0]
+
+    # While slot 0 is in flight, chunk 2 (terminal) prepares cleanly in slot 1.
+    b2 = PrefillBatch(
+        request_ids=["r0"], token_ids=torch.tensor([5, 6, 7, 0], dtype=torch.int64),
+        seq_lens=[8], prompt_lens=[8], chunk_starts=[4], chunk_lens=[4], chunk_offsets=[0],
+        block_ids=[[0]], block_ids_by_group=pages, read_block_ids_by_group=[{}],
+        cache_partitions=[0], input_embeddings=None,
+    )
+    p2 = runner.prepare_prefill(model, b2, buffer_slot=1)
+    assert p2 is not None and p2.buffer_slot == 1
+    runner.reclaim_prepared_prefill(pending)
+    res2 = runner.run_prefill_in_slot(model, b2, buffer_slot=1, prepared=p2)
+    assert ran_slots == [1]
+    assert res2.logits.shape == (1, 8)
+    assert runner.ledger.owners["r0"].length == 8
+
+    # CodeRabbit Major #1: with max_requests=1 occupied by r0, prepare_prefill for a new
+    # request r1 defers (returns None) instead of raising capacity exhausted so a pending
+    # release of r0 on the device lane can free the slot before run_prefill_in_slot.
+    b3 = PrefillBatch(
+        request_ids=["r1"], token_ids=torch.tensor([2, 3], dtype=torch.int64),
+        seq_lens=[2], prompt_lens=[2], chunk_starts=[0], chunk_lens=[2], chunk_offsets=[0],
+        block_ids=[[0]], block_ids_by_group=pages, read_block_ids_by_group=[{}],
+        cache_partitions=[0], input_embeddings=None,
+    )
+    assert runner.prepare_prefill(model, b3, buffer_slot=0) is None
+    runner.release_finished_requests(["r0"])
+    res3 = runner.run_prefill_in_slot(model, b3, buffer_slot=0, prepared=None)
+    assert res3.logits.shape == (1, 8)
+    assert "r1" in runner.ledger.owners
+
+
+def test_prefill_ring_heap_4096_budgets_rings_0_and_2():
+    from pypto_serving.model.deepseek_v41.npu_runner import prefill_ring_heap
+
+    g = 1 << 30
+    assert prefill_ring_heap(1024) == (2 * g, 2 * g, 2 * g, 2 * g)
+    assert prefill_ring_heap(2048) == (2 * g, 2 * g, 2 * g, 2 * g)
+    assert prefill_ring_heap(4096) == (4 * g, 4 * g, 4 * g, 2 * g)
