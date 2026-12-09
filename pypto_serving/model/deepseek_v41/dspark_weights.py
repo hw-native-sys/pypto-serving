@@ -26,7 +26,11 @@ import torch
 from pypto_serving.model.common.weights.nz import pack_nz
 
 from .dspark_resources import DSPARK_DRAFT_LAYERS
-from .weight_loader import pack_native_expert, stack_expert_scales
+from .weight_loader import (
+    pack_megamoe_shared_panels,
+    pack_native_expert,
+    stack_expert_scales,
+)
 from .weight_spec import fp8_input_major, pack_fp4_tiles, pack_grouped_wo_a
 
 
@@ -191,8 +195,9 @@ class V41DSparkWeightContract:
     def load_heads(self) -> V41DSparkHeadWeights:
         """Load only the replicated head tensors and normalize main-proj layout.
 
-        The checkpoint stores ``main_proj`` as ``[D, 3D]`` while the current
-        lib ABI consumes NZ-packed FP8 ``[3D, D]`` plus block32 E8M0 scales.
+        The checkpoint stores ``main_proj`` as K-contiguous FP8 ``[D, 3D]``,
+        matching the current lib ABI, while ``main_proj_scale`` is packed as
+        ``MX_B_NN`` block32 E8M0 scales ``[3D // 32, D]``.
         """
         values = self.loader.store.load_many(tuple(DSPARK_HEAD_SOURCE_TO_ABI))
         main_proj = values["mtp.0.main_proj.weight"]
@@ -235,8 +240,8 @@ class V41DSparkWeightContract:
         scale = values["mtp.0.main_proj.scale"]
         if scale.dtype != torch.float8_e8m0fnu or bool((scale.contiguous().view(torch.uint8) == 255).any()):
             raise ValueError("DSpark main_proj.scale must contain finite E8M0 scales")
-        weight, packed_scale = fp8_input_major(main_proj, scale)
-        result["main_proj_weight"] = pack_nz(weight)
+        _, packed_scale = fp8_input_major(main_proj, scale)
+        result["main_proj_weight"] = main_proj.contiguous()
         result["main_proj_scale"] = packed_scale
         result["confidence_weight"] = confidence.float().contiguous()
         return V41DSparkHeadWeights(result)
@@ -373,13 +378,17 @@ class V41DSparkWeightContract:
             value = source(suffix)
             if suffix in (
                 "attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight",
-                "attn.wo_b.weight", "ffn.shared_experts.w1.weight",
+                "ffn.shared_experts.w1.weight",
                 "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight",
             ):
                 scale_suffix = suffix.removesuffix(".weight") + ".scale"
                 weight, scale = fp8_input_major(value, source(scale_suffix))
                 if suffix.startswith("attn.") or self.loader.native_moe:
                     weight = pack_nz(weight)
+                    if self.loader.native_moe and suffix.startswith("ffn.shared_experts."):
+                        weight = pack_megamoe_shared_panels(
+                            weight, is_w2=suffix.endswith(".w2.weight"),
+                        )
                 result[abi_name] = weight
                 result[abi_name + "_scale"] = scale
             elif suffix == "attn.wo_a.weight":
@@ -387,7 +396,13 @@ class V41DSparkWeightContract:
                     value, source("attn.wo_a.scale"),
                     int(self.loader.text["o_groups"]),
                 )
-                result[abi_name] = pack_nz(weight)
+                result[abi_name] = weight
+                result[abi_name + "_scale"] = scale
+            elif suffix == "attn.wo_b.weight":
+                from .weight_spec import pack_wo_b
+
+                weight, scale = pack_wo_b(value, source("attn.wo_b.scale"))
+                result[abi_name] = weight
                 result[abi_name + "_scale"] = scale
             elif suffix == "ffn.gate.weight":
                 result[abi_name] = value.to(torch.bfloat16).contiguous()
@@ -419,7 +434,9 @@ class V41DSparkWeightContract:
                 if self.loader.native_moe:
                     if suffix.endswith(".weight"):
                         scale = expert_raw[f"mtp.{layer}.ffn.experts.{expert}.{suffix.removesuffix('.weight')}.scale"]
-                        packed, packed_scale = pack_native_expert(value, scale)
+                        packed, packed_scale = pack_native_expert(
+                            value, scale, is_w2=suffix == "w2.weight",
+                        )
                         routed_values[abi_name].append(packed)
                         routed_values[abi_name + "_scale"].append(packed_scale)
                 elif suffix.endswith(".weight"):

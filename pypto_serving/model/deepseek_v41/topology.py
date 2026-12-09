@@ -36,7 +36,7 @@ class LayerState:
     layout: str = "tp_replicated"
 
 
-_MAX_REQUESTS_PER_DP = 12
+_MAX_REQUESTS_PER_DP = 16
 
 
 _SUPPORTED_LM_HEAD_TP_SIZES = (1, 2, 4, 8)
@@ -91,10 +91,10 @@ class SegmentTopology:
 
     @classmethod
     def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
-        """Match the current lib's 12-request, six-row decode extent."""
+        """Match the current lib's 16-request, four-row decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
-        decode_tokens = 12 * 6
+        decode_tokens = 16 * 4
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
         return cls(

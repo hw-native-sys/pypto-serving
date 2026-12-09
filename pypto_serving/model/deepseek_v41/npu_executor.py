@@ -382,7 +382,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
 
     def run_decode(self, model, batch):
         runner = self.runners[model.config.model_id]
-        if runner.runtime.num_speculative_tokens == 5:
+        if runner.runtime.num_speculative_tokens > 0:
             return runner.run_dspark_decode_batch(model, batch)
         return runner.run_decode(model, batch)
 

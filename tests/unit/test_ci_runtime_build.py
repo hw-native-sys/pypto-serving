@@ -161,7 +161,8 @@ def test_external_platform_selection_preserves_native_job_names(platform, ci_job
     assert "inputs.runner-labels" in job["runs-on"]
     assert call["outputs"][f"{platform}-result"]["value"] == "${{ jobs." + ci_job + ".result }}"
     setup = CALLERS[("ci.yml", ci_job)]["with"]
-    assert re.fullmatch(r"\$\{\{ inputs.pypto-revision \|\| '[a-f0-9]{40}' \}\}", setup["pypto-revision"])
+    assert call["inputs"]["pypto-revision"]["default"] == "HEAD"
+    assert setup["pypto-revision"] == "${{ inputs.pypto-revision || 'HEAD' }}"
     # A cross-repository call has the PyPTO caller in github.repository.
     # The action bootstrap and both serving checkout attempts need the callee.
     checkout_steps = [
@@ -244,7 +245,7 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
 
 @pytest.mark.parametrize("ci_job,guard_name", [
     ("unit-tests", "Run DSpark HTTP guard (K=7, one 8-card server)"),
-    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=5, one 4-card server)"),
+    ("v41-a5-smoke", "Run V4.1 DSpark HTTP guard (K=3, one 4-card server)"),
 ])
 def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
     # Both DSpark guards consume the repository's pypto-lib submodule directly.

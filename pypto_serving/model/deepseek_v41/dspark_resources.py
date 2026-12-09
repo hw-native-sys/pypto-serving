@@ -30,8 +30,8 @@ from .dspark_runtime import (
 )
 
 
-DSPARK_MAX_BATCH_PER_DP = 12
-DSPARK_PADDED_ROWS = 80
+DSPARK_MAX_BATCH_PER_DP = 16
+DSPARK_PADDED_ROWS = 64
 DSPARK_TARGET_ROWS = DSPARK_MAX_BATCH_PER_DP * DSPARK_ROWS_PER_REQUEST
 DSPARK_MAIN_HIDDEN_SIZE = 15360
 DSPARK_HIDDEN_SIZE = 5120
@@ -88,7 +88,7 @@ _MARKOV_MODEL_KEYS = frozenset({
     "final_norm_weight", "lm_head_weight", "markov_w1", "markov_w2", "confidence_weight",
 })
 _CACHE_TABLE_KEYS = frozenset({"target_window", "target_c2a", "target_c1a", "draft"})
-_ROPE_TABLE_KEYS = frozenset({"draft_cos", "draft_sin"})
+_ROPE_TABLE_KEYS = frozenset({"draft_rope_table"})
 _TARGET_DYNAMIC_KEYS = frozenset({
     "embedding_weight", "x_hc", "pre_mix", "dspark_target_hidden", "position_ids",
     "token_to_req_indices", "window_slots", "window_indices", "c2a_compressed_slots",
@@ -214,11 +214,11 @@ class DSparkResourceLayout:
             "last_sampled", "anchor_ids",
         )})
         result.update({name: torch.float32 for name in (
-            "x_hc", "pre_mix", "context_rope_cos", "context_rope_sin",
+            "pre_mix", "context_rope_cos", "context_rope_sin",
             "query_rope_cos", "query_rope_sin", "confidences",
             "sampling_temperatures", "sampling_top_ps",
         )})
-        result.update({name: torch.bfloat16 for name in ("target_hidden_padded", "draft_head_hidden")})
+        result.update({name: torch.bfloat16 for name in ("x_hc", "target_hidden_padded", "draft_head_hidden")})
         expected = set(self.decode_shapes)
         if set(result) != expected:
             raise AssertionError(f"internal DSpark dtype table mismatch: {sorted(expected ^ set(result))}")
@@ -472,12 +472,10 @@ def allocate_dspark_host_resources(
             cache_tables=_alloc_cache_tables(),
         ))
     # Geometry uses the same full precision RoPE convention as the target
-    # metadata resources.  The provider fills these from decode_host's tables.
+    # metadata resources.  The provider fills this from decode_host's table.
     rope_tables = {
-        "draft_cos": _shared(
-            (layout.dp_size, layout.max_seq_len, DSPARK_ROPE_HALF), torch.float32),
-        "draft_sin": _shared(
-            (layout.dp_size, layout.max_seq_len, DSPARK_ROPE_HALF), torch.float32),
+        "draft_rope_table": _shared(
+            (layout.dp_size, layout.max_seq_len, 2 * DSPARK_ROPE_HALF), torch.float32),
     }
     return DSparkHostResources(
         layout, state, decode, cache_tables, rope_tables,
@@ -593,7 +591,7 @@ class V41DSparkLoweringProvider:
                "target_embedding_weight", "target_window_table",
                "target_c2a_table", "target_c1a_table",
                "c2a_index_block_table", "c1a_index_block_table",
-               "draft_table", "draft_cos", "draft_sin"}
+               "draft_table", "draft_rope_table"}
             | {"draft_" + name for name in lowered.draft_model}
             | {"markov_" + name for name in lowered.markov_model}
         )
