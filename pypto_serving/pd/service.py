@@ -661,7 +661,7 @@ class Service:
                         submitted = True  # A lost independent-submit reply is still uncertain.
                         job = await self.worker("submit", plan)
                     async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing,
-                                     phase=phase):
+                                     phase=phase, sample_ready_ns=chunk.diag_sample_ready_ns):
                         try:
                             completion = (await self.progress.wait(job) if job is not None
                                           else Completion(plan_digest, plan.units))
@@ -684,6 +684,9 @@ class Service:
                         response = await call("complete", completion=completion)
                         if response.get("error"):
                             raise ValueError(response["error"])
+                        if plan.final and sample_ready_ns is not None:
+                            pd_diag.interval("kv_handoff_wait", sample_ready_ns, **phase,
+                                             scope="sample_ready_to_complete_ack", final=True)
                         entry.pending = None
                         entry.pending_digest = None
                     inflight = asyncio.create_task(settle())

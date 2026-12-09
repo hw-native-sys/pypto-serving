@@ -49,6 +49,7 @@ class Chunk:
     state_slots: dict[str, int] = field(default_factory=dict)
     diag_ready_ns: int | None = None
     diag_step_id: int | None = None
+    diag_sample_ready_ns: int | None = None
 
 
 def prefill_scheduler(*, config, kv_cache_manager):
@@ -328,6 +329,7 @@ class Application:
                     end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
                     scheduled.cache_partition,
                     diag_ready_ns=output.diag_worker_end_ns,
+                    diag_sample_ready_ns=sampled if final else None,
                     diag_step_id=output.diag_step_id))
         return complete
 
