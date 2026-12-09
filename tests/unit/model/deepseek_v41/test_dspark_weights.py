@@ -15,7 +15,7 @@ import torch
 from pypto_serving.model.deepseek_v41.dspark_weights import V41DSparkWeightContract
 
 
-def test_main_projection_payload_is_packed_in_nz_order():
+def test_main_projection_payload_is_k_contiguous():
     hidden = 64
     output = torch.arange(hidden)[:, None]
     inputs = torch.arange(3 * hidden)[None, :]
@@ -37,12 +37,10 @@ def test_main_projection_payload_is_packed_in_nz_order():
     weights = V41DSparkWeightContract(loader).load_heads().tensors
 
     packed = weights["main_proj_weight"]
-    # Each consecutive 32-output block stores all input rows in order.
-    expected = torch.cat([block.T.contiguous().flatten() for block in payload.split(32)])
-    assert packed.shape == (3 * hidden, hidden)
+    assert packed.shape == (hidden, 3 * hidden)
     assert packed.dtype == torch.float8_e4m3fn
     assert packed.is_contiguous()
-    assert torch.equal(packed.view(torch.uint8).flatten(), expected)
+    assert torch.equal(packed.view(torch.uint8), payload)
     scale = weights["main_proj_scale"]
     assert scale.dtype == torch.float8_e8m0fnu
     assert torch.equal(scale.view(torch.uint8), torch.full((6, hidden), 127, dtype=torch.uint8))

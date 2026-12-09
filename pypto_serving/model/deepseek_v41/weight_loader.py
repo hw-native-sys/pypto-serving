@@ -40,6 +40,8 @@ from .weight_spec import (
     pack_fp4_tiles,
     pack_mx_scale,
     pack_qkv_proj_weights,
+    pack_wo_b,
+    unpack_legacy_o_proj,
 )
 
 # weight_loader
@@ -47,7 +49,7 @@ _BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1}
 _EXPERT = re.compile(r"^layers\.\d+\.ffn\.experts\.(\d+)\.")
 _NZ_PROJECTION_SUFFIXES = (
     ".attn.wq_a.weight", ".attn.wq_b.weight", ".attn.wkv.weight",
-    ".attn.wo_a.weight", ".attn.wo_b.weight", ".indexer.wq_b.weight",
+    ".indexer.wq_b.weight",
     ".compressor.wkv.weight", ".compressor.wgate.weight",
     ".indexer.wk.weight", ".indexer.weights_proj.weight",
 )
@@ -345,8 +347,10 @@ class V41WeightLoader:
         weight = self._read(name, ranges, session)
         scale = self._read(*requests[1], session=session) if quantized else None
         if spec.dtype == "I8" and self.native_moe:
-            weight, scale = pack_native_expert(weight, scale)
-            layout = "routed_fp4_zn;scale_dn"
+            weight, scale = pack_native_expert(
+                weight, scale, is_w2=name.endswith(".w2.weight"),
+            )
+            layout = "routed_fp4_zn_panels;scale_dn"
         elif spec.dtype == "I8":
             weight = pack_fp4_tiles(weight)
             scale = pack_mx_scale(scale.view(torch.uint8).T.contiguous()).view(torch.float8_e8m0fnu)
@@ -354,7 +358,10 @@ class V41WeightLoader:
         elif name.endswith(".attn.wo_a.weight"):
             weight, scale = pack_grouped_wo_a(
                 weight, scale, self.text["o_groups"] // self.tp_size)
-            layout = "grouped_input_major_fp8;scale_mx_b_nn"
+            layout = "grouped_output_major_fp8;scale_int16_pair"
+        elif name.endswith(".attn.wo_b.weight"):
+            weight, scale = pack_wo_b(weight, scale)
+            layout = "output_major_fp8;scale_int16_pair"
         elif spec.dtype == "F8_E4M3":
             weight, scale = fp8_input_major(weight, scale)
             layout = "input_major_fp8;scale_mx_b_nn"
@@ -371,6 +378,11 @@ class V41WeightLoader:
                 self.native_moe and ".ffn.shared_experts." in name):
             weight = pack_nz(weight)
             layout += ";nz"
+            if self.native_moe and ".ffn.shared_experts." in name:
+                weight = pack_megamoe_shared_panels(
+                    weight, is_w2=name.endswith(".w2.weight"),
+                )
+                layout += ";panels"
         return WeightBundle(weight, scale, layout, tuple(item[0] for item in requests),
                             self.tp_rank, self.ep_rank, estimate)
 
@@ -508,11 +520,39 @@ def stack_bytes(values):
     return torch.stack([v.contiguous().view(torch.uint8) for v in values]).view(dtype)
 
 
-def pack_native_expert(weight, scale):
-    """Pack checkpoint FP4 as ZN bytes and E8M0 scales as DN bytes."""
+def pack_megamoe_shared_panels(weight: torch.Tensor, *, is_w2: bool) -> torch.Tensor:
+    """Reorder NZ FP8 shared expert weights into contiguous (N_block, K_block) panels."""
+    k, n = weight.shape[-2], weight.shape[-1]
+    panel_cols = 256 if is_w2 else 128
+    if k % 256 or n % panel_cols:
+        raise ValueError(f"shared MegaMoE panel shape ({k}, {n}) must align to (256, {panel_cols})")
+    nz = weight.contiguous().view(torch.uint8).reshape(
+        -1, n // panel_cols, panel_cols // 32, k // 256, 16, 16, 32,
+    )
+    return nz.permute(0, 1, 3, 2, 4, 5, 6).contiguous().reshape(weight.shape).view(weight.dtype)
+
+
+def pack_megamoe_routed_panels(
+    weight: torch.Tensor, *, k: int, n: int, is_w2: bool,
+) -> torch.Tensor:
+    """Reorder ZN FP4 routed expert weights into contiguous (N_block, K_block) panels."""
+    panel_cols = 256 if is_w2 else 128
+    if k % 256 or n % panel_cols:
+        raise ValueError(f"routed MegaMoE panel shape ({k}, {n}) must align to (256, {panel_cols})")
+    zn = weight.contiguous().view(torch.uint8).reshape(
+        -1, k // 256, 8, n // panel_cols, panel_cols, 16,
+    )
+    return zn.permute(0, 3, 1, 2, 4, 5).contiguous().reshape(weight.shape)
+
+
+def pack_native_expert(weight, scale, *, is_w2: bool = False):
+    """Pack checkpoint FP4 as paneled ZN bytes and E8M0 scales as DN bytes."""
     n, half_k = weight.shape
     packed = weight.contiguous().view(torch.uint8).unflatten(-1, (-1, 16))
-    packed = packed.transpose(-3, -2).contiguous().reshape(n * half_k // 128, 128)
+    packed = packed.transpose(-3, -2).contiguous()
+    packed = pack_megamoe_routed_panels(
+        packed, k=2 * half_k, n=n, is_w2=is_w2,
+    ).reshape(n * half_k // 128, 128)
 
     # MegaMoE expands FP4 values divided by 64. Restore the exponent in the scale.
     codes = scale.contiguous().view(torch.uint8)
@@ -1321,6 +1361,47 @@ def _derive_packed_qkv_from_bank(tensors, model_dir, layout):
     return wqkv, wqkv_indexed
 
 
+def _derive_megamoe_panels_from_bank(tensors):
+    """Derive (N_block, K_block) MegaMoE panel layouts from a legacy v2 sidecar."""
+    started = time.perf_counter()
+    hidden, moe_inter = tensors["shared_w1"].shape[-2], tensors["shared_w1"].shape[-1]
+
+    def _repack_shared(name: str):
+        src = tensors[name]
+        is_w2 = name == "shared_w2"
+        out = torch.empty(src.shape, dtype=torch.uint8).share_memory_()
+        slots = src.shape[0]
+
+        def _slot(s: int):
+            out[s].copy_(pack_megamoe_shared_panels(src[s], is_w2=is_w2).view(torch.uint8))
+
+        with ThreadPoolExecutor(max_workers=min(16, max(1, slots))) as pool:
+            list(pool.map(_slot, range(slots)))
+        tensors[name] = out.view(src.dtype)
+
+    def _repack_routed(name: str):
+        src = tensors[name]
+        is_w2 = name == "routed_w2"
+        k, n = (moe_inter, hidden) if is_w2 else (hidden, moe_inter)
+        out = torch.empty(src.shape, dtype=src.dtype).share_memory_()
+        slots = src.shape[0]
+
+        def _slot(s: int):
+            out[s].copy_(pack_megamoe_routed_panels(src[s], k=k, n=n, is_w2=is_w2))
+
+        with ThreadPoolExecutor(max_workers=min(16, max(1, slots))) as pool:
+            list(pool.map(_slot, range(slots)))
+        tensors[name] = out
+
+    for name in ("shared_w1", "shared_w2", "shared_w3"):
+        if name in tensors:
+            _repack_shared(name)
+    for name in ("routed_w1", "routed_w2", "routed_w3"):
+        if name in tensors:
+            _repack_routed(name)
+    _LOG.info("Derived MegaMoE (N_block, K_block) panels from v2 sidecar in %.2fs", time.perf_counter() - started)
+
+
 def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
     path = sidecar_path(model_dir) if path is None else Path(path)
     if not path.is_file():
@@ -1376,6 +1457,47 @@ def load_prepacked_bank(model_dir, layout, parameter_names, *, path=None):
             tensors["wqkv"], tensors["wqkv_indexed"] = _derive_packed_qkv_from_bank(
                 tensors, model_dir, layout,
             )
+        if tensors["wo_a_scale"].dtype != torch.int16 or tensors["wo_b_scale"].dtype != torch.int16:
+            started_o = time.perf_counter()
+            world = layout.world
+
+            def _convert_o_layer(layer_id: int):
+                if world > 1 and _qkv_replicated_across_ranks((
+                    tensors["wo_a"][layer_id], tensors["wo_a_scale"][layer_id],
+                    tensors["wo_b"][layer_id], tensors["wo_b_scale"][layer_id],
+                )):
+                    wa0, was0 = unpack_legacy_o_proj(
+                        tensors["wo_a"][layer_id, 0], tensors["wo_a_scale"][layer_id, 0],
+                    )
+                    wb0, wbs0 = unpack_legacy_o_proj(
+                        tensors["wo_b"][layer_id, 0], tensors["wo_b_scale"][layer_id, 0],
+                    )
+                    return (
+                        wa0.unsqueeze(0).expand(world, *wa0.shape).contiguous(),
+                        was0.unsqueeze(0).expand(world, *was0.shape).contiguous(),
+                        wb0.unsqueeze(0).expand(world, *wb0.shape).contiguous(),
+                        wbs0.unsqueeze(0).expand(world, *wbs0.shape).contiguous(),
+                    )
+                wa, was = unpack_legacy_o_proj(
+                    tensors["wo_a"][layer_id], tensors["wo_a_scale"][layer_id],
+                )
+                wb, wbs = unpack_legacy_o_proj(
+                    tensors["wo_b"][layer_id], tensors["wo_b_scale"][layer_id],
+                )
+                return wa, was, wb, wbs
+
+            with ThreadPoolExecutor(max_workers=min(8, max(1, layout.layers))) as pool:
+                converted = list(pool.map(_convert_o_layer, range(layout.layers)))
+            tensors["wo_a"] = torch.stack([c[0] for c in converted], dim=0).contiguous().share_memory_()
+            tensors["wo_a_scale"] = torch.stack([c[1] for c in converted], dim=0).contiguous().share_memory_()
+            tensors["wo_b"] = torch.stack([c[2] for c in converted], dim=0).contiguous().share_memory_()
+            tensors["wo_b_scale"] = torch.stack([c[3] for c in converted], dim=0).contiguous().share_memory_()
+            _LOG.info(
+                "Derived NT/INT16 V4.1 o_proj weights from legacy v2 sidecar in %.2fs",
+                time.perf_counter() - started_o,
+            )
+        if layout.native_moe and metadata.get("megamoe_panels") != "v1":
+            _derive_megamoe_panels_from_bank(tensors)
         bank = DecodeWeightBank(layout)
         bank.tensors = tensors
         bank.allocated_bytes = sum(value.numel() * value.element_size() for value in tensors.values())

@@ -236,7 +236,7 @@ class EngramWindowSources:
         self._bindings = {}
         for key, field, row_bytes, dtype in (
             ("engram_payload", "weight", layout.head_dim, torch.float8_e4m3fn),
-            ("engram_scale", "scale", layout.head_dim // 32, torch.float8_e8m0fnu),
+            ("engram_scales", "scale", layout.head_dim // 32, torch.float8_e8m0fnu),
         ):
             spans = []
             for layer, rows in zip(layout.layer_ids, layout.num_embeddings, strict=True):
@@ -254,7 +254,7 @@ class EngramWindowSources:
 
         rows = self.num_layers * self.shard_rows
         return (
-            DomainBufferSpec("engram_scale", (rows, self.head_dim // 32), DataType.UINT8),
+            DomainBufferSpec("engram_scales", (rows, self.head_dim // 32), DataType.UINT8),
             DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
         )
 

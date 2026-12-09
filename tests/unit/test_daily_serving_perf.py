@@ -84,7 +84,7 @@ def test_v41_fixed_workload_and_allocated_topology(monkeypatch):
             assert command[command.index(flag) + 1] == value
         assert "--enable-chunked-prefill" in command
         assert "--no-enable-prefix-caching" in command
-        assert json.loads(command[command.index("--speculative-config") + 1])["num_speculative_tokens"] == 5
+        assert json.loads(command[command.index("--speculative-config") + 1])["num_speculative_tokens"] == 3
     for invalid in ("0,1", "0,0,1,2", "", "0,1,2,three"):
         monkeypatch.setenv("TASK_DEVICE", invalid)
         with pytest.raises(ValueError, match="TASK_DEVICE"):

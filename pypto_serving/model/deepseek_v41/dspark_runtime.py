@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
 
-DSPARK_SPECULATIVE_TOKENS = 5
+DSPARK_SPECULATIVE_TOKENS = 3
 DSPARK_ROWS_PER_REQUEST = DSPARK_SPECULATIVE_TOKENS + 1
 
 DECODE_STAGE_ORDER = ("decode",)
@@ -42,7 +42,7 @@ _DECODE_WORKSPACE_KEYS = (
     "committed",
 )
 _DECODE_CACHE_KEYS = ("target_window", "target_c2a", "target_c1a", "draft")
-_ROPE_KEYS = ("draft_cos", "draft_sin")
+_ROPE_KEYS = ("draft_rope_table",)
 
 
 class DSparkLoweringProvider(Protocol):

@@ -107,7 +107,7 @@ def _stop_server(process, log_path):
         )
 
 
-@pytest.mark.parametrize("num_speculative_tokens", [0, 5], ids=["k0", "k5"])
+@pytest.mark.parametrize("num_speculative_tokens", [0, 3], ids=["k0", "k3"])
 def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
     model_path = os.environ.get("PYPTO_DSV41_MODEL_DIR")
     if not model_path or not Path(model_path).is_dir():
@@ -271,8 +271,8 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                     for path in metrics_dir.glob("decode-steps.*.jsonl")
                     for line in path.read_text(encoding="utf-8").splitlines()
                     for item in json.loads(line)["requests"]
-                ), f"Stochastic request {sampled['id']} did not verify a K=5 draft block"
-                print("STOCHASTIC_K5", sampled["id"], sampled["usage"], flush=True)
+                ), f"Stochastic request {sampled['id']} did not verify a K={num_speculative_tokens} draft block"
+                print(f"STOCHASTIC_K{num_speculative_tokens}", sampled["id"], sampled["usage"], flush=True)
 
             def concurrent_answer(index):
                 number = 20 + index

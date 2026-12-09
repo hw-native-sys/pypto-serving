@@ -196,7 +196,14 @@ def _pypto_lib_l3_arg_names(module_name: str, function_name: str) -> tuple[str, 
     reason="optional pinned MTP kernel ABI check",
 )
 def test_deepseek_decode_task_arg_orders_match_pypto_lib_abis():
+    from pypto_serving.model.common.compiler.l3_callable import align_positional_args
+
+    assert _pypto_lib_l3_arg_names("prefill_fwd", "l3_prefill_fwd") == _PREFILL_FWD_TENSOR_ORDER
     assert _pypto_lib_l3_arg_names("decode_fwd", "l3_decode_fwd") == _DECODE_FWD_TENSOR_ORDER
+    assert _pypto_lib_l3_arg_names("prefill_mtp", "l3_mtp_prefill_fwd") == (
+        *_MTP_PREFILL_TENSOR_ORDER,
+        "num_tokens",
+    )
     assert _pypto_lib_l3_arg_names("decode_mtp", "l3_decode_mtp") == (
         *_MTP_DECODE_TENSOR_ORDER,
         "num_tokens",
@@ -207,12 +214,23 @@ def test_deepseek_decode_task_arg_orders_match_pypto_lib_abis():
         for name in _FUSED_MTP_DECODE_TENSOR_ORDER
         if name not in task_args_module._FUSED_MTP_SHARED_TENSORS
     )
-    assert _pypto_lib_l3_arg_names("decode_fwd_mtp", "l3_decode_fwd_mtp") == (
+    fused_serving_names = (
         *_DECODE_FWD_TENSOR_ORDER,
         "mtp_tail_token_ids",
         "mtp_tail_positions",
         *fused_mtp_only,
         "mtp_num_tokens",
+    )
+    fused_lib_names = _pypto_lib_l3_arg_names("decode_fwd_mtp", "l3_decode_fwd_mtp")
+    assert len(fused_lib_names) == len(fused_serving_names)
+    assert set(fused_lib_names) == set(fused_serving_names)
+    assert (
+        align_positional_args(
+            DeepSeekV4L3Callable(object(), "decode_fwd_mtp", param_names=fused_lib_names),
+            fused_serving_names,
+            fused_serving_names,
+        )
+        == fused_lib_names
     )
 
 
