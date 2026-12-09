@@ -1329,7 +1329,7 @@ class WorkerProcess:
                 if will_be_computed >= len(cached.prompt_token_ids):
                     logits = (
                         prefill_result.logits[i]
-                        if prefill_result.logits.dim() > 1
+                        if prefill_result.logits is not None and prefill_result.logits.dim() > 1
                         else prefill_result.logits
                     )
                     params = self._sampling_params(pr.request_id)
