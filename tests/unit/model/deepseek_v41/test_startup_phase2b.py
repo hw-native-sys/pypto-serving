@@ -35,7 +35,7 @@ from pypto_serving.model.deepseek_v41.weight_loader import (
     stack_bytes,
 )
 
-from .test_startup_parallel_upload import _FakeWorker
+from tests.unit.model.deepseek_v41.test_startup_parallel_upload import _FakeWorker
 
 
 def _write_minimal_safetensors(path, tensors: dict[str, torch.Tensor]):
@@ -234,3 +234,37 @@ def test_resident_dspark_weights_split_contract_reads_shared_once(monkeypatch):
                 )
     finally:
         weights.close()
+
+
+def test_prefill_metadata_skips_full_embedding_and_lazy_main_buffers():
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology.for_prefill(dp=4, max_tokens=64, lm_head_tp=4)
+    cos = torch.zeros((256, 32), dtype=torch.float32)
+    sin = torch.zeros((256, 32), dtype=torch.float32)
+    meta = PrefillMetadataResources(
+        topo, max_seq_len=256, max_requests=4,
+        window_pages=8, c2a_pages=8, c1a_pages=8,
+        rope_tables=(cos, sin), compressed_rope_tables=(cos, sin),
+        full_hidden_size=128, allocate_full_embedding=False,
+    )
+    assert "full_embedding" not in meta.fields
+    assert "embedding" not in meta.full_arguments()
+    assert bool((meta._history_slots_view == -1).all())
+    assert bool((meta._main_slots_view == -1).all())
+    assert bool((meta._main_map_view == -1).all())
+
+    ledger = RequestLedger(max_requests=4, max_seq_len=256, partitions=4, sliding_groups=("window",))
+    step = ledger.begin_prefill([
+        ("r0", 0, 0, (1, 2, 3, 4), 4, {"window": (0,), "c2a": (0,), "c1a": (0,)}),
+    ])
+    with pytest.raises(ValueError, match="embedding buffer was not allocated"):
+        meta.stage_full(step, embeddings=torch.zeros((4, 128), dtype=torch.bfloat16))
+    counts = meta.stage_full(step, embeddings=None)
+    assert counts == (4, 0, 0, 0)
+    assert torch.equal(
+        meta.fields["full_embedding_ids"][0, :4],
+        torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+    )

@@ -1030,29 +1030,32 @@ class V41ResidentResources:
             self.final = self._own(FinalOutputWeights(
                 self.worker, topology, final_host, device_logits=not self.dspark_programs,
             ))
-            self._decode_head_arguments = {
-                "x_hc": None,
-                "pre_mix": None,
-                "final_norm_weight": self.final.norm_weight,
-                "lm_head_weight": self.final.head_weight,
-                "logit_rows": final_host.logit_row_indices,
-                "sampling_temperatures": self.final.sampling_temperatures,
-                "sampling_top_ks": self.final.sampling_top_ks,
-                "sampling_top_ps": self.final.sampling_top_ps,
-                "sampling_seeds": self.final.sampling_seeds,
-                "sampling_positions": self.final.sampling_positions,
-                "logits": final_host.logits,
-                "sampled_ids": final_host.sampled_ids,
-            }
-            head_params = set(self._decode_head_param_names)
-            if (len(head_params) != len(self._decode_head_param_names)
-                    or head_params != self._decode_head_arguments.keys()):
-                missing = sorted(head_params - self._decode_head_arguments.keys())
-                extra = sorted(self._decode_head_arguments.keys() - head_params)
-                raise MissingCompositeInterface(
-                    "V4.1 generation-head ABI differs from the serving binding "
-                    f"(declared={self._decode_head_param_names}, missing={missing}, extra={extra})"
-                )
+            if self._decode_head_program is not None:
+                self._decode_head_arguments = {
+                    "x_hc": None,
+                    "pre_mix": None,
+                    "final_norm_weight": self.final.norm_weight,
+                    "lm_head_weight": self.final.head_weight,
+                    "logit_rows": final_host.logit_row_indices,
+                    "sampling_temperatures": self.final.sampling_temperatures,
+                    "sampling_top_ks": self.final.sampling_top_ks,
+                    "sampling_top_ps": self.final.sampling_top_ps,
+                    "sampling_seeds": self.final.sampling_seeds,
+                    "sampling_positions": self.final.sampling_positions,
+                    "logits": final_host.logits,
+                    "sampled_ids": final_host.sampled_ids,
+                }
+                head_params = set(self._decode_head_param_names)
+                if (len(head_params) != len(self._decode_head_param_names)
+                        or head_params != self._decode_head_arguments.keys()):
+                    missing = sorted(head_params - self._decode_head_arguments.keys())
+                    extra = sorted(self._decode_head_arguments.keys() - head_params)
+                    raise MissingCompositeInterface(
+                        "V4.1 generation-head ABI differs from the serving binding "
+                        f"(declared={self._decode_head_param_names}, missing={missing}, extra={extra})"
+                    )
+            else:
+                self._decode_head_arguments = {}
             engram_started = time.perf_counter()
             self.engram = (None if engram_host is None else self._own(
                 ResidentEngramWeights(self.worker, engram_host, external_domain=use_external_engram)))
@@ -1582,6 +1585,8 @@ class V41ResidentResources:
         head_arguments = dict(self._decode_head_arguments, x_hc=state.residual, pre_mix=state.pre_mix)
         if step.sampling_params:
             head_arguments.update(self._stage_output_sampling(step), logits=self.final.device_logits)
+        if self._decode_head_program is None:
+            raise MissingCompositeInterface("V4.1 generation head program was not compiled")
         self.worker.run(
             self._decode_head_program.compiled,
             *(head_arguments[name] for name in self._decode_head_param_names),
