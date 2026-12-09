@@ -395,12 +395,22 @@ class ServingServer:
         constraint_spec = self._constraint_spec(request, output_parser_spec)
         if constraint_spec is not None:
             await self._preflight_constraint(constraint_spec)
-        prompt = self._apply_chat_template(
-            request.messages,
-            request.chat_template_kwargs,
-            reasoning_effort=request.reasoning_effort,
-            tools=request.tools,
-        )
+        total_chars = sum(len(m.content) for m in request.messages if m.content)
+        if total_chars >= 4096:
+            prompt = await asyncio.to_thread(
+                self._apply_chat_template,
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                tools=request.tools,
+            )
+        else:
+            prompt = self._apply_chat_template(
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                tools=request.tools,
+            )
         config = self._resolve_generate_config(request)
 
         return prompt, config, output_parser_spec, constraint_spec

@@ -229,10 +229,12 @@ class _RequestContext:
     detok_text: str = ""
     detok_prefix_offset: int = 0
     detok_read_offset: int = 0
+    detok_prefix_cache: tuple[int, int, str] | None = None
     output_parser: object | None = None
     parser_detok_parts: list[str] = field(default_factory=list)
     parser_detok_prefix_offset: int = 0
     parser_detok_read_offset: int = 0
+    parser_detok_prefix_cache: tuple[int, int, str] | None = None
     parser_token_offset: int = 0
     parser_reasoning_parts: list[str] = field(default_factory=list)
     parser_content_parts: list[str] = field(default_factory=list)
@@ -1016,7 +1018,7 @@ class ReplicaEngineCore:
         pending = getattr(self, "_worker_free_ids_by_step", {})
         try:
             with profile_span("scheduler.wait_worker_output", cat="scheduler"):
-                raw_output = await self._get_live_result()
+                step_result = await self._get_live_step_result()
         except queue.Empty:
             logger.error(f"Worker response timed out ({self._step_timeout:g}s)")
             # Timeout: the failed step's own result is still in transit.
@@ -1024,7 +1026,6 @@ class ReplicaEngineCore:
                                     finished_ids=pending.pop(step_id, ()))
             return False
 
-        step_result = decode_result(raw_output)
         finished_ids = pending.pop(step_id, ())
         if step_result.step_id != step_id:
             # Should never happen: the worker is FIFO and stale results are
@@ -1067,6 +1068,26 @@ class ReplicaEngineCore:
                 ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
+
+    async def _get_live_step_result(self):
+        """Return the next non-discarded decoded StepResult, draining stale ones."""
+        deadline = time.monotonic() + self._step_timeout
+        while True:
+            raw = await asyncio.to_thread(self._output_queue.get, timeout=max(0, deadline - time.monotonic()))
+            result = decode_result(raw)
+            if isinstance(result, ReleaseResult):
+                self._acknowledge_worker_frees(result.request_ids, result.step_id)
+                continue
+            if not self._discard_result_step_ids:
+                return result
+            sid = result.step_id
+            if sid in self._discard_result_step_ids:
+                self._discard_result_step_ids.discard(sid)
+                if result.executor_fatal:
+                    self._handle_executor_fatal(result.error)
+                logger.info("Drained stale result for discarded step_id=%d", sid)
+                continue
+            return result
 
     async def _get_live_result(self) -> bytes:
         """Return the next non-discarded StepResult, draining stale ones.
@@ -1255,8 +1276,7 @@ class ReplicaEngineCore:
             self._input_queue.put(encode_command(cleanup_cmd))
             # Drains any stale results from previously-discarded steps first, so
             # the cleanup reply is not confused with a leftover in-transit result.
-            raw_output = await self._get_live_result()
-            step_result = decode_result(raw_output)
+            step_result = await self._get_live_step_result()
             if step_result.step_id != cleanup_cmd.step_id:
                 raise RuntimeError("Worker cleanup response ordering mismatch")
             if step_result.executor_fatal:
@@ -1390,24 +1410,41 @@ class ReplicaEngineCore:
     def _publish_outputs(self, request_outputs, *, release_worker=True):
         stat_logger = getattr(self, "_stat_logger", None)
         engine_index = getattr(self, "_engine_index", 0)
-        for req_output in request_outputs:
+        total_outputs = len(request_outputs)
+        for idx, req_output in enumerate(request_outputs):
             if req_output.prefill_finished:
                 continue
             ctx = self._request_contexts.get(req_output.request_id)
             if ctx is None:
                 continue
 
+            # Coalesce multiple speculative tokens accepted in one step for the
+            # same request into a single detok/parser/SSE/metrics update unless
+            # stop-string matching needs token-by-token boundary inspection.
+            if (
+                not req_output.finished
+                and not ctx.request.stop_strings
+                and idx + 1 < total_outputs
+                and request_outputs[idx + 1].request_id == req_output.request_id
+                and not request_outputs[idx + 1].prefill_finished
+            ):
+                continue
+
             if req_output.num_output_tokens is not None:
                 output_count = req_output.num_output_tokens
             else:
                 output_count = len(ctx.request.output_token_ids)
-            previous_text = ctx.detok_text
-            text = self._detokenize_incrementally(ctx, end_offset=output_count)
-            text_delta = (
-                text[len(previous_text) :]
-                if text.startswith(previous_text)
-                else ""
+
+            need_plain_detok = bool(ctx.request.stop_strings) or (
+                ctx.output_parser is None and ctx.stream
             )
+            if need_plain_detok:
+                text, text_delta = self._detokenize_incrementally_with_delta(
+                    ctx, end_offset=output_count,
+                )
+            else:
+                text = ""
+                text_delta = ""
 
             if (req_output.new_token_id is not None
                     and (not req_output.finished or req_output.finish_reason == "FINISHED_LENGTH")
@@ -1437,7 +1474,11 @@ class ReplicaEngineCore:
                 # decodes to U+FFFD), the incremental path withholds that tail
                 # forever. A one-shot full decode at finish guarantees the final
                 # text matches the offline baseline instead of being truncated.
-                text = self._finalize_detokenization(ctx)
+                if ctx.output_parser is None:
+                    previous_text = ctx.detok_text
+                    text = self._finalize_detokenization(ctx)
+                    if ctx.stream and text.startswith(previous_text):
+                        text_delta += text[len(previous_text) :]
                 if release_worker:
                     self._schedule_worker_free(req_output.request_id)
 
@@ -1556,6 +1597,26 @@ class ReplicaEngineCore:
                 ctx.terminal_output_queued = True
             ctx.queue.put_nowait(token_output)
 
+    def _detokenize_incrementally_with_delta(
+        self, ctx: _RequestContext, *, end_offset: int | None = None
+    ) -> tuple[str, str]:
+        (
+            ctx.detok_text,
+            ctx.detok_prefix_offset,
+            ctx.detok_read_offset,
+            delta,
+            ctx.detok_prefix_cache,
+        ) = self._advance_detokenization(
+            ctx.request.output_token_ids,
+            text=ctx.detok_text,
+            prefix_offset=ctx.detok_prefix_offset,
+            read_offset=ctx.detok_read_offset,
+            skip_special_tokens=True,
+            end_offset=end_offset,
+            prefix_cache=ctx.detok_prefix_cache,
+        )
+        return ctx.detok_text, delta
+
     def _detokenize_incrementally(
         self, ctx: _RequestContext, *, end_offset: int | None = None
     ) -> str:
@@ -1565,20 +1626,8 @@ class ReplicaEngineCore:
         the full output_token_ids every step (O(N^2) over a generation).
         Returns the cumulative decoded text so far.
         """
-        (
-            ctx.detok_text,
-            ctx.detok_prefix_offset,
-            ctx.detok_read_offset,
-            _,
-        ) = self._advance_detokenization(
-            ctx.request.output_token_ids,
-            text=ctx.detok_text,
-            prefix_offset=ctx.detok_prefix_offset,
-            read_offset=ctx.detok_read_offset,
-            skip_special_tokens=True,
-            end_offset=end_offset,
-        )
-        return ctx.detok_text
+        text, _ = self._detokenize_incrementally_with_delta(ctx, end_offset=end_offset)
+        return text
 
     def _detokenize_parser_incrementally(
         self, ctx: _RequestContext, *, end_offset: int | None = None
@@ -1589,6 +1638,7 @@ class ReplicaEngineCore:
             ctx.parser_detok_prefix_offset,
             ctx.parser_detok_read_offset,
             delta,
+            ctx.parser_detok_prefix_cache,
         ) = self._advance_detokenization(
             ctx.request.output_token_ids,
             text="",
@@ -1596,6 +1646,7 @@ class ReplicaEngineCore:
             read_offset=ctx.parser_detok_read_offset,
             skip_special_tokens=False,
             end_offset=end_offset,
+            prefix_cache=ctx.parser_detok_prefix_cache,
         )
         if delta:
             ctx.parser_detok_parts.append(delta)
@@ -1610,14 +1661,14 @@ class ReplicaEngineCore:
         read_offset: int,
         skip_special_tokens: bool,
         end_offset: int | None = None,
-    ) -> tuple[str, int, int, str]:
+        prefix_cache: tuple[int, int, str] | None = None,
+    ) -> tuple[str, int, int, str, tuple[int, int, str] | None]:
         """Advance one bounded-context detokenizer and return its text delta."""
         if not output_ids:
-            return text, prefix_offset, read_offset, ""
+            return text, prefix_offset, read_offset, "", prefix_cache
 
         if end_offset is None:
             end_offset = len(output_ids)
-        prefix_ids = output_ids[prefix_offset:read_offset]
         new_ids = output_ids[prefix_offset:end_offset]
 
         def decode(token_ids: Sequence[int]) -> str:
@@ -1628,16 +1679,28 @@ class ReplicaEngineCore:
                 skip_special_tokens=False,
             )
 
-        prefix_text = decode(prefix_ids) if prefix_ids else ""
+        if prefix_offset == read_offset:
+            prefix_text = ""
+        elif (
+            prefix_cache is not None
+            and prefix_cache[0] == prefix_offset
+            and prefix_cache[1] == read_offset
+        ):
+            prefix_text = prefix_cache[2]
+        else:
+            prefix_text = decode(output_ids[prefix_offset:read_offset])
+            prefix_cache = (prefix_offset, read_offset, prefix_text)
+
         new_text = decode(new_ids)
         if len(new_text) <= len(prefix_text) or new_text.endswith("�"):
-            return text, prefix_offset, read_offset, ""
+            return text, prefix_offset, read_offset, "", prefix_cache
 
         delta = new_text[len(prefix_text) :]
         text += delta
         read_offset = end_offset
         prefix_offset = max(0, read_offset - 3)
-        return text, prefix_offset, read_offset, delta
+        next_cache = (prefix_offset, read_offset, new_text) if prefix_offset == 0 else None
+        return text, prefix_offset, read_offset, delta, next_cache
 
     def _finalize_detokenization(self, ctx: _RequestContext) -> str:
         """Return the authoritative final text for a finished request.
@@ -1654,6 +1717,7 @@ class ReplicaEngineCore:
         ctx.detok_text = final_text
         ctx.detok_read_offset = len(output_ids)
         ctx.detok_prefix_offset = max(0, ctx.detok_read_offset - 3)
+        ctx.detok_prefix_cache = None
         return final_text
 
     def _finalize_parser_detokenization(self, ctx: _RequestContext) -> str:
@@ -2001,7 +2065,10 @@ class AsyncLLMEngine:
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
         replica_idx = self._select_replica()
-        prompt_token_ids = self._tokenize_prompt(prompt)
+        if len(prompt) >= 4096:
+            prompt_token_ids = await asyncio.to_thread(self._tokenize_prompt, prompt)
+        else:
+            prompt_token_ids = self._tokenize_prompt(prompt)
         self.metrics.start_request(
             replica_idx,
             request_id,
