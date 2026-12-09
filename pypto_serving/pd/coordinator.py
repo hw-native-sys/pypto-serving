@@ -133,7 +133,7 @@ class PDCoordinator:
             payload = json.loads(body)
             if not isinstance(payload, dict):
                 raise ValueError("request must be a JSON object")
-            payload["stream"] = _STREAM.validate_pydantic(payload.get("stream", False))
+            payload["stream"] = _STREAM.validate_python(payload.get("stream", False))
             return await self._forward(request, path, owner, payload, session_id,
                                        diag_start=diag_start, diag_start_unix=diag_start_unix)
         except (RouterError, ValueError, RuntimeError, asyncio.TimeoutError, OSError, httpx.HTTPError) as exc:
