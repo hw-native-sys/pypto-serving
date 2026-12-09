@@ -25,6 +25,7 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    DispatchInvocation,
     ExecutorFatalError,
     PrefillBatch,
     SamplingParams,
@@ -95,6 +96,7 @@ class _PendingDecodeOutput:
     buffer_slot: int
     batch: DecodeBatch
     started_ns: int = 0
+    prepared_work: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class _PendingPrefillOutput:
     scheduled: tuple[PrefillRequest, ...]
     pending: object
     buffer_slot: int
+    prepared_work: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,7 @@ class _CompletedStepOutput:
 
     result: StepResult
     buffer_slot: int | None = None
+    prepared_work: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -462,6 +466,107 @@ class WorkerProcess:
             device_thread.join()
             output_thread.join()
 
+    def _describe_prepared_work(
+        self, cmd: StepCommand, prepared: _PreparedDecodeWork | None
+    ) -> dict:
+        """Describe runtime prepared work or publish an explicit gap.
+
+        The worker never derives effective rows from the scheduler command.
+        Unsupported or serial paths retain a structured unavailable record so
+        the offline report can distinguish a missing runtime observation from a
+        zero-row dispatch.
+        """
+        if not isinstance(cmd, StepCommand):
+            return {"status": "unavailable", "reason": "not_a_step_command"}
+        if prepared is None:
+            return {
+                "status": "unavailable",
+                "reason": "runtime_prepare_not_observed",
+                "phase": "mixed" if cmd.prefill_requests and cmd.decode_requests else (
+                    "prefill" if cmd.prefill_requests else "decode"
+                ),
+                "request_ids": [
+                    request.request_id
+                    for request in (*cmd.prefill_requests, *cmd.decode_requests)
+                ],
+            }
+        if prepared.error is not None:
+            return {
+                "status": "unavailable",
+                "reason": "runtime_prepare_failed",
+                "error": prepared.error,
+            }
+        batch = prepared.prefill_batch or prepared.batch
+        plan = prepared.prefill_prepared or prepared.prepared
+        if batch is None or plan is None:
+            return {
+                "status": "unavailable",
+                "reason": "runtime_prepare_not_observed",
+                "phase": "mixed" if cmd.prefill_requests and cmd.decode_requests else (
+                    "prefill" if cmd.prefill_requests else "decode"
+                ),
+            }
+        describe = getattr(self.executor, "describe_prepared_work", None)
+        if not callable(describe):
+            return {
+                "status": "unavailable",
+                "reason": "executor_prepared_work_contract_unavailable",
+            }
+        try:
+            result = describe(batch, plan)
+        except Exception as exc:
+            logger.warning("Prepared-work DFX description failed: %s", exc, exc_info=True)
+            return {
+                "status": "unavailable",
+                "reason": "executor_prepared_work_contract_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if not isinstance(result, dict):
+            return {
+                "status": "unavailable",
+                "reason": "executor_prepared_work_unavailable",
+            }
+        result = dict(result)
+        result.setdefault("buffer_slot", prepared.buffer_slot)
+        result.setdefault("request_ids", list(getattr(batch, "request_ids", ())))
+        return result
+
+    def _describe_last_prefill_work(self, cmd: StepCommand) -> dict | None:
+        """Collect a serial prefill plan after the runner has prepared it."""
+        describe = getattr(self.executor, "describe_last_prefill_work", None)
+        if not callable(describe):
+            return None
+        try:
+            result = describe()
+        except Exception as exc:
+            logger.warning("Serial prefill DFX description failed: %s", exc, exc_info=True)
+            return {
+                "status": "unavailable",
+                "reason": "executor_prefill_work_contract_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if not isinstance(result, dict):
+            return None
+        result = dict(result)
+        result.setdefault("phase", "prefill")
+        result.setdefault(
+            "request_ids",
+            [request.request_id for request in cmd.prefill_requests],
+        )
+        return result
+
+    @staticmethod
+    def _attach_prepared_work(result: StepResult, prepared_work: dict | None) -> StepResult:
+        if not prepared_work:
+            return result
+        return StepResult(
+            new_tokens=result.new_tokens,
+            error=result.error,
+            step_id=result.step_id,
+            num_draft_tokens=result.num_draft_tokens,
+            prepared_work=prepared_work,
+        )
+
     def _device_execution_loop(
         self,
         work_queue: queue.Queue[
@@ -496,6 +601,7 @@ class WorkerProcess:
                 barrier.completed.wait()
                 continue
             assert isinstance(cmd, StepCommand)
+            prepared_work = self._describe_prepared_work(cmd, prepared)
             if getattr(self, "_executor_fatal_error", None) is None:
                 try:
                     self._maintain_eplb(output_work_queue)
@@ -505,11 +611,13 @@ class WorkerProcess:
             if getattr(self, "_executor_fatal_error", None) is not None:
                 if self._release_after_fatal(cmd, release_cache_entries):
                     output_work_queue.put(_CompletedStepOutput(StepResult(new_tokens={}, step_id=cmd.step_id),
-                        buffer_slot=prepared.buffer_slot if prepared is not None else None))
+                        buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                        prepared_work=prepared_work))
                     continue
                 output_work_queue.put(_CompletedStepOutput(
                     StepResult(new_tokens={}, error=self._executor_fatal_error, step_id=cmd.step_id, executor_fatal=True),
                     buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                    prepared_work=prepared_work,
                 ))
                 continue
             try:
@@ -555,6 +663,7 @@ class WorkerProcess:
                     _CompletedStepOutput(
                         self._step_failure(exc, cmd.step_id),
                         buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                        prepared_work=prepared_work,
                     )
                 )
                 continue
@@ -572,12 +681,14 @@ class WorkerProcess:
                     output_work_queue.put(_PendingPrefillOutput(
                         cmd=cmd, scheduled=tuple(cmd.prefill_requests),
                         pending=pending, buffer_slot=prepared.buffer_slot,
+                        prepared_work=prepared_work,
                     ))
                 except Exception as exc:
                     logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
                     output_work_queue.put(_CompletedStepOutput(
                         self._step_failure(exc, cmd.step_id),
                         buffer_slot=prepared.buffer_slot,
+                        prepared_work=prepared_work,
                     ))
                 continue
             if self._can_split_decode_output(cmd, prepared):
@@ -615,6 +726,7 @@ class WorkerProcess:
                             buffer_slot=prepared.buffer_slot,
                             batch=dispatch_batch,
                             started_ns=started_ns,
+                            prepared_work=prepared_work,
                         )
                     )
                 except Exception as exc:
@@ -623,6 +735,7 @@ class WorkerProcess:
                         _CompletedStepOutput(
                             self._step_failure(exc, cmd.step_id),
                             buffer_slot=prepared.buffer_slot,
+                            prepared_work=prepared_work,
                         )
                     )
                 continue
@@ -633,10 +746,15 @@ class WorkerProcess:
                 for request in cmd.decode_requests:
                     self._last_tokens.pop(request.request_id, None)
                 result = self._step_failure(exc, cmd.step_id)
+            if cmd.prefill_requests:
+                serial_prefill_work = self._describe_last_prefill_work(cmd)
+                if serial_prefill_work is not None:
+                    prepared_work = serial_prefill_work
             output_work_queue.put(
                 _CompletedStepOutput(
                     result,
                     buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                    prepared_work=prepared_work,
                 )
             )
 
@@ -670,13 +788,14 @@ class WorkerProcess:
                     work.completed.set()
                 continue
             if isinstance(work, _CompletedStepOutput):
-                result = work.result
+                result = self._attach_prepared_work(work.result, work.prepared_work)
                 buffer_slot = work.buffer_slot
             elif isinstance(work, _PendingDecodeOutput):
                 try:
                     result = self._reclaim_pending_decode(work)
                 finally:
                     self._finish_pending_decode_reclaims(work.scheduled)
+                result = self._attach_prepared_work(result, work.prepared_work)
                 buffer_slot = work.buffer_slot
                 if result.error:
                     self._eplb_reclaim_error = result.error
@@ -685,6 +804,7 @@ class WorkerProcess:
                     result = self._reclaim_pending_prefill(work)
                 finally:
                     self._finish_pending_prefill_reclaims(work.scheduled)
+                result = self._attach_prepared_work(result, work.prepared_work)
                 buffer_slot = work.buffer_slot
                 if result.error:
                     self._eplb_reclaim_error = result.error
@@ -1025,6 +1145,27 @@ class WorkerProcess:
             logger.error(f"Worker step failed: {e}", exc_info=True)
             return self._step_failure(e, cmd.step_id)
 
+    @staticmethod
+    def _command_invocation(cmd: StepCommand) -> DispatchInvocation | None:
+        """Translate IPC identity fields into the batch-level context object."""
+        if not cmd.invocation_id:
+            return None
+        return DispatchInvocation(
+            invocation_id=cmd.invocation_id,
+            step_id=cmd.step_id,
+            execution_slot=cmd.execution_slot,
+            pipeline_generation=cmd.pipeline_generation,
+        )
+
+    def _call_batch_prefill(self, scheduled, runtime_model, new_tokens, **kwargs) -> None:
+        """Call the prefill hook while keeping older test/integration overrides valid."""
+        try:
+            self._batch_prefill(scheduled, runtime_model, new_tokens, **kwargs)
+        except TypeError as exc:
+            if "unexpected keyword argument 'invocation'" not in str(exc):
+                raise
+            self._batch_prefill(scheduled, runtime_model, new_tokens)
+
     def _apply_command_lifecycle(
         self,
         cmd: StepCommand,
@@ -1126,18 +1267,27 @@ class WorkerProcess:
             if cmd.prefill_requests:
                 if prepared_decode is not None and prepared_decode.error is not None:
                     raise RuntimeError(prepared_decode.error)
+                invocation = self._command_invocation(cmd)
                 max_prefill_batch = self.executor.max_prefill_batch_size
                 max_prefill_tokens = getattr(self.executor, "max_prefill_tokens", None)
                 if prepared_decode is not None and prepared_decode.prefill_prepared is not None:
                     # One already packed terminal (possibly mixed-length) prefill.
-                    self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
-                                        prefill_slot=prepared_decode.buffer_slot, prepared=prepared_decode)
+                    self._batch_prefill(
+                        cmd.prefill_requests, runtime_model, new_tokens,
+                        prefill_slot=prepared_decode.buffer_slot,
+                        prepared=prepared_decode,
+                        invocation=invocation,
+                    )
                 elif max_prefill_batch is None and max_prefill_tokens is None:
                     if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
-                        self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
-                                            prefill_slot=prepared_decode.buffer_slot)
+                        self._call_batch_prefill(
+                            cmd.prefill_requests, runtime_model, new_tokens,
+                            prefill_slot=prepared_decode.buffer_slot, invocation=invocation,
+                        )
                     else:
-                        self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens)
+                        self._call_batch_prefill(
+                            cmd.prefill_requests, runtime_model, new_tokens, invocation=invocation,
+                        )
                 else:
                     if max_prefill_batch is not None and max_prefill_batch <= 0:
                         raise ValueError("executor max_prefill_batch_size must be positive")
@@ -1153,10 +1303,14 @@ class WorkerProcess:
                         max_tokens=max_prefill_tokens,
                     ):
                         if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
-                            self._batch_prefill(chunk, runtime_model, new_tokens,
-                                                prefill_slot=prepared_decode.buffer_slot)
+                            self._call_batch_prefill(
+                                chunk, runtime_model, new_tokens,
+                                prefill_slot=prepared_decode.buffer_slot, invocation=invocation,
+                            )
                         else:
-                            self._batch_prefill(chunk, runtime_model, new_tokens)
+                            self._call_batch_prefill(
+                                chunk, runtime_model, new_tokens, invocation=invocation,
+                            )
             if cmd.decode_requests:
                 num_draft_tokens = self._batch_decode(
                     cmd.decode_requests,
@@ -1165,6 +1319,7 @@ class WorkerProcess:
                     prepared_decode=prepared_decode,
                     step_id=cmd.step_id,
                     prefill_requests=len(cmd.prefill_requests),
+                    invocation=self._command_invocation(cmd),
                 )
 
         # Retain the tokens just sampled so a following pipelined decode step can
@@ -1295,6 +1450,7 @@ class WorkerProcess:
         new_tokens: dict[str, list[int]],
         prefill_slot: int | None = None,
         prepared: _PreparedDecodeWork | None = None,
+        invocation: DispatchInvocation | None = None,
     ) -> None:
         with profile_span(
             "WorkerProcess.batch_prefill",
@@ -1304,6 +1460,7 @@ class WorkerProcess:
             batch = (prepared.prefill_batch if prepared is not None
                      else self._make_prefill_batch(scheduled, runtime_model))
             assert batch is not None
+            batch.invocation = invocation
             self._bind_prefill_sampling(batch, scheduled)
             allow_device_greedy_sampling = batch.allow_device_greedy_sampling
             allow_device_topk_sampling = batch.allow_device_topk_sampling
@@ -1405,6 +1562,7 @@ class WorkerProcess:
                     return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)
                 model = self.model_record.runtime_model
                 batch = self._make_prefill_batch(scheduled, model)
+                batch.invocation = self._command_invocation(cmd)
                 with profile_span("WorkerProcess.prepare_prefill", cat="worker",
                                   args={"step_id": cmd.step_id, "buffer_slot": buffer_slot}):
                     plan = self.executor.prepare_prefill(model, batch, buffer_slot=buffer_slot)
@@ -1439,6 +1597,7 @@ class WorkerProcess:
             bind_policy=False,
         )
         batch.prepared_step_id = cmd.step_id
+        batch.invocation = self._command_invocation(cmd)
         batch.token_ids_from_predecessor = all(dr.last_token == PLACEHOLDER_TOKEN for dr in cmd.decode_requests)
         with profile_span(
             "WorkerProcess.prepare_decode",
@@ -1516,6 +1675,7 @@ class WorkerProcess:
         prepared_decode: _PreparedDecodeWork | None = None,
         step_id: int = 0,
         prefill_requests: int = 0,
+        invocation: DispatchInvocation | None = None,
     ) -> dict[str, int]:
         with profile_span(
             "WorkerProcess.batch_decode",
@@ -1532,6 +1692,7 @@ class WorkerProcess:
                 allow_device_greedy_sampling=allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
+            batch.invocation = invocation
             if prepared_decode is None:
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
                 decode_result = self.executor.run_decode(runtime_model, batch)
@@ -1628,6 +1789,14 @@ class WorkerProcess:
             self._constraint_states.clear()
         if hasattr(self, "_accepted_output_lengths"):
             self._accepted_output_lengths.clear()
+        for name in ("_req_cache", "_last_tokens"):
+            mirror = getattr(self, name, None)
+            if mirror is not None:
+                mirror.clear()
+        for name in ("_pending_decode_request_counts", "_pending_prefill_request_counts"):
+            pending = getattr(self, name, None)
+            if pending is not None:
+                pending.clear()
         executor = self.executor
         self.executor = None
         if executor is None:
@@ -1635,7 +1804,15 @@ class WorkerProcess:
 
         close = getattr(executor, "close", None)
         if callable(close):
-            close()
+            try:
+                close()
+            finally:
+                # The mirrors above must not retain request tensors when a
+                # backend close fails partway through native teardown.
+                for name in ("_req_cache", "_last_tokens"):
+                    mirror = getattr(self, name, None)
+                    if mirror is not None:
+                        mirror.clear()
 
     def _sample_result_row(
         self,
