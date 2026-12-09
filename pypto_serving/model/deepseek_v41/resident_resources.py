@@ -1730,45 +1730,103 @@ class V41ResidentResources:
             accepted_tensor = workspace["accepted_ids"]
             sampled_tensor = workspace["last_sampled"]
             widths_tensor = workspace["active_widths"]
+            track_host_engram = (
+                self.engram_host is not None and not self.supports_device_dspark_state
+            )
+            fast_2d = (
+                isinstance(counts_tensor, torch.Tensor)
+                and isinstance(widths_tensor, torch.Tensor)
+                and isinstance(sampled_tensor, torch.Tensor)
+                and isinstance(accepted_tensor, torch.Tensor)
+                and counts_tensor.ndim == 2
+                and widths_tensor.ndim == 2
+                and sampled_tensor.ndim == 2
+                and accepted_tensor.ndim == 3
+                and accepted_tensor.shape[2] >= DSPARK_ROWS_PER_REQUEST
+            )
             accepted, counts, sampled, proposed_counts, raw_updates = [], [], [], [], []
-            for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
-                count = int(self._dspark_output_row(
-                    counts_tensor, rank=rank, row=row, kind="accepted_counts"))
-                if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(
-                        f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
-                    )
-                width = int(self._dspark_output_row(
-                    widths_tensor, rank=rank, row=row, kind="active_widths"))
-                if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
-                    raise ValueError(
-                        f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
-                    )
-                if count > width:
-                    raise ValueError(
-                        f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
-                    )
-                ids = self._dspark_output_row(
-                    accepted_tensor, rank=rank, row=row, kind="accepted_ids")
-                self._validate_dspark_token_row(
-                    ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
-                token_ids = [int(token) for token in ids[:count].tolist()]
-                sampled_token = int(self._dspark_output_row(
-                    sampled_tensor, rank=rank, row=row, kind="last_sampled"))
-                state = self.ledger.owners[request_id]
-                if state.length + count < self.ledger.max_seq_len and sampled_token < 0:
-                    raise ValueError("DSpark sampled token must be nonnegative")
-                proposed_counts.append(width - 1)
-                if state.anchor_token is not None:
-                    raw_updates.append((request_id, state.length, (state.anchor_token, *token_ids[:-1])))
-                accepted.append(token_ids)
-                counts.append(count)
-                sampled.append(sampled_token)
+            if fast_2d:
+                counts_data = counts_tensor.tolist()
+                widths_data = widths_tensor.tolist()
+                sampled_data = sampled_tensor.tolist()
+                accepted_data = accepted_tensor.tolist()
+                max_rank_c, max_row_c = counts_tensor.shape[0], counts_tensor.shape[1]
+                max_rank_w, max_row_w = widths_tensor.shape[0], widths_tensor.shape[1]
+                max_rank_s, max_row_s = sampled_tensor.shape[0], sampled_tensor.shape[1]
+                max_rank_a, max_row_a = accepted_tensor.shape[0], accepted_tensor.shape[1]
+                for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
+                    if not 0 <= rank < max_rank_c or not 0 <= row < max_row_c:
+                        raise ValueError("DSpark accepted_counts rank/row is outside the output")
+                    count = int(counts_data[rank][row])
+                    if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
+                        raise ValueError(
+                            f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        )
+                    if not 0 <= rank < max_rank_w or not 0 <= row < max_row_w:
+                        raise ValueError("DSpark active_widths rank/row is outside the output")
+                    width = int(widths_data[rank][row])
+                    if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                        raise ValueError(
+                            f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        )
+                    if count > width:
+                        raise ValueError(
+                            f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
+                        )
+                    if not 0 <= rank < max_rank_a or not 0 <= row < max_row_a:
+                        raise ValueError("DSpark accepted_ids rank/row is outside the output")
+                    token_ids = [int(token) for token in accepted_data[rank][row][:count]]
+                    if not 0 <= rank < max_rank_s or not 0 <= row < max_row_s:
+                        raise ValueError("DSpark last_sampled rank/row is outside the output")
+                    sampled_token = int(sampled_data[rank][row])
+                    state = self.ledger.owners[request_id]
+                    if state.length + count < self.ledger.max_seq_len and sampled_token < 0:
+                        raise ValueError("DSpark sampled token must be nonnegative")
+                    proposed_counts.append(width - 1)
+                    if track_host_engram and state.anchor_token is not None:
+                        raw_updates.append((request_id, state.length, (state.anchor_token, *token_ids[:-1])))
+                    accepted.append(token_ids)
+                    counts.append(count)
+                    sampled.append(sampled_token)
+            else:
+                for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
+                    count = int(self._dspark_output_row(
+                        counts_tensor, rank=rank, row=row, kind="accepted_counts"))
+                    if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
+                        raise ValueError(
+                            f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        )
+                    width = int(self._dspark_output_row(
+                        widths_tensor, rank=rank, row=row, kind="active_widths"))
+                    if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                        raise ValueError(
+                            f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        )
+                    if count > width:
+                        raise ValueError(
+                            f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
+                        )
+                    ids = self._dspark_output_row(
+                        accepted_tensor, rank=rank, row=row, kind="accepted_ids")
+                    self._validate_dspark_token_row(
+                        ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
+                    token_ids = [int(token) for token in ids[:count].tolist()]
+                    sampled_token = int(self._dspark_output_row(
+                        sampled_tensor, rank=rank, row=row, kind="last_sampled"))
+                    state = self.ledger.owners[request_id]
+                    if state.length + count < self.ledger.max_seq_len and sampled_token < 0:
+                        raise ValueError("DSpark sampled token must be nonnegative")
+                    proposed_counts.append(width - 1)
+                    if track_host_engram and state.anchor_token is not None:
+                        raw_updates.append((request_id, state.length, (state.anchor_token, *token_ids[:-1])))
+                    accepted.append(token_ids)
+                    counts.append(count)
+                    sampled.append(sampled_token)
             if validate_counts is not None:
                 validate_counts(counts)
             for request_id, token in zip(request_ids, sampled, strict=True):
                 self.ledger.owners[request_id].anchor_token = token
-            if self.engram_host is not None:
+            if track_host_engram:
                 for request_id, start_pos, raw_tokens in raw_updates:
                     self.engram_host.host.append_raw_tokens(request_id, start_pos, raw_tokens)
             return DecodeResult(
@@ -1969,7 +2027,7 @@ class V41ResidentResources:
                 sampled.append(sampled_token)
             for request_id, token in zip(request_ids, sampled, strict=True):
                 self.ledger.owners[request_id].anchor_token = token
-            if self.engram_host is not None:
+            if self.engram_host is not None and not self.supports_device_dspark_state:
                 for request_id, start_pos, raw_tokens in raw_updates:
                     self.engram_host.host.append_raw_tokens(request_id, start_pos, raw_tokens)
             return DecodeResult(
