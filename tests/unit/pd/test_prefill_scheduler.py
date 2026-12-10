@@ -15,6 +15,7 @@ from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
+from pypto_serving.serving.sched.scheduler import RequestStatus
 from tests.unit.serving.memory.test_cache_offload import Backend, evict, fixture, warm
 from tests.unit.serving.test_grouped_prefix_cache import _prefill_scheduler, manager, prompt
 
@@ -68,6 +69,31 @@ def test_prefill_waiting_uses_budget_remaining_after_running():
     assert [(step.request, step.num_new_tokens) for step in sched.schedule().scheduled_requests] == [
         (running, 32), (waiting, 32),
     ]
+
+
+def test_wait_for_prefix_keeps_last_slot_for_queue_head(monkeypatch):
+    cache = manager(enabled=True, partitions=1, slots=2)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=2)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, waiting_window=5)
+    running = Request("running", [1] * 128, max_new_tokens=1,
+                      status=RequestStatus.RUNNING, scheduling_held=True, cache_partition=0)
+    sched.requests[running.request_id] = running
+    sched.running.append(running)
+    head = add(sched, "head", [2] * 128)
+    later = add(sched, "later", [3] * 8)
+    calls = []
+
+    def assign(request, token_budget, *, wait_for_prefix=(), finish_only=False):
+        calls.append(request.request_id)
+        if request is head:
+            from pypto_serving.pd.scheduler import _Assignment
+            return _Assignment.WAIT_FOR_PREFIX
+        raise AssertionError("short bypass must preserve the final running slot")
+
+    monkeypatch.setattr(sched, "_try_assign", assign)
+    assert sched.schedule().is_empty
+    assert list(sched.waiting) == [head, later]
+    assert calls == [head.request_id]
 
 
 @pytest.mark.parametrize("window", [1, 5])

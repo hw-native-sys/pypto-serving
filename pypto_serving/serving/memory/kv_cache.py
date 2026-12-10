@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -1006,12 +1007,24 @@ class KvCacheManager:
             target = prefill_target(owner, boundary) if prefill_target is not None else allocation_tokens
             if slots_full or (prefill_target is not None and not target):
                 return False
+            if fixed_target:
+                if not self._fixed_target_history_fits(
+                    history_reusable, candidate_partition, boundary, target,
+                ):
+                    return False
+                return self._prefix_fits_allocation(
+                    {name: values for name, values in tables.items()
+                     if self._group_pools[name].spec.sliding_window is not None},
+                    boundary, owner, target, page_needs_block, prefill=False,
+                )
             return target is None or self._prefix_fits_allocation(
                 tables, boundary, owner, target, page_needs_block, prefill=prefill_target is not None,
             )
 
         check_capacity = (allocation_tokens is not None or prefill_target is not None
                           or candidate_filter is not None)
+        fixed_target = (allocation_tokens is not None and prefill_target is None
+                        and max_candidate <= allocation_tokens)
         for candidate_partition in candidate_partitions:
             slots_full = (
                 request_limit is not None
@@ -1044,17 +1057,29 @@ class KvCacheManager:
                     candidate = min(candidate, len(history) * token_capacity)
 
                 candidate -= candidate % alignment
+                minimum_boundary = 1
+                if fixed_target:
+                    history_reusable = self._history_reusable_counts(
+                        history_blocks, candidate_partition, page_needs_block,
+                    )
+                    minimum = self._minimum_history_boundary(
+                        history_reusable, candidate_partition, candidate, allocation_tokens,
+                    )
+                    if minimum is None:
+                        continue
+                    minimum_boundary = max(minimum_boundary, minimum)
                 candidate_blocks: dict[str, list[KVCacheBlock | None]] = {}
                 if any(self._group_pools[name].spec.is_checkpoint_state for name in selected_names):
                     # State is materialized at sparse publication boundaries, not at
                     # every computed token. Validate only resident joint candidates.
                     keys = () if equivalent or self._group_checkpoints is None else self._group_checkpoints.checkpoints
                     boundaries = {key[1] for key in keys
-                                  if key[0] == candidate_partition and key[1] <= candidate}
-                    boundaries.update(boundary for boundary in shared_checkpoint_boundaries if boundary <= candidate)
+                                  if key[0] == candidate_partition and minimum_boundary <= key[1] <= candidate}
+                    boundaries.update(boundary for boundary in shared_checkpoint_boundaries
+                                      if minimum_boundary <= boundary <= candidate)
                     candidates = sorted(boundaries, reverse=True)
                 else:
-                    candidates = range(candidate, 0, -alignment)
+                    candidates = range(candidate, minimum_boundary - 1, -alignment)
                 candidate = 0
                 for boundary in candidates:
                     candidate = boundary
@@ -1063,6 +1088,8 @@ class KvCacheManager:
                     for name, pool in self._group_pools.items():
                         if name not in expected_names:
                             candidate_blocks[name] = []
+                            continue
+                        if fixed_target and pool.spec.sliding_window is None:
                             continue
                         token_capacity = pool.spec.spec.token_capacity
                         end_block = candidate // token_capacity
@@ -1088,12 +1115,16 @@ class KvCacheManager:
                             break
                         candidate_blocks[name] = selected
 
-                    if (valid and (not check_capacity or eligible(
+                    if valid and (not check_capacity or eligible(
                         candidate_partition, candidate_blocks, candidate, slots_full,
-                    )) and (candidate_filter is None or candidate_filter(
-                        candidate_partition, candidate_blocks, candidate,
-                    ))):
-                        break
+                    )):
+                        if fixed_target:
+                            candidate_blocks.update({
+                                name: blocks[:candidate // self._group_pools[name].spec.spec.token_capacity]
+                                for name, blocks in history_blocks.items()
+                            })
+                        if candidate_filter is None or candidate_filter(candidate_partition, candidate_blocks, candidate):
+                            break
                     candidate = 0
                     if valid and slots_full:
                         break
@@ -1604,13 +1635,55 @@ class KvCacheManager:
     def _prefix_page_needs_block(block):
         return block.ref_cnt == 0
 
+    def _history_reusable_counts(self, history_blocks, partition, needs_block):
+        counts = {}
+        for name, blocks in history_blocks.items():
+            reusable = [0]
+            for block in blocks:
+                reusable.append(reusable[-1] + int(not (
+                    self._prefix_page_needs_block(block) if needs_block is None
+                    else needs_block(partition, block))))
+            counts[name] = reusable
+        return counts
+
+    def _minimum_history_boundary(self, reusable_counts, partition, maximum, token_count):
+        """Find the minimum prefix needed to fit fixed full-history page demand."""
+        boundary = 0
+        for name, pool in self._group_pools.items():
+            if pool.spec.sliding_window is not None:
+                continue
+            target = self._logical_group_blocks(pool, token_count)
+            if target > pool.spec.max_blocks_per_seq:
+                return None
+            needed = target - pool.num_free_blocks_in(partition)
+            if needed <= 0:
+                continue
+            page = pool.spec.spec.token_capacity
+            counts = reusable_counts.get(name, ())
+            limit = min(maximum // page, len(counts) - 1)
+            index = bisect_left(counts, needed, lo=1, hi=limit + 1)
+            if index > limit or counts[index] < needed:
+                return None
+            boundary = max(boundary, index * page)
+        return boundary
+
+    def _fixed_target_history_fits(self, reusable_counts, partition, boundary, token_count):
+        """Check fixed full-history demand using prefix reuse counts."""
+        for name, counts in reusable_counts.items():
+            pool = self._group_pools[name]
+            target = self._logical_group_blocks(pool, token_count)
+            end = min(boundary // pool.spec.spec.token_capacity, len(counts) - 1)
+            if target - counts[end] > pool.num_free_blocks_in(partition):
+                return False
+        return True
+
     def _prefix_fits_allocation(
         self, tables, boundary, partition, token_count, needs_block, *, prefill,
     ):
         if needs_block is None:
             needs_block = lambda owner, block: self._prefix_page_needs_block(block)
-        for name, pool in self._group_pools.items():
-            owned = tables[name]
+        for name, owned in tables.items():
+            pool = self._group_pools[name]
             previous = boundary // pool.spec.spec.token_capacity
             target = self._logical_group_blocks(pool, token_count)
             pinned = not prefill or pool.spec.preserve_prefill_history
@@ -1655,6 +1728,15 @@ class KvCacheManager:
         # requests and equal-length prefix hits from sticking to group 0.
         return self.enable_dplb
 
+    def iter_group_load(self) -> Iterable[tuple[str, int, int]]:
+        """Yield each assigned request once, including restores without an owner."""
+        for request_id, partition in self._group_request_partitions.items():
+            yield request_id, partition, self._group_request_tokens.get(request_id, 0)
+        if self.tiering is not None:
+            for request_id, pending in self.tiering.pending.items():
+                if request_id not in self._group_request_partitions:
+                    yield request_id, pending.partition, pending.tokens
+
     def _rank_group_partitions(
         self, candidates: list[int], token_count: int,
     ) -> list[int]:
@@ -1675,9 +1757,9 @@ class KvCacheManager:
 
         counts = [0] * self.group_partition_count
         tokens = [0] * self.group_partition_count
-        for request_id, partition in self._group_request_partitions.items():
+        for _, partition, length in self.iter_group_load():
             counts[partition] += 1
-            tokens[partition] += self._group_request_tokens.get(request_id, 0)
+            tokens[partition] += length
         short = token_count * sum(counts) <= sum(tokens)
 
         def score(partition):

@@ -227,11 +227,12 @@ admits later requests only if they can finish in the current batch and leave
 a request slot available. The scheduler reassesses the decision at each
 admission attempt and does not pin cache pages while waiting.
 
-On Decode, `--enable-dplb` counts READY and IN_USE reservations as runnable
-pressure. A CONSTRUCTING receiver contributes the fraction of its prompt
-confirmed by chunk handoff. The count and KV length heuristic uses this
-weighted pressure, with total reserved owners and logical lengths breaking
-ties. Every reservation counts fully toward page and slot capacity.
+On Decode, `--enable-dplb` ranks groups by assigned request count for short
+prompts and by assigned KV length for long prompts. Both include reservations
+waiting for Prefill and requests restoring KV before reservation. Ties on the
+primary load use imminent compute pressure. READY and IN_USE reservations
+contribute fully, and CONSTRUCTING reservations contribute their confirmed
+handoff fraction. Every reservation counts fully toward page and slot capacity.
 
 Prefill prefix hits save computation. Decode prefix hits save transfer. The
 D-first reservation and native write completion checks govern both policies.

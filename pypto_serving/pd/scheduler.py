@@ -139,9 +139,13 @@ class PrefillScheduler(Scheduler):
             if admission is _Assignment.ASSIGNED:
                 self.waiting.popleft()
                 continue
+            finish_only = admission is _Assignment.WAIT_FOR_PREFIX
+            if finish_only and len(self.running) + len(self._prepared) + 1 >= self.config.max_num_running_reqs:
+                # A finished Prefill keeps its slot until handoff completes.
+                self._blocked = admission_state
+                return
             for request in islice(self.waiting, 1, self._lookahead + 1):
-                bypass = self._try_assign(request, available,
-                                          finish_only=admission is _Assignment.WAIT_FOR_PREFIX)
+                bypass = self._try_assign(request, available, finish_only=finish_only)
                 if bypass is _Assignment.ASSIGNED:
                     self.waiting.remove(request)
                     self._lookahead -= 1

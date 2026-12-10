@@ -249,6 +249,39 @@ def test_uses_feasible_ddr_prefix_when_equal_hbm_hit_cannot_grow(decode):
     assert tier.tier.counters['loads'] == 2
 
 
+def test_dplb_spreads_distinct_decode_restores_and_reuses_inflight_loads():
+    from tests.unit.pd.test_load_balancing import decode_service
+
+    cache, backend = dplb_cache(), Backend()
+    decode_service(cache)
+    cache.tiering = tier = TieredCache(cache, backend, 200_000)
+    prompts = [list(range(start, start + 33)) for start in range(0, 600, 100)]
+    hashes = [cache.compute_group_block_hashes(tokens) for tokens in prompts]
+    for prefix in hashes:
+        publish_prefix(cache, prefix, 0)
+        tier.progress()
+        tier.progress()
+    evict(cache)
+    backend.hold = True
+
+    def prepare(request, prefix):
+        assert tier.prepare(request, prefix, 33, maximum=32, partitions=(0, 1)) == (False, None)
+        return tier.pending[request].partition
+
+    destinations = [prepare(f"request-{index}", prefix) for index, prefix in enumerate(hashes)]
+    assert [destinations.count(partition) for partition in (0, 1)] == [3, 3]
+    load_count = len(backend.waiting)
+    assert prepare("repeated-prefix", hashes[0]) == destinations[0]
+    assert len(backend.waiting) == load_count
+
+    for future in backend.waiting:
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    for request in tuple(tier.pending):
+        tier.cancel(request)
+    assert not tier.loads
+
+
 @pytest.mark.parametrize('outcome', ['shared', 'unknown'])
 def test_async_shared_restore_cancel_and_unknown(outcome):
     async def run():

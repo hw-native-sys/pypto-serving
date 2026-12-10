@@ -189,6 +189,7 @@ class TieredCache:
         resident_free = Counter()
         if shared_cost is None:
             total = 0
+            fresh_bytes = 0
             fresh_pages = Counter()
             for name, pages in tables.items():
                 for page in pages:
@@ -196,10 +197,12 @@ class TieredCache:
                         total += page.size
                         if (selected, *page.key) not in self.loads:
                             fresh_pages[name] += 1
+                            fresh_bytes += page.size
                     elif token_count is None and page is not None and not page.ref_cnt:
                         resident_free[name] += 1
         else:
             total, fresh_pages = shared_cost
+            fresh_bytes = total  # Shared cost is only used for groups without in-flight loads.
         if not capacity_checked and token_count is not None:
             if not self.cache.can_place_group_prefix(selected, tables, boundary, token_count, fresh_pages):
                 return None
@@ -207,7 +210,7 @@ class TieredCache:
                  count + resident_free[name] + 1 for name, count in fresh_pages.items()):
             return None
         if ranks is not None:
-            return total, ranks[selected]
+            return total, fresh_bytes, ranks[selected]
         return (
             total, sum(fresh_pages.values()), pressure[selected],
             (selected - self.cache._next_group_partition) % self.cache.group_partition_count,
