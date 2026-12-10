@@ -137,9 +137,9 @@ class EngineConfig:
         """Return runtime settings with executor requirements resolved."""
         runtime = self.runtime_config or RuntimeConfig()
         if runtime.chip_runtime == "host_build_graph" and self.executor_cls not in {
-            "PyptoQwen14BExecutor", "PyptoDeepSeekV41Executor",
+            "PyptoQwen14BExecutor", "PyptoDeepSeekV41Executor", "PyptoDeepSeekV4DSparkExecutor",
         }:
-            raise ValueError("HBG requires a Qwen3-14B or DeepSeek V4.1 executor")
+            raise ValueError(f"HBG is unsupported by executor {self.executor_cls}")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
         is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
         homogeneous_prefill_decode = (

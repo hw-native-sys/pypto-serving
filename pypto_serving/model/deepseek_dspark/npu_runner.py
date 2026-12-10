@@ -1681,18 +1681,19 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         # generation is useful for diagnosing the fused decode graph itself.
         decode_dep_gen = os.environ.get("PYPTO_DSPARK_ENABLE_DEP_GEN", "0") == "1"
         decode_chip_swimlane = int(os.environ.get("PYPTO_DSPARK_CHIP_SWIMLANE", "0"))
-        self._decode_run_config = RunConfig(
-            ring_heap=decode_ring_heap,
+        base_config = self._l3_run_config or RunConfig()
+        self._decode_run_config = replace(
+            base_config, ring_heap=decode_ring_heap,
             enable_dep_gen=decode_dep_gen,
             enable_chip_swimlane=decode_chip_swimlane,
         )
         if self.speculative:
             # Markov does not allocate the target's HCA attention partials.
-            self._drafter_run_config = RunConfig(
-                ring_heap=heap if heap is not None else DSPARK_DRAFTER_RING_HEAP
+            self._drafter_run_config = replace(
+                base_config, ring_heap=heap if heap is not None else DSPARK_DRAFTER_RING_HEAP
             )
-            self._markov_run_config = RunConfig(
-                ring_heap=heap if heap is not None else DSPARK_MARKOV_RING_HEAP
+            self._markov_run_config = replace(
+                base_config, ring_heap=heap if heap is not None else DSPARK_MARKOV_RING_HEAP
             )
         record = self._compiled.runtime_model
         if record is None or not self._compiled.l3_callables():

@@ -58,6 +58,9 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         max_requests_explicit=args.max_num_seqs is not None,
     )
     model = selected.configure(options)
+    requested_runtime = getattr(args, "chip_runtime", None)
+    if requested_runtime is not None and model.runtime.chip_runtime != requested_runtime:
+        raise ValueError(f"{model.executor_cls} requires chip runtime {model.runtime.chip_runtime!r}")
     first_group = model.parallel.replica_device_groups[0]
     return EngineConfig(
         model_id=args.served_model_name or model_path.name or model_dir.name,
@@ -98,6 +101,7 @@ def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> 
         kv_offload_bytes=args.kv_offload_bytes,
         kv_offload_backend=args.kv_offload_backend,
         max_num_batched_tokens=selected.default_token_budget if token_budget is None else token_budget,
+        chip_runtime=getattr(args, "chip_runtime", None) or "tensormap_and_ringbuffer",
         bounded_decoder_replay=args.bounded_decoder_replay,
         num_speculative_tokens=selected.num_speculative_tokens,
         prefix_cache_retention_interval=args.prefix_cache_retention_interval,

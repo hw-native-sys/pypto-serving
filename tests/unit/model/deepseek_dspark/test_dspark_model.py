@@ -38,6 +38,22 @@ from pypto_serving.model.deepseek_dspark.npu_runner import (
 )
 
 
+def test_speculative_dispatches_keep_the_configured_ring_sizes():
+    pytest.importorskip("pypto.runtime")
+
+    runner = object.__new__(DSparkModelRunner)
+    runner._compiled = SimpleNamespace(runtime_model=None, num_speculative_tokens=7)
+    runner._resolve_cache_group_specs = lambda *_: [SimpleNamespace(name="ori", max_blocks_per_seq=1)]
+    heap = [4 << 30, 1 << 30, 2 << 30, 1 << 30]
+    runtime = RuntimeConfig(ring_task_window=65536, ring_dep_pool=32768, ring_heap=heap)
+    runner.init_kv_cache("dspark", None, runtime)
+    for profile in (runner._l3_run_config, runner._decode_run_config,
+                    runner._drafter_run_config, runner._markov_run_config):
+        assert profile.ring_task_window == 65536
+        assert profile.ring_dep_pool == 32768
+        assert profile.ring_heap == heap
+
+
 @pytest.mark.parametrize("tp_size", [1, 4])
 @pytest.mark.parametrize("prefill_tokens", [128, 8192])
 @pytest.mark.parametrize("max_seq_len,budget", [(310000, 8530341888), (262144, 8457752576)],

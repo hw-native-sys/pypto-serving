@@ -149,6 +149,7 @@ def _dspark_import_context(
     weight_bank_size: int,
     enable_eplb: bool = False,
     num_redundant_experts: int = 0,
+    hbg_program_context_limit: int = 0,
 ):
     """Import kernels with one node's independent attention and head shapes."""
     old_argv = list(sys.argv)
@@ -181,6 +182,10 @@ def _dspark_import_context(
         # replace config's default EP=8 with the requested topology.
         sys.modules.pop("config", None)
         config = importlib.import_module("config")
+        if hbg_program_context_limit:
+            if not hasattr(config, "HBG_PROGRAM_CONTEXT_LIMIT"):
+                raise RuntimeError("DSpark HBG requires pypto-lib kernels with HBG_PROGRAM_CONTEXT_LIMIT support")
+            config.HBG_PROGRAM_CONTEXT_LIMIT = hbg_program_context_limit
         config.EP = layout.ranks
         config.TP = layout.tp_size
         config.DP = layout.partitions
@@ -260,15 +265,6 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
                 logical_experts=256, ranks=cache_ranks, tp_size=tp_size, execution_role=execution_role,
             )
         self._embedding_cache: dict[str, torch.Tensor] = {}
-        # The persistent JIT cache is resolved by PyPTO through the run config
-        # policy; an explicit build dir stays a diagnostic/output request.
-        self._compiler = KernelCompiler(
-            run_config=build_pypto_run_config(
-                platform=self._platform,
-                device_ids=self._device_ids,
-                pypto_build_dir=self._pypto_build_dir,
-            ),
-        )
 
     @property
     def eplb_enabled(self) -> bool:
@@ -487,7 +483,16 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
         eplb_transfer = None
         rope: DSparkRopeTables | None = None
         if self._compile_kernels:
-            modules = self._load_kernel_modules(layout, speculative=speculative)
+            self._compiler = KernelCompiler(run_config=build_pypto_run_config(
+                platform=self._platform,
+                device_ids=self._device_ids,
+                pypto_build_dir=self._pypto_build_dir,
+                runtime=model.runtime.chip_runtime,
+            ))
+            modules = self._load_kernel_modules(
+                layout, speculative=speculative,
+                hbg_program_context_limit=model.runtime.max_seq_len if model.runtime.chip_runtime == "host_build_graph" else 0,
+            )
             if eplb_placement is not None:
                 from pypto_serving.model.deepseek_dspark.eplb_abi import validate_kernel_contract
 
@@ -629,7 +634,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
             raise ValueError("DSpark speculation requires a positive dspark_markov_rank")
 
     def _load_kernel_modules(
-        self, layout: DSparkCacheLayout, *, speculative: bool = False
+        self, layout: DSparkCacheLayout, *, speculative: bool = False, hbg_program_context_limit: int = 0
     ) -> dict[str, object]:
         """Import the DSpark pypto-lib modules with the canonical shapes frozen."""
         pypto_lib_root = self._kernel_dir.parents[1]
@@ -638,6 +643,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
             pypto_lib_root=pypto_lib_root,
             layout=layout,
             weight_bank_size=DSPARK_FWD_NUM_LAYERS,
+            hbg_program_context_limit=hbg_program_context_limit,
             enable_eplb=self._eplb_config.enabled,
             num_redundant_experts=self._eplb_config.num_redundant_experts,
         ):
