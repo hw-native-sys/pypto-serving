@@ -167,6 +167,8 @@ def test_decode_retry_retires_the_attempt_before_requeue(outcome):
             assert response.status_code == {"release": 200, "cancel": 499, "unconfirmed": 503}[outcome]
             if outcome == "unconfirmed":
                 assert json.loads(response.body)["code"] == "pd_retirement_unconfirmed"
+            assert router.registry.total_routed() == 1
+            assert sum(state.routed for state in router.registry.states) == 2 * len(attempts)
             assert not queue
             assert_idle(router)
     asyncio.run(run())
@@ -269,10 +271,13 @@ def test_health_cycle_is_bounded_when_a_probe_hangs(monkeypatch):
     asyncio.run(run())
 
 
-def test_pool_rotation_health_and_new_boot():
+@pytest.mark.parametrize("provider", ("mooncake", "fabric_v2"))
+def test_pool_rotation_health_and_new_boot(provider):
     async def run():
         cfg = config(2, 2)
+        cfg = replace(cfg, pd_options={**cfg.pd_options, "provider": provider})
         peers = Peers(cfg)
+        peers.nodes = {name: msgspec.structs.replace(node, provider=provider) for name, node in peers.nodes.items()}
         router = peers.router(cfg)
         async with router.app.router.lifespan_context(router.app):
             assert (await router._health()).status_code == 200
@@ -289,7 +294,12 @@ def test_pool_rotation_health_and_new_boot():
             await router.health.probe_once()
             with pytest.raises(ValueError):
                 old.check(router.proxy.nodes["p0"], "prefill")
-            assert all(p.node_id == "p1" for p, _ in router.proxy.pairs())
+            available = {(p.node_id, d.node_id) for p, d in router.proxy.pairs()}
+            if provider == "mooncake":
+                assert available == {("p1", "d0"), ("p1", "d1")}
+            else:
+                assert len(available) == 4
+                assert not any(path.endswith("/link") for _, path in peers.calls)
             peers.link_hold.set()
             while router.proxy.link_checks:
                 await asyncio.gather(*router.proxy.link_checks.values())
@@ -356,6 +366,8 @@ def test_prefill_replay_requires_cancellation_and_a_healthy_route(case):
                 assert "old" not in body and body.count("answer") == 1
             else:
                 assert response.status_code == (499 if case == "client_left" else 503)
+            assert router.registry.total_routed() == 1
+            assert sum(state.routed for state in router.registry.states) == 2 * len(attempts)
             assert_idle(router)
     asyncio.run(run())
 
