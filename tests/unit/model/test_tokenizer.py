@@ -101,7 +101,13 @@ def test_qwen38_checkpoint_keeps_the_generic_adapter_and_no_tool_parser(tmp_path
     (tmp_path / "config.json").write_text(json.dumps(_QWEN38_CONFIG))
     (tmp_path / "tokenizer.json").write_text("{}")
     adapter = TransformersTokenizerAdapter(tokenizer=object())
-    monkeypatch.setattr(TransformersTokenizerAdapter, "from_tokenizer_file", lambda path: adapter)
+
+    @classmethod
+    def fake_from_tokenizer_file(cls, path):
+        assert cls is TransformersTokenizerAdapter
+        return adapter
+
+    monkeypatch.setattr(TransformersTokenizerAdapter, "from_tokenizer_file", fake_from_tokenizer_file)
 
     # Assert the premise too: without this the test would pass for the wrong reason if
     # detection ever stopped recognising the family.
