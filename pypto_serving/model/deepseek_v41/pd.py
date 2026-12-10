@@ -20,6 +20,8 @@ from pypto_serving.pd.protocol import Component, Contract, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import HISTORY_BACKINGS, packed_source_span
+from .dspark_resources import DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_DRAFT_WINDOW
+from .dspark_runtime import DSPARK_SPECULATIVE_TOKENS
 
 
 STATE = "compressor"
@@ -65,6 +67,7 @@ COMPONENTS = (Component("window", "window", "window"), *(
     Component(f"{group}_{field}", group, group)
     for group in ("c2a", "c1a") for field in HISTORY_FIELDS
 ), Component(STATE, STATE, STATE, True))
+DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, True)
 
 
 class V41Adapter:
@@ -91,19 +94,25 @@ class V41Adapter:
         if engine.platform != "a5" or len(engine.worker_device_ids()) not in (4, 8):
             raise ValueError("V4.1 PD requires four or eight A5 devices per node")
         runtime = engine.runtime_config
-        if runtime.num_speculative_tokens or engine.enable_prefix_cache or runtime.kv_offload_bytes:
-            raise ValueError("V4.1 PD currently requires K0 with Prefix Cache and DDR offload disabled")
+        if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
+            raise ValueError("V4.1 PD requires K0 or DSpark K3")
+        if engine.enable_prefix_cache or runtime.kv_offload_bytes:
+            raise ValueError("V4.1 PD requires Prefix Cache and DDR offload disabled")
         if config.provider != "fabric_v2":
             raise ValueError("V4.1 PD requires the fabric_v2 provider")
-        return 0, {}
+        return runtime.num_speculative_tokens, {}
 
     @staticmethod
     def contract(model, geometry):
         by_name = {item.name: item for item in geometry}
-        if by_name.keys() != {component.name for component in COMPONENTS} or len(by_name) != len(geometry):
+        draft = by_name.get(DSPARK_DRAFT_WINDOW)
+        components = COMPONENTS if draft is None else (*COMPONENTS, DRAFT_COMPONENT)
+        if by_name.keys() != {component.name for component in components} or len(by_name) != len(geometry):
             raise ValueError("V4.1 transfer geometry must cover all cache fields")
-        layout = digest(("v41-packed-pending-pair-v1", tuple(by_name[c.name].layout for c in COMPONENTS)))
-        return Contract("deepseek-v4.1-flash", model, layout, COMPONENTS)
+        if draft is not None and draft.blocks < V41Adapter.state_slot_capacity(geometry):
+            raise ValueError("V4.1 draft window must cover all request state slots")
+        layout = digest(("v41-packed-pending-pair-v1", tuple(by_name[c.name].layout for c in components)))
+        return Contract("deepseek-v4.1-flash", model, layout, components)
 
     @staticmethod
     def worker_factory(**kwargs):
@@ -116,6 +125,10 @@ class V41Extension:
     def __init__(self, *, settings, runner, progress_channel=None):
         self.runner = runner
         self.ranks, self.tp = runner.plan.placement.dp_size, 1
+        self.use_dspark = runner.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+        self.reserve_state_requires_drain = self.use_dspark
+        if self.use_dspark:
+            self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
         self._source_slots = {}
         self._source_lock = Lock()
@@ -134,7 +147,16 @@ class V41Extension:
         return cache_regions(self.runner.resources.cache.plan, self.runner.bindings.cache_groups)
 
     def geometry(self):
-        return tuple(region.geometry for region in self.region_specs.values())
+        geometry = tuple(region.geometry for region in self.region_specs.values())
+        if not self.use_dspark:
+            return geometry
+        tensor = self.runner.resources.dspark_cache.window_cache
+        _, layers, pages, rows, *tail = tensor.shape
+        slots, remainder = divmod(pages, DSPARK_DRAFT_PAGES_PER_SLOT)
+        if remainder:
+            raise ValueError("V4.1 draft window must contain whole request slots")
+        return (*geometry, Geometry(DSPARK_DRAFT_WINDOW, tuple(range(layers)), slots,
+                                    rows * DSPARK_DRAFT_PAGES_PER_SLOT, prod(tail), str(tensor.shards[0].dtype)))
 
     def regions(self):
         if self._regions is None:
@@ -147,6 +169,8 @@ class V41Extension:
                 shards = tuple(worker.view_tensor(shard, region.shape, byte_offset=region.offset, worker_id=rank)
                                for rank, shard in enumerate(base.shards))
                 regions[name] = StackedDeviceTensor(shards, (self.ranks, *region.shape), base.worker_ids)
+            if self.use_dspark:
+                regions[DSPARK_DRAFT_WINDOW] = self.runner.resources.dspark_cache.window_cache
             self._regions = regions
         return self._regions
 
@@ -190,6 +214,8 @@ class V41Extension:
                 if runner.resources.engram_host is not None:
                     runner.resources.engram_host.host.seed_continuation(request, tokens)
                 ledger.commit_import(request, tokens, value["pages"], value["hit"])
+                if self.use_dspark:
+                    runner.finalize_prefill((request,), (value["first_token"],))
                 return None
             if operation == "discard_state":
                 runner.release_finished_requests((value,))

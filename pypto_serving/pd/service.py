@@ -476,7 +476,7 @@ class Service:
                 if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
                     try:
                         entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
-                            request=request, tokens=entry.continuation.tokens,
+                            request=request, tokens=entry.continuation.tokens, first_token=plan.first_token,
                             pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
                         await asyncio.shield(entry.state_task)
                     except Exception as exc:
