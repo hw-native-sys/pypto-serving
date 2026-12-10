@@ -458,7 +458,11 @@ def test_status_reads_current_lease_without_changing_cache():
     assert s.status("missing")["reservation"] == {"present": False, "state": None}
 
 
-def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
+@pytest.mark.parametrize("retirement", ["stop", "late_completion", "completion_race", "expiry"])
+def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
+    if retirement in ("completion_race", "expiry"):
+        monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", 0)
+
     async def run():
         s, p, d = service()
         cancelled = Binding.create(p, d, {})
@@ -467,19 +471,58 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
             s.register_http(cancelled, {})
         binding = Binding.create(p, d, {})
         entry = s.register_http(binding, {})
+        entry.response_closed = retirement != "expiry"
+        entry.state_task = asyncio.create_task(asyncio.sleep(0))
+        s.worker = AsyncMock()
         entry.reservation = s.cache.reserve_group_cache(binding.request, binding.request, 256, prompt_token_count=128)
         s.cache.authorize_group_cache_write(binding.request)
-        entry.pending = Plan(binding, "continuation", 0, 0, 128, True, ((0, 0),), (), ((0, "kv"),))
+        entry.pending = Plan(binding, "continuation", 0, 0, 64, False, ((0, 0),),
+                             (Copy("kv", 0, 0, 0, 0, 64),), ((0, "kv"),))
         entry.pending_digest = digest(entry.pending)
+        permit = entry.transfer_permit = "in:" + entry.pending_digest
+        completion = dict(binding=msgspec.to_builtins(binding),
+                          completion=msgspec.to_builtins(Completion(entry.pending_digest, entry.pending.units)))
+        pool = s.cache._group_pools["kv"]
+        queue = pool.free_queues[0]
+        first_free = queue.head
         s.fail(entry, TransferError("native result unknown", uncertain=True))
+        timer = entry.quarantine_task
+        s.fail(entry, TransferError("duplicate unknown", uncertain=True))
+        assert entry.quarantine_task is timer
         await s.abort(entry)
         status = s.status(binding.request)
         assert status["reservation"]["state"] == "QUARANTINED" and status["handoff"]["uncertain"]
         assert not status["execution"]["source_stop_confirmed"] and status["handoff"]["confirmed_end"] == 0
         with pytest.raises(RuntimeError, match="native writer"):
             s.cache.release_group_cache(binding.request)
-        await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
+        if retirement == "stop":
+            await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
+        if retirement in ("late_completion", "completion_race"):
+            if retirement == "completion_race":
+                async def worker(operation, _):
+                    if operation == "release_write":
+                        # The expiry task runs before the permit-release reply.
+                        await asyncio.wait_for(timer, 1)
+                s.worker.side_effect = worker
+            await s.control(p, (), "complete", completion)
+        await asyncio.wait_for(timer, 1)
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
+        assert binding.request in s.terminal and not s.requests
+        assert entry.source_done.is_set() == (retirement != "expiry")
+        assert queue.head is first_free
+        block = queue.tail
+        for block_id in reversed(entry.reservation.writable_block_ids_by_group["kv"]):
+            assert block.block_id == block_id and block.ref_cnt == 0 and block.block_hash is None
+            block = block.prev_free
+        commands = [call.args for call in s.worker.await_args_list]
+        assert commands == ([] if retirement == "expiry" else [("release_write", dict(key=permit))]) + [
+            ("discard_state", binding.request)]
+        assert entry.transfer_permit == (permit if retirement == "expiry" else None)
+        if retirement == "expiry":
+            with pytest.raises(ValueError, match="terminal"):
+                await s.control(p, (), "complete", completion)
+            with pytest.raises(RuntimeError, match="uncertain handoffs"):
+                await s.close()
     asyncio.run(run())
 
 
@@ -583,9 +626,9 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
         expected = PrefillReplay if failure == "drained" else RuntimeError
         with pytest.raises(expected) as caught:
             await asyncio.wait_for(source.prefill(sending, entry.continuation, destination.node), 3)
-        assert isinstance(caught.value, PrefillReplay) == (failure == "drained")
+        assert isinstance(caught.value, PrefillReplay) == (failure in ("drained", "unknown"))
         if failure == "unknown":
-            assert source.gated and destination.is_ready() and request in source.pins.active
+            assert caught.value.uncertain and source.gated and destination.is_ready() and request in source.pins.active
             assert case.d.group_cache_reservation(request).state.value == "QUARANTINED"
             local_retired.set()
             return

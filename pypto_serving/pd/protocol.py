@@ -20,6 +20,7 @@ MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
 PREFILL_REPLAY = "pd_prefill_replay"
+PREFILL_REPLAY_UNCERTAIN = "pd_prefill_replay_uncertain"
 
 
 class CapacityExhausted(RuntimeError):

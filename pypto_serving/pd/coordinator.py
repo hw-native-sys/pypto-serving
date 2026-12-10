@@ -21,7 +21,8 @@ from pydantic import TypeAdapter
 from starlette.requests import ClientDisconnect
 
 from pypto_serving.tools.observe import record
-from .protocol import CLOSING_HEADER, DECODE_RESERVATION, PREFILL_REPLAY, Binding, MAX_FRAME, Node, VERSION, decode
+from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN,
+                       Binding, MAX_FRAME, Node, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
 from pypto_serving.router.http import (
     SESSION_HEADER, Retirement, RouterError, close_requests, error_response, failure,
@@ -51,7 +52,9 @@ class _RouterAtCapacity(RouterError):
 
 
 class _PrefillReplay(RouterError):
-    pass
+    def __init__(self, code, response):
+        super().__init__(503, code, response.text, response)
+        self.uncertain = code == PREFILL_REPLAY_UNCERTAIN
 
 
 def _reservation_timeout():
@@ -67,8 +70,9 @@ def _upstream_error(response, *, before_placement, request_id):
         if isinstance(body, dict):
             if before_placement and body.get("code") == "capacity_exhausted" and body.get("stage") == DECODE_RESERVATION:
                 return _DecodeAtCapacity(503, "capacity_exhausted", response.text, response)
-            if body.get("code") == PREFILL_REPLAY and body.get("request_id") == request_id:
-                return _PrefillReplay(503, PREFILL_REPLAY, response.text, response)
+            code = body.get("code")
+            if code in (PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN) and body.get("request_id") == request_id:
+                return _PrefillReplay(code, response)
     return RouterError(response.status_code, "upstream_error", response.text, response)
 
 
@@ -359,8 +363,9 @@ class PDCoordinator:
                 try:
                     return await self._attempt(request, path, owner, payload, session_id, waiter, deadline,
                                                replay=replay)
-                except _PrefillReplay:
-                    queue.released()  # Prefill already confirmed the old Decode lease was retired.
+                except _PrefillReplay as exc:
+                    if not exc.uncertain:
+                        queue.released()  # Prefill confirmed the old Decode lease was retired.
                     if replay or self.closing or loop.time() >= deadline:
                         raise
                     self.active[owner] = None
@@ -508,7 +513,10 @@ class PDCoordinator:
                     await asyncio.gather(disconnected, return_exceptions=True)
             result = await p_task
             if result.status_code != 200:
-                raise _upstream_error(result, before_placement=not placed, request_id=binding.request)
+                error = _upstream_error(result, before_placement=not placed, request_id=binding.request)
+                if isinstance(error, _PrefillReplay) and error.uncertain and self.nodes.get(p.node_id) == p:
+                    self._unready(p.node_id)  # The current Prefill owner has gated itself.
+                raise error
             try:
                 valid = result.json() == {"request": binding.request, "status": "ready"}
             except ValueError:
@@ -631,5 +639,5 @@ class PDCoordinator:
         except BaseException as exc:
             await retirement.wait()
             if isinstance(exc, (_DecodeAtCapacity, _PrefillReplay)) and not retired:
-                raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be retired") from exc
+                raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be cancelled") from exc
             raise

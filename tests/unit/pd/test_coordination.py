@@ -19,7 +19,8 @@ import msgspec
 import pytest
 from starlette.requests import Request
 
-from pypto_serving.pd.protocol import DECODE_RESERVATION, PREFILL_REPLAY, Binding, Component, Contract, Node, Topology
+from pypto_serving.pd.protocol import (DECODE_RESERVATION, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN,
+                                      Binding, Component, Contract, Node, Topology)
 from pypto_serving.pd.reservation_queue import ReservationQueue, ReservationWaiter
 from pypto_serving.router.app import ServingRouter
 from pypto_serving.router.config import ReplicaSpec, RouterConfig
@@ -300,10 +301,14 @@ def test_pool_rotation_health_and_new_boot():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("retired", [True, False])
-def test_sse_replays_only_after_retirement(retired):
+@pytest.mark.parametrize("case", ["drained", "abort_failed", "uncertain", "uncertain_json",
+                                   "uncertain_abort_failed", "no_spare", "client_left", "fails_again"])
+def test_prefill_replay_requires_cancellation_and_a_healthy_route(case):
     async def run():
-        cfg = config()
+        uncertain = case not in ("drained", "abort_failed")
+        cfg = config(p=2 if uncertain and case != "no_spare" else 1)
+        stream = case != "uncertain_json"
+        disconnect = asyncio.Event()
         attempts, aborts = [], set()
 
         class ReplayPeers(Peers):
@@ -311,27 +316,47 @@ def test_sse_replays_only_after_retirement(retired):
                 name, path = req.url.host, req.url.path
                 if path.endswith("/abort"):
                     aborts.add(name)
-                if path == "/v1/completions" and name == "p0":
+                    if case == "client_left":
+                        disconnect.set()
+                if path == "/v1/completions":
                     binding = json.loads(req.headers["x-pd-context"])["binding"]
-                    attempts.append(binding)
-                    if len(attempts) == 1:
-                        return httpx.Response(503, json={"code": PREFILL_REPLAY, "request_id": binding["request"]})
-                    assert aborts == {"p0", "d0"} and binding["retry_prefill"]
-                    assert binding["request"] != attempts[0]["request"]
+                    if name.startswith("p"):
+                        attempts.append(binding)
+                        if len(attempts) == 1:
+                            if uncertain:
+                                self.nodes[name] = msgspec.structs.replace(self.nodes[name], healthy=False)
+                            code = PREFILL_REPLAY_UNCERTAIN if uncertain else PREFILL_REPLAY
+                            return httpx.Response(503, json={"code": code, "request_id": binding["request"]})
+                        old = attempts[0]
+                        assert aborts == {old["prefill"][0], "d0"} and binding["retry_prefill"]
+                        assert binding["request"] != old["request"]
+                        if uncertain:
+                            assert binding["prefill"] != old["prefill"]
+                            assert router.proxy.reservations.generation == generation
+                        if case == "fails_again":
+                            return httpx.Response(503, json={"code": PREFILL_REPLAY_UNCERTAIN,
+                                                            "request_id": binding["request"]})
+                    elif stream and not binding["retry_prefill"]:
+                        return httpx.Response(200, text='data: {"old":true}\n\ndata: [DONE]\n\n')
                 return await super().handle(req)
 
         peers = ReplayPeers(cfg)
-        peers.abort_status = 200 if retired else 503
+        peers.abort_status = 503 if case in ("abort_failed", "uncertain_abort_failed") else 200
         router = peers.router(cfg)
         async with router.app.router.lifespan_context(router.app):
-            response = await router.proxy.forward(request({"stream": True}), "/v1/completions")
-            assert len(attempts) == (2 if retired else 1)
-            if retired:
+            while router.proxy.link_checks:
+                await asyncio.gather(*router.proxy.link_checks.values())
+            generation = router.proxy.reservations.generation
+            response = await router.proxy.forward(request({"stream": stream}, disconnect), "/v1/completions")
+            success = case in ("drained", "uncertain", "uncertain_json")
+            assert len(attempts) == (2 if success or case == "fails_again" else 1)
+            if success:
                 assert response.status_code == 200
-                body = "".join([part async for part in response.body_iterator])
-                assert body.count("answer") == 1
+                body = "".join([part async for part in response.body_iterator]) if stream else response.body.decode()
+                assert "old" not in body and body.count("answer") == 1
             else:
-                assert response.status_code == 503
+                assert response.status_code == (499 if case == "client_left" else 503)
+            assert_idle(router)
     asyncio.run(run())
 
 

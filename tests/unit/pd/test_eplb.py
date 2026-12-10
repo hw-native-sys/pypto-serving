@@ -239,7 +239,11 @@ def test_partial_installation_stops_compute_and_new_dma_but_allows_confirmed_ret
     asyncio.run(run())
 
 
-def test_uncertain_dma_keeps_receiver_permit_and_quarantined_cache_until_stop(monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, expired):
+    if expired:
+        monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", 0)
+
     async def run():
         case = handoff(128, d_tp=4)
         case.entry.chunk = case.entry.end = 0
@@ -269,8 +273,16 @@ def test_uncertain_dma_keeps_receiver_permit_and_quarantined_cache_until_stop(mo
             await control("abort", stopped=False)
             assert case.destination.cache.group_cache_reservation(plan.binding.request).state.value == "QUARANTINED"
             assert destination.gate.permits and not destination.gate.enter(0)
-            await control("abort", stopped=True)
-            assert not destination.gate.permits
+            if expired:
+                await asyncio.wait_for(case.entry.quarantine_task, 1)
+                assert destination.gate.permits == {"in:" + digest(plan)}
+                assert not destination.gate.enter(0)
+                replacement = "in:" + "0" * 64
+                assert destination.gate.reserve(replacement)
+                destination.gate.release(replacement)
+            else:
+                await control("abort", stopped=True)
+                assert not destination.gate.permits
             assert case.destination.cache.group_cache_reservation(plan.binding.request) is None
         finally:
             for observer in observers:
@@ -279,6 +291,7 @@ def test_uncertain_dma_keeps_receiver_permit_and_quarantined_cache_until_stop(mo
             source.jobs.clear()
             source.gate.permits.clear()
             source.uncertain = False
+            destination.gate.permits.clear()
             for runtime in runtimes:
                 runtime.close()
     asyncio.run(run())

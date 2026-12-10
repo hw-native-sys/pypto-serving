@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+QUARANTINE_RECLAIM_SECONDS = 600
 
 
 class NodeUnavailable(RuntimeError):
@@ -40,8 +41,10 @@ class NodeUnavailable(RuntimeError):
 
 
 class PrefillReplay(TransferError):
-    def __init__(self, request_id):
-        super().__init__("Prefill transfer failed after a confirmed native drain")
+    def __init__(self, request_id, *, uncertain=False):
+        message = ("Prefill transfer completion is unknown" if uncertain
+                   else "Prefill transfer failed after a confirmed native drain")
+        super().__init__(message, uncertain=uncertain)
         self.request_id = request_id
 
 
@@ -83,6 +86,8 @@ class Request:
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
     transfer_permit: str | None = None
+    quarantine_task: asyncio.Task | None = None
+    quarantine_expired: bool = False
 
 
 class Service:
@@ -99,6 +104,7 @@ class Service:
         self.registry = None
         self.gated = False
         self.closing = False
+        self.unconfirmed_reclaim = False
         self.listener = None
         self.connections = set()
         self.link_lock = asyncio.Lock()
@@ -479,7 +485,7 @@ class Service:
 
     async def _retire_disconnected(self, closed):
         lost = [entry for entry in self.requests.values()
-                if entry.control_closed is closed and not entry.source_done.is_set()]
+                if entry.control_closed is closed and not (entry.source_done.is_set() or entry.quarantine_expired)]
         for entry in lost:
             self.fail(entry, TransferError("peer control lost", uncertain=self._write_pending(entry)))
         results = await asyncio.gather(*(self.abort(entry) for entry in lost), return_exceptions=True)
@@ -590,19 +596,18 @@ class Service:
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
+            entry.pending = entry.pending_digest = None  # Record native completion before the worker RPC yields.
             await self.release_transfer_permit(entry)
-            entry.pending = None
-            entry.pending_digest = None
             entry.chunk += 1
             entry.end = plan.end
             entry.completion_source = "sender_completion" if plan.copies else "empty_plan"
             self.observe("completion", entry, plan_digest=completion.plan_digest, end=entry.end)
+            if (plan.final or entry.quarantine_task is not None) and (entry.cancelled or entry.error is not None):
+                # A late completion drains the only authorized chunk. Abort
+                # prevents subsequent chunks and skips publishing the old KV.
+                await self.abort(entry, stopped=True)
+                return {}
             if plan.final:
-                if entry.cancelled or entry.error is not None:
-                    # The validated final completion is now proof that deferred
-                    # cancellation can retire the reservation and state.
-                    await self.abort(entry, stopped=True)
-                    return {}
                 self.cache.commit_group_cache(request, valid_from=plan.valid_from)
                 # Final coverage and definitive native completion close this
                 # binding's write sequence; P-local retirement is independent.
@@ -744,6 +749,9 @@ class Service:
                 # The source can only write this Plan's fenced lease. Other
                 # Decode requests can use disjoint pages and state slots.
                 self.cache.quarantine_group_cache(entry.binding.request)
+                entry.error = PrefillReplay(entry.binding.request, uncertain=True)
+                if entry.quarantine_task is None:
+                    entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
             else:
                 self.gated = True
                 if self.cache.tiering is not None:
@@ -751,7 +759,21 @@ class Service:
         self.observe("request.error", entry, error=type(error).__name__,
                      uncertain=isinstance(error, TransferError) and error.uncertain)
 
-    async def abort(self, entry, stopped=False):
+    async def _expire_quarantine(self, entry):
+        try:
+            await asyncio.wait_for(entry.source_done.wait(), QUARANTINE_RECLAIM_SECONDS)
+        except asyncio.TimeoutError:
+            if entry.source_done.is_set() or not self._write_pending(entry):
+                return
+            request = entry.binding.request
+            logger.warning("reclaiming PD quarantine after %ss without native stop proof request=%s",
+                           QUARANTINE_RECLAIM_SECONDS, request)
+            try:
+                await self.abort(entry, quarantine_expired=True)
+            except Exception:
+                logger.exception("PD quarantine expiry failed request=%s", request)
+
+    async def abort(self, entry, stopped=False, *, quarantine_expired=False):
         entry.cancelled = True
         if self.cache.tiering is not None:
             self.cache.tiering.cancel(entry.binding.request)
@@ -764,22 +786,28 @@ class Service:
             return
         entry.prepared.set()
         entry.transferred.set()
-        if not stopped and self._write_pending(entry):
+        if not (stopped or quarantine_expired) and self._write_pending(entry):
             # HTTP cancellation is not proof for an authorized, pending Plan.
             return
-        entry.source_done.set()
+        entry.quarantine_expired |= quarantine_expired
+        self.unconfirmed_reclaim |= quarantine_expired
+        if stopped or not entry.quarantine_expired:
+            entry.source_done.set()
         entry.pending = entry.pending_digest = None
+        if stopped or not entry.quarantine_expired:
+            # Expiry reclaims the request lease while maintenance remains fenced.
+            await self.release_transfer_permit(entry)
         reservation = self.cache.group_cache_reservation(entry.binding.request)
-        await self.release_transfer_permit(entry)
         if reservation is not None:
             if entry.binding.request in self.core.scheduler.requests:
                 await self.core.abort_request(entry.binding.request)
             else:
-                self.cache.release_group_cache(entry.binding.request, confirmed_stopped=True)
+                self.cache.release_group_cache(entry.binding.request, confirmed_stopped=entry.source_done.is_set(),
+                                               quarantine_expired=entry.quarantine_expired)
                 self.cache.retire_group_cache_reservation(entry.binding.request)
         if not entry.admitted:
             await self.discard_state(entry)
-        if entry.response_closed or not entry.http.is_set():
+        if entry.quarantine_expired or entry.response_closed or not entry.http.is_set():
             self.finish(entry)
 
     async def discard_state(self, entry):
@@ -970,7 +998,7 @@ class Service:
                              and not (isinstance(exc, TransferError) and not exc.uncertain))
                 replay = False
                 if uncertain:
-                    self.fail(entry, TransferError("source completion unknown", uncertain=True))
+                    self.fail(entry, PrefillReplay(request, uncertain=True))
                 else:
                     self.fail(entry, exc if isinstance(exc, Exception) else ValueError("request cancelled"))
                     if request in self.pins.active:
@@ -988,9 +1016,13 @@ class Service:
                     ack = await call("abort", stopped=not uncertain, retry_prefill=replay)
                 except Exception:
                     logger.warning("sender stop confirmation failed request=%s", request, exc_info=True)
+                    if uncertain:
+                        await self.peers.retire(peer.key)  # Let Decode quarantine any unacknowledged Plan.
                 else:
                     if replay and ack.get("retired") is True and not entry.cancelled:
                         raise PrefillReplay(request) from exc
+                if uncertain:
+                    raise entry.error from exc
                 raise
             finally:
                 if request not in self.pins.active:
@@ -1073,7 +1105,7 @@ class Service:
             if retiring:
                 await asyncio.wait_for(asyncio.shield(asyncio.gather(*retiring, return_exceptions=True)),
                                        self.config.handoff_timeout)
-        if self.requests or self.pins.active or self.gated or self.probe_writer is not None:
+        if self.requests or self.pins.active or self.gated or self.probe_writer is not None or self.unconfirmed_reclaim:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.role == "prefill":
             await self.worker("release")
