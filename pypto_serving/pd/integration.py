@@ -33,8 +33,8 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, PREFILL_REPLAY, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+from .protocol import (CLOSING_HEADER, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding,
+                       CapacityExhausted, Continuation, Node, NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, PrefillReplay, Service
 from .transfer import TransferError, supports_link_probe
@@ -151,7 +151,8 @@ class Server(ServingServer):
 
     @staticmethod
     async def prefill_replay(request, exc):
-        return JSONResponse(dict(object="error", code=PREFILL_REPLAY, message=str(exc),
+        code = PREFILL_REPLAY_UNCERTAIN if exc.uncertain else PREFILL_REPLAY
+        return JSONResponse(dict(object="error", code=code, message=str(exc),
                                  request_id=exc.request_id), status_code=503)
 
     def _register_routes(self):
