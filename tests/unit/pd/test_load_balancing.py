@@ -175,6 +175,67 @@ def test_prefill_preserves_warm_prefix_with_multiple_busy_partitions():
     assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (2, 32736, 33)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_prefill_busy_prefix_fallback_resumes_or_releases(enabled, cancel):
+    manager = cache(enabled=enabled, partitions=1)
+    tokens = list(range(32769))
+    warm(manager, tokens, 32736, 0)
+    sched = scheduler(manager)
+    blocker = owner(sched, "blocker", 16512, 16384, 0, scheduling_held=True)
+    sched.held_with_inflight_chunk.add(blocker.request_id)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+
+    assert sched.schedule().is_empty
+    assert (incoming.request_id in sched._prepared) is not enabled
+    assert manager.group_request_partition(incoming.request_id) == (None if enabled else 0)
+
+    if cancel:
+        sched.abort_request(incoming.request_id)
+        assert incoming.request_id not in sched._prepared
+        assert manager.group_request_partition(incoming.request_id) is None
+        assert not any(sched._ready.values())
+
+    blocker.scheduling_held = False
+    sched.held_with_inflight_chunk.clear()
+    output = sched.schedule()
+    assert [step.request for step in output.scheduled_requests] == ([blocker] if cancel else [blocker, incoming])
+    if not cancel:
+        step = output.scheduled_requests[-1]
+        assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, 32736, 33)
+    apply(sched, output)
+    for request in tuple(sched.running):
+        sched.finish_prefilled_request(request.request_id)
+    assert not sched.has_work()
+    assert not manager._group_request_partitions
+    assert all(not block.ref_cnt for pool in manager._group_pools.values() for block in pool.blocks)
+
+
+def test_prefill_capacity_fallback_scans_each_partition_once(monkeypatch):
+    manager = cache()
+    for request_id in ("held-0", "held-1"):
+        manager.ensure_group_blocks(request_id, 63488, partition=0)
+    tokens = list(range(8193))
+    manager.cache_group_blocks("held-0", manager.compute_group_block_hashes(tokens), 4096, {})
+    sched = scheduler(manager)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+    scans = []
+    select = manager.select_group_prefix_blocks
+
+    def tracked(*args, **kwargs):
+        scans.append(kwargs.get("partition"))
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "select_group_prefix_blocks", tracked)
+    step, = sched.schedule().scheduled_requests
+
+    assert step.request is incoming
+    assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (1, 0, 8192)
+    assert sorted(scans) == [0, 1]
+
+
 def test_prefill_core_reuses_busy_prefix_after_inflight_chunk_drains(monkeypatch):
     manager = cache(partitions=4)
     tokens = list(range(32769))
