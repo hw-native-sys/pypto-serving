@@ -235,9 +235,8 @@ same file. After draining, stop the Router, Prefill, then Decode.
 
 The example runs with prefix caching disabled. To use DDR on either model node,
 replace `--no-enable-prefix-caching` with `--enable-prefix-caching` and set a
-positive `--kv-offload-bytes` budget. Prefill and Decode configure their
-[DDR pools](kv-cache-offload.md) independently. SSD offload is available in
-ordinary serving.
+positive `--kv-offload-bytes` budget. To extend either node's cache to SSD, follow
+the [cache offload guide](kv-cache-offload.md#local-ssd-tier-for-a5-v41).
 
 For DSpark K3, add `--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
 to both model commands. Prefill sends the private draft window in the final
