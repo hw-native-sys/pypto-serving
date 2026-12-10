@@ -76,7 +76,7 @@ cp docs/serving-bench/scripts/examples/fetcher.example.json /path/to/fetcher-dir
 | 文件/目录 | 说明 |
 |---|---|
 | `fetcher.json` | 集群名、实例列表、监听端口与调优参数 |
-| `segments.json` | 段定义（指标契约），含 `config_id`；`config_version = config_id@sha1前8位`。**本归档不包含现场值**，从部署机 fetcher 工作目录取，或按接口一 contract 样例（ServingBench checkout `panel2-v4/v4.2/pd-diag-fetcher/interface/pd_diag_v1/samples/contract.json`）重建 |
+| `segments.json` | 段定义（指标契约），含 `config_id`；`config_version = config_id@sha1前8位`。已验证部署的示例收在 `scripts/examples/segments.json`（`pypto-pd-v1`）；现场仍以部署机 fetcher 工作目录的值为准 |
 | `spool/` | 写出队列 `docs.<seq>.jsonl`（每文件 ≤64 MiB，总量 ≤ `spool_max_gib`，超限丢最老并计入 `log_dropped`） |
 | `summary/` | 请求摘要日志 |
 | `cursor.json` | 每实例游标与安全点（每 5s 落盘）；重启从安全点续读，跳过写出队列末尾 20 分钟内已写出的请求 |
@@ -176,7 +176,7 @@ nohup python3 -u tools/pd_ingest.py run --dir ./state/pipeline/ingest \
 
 本归档**不包含**（获取方式）：
 
-- `segments.json` 现场段定义：部署机 fetcher 工作目录（`state/pipeline/fetcher/segments.json`）；
+- `segments.json` 现场值：部署机 fetcher 工作目录（`state/pipeline/fetcher/segments.json`）；归档内 `scripts/examples/segments.json` 是 2026-12 验证部署的副本，仅作起点；
 - 监控机侧 compose、看板生成与 Grafana 预置：ServingBench 仓库 `panel2-v4/v4.3/`；
 - 任何口令：`clickhouse.env` 实值只存在于部署机，示例文件为占位符；
 - 与 pypto-serving 部署无关的冒烟/模拟工具（CPU 冒烟 kit、请求模拟器）。

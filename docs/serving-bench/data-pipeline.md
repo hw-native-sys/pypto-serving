@@ -55,15 +55,15 @@
 
 ### Worker 与设备
 
-`worker.forward`（计算 Worker 外框，`request_ids`+`step_id`，区间经 `StepResult.worker_interval_ns` 传递）、`forward`（executor 墙钟，`scope=executor_wall`）、`sampling`（Host sampler 实际调用）、`device.forward` / `device.sampling`（**只在执行 rank 上**记录，带 `tp_rank`/`device_id`）。
+`worker.forward`（计算 Worker 外框，`request_ids`+`step_id`，区间经 `StepResult.worker_interval_ns` 传递）、`forward`（executor 墙钟，`scope=executor_wall`）、`sampling`（Host sampler 实际调用）。注：`device.forward` / `device.sampling` 的发射器已就绪（带 `tp_rank`/`device_id`），但 npu_runner 侧尚未接线，当前分支**不会产生 device.* 行**。
 
 ### KV 交接（P → D）
 
-`kv_handoff_wait`（`scope=sample_ready_to_complete_ack`，final 块：采样就绪→D 确认 complete ack）、`wait_for_save` 及其子段（`.prepare` / `.put.submit` / `.put.wait_for_transfer` / `.put.finalize`，按 chunk）、`kv.ddr_restore`。
+`kv_handoff_wait`（final 块：采样就绪→D 确认 complete ack，`scope=sample_ready_to_complete_ack`；非 final 块：Worker 就绪→该请求重新入队）、`kv.ddr_restore`。`wait_for_save` 系列已随 revert 移除，仅 `pd_metrics_report.py` 以 legacy 列兼容旧日志。
 
 ### D 端
 
-`prepare` / `wait_for_kv` / `add_request`（D 端预约与入队）、`forward` / `sampling` / `detokenizer`（**仅前 3 个 decode 步**逐请求记录，带 `decode_step`）、`decode_ttft`（首 token）、`output_interval`（有效输出间隔）。
+`prepare` / `wait_for_kv` / `add_request`（D 端预约与入队）、`forward` / `sampling`（**decode_step 1–3** 逐请求记录）、`detokenizer`（**step 0–3 共 4 次**，含首 token）、`decode_ttft`（首 token）、`output_interval`（有效输出间隔）。
 
 ### 请求终点与闭合
 
@@ -105,6 +105,6 @@
 
 - **TTFT/E2E 以 Router 时钟为准**：P、D 各自的 TTFT 区间互相重叠，只有 Router 看到真正的端到端；无 proxy 行时回落 `end_to_end_ttft`；
 - **时钟纪律**：区间用进程单调钟（`start_ns`/`end_ns`）；跨 host/pid/run_id 不直接相减；批次与并行 rank 的耗时**不摊销**成请求独占值；异步段保留各自区间，用并集检查闭环；
-- **D 侧粒度**：`forward`/`sampling`/`detokenizer` 仅前 3 个 decode 步逐请求记录（`decode_step`）；设备行仅出现在执行 rank 上，`kernel_wait` 类区间代表最慢卡的完成门限；
+- **D 侧粒度**：`forward`/`sampling` 记录 decode_step 1–3，`detokenizer` 记录 step 0–3（含首 token）；设备级 `device.*` 行当前未接线（见第 2 节注）；
 - **缺失即缺失**：未执行的段不产生行，文档 `missing` 列表如实登记；看板空白是样本不足或该段未执行，不是 0；
 - **去重**：文档按 `seq` 流式入库，`request_doc` 按 `(cluster, request_id)` 以最大 `doc_version` 收敛（`FINAL`）。
