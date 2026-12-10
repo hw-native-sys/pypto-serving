@@ -29,7 +29,7 @@ RUNTIMES = ("tensormap_and_ringbuffer", "host_build_graph")
 def make_host():
     @pl.jit
     def chip(data: pld.DistributedTensor[[64], pl.FP32]):
-        return data
+        return
 
     @pl.jit.host
     def host():
