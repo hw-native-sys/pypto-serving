@@ -24,9 +24,10 @@ class CacheCopyOwners:
     def start(self, worker, devices):
         self.worker = worker
         context = multiprocessing.get_context("spawn")
+        pool = self.pool
         for rank, (endpoint, device) in enumerate(zip(self.endpoints, devices, strict=True)):
             process = context.Process(target=serve_copy, name=f"cache-copy-{rank}",
-                                      args=(device, endpoint.child, self.pool, endpoint.stopped))
+                                      args=(device, endpoint.child, pool, endpoint.stopped))
             endpoint.started.value = True
             try:
                 process.start()
@@ -35,6 +36,9 @@ class CacheCopyOwners:
                 raise
             self.processes.append(process)
             endpoint.child.close()
+            if "ssd" in pool:
+                pool["ssd"][0].close()
+                pool = {name: value for name, value in pool.items() if name != "ssd"}
             endpoint.call("ready")
 
     def register(self, tensors, groups, tp):
