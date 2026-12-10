@@ -89,7 +89,7 @@ def server_command(
             "--max-num-seqs", str(max_num_seqs), "--max-num-batched-tokens", str(max_num_batched_tokens),
             "--enable-chunked-prefill", "--long-prefill-token-threshold", str(max_num_batched_tokens),
             "--no-enable-prefix-caching", "--speculative-config",
-            '{"method":"dspark","num_speculative_tokens":5}',
+            '{"method":"dspark","num_speculative_tokens":3}',
             "--generate-config", '{"temperature":0,"top_p":1,"seed":123}',
             "--host", "127.0.0.1", "--port", str(port),
         ]
@@ -362,7 +362,7 @@ def render_report(results: dict) -> str:
     if results.get("profile") == "v41-a5":
         workload = results["workload"]
         lines[2] = (
-            f"A5 V4.1 K5, {workload['requests']} concurrent requests, {workload['input_tokens']} input tokens, "
+            f"A5 V4.1 K3, {workload['requests']} concurrent requests, {workload['input_tokens']} input tokens, "
             f"{workload['output_tokens']} output tokens (completion API). "
             f"max-num-seqs={workload['requests']}. max-num-batched-tokens={workload['max_num_batched_tokens']}. "
             "Prefix caching disabled. "

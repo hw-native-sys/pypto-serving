@@ -158,7 +158,7 @@ def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
             max_num_scheduled_tokens=512,
             max_prefill_tokens_per_request=512,
             max_seq_len=640,
-            num_speculative_tokens=5,
+            num_speculative_tokens=3,
             enable_prefix_cache=False,
             async_scheduling=True,
         ),
@@ -166,8 +166,8 @@ def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
     )
     ledger = RequestLedger(max_requests=2, max_seq_len=640, partitions=1, sliding_groups=("window",))
 
-    # Prompt ends at 378 (page 2, offset 122), right before page 3 (384) which wraps 3 % 3 == 0.
-    prompt = list(range(378))
+    # Prompt ends at 380 (page 2, offset 124), right before page 3 (384) which wraps 3 % 3 == 0.
+    prompt = list(range(380))
     req_a = Request("a", prompt, max_new_tokens=32)
     req_b = Request("b", list(range(10)), max_new_tokens=32)
     scheduler.add_request(req_a)
@@ -186,9 +186,9 @@ def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
     ])
     ledger.commit(prefill_step)
     scheduler.update_from_output(prefill_out, {"a": [100], "b": [200]})
-    assert ledger.owners["a"].length == 378
+    assert ledger.owners["a"].length == 380
 
-    # Schedule decode step 1 (covers 378..383, page 2) and step 2 (optimistic 384..389, page 3 -> wraps slot 0).
+    # Schedule decode step 1 (covers 380..383, page 2) and step 2 (optimistic 384..387, page 3 -> wraps slot 0).
     out1 = scheduler.schedule()
     scheduler.advance_after_schedule(out1)
     out2 = scheduler.schedule()
@@ -196,18 +196,18 @@ def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
 
     s1_a = next(s for s in out1.scheduled_requests if s.request.request_id == "a")
     s2_a = next(s for s in out2.scheduled_requests if s.request.request_id == "a")
-    assert s1_a.num_computed_tokens == 378
-    assert s2_a.num_computed_tokens == 384  # Optimistic +6 crossed 384 boundary.
+    assert s1_a.num_computed_tokens == 380
+    assert s2_a.num_computed_tokens == 384  # Optimistic +4 crossed 384 boundary.
 
     step1 = ledger.begin_decode(
         [("a", 0, s1_a.num_computed_tokens, 0, s1_a.block_ids_by_group)],
-        drafts={"a": (0,) * 5},
+        drafts={"a": (0,) * 3},
         max_in_flight=2,
         optimistic=True,
     )
     step2 = ledger.begin_decode(
         [("a", 0, s2_a.num_computed_tokens, 0, s2_a.block_ids_by_group)],
-        drafts={"a": (0,) * 5},
+        drafts={"a": (0,) * 3},
         max_in_flight=2,
         optimistic=True,
     )
@@ -235,12 +235,12 @@ def test_request_ledger_fifo_async_depth2_and_sliding_window_boundary():
     with pytest.raises(ValueError, match="stale or foreign"):
         ledger.commit(step2, accepted_counts=[2])
 
-    # FIFO commit advances owner.length by actual accepted counts (2 then 4), not optimistic +6.
+    # FIFO commit advances owner.length by actual accepted counts (2 then 4), not optimistic +4.
     ledger.commit(step1, accepted_counts=[2])
-    assert ledger.owners["a"].length == 380
+    assert ledger.owners["a"].length == 382
     assert ledger.in_flight == (step2,)
     ledger.commit(step2, accepted_counts=[4])
-    assert ledger.owners["a"].length == 384
+    assert ledger.owners["a"].length == 386
     assert ledger.in_flight == ()
 
 
@@ -342,7 +342,7 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
 
     runtime = RuntimeConfig(
         page_size=128, max_seq_len=max_seq_len, max_batch_size=dp_size * 4,
-        chip_runtime="host_build_graph", num_speculative_tokens=5,
+        chip_runtime="host_build_graph", num_speculative_tokens=3,
         kv_cache_groups=groups,
     )
     bindings = SimpleNamespace(
@@ -412,30 +412,30 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
         block_ids_by_group=[pages],
         cache_partitions=[0],
     )
-    worker.next_outputs.append((0, 0, 6, [11, 12], 12))
+    worker.next_outputs.append((0, 0, 4, [11, 12], 12))
     prep1 = executor.prepare_decode(model, batch1, buffer_slot=0)
     assert isinstance(prep1, V41PreparedDecode)
     assert executor.prepared_decode_requires_token(prep1) is False
-    # Stochastic sampling params staged across all 6 rows of request 0.
+    # Stochastic sampling params staged across all 4 rows of request 0.
     slot0_ws = res.dspark_host_resources.decode_slot(0).workspace
-    assert torch.allclose(slot0_ws["sampling_temperatures"][0, :6], torch.full((6,), 0.7))
-    assert slot0_ws["sampling_top_ks"][0, :6].tolist() == [32] * 6
+    assert torch.allclose(slot0_ws["sampling_temperatures"][0, :4], torch.full((4,), 0.7))
+    assert slot0_ws["sampling_top_ks"][0, :4].tolist() == [32] * 4
 
     pending1 = executor.dispatch_prepared_decode(model, batch1, prep1)
     assert isinstance(pending1, V41PendingDecode)
     assert runner._in_flight_decodes == 1
 
-    # While step 1 is STILL in-flight, prepare (slot 1) + dispatch step 2 with optimistic seq_len (+6).
+    # While step 1 is STILL in-flight, prepare (slot 1) + dispatch step 2 with optimistic seq_len (+4).
     batch2 = DecodeBatch(
         request_ids=["r1"],
         token_ids=torch.tensor([[0]], dtype=torch.long),
         hidden_states=None,
-        seq_lens=torch.tensor([11], dtype=torch.int32),  # optimistic anchor=10 (4+6)
+        seq_lens=torch.tensor([9], dtype=torch.int32),  # optimistic anchor=8 (4+4)
         sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
         block_ids_by_group=[pages],
         cache_partitions=[0],
     )
-    worker.next_outputs.append((0, 0, 6, [13, 14, 15], 15))
+    worker.next_outputs.append((0, 0, 4, [13, 14, 15], 15))
     prep2 = executor.prepare_decode(model, batch2, buffer_slot=1)
     pending2 = executor.dispatch_prepared_decode(model, batch2, prep2)
     assert runner._in_flight_decodes == 2
@@ -555,7 +555,7 @@ class _StubV41ZosExecutor:
 def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown():
     runtime = RuntimeConfig(
         page_size=128, max_seq_len=512, max_batch_size=4,
-        chip_runtime="host_build_graph", num_speculative_tokens=5,
+        chip_runtime="host_build_graph", num_speculative_tokens=3,
         kv_cache_groups=_make_cache_groups(dp_size=1, max_seq_len=512, request_slots=4),
     )
     model_cfg = ModelConfig(
@@ -692,15 +692,15 @@ def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and
     pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
 
     batch1 = _make_decode_batch("a", seq_len=5, pages=pages)
-    batch2 = _make_decode_batch("a", seq_len=11, pages=pages)  # optimistic start = 10
+    batch2 = _make_decode_batch("a", seq_len=9, pages=pages)  # optimistic start = 8
 
-    worker.next_outputs.append((0, 0, 6, [31, 32], 32))
-    worker.next_outputs.append((0, 0, 6, [41, 42, 43], 43))
+    worker.next_outputs.append((0, 0, 4, [31, 32], 32))
+    worker.next_outputs.append((0, 0, 4, [41, 42, 43], 43))
 
     prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
     pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
 
-    # Prepare successor while step 1 is in flight (records optimistic start=10).
+    # Prepare successor while step 1 is in flight (records optimistic start=8).
     prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
 
     # Predecessor finishes and commits only 2 tokens (anchor 4 -> 6) BEFORE step 2 dispatches.
@@ -709,7 +709,7 @@ def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and
     assert res1.accepted_token_ids == [[31, 32]]
     assert runner.ledger.owners["a"].length == 6
 
-    # Dispatching the already-prepared successor rebases start 10 -> 6 cleanly.
+    # Dispatching the already-prepared successor rebases start 8 -> 6 cleanly.
     pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
     worker.events[1].set()
     res2 = runner.reclaim_prepared_decode(pending2)
@@ -718,8 +718,8 @@ def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and
 
     # Also verify synchronous fallback (run_prepared_decode) rebases after predecessor reclaims.
     batch3 = _make_decode_batch("a", seq_len=10, pages=pages)  # start = 9
-    batch4 = _make_decode_batch("a", seq_len=16, pages=pages)  # optimistic start = 15
-    worker.next_outputs.append((0, 0, 6, [51, 52], 52))
+    batch4 = _make_decode_batch("a", seq_len=14, pages=pages)  # optimistic start = 13
+    worker.next_outputs.append((0, 0, 4, [51, 52], 52))
     prep3 = runner.prepare_decode(model, batch3, buffer_slot=0)
     pending3 = runner.dispatch_prepared_decode(model, batch3, prep3)
     prep4 = runner.prepare_decode(model, batch4, buffer_slot=1)
@@ -731,7 +731,7 @@ def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and
         args[2][0, 0] = 2
         args[3][0, 0, :2] = torch.tensor([61, 62], dtype=torch.int32)
         args[4][0, 0] = 62
-        args[5][0, 0] = 6
+        args[5][0, 0] = 4
 
     worker.run = _run_sync
     res4 = runner.run_prepared_decode(model, batch4, prep4)
@@ -740,21 +740,21 @@ def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and
 
 
 def test_v41_zos_boundary_decode_span_matches_device_width_and_validates_before_dspark_commit():
-    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=501)
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=505)
     pages = [{"window": [0, 1, 2], "c2a": [0, 1, 2, 3], "c1a": [0, 1, 2, 3]}]
 
-    batch1 = _make_decode_batch("a", seq_len=502, pages=pages)  # start = 501
-    batch2 = _make_decode_batch("a", seq_len=508, pages=pages)  # optimistic start = 507
+    batch1 = _make_decode_batch("a", seq_len=506, pages=pages)  # start = 505
+    batch2 = _make_decode_batch("a", seq_len=510, pages=pages)  # optimistic start = 509
 
-    # Step 1 accepts only 1 token (device anchor 501 -> 502, where 5 drafts fit in 512).
-    # Step 2 runs on device at anchor 502 with active width 6 and accepts 2 tokens (502 -> 504).
-    worker.next_outputs.append((0, 0, 6, [71], 71))
-    worker.next_outputs.append((0, 0, 6, [72, 73], 73))
+    # Step 1 accepts only 1 token (device anchor 505 -> 506, where 3 drafts fit in 512).
+    # Step 2 runs on device at anchor 506 with active width 4 and accepts 2 tokens (506 -> 508).
+    worker.next_outputs.append((0, 0, 4, [71], 71))
+    worker.next_outputs.append((0, 0, 4, [72, 73], 73))
 
     prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
     pending1 = runner.dispatch_prepared_decode(model, batch1, prep1)
     prep2 = runner.prepare_decode(model, batch2, buffer_slot=1)
-    assert len(prep2.planned_drafts["a"]) == 5
+    assert len(prep2.planned_drafts["a"]) == 3
 
     pending2 = runner.dispatch_prepared_decode(model, batch2, prep2)
     worker.events[0].set()
@@ -763,11 +763,11 @@ def test_v41_zos_boundary_decode_span_matches_device_width_and_validates_before_
     worker.events[1].set()
     res2 = runner.reclaim_prepared_decode(pending2)
     assert res2.accepted_token_ids == [[72, 73]]
-    assert runner.ledger.owners["a"].length == 504
+    assert runner.ledger.owners["a"].length == 508
 
     # Verify ledger validation rejects out-of-span counts BEFORE DSpark state advances.
-    runner2, model2, worker2 = _make_zos_runner(max_seq_len=512, prompt_len=507)
-    batch_edge = _make_decode_batch("a", seq_len=508, pages=pages)  # start=507, 507+5>=512 -> 0 drafts
+    runner2, model2, worker2 = _make_zos_runner(max_seq_len=512, prompt_len=509)
+    batch_edge = _make_decode_batch("a", seq_len=510, pages=pages)  # start=509, 509+3>=512 -> 0 drafts
     prep_edge = runner2.prepare_decode(model2, batch_edge, buffer_slot=0)
     assert len(prep_edge.planned_drafts["a"]) == 0
     worker2.next_outputs.append((0, 0, 2, [81, 82], 82))
@@ -872,7 +872,7 @@ def test_v41_zos_submit_preserves_handle_when_first_dispatch_logging_fails():
     runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
     pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
     batch = _make_decode_batch("a", seq_len=5, pages=pages)
-    worker.next_outputs.append((0, 0, 6, [91, 92], 92))
+    worker.next_outputs.append((0, 0, 4, [91, 92], 92))
 
     def _boom(_label):
         raise RuntimeError("logging failure")
@@ -893,7 +893,7 @@ def test_v41_zos_async_engine_disables_async_when_speculative_worker_lacks_prepa
         page_size=128,
         max_seq_len=512,
         max_batch_size=4,
-        num_speculative_tokens=5,
+        num_speculative_tokens=3,
         kv_cache_groups=_make_cache_groups(dp_size=1, max_seq_len=512, request_slots=4),
     )
     cfg = EngineConfig(
@@ -1063,14 +1063,36 @@ def test_v41_prefill_stage_full_history_and_main_plans():
     assert "window_restore_slots" not in full_args
 
     ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
-    pages = {"window": (0, 1, 2), "c2a": (0, 1, 2), "c1a": (0, 1, 2)}
+    for name, view in meta.dynamic_full_arguments().items():
+        assert full_args[name] is view
+        assert view.shape[-1] == 1
+    pages = {"window": (0, 1, 2), "c2a": (5, 2, 9), "c1a": (5, 2, 9)}
     step1 = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 360, pages)])
     meta.stage_full(step1, torch.zeros((200, 16), dtype=torch.bfloat16))
+    first = meta.dynamic_full_arguments()
+    assert first["c1a_index_block_table"][0, 0].tolist() == [5, 2]
+    assert first["main_map"].shape[-1] == 768
     ledger.commit(step1)
 
     step2 = ledger.begin_prefill([("r1", 0, 200, tuple(range(160)), 360, pages)])
     meta.stage_full(step2, torch.zeros((160, 16), dtype=torch.bfloat16))
     dyn = meta.dynamic_full_arguments()
+    for name in ("c1a_index_block_table", "c2a_index_block_table"):
+        assert dyn[name].is_contiguous()
+        assert dyn[name][0, 0].tolist() == [5, 2, 9]
+        assert (dyn[name][1:] == -1).all()
+    assert dyn["main_map"].shape[-1] == 1280
+    for name, view in dyn.items():
+        assert meta.full_arguments()[name] is view
+    for family, (page_rows, count) in enumerate(((64, 180), (128, 360))):
+        physical = [page * page_rows + offset for page in (5, 2, 9) for offset in range(page_rows)][:count]
+        slots = dyn["main_slots"][0, 0, family]
+        assert slots[:count].tolist() == physical
+        assert (slots[count:] == -1).all()
+        inverse = torch.full_like(dyn["main_map"][0, 0, family], -1)
+        inverse[physical] = torch.arange(count, dtype=inverse.dtype)
+        assert torch.equal(dyn["main_map"][0, 0, family], inverse)
+    assert (dyn["main_map"][1:] == -1).all()
     assert dyn["history_slots"].shape == (4, 2, 127)
     assert dyn["main_slots"].shape == (4, 2, 2, 360)
     assert (dyn["history_slots"][0, 0] >= 0).all()
@@ -1083,22 +1105,22 @@ def test_v41_zos_prepare_ahead_of_dispatch_then_partial_reclaim():
     runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
     pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
     first = _make_decode_batch("a", seq_len=5, pages=pages)
-    second = _make_decode_batch("a", seq_len=11, pages=pages)
+    second = _make_decode_batch("a", seq_len=9, pages=pages)
     ticket1 = runner.prepare_decode(model, first, buffer_slot=0)
     ticket2 = runner.prepare_decode(model, second, buffer_slot=1)
     assert "a" not in ticket2.predecessor_upper_bounds
 
-    worker.next_outputs.append((0, 0, 6, [31, 32], 32))
+    worker.next_outputs.append((0, 0, 4, [31, 32], 32))
     pending = runner.dispatch_prepared_decode(model, first, ticket1)
     worker.events[0].set()
     runner.reclaim_prepared_decode(pending)
     assert runner.ledger.owners["a"].length == 6
 
-    beyond = _make_decode_batch("a", seq_len=12, pages=pages)
+    beyond = _make_decode_batch("a", seq_len=10, pages=pages)
     with pytest.raises(ValueError, match="committed position"):
         runner.dispatch_prepared_decode(model, beyond, runner.prepare_decode(model, beyond, buffer_slot=0))
 
-    worker.next_outputs.append((0, 0, 6, [41, 42, 43], 43))
+    worker.next_outputs.append((0, 0, 4, [41, 42, 43], 43))
     pending = runner.dispatch_prepared_decode(model, second, ticket2)
     assert pending.step.requests[0].start == 6
     worker.events[1].set()
@@ -1111,10 +1133,10 @@ def test_v41_zos_successor_rebased_when_predecessor_commits_before_prepare():
     pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
 
     batch1 = _make_decode_batch("a", seq_len=5, pages=pages)   # start = 4
-    batch2 = _make_decode_batch("a", seq_len=11, pages=pages)  # optimistic start = 10
+    batch2 = _make_decode_batch("a", seq_len=9, pages=pages)   # optimistic start = 8
 
-    worker.next_outputs.append((0, 0, 6, [31, 32, 33], 33))
-    worker.next_outputs.append((0, 0, 6, [41, 42], 42))
+    worker.next_outputs.append((0, 0, 4, [31, 32, 33], 33))
+    worker.next_outputs.append((0, 0, 4, [41, 42], 42))
 
     # Predecessor dispatches AND commits partial acceptance (4 -> 7) BEFORE successor prepare_decode runs.
     prep1 = runner.prepare_decode(model, batch1, buffer_slot=0)
@@ -1379,4 +1401,4 @@ def test_prefill_ring_heap_4096_budgets_rings_0_and_2():
     g = 1 << 30
     assert prefill_ring_heap(1024) == (2 * g, 2 * g, 2 * g, 2 * g)
     assert prefill_ring_heap(2048) == (2 * g, 2 * g, 2 * g, 2 * g)
-    assert prefill_ring_heap(4096) == (4 * g, 4 * g, 4 * g, 2 * g)
+    assert prefill_ring_heap(4096) == (8 * g, 4 * g, 4 * g, 2 * g)

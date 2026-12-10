@@ -182,6 +182,7 @@ def alloc_device_buffer(
     dtype: torch.dtype,
     *,
     stacked: bool,
+    exportable: bool = False,
 ) -> Any:
     """Allocate an uninitialized worker-resident buffer.
 
@@ -190,13 +191,14 @@ def alloc_device_buffer(
     Mirrors DeepSeek's ``_alloc_empty_stacked_tensor``.
     """
     full_shape = tuple(int(dim) for dim in full_shape)
+    options = {"exportable": True} if exportable else {}
     if not stacked:
-        return worker.alloc_tensor(full_shape, dtype)
+        return worker.alloc_tensor(full_shape, dtype, **options)
     worker_ids = tuple(range(full_shape[0]))
     shards: list[DeviceTensor] = []
     try:
         for worker_id in worker_ids:
-            shards.append(worker.alloc_tensor(full_shape[1:], dtype, worker_id=worker_id))
+            shards.append(worker.alloc_tensor(full_shape[1:], dtype, worker_id=worker_id, **options))
     except Exception:
         for shard, worker_id in zip(shards, worker_ids, strict=False):
             worker.free_tensor(shard, worker_id=worker_id)

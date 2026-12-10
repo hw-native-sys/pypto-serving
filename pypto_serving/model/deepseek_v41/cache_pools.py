@@ -212,7 +212,7 @@ def make_cache_page_reset_buffers(plan: DecodeCachePlan) -> dict[str, torch.Tens
 class DecodeFullCachePools:
     """One packed pool per field, with source views shared by prefill."""
 
-    def __init__(self, worker, plan, state_reset, page_resets):
+    def __init__(self, worker, plan, state_reset, page_resets, *, exportable_fields=frozenset()):
         from pypto.runtime import StackedDeviceTensor
 
         self.worker, self.plan = worker, plan
@@ -224,7 +224,8 @@ class DecodeFullCachePools:
                 if sum(math.prod(shape) for shape in shapes) != math.prod(spec.shape[1:]):
                     raise ValueError(f"{spec.name} packed cache source geometry is invalid")
                 self.source_counts[spec.name] = len(shapes)
-                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True)
+                base = alloc_device_buffer(worker, spec.shape, spec.dtype, stacked=True,
+                                           exportable=spec.name in exportable_fields)
                 self._full[spec.name] = base
                 offset = 0
                 for source, shape in enumerate(shapes):

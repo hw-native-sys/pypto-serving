@@ -48,18 +48,93 @@ extern "C" uint64_t prefault_read(const void *base, size_t bytes)
     }
     return value;
 }
-static std::vector<Copy> plan(const Span *spans, size_t count)
+static std::vector<Row> ordered_rows(const Span *spans, size_t count)
 {
     std::vector<Row> rows;
-    std::vector<Copy> pages, runs;
+    rows.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const auto &s = spans[i];
-        pages.push_back({s.device, s.host, s.width, s.rows, s.pitch, s.width});
         for (size_t r = 0; r < s.rows; ++r) {
             rows.push_back({s.region, s.device + r*s.pitch, s.host + r*s.width, s.width});
         }
     }
     std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.key() < b.key(); });
+    return rows;
+}
+
+#ifdef PYPTO_A5_DDR_COPY
+static std::vector<Copy> plan(const Span *spans, size_t count)
+{
+    const auto rows = ordered_rows(spans, count);
+    std::vector<Copy> ranges;
+    size_t previous_region = 0;
+    for (const auto &row : rows) {
+        if (!ranges.empty() && row.region == previous_region) {
+            auto &last = ranges.back();
+            if (last.device + last.width == row.device && last.host + last.width == row.host) {
+                last.width += row.width;
+                continue;
+            }
+        }
+        ranges.push_back({row.device, row.host, row.width, 1, row.width, row.width});
+        previous_region = row.region;
+    }
+    return ranges;
+}
+
+static int submit(const std::vector<Copy> &copies, aclrtMemcpyKind kind, bool store,
+                  aclrtStream stream, size_t *submitted)
+{
+    size_t bytes = 0;
+    for (const auto &copy : copies) bytes += copy.width;
+    if (bytes <= (1U << 20) || copies.size() == 1) {
+        for (const auto &copy : copies) {
+            void *dst = reinterpret_cast<void *>(store ? copy.host : copy.device);
+            void *src = reinterpret_cast<void *>(store ? copy.device : copy.host);
+            ++*submitted;
+            if (auto code = aclrtMemcpyAsync(dst, copy.width, src, copy.width, kind, stream)) return code;
+        }
+        return ACL_SUCCESS;
+    }
+
+    aclrtMemcpyBatchAttr attributes{};
+    aclrtMemLocation host{}, device{};
+    host.type = ACL_MEM_LOCATION_TYPE_HOST;
+    device.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    int32_t device_id = 0;
+    if (auto code = aclrtGetDevice(&device_id)) return code;
+    device.id = device_id;
+    attributes.srcLoc = store ? device : host;
+    attributes.dstLoc = store ? host : device;
+
+    constexpr size_t limit = 256;
+    for (size_t start = 0; start < copies.size(); start += limit) {
+        void *src[limit], *dst[limit];
+        size_t widths[limit];
+        const auto count = std::min(limit, copies.size() - start);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &c = copies[start + i];
+            src[i] = reinterpret_cast<void *>(store ? c.device : c.host);
+            dst[i] = reinterpret_cast<void *>(store ? c.host : c.device);
+            widths[i] = c.width;
+        }
+        size_t attribute_index = 0, failed = 0;
+        ++*submitted;
+        const auto code = aclrtMemcpyBatchAsync(dst, widths, src, widths, count, &attributes,
+                                               &attribute_index, 1, &failed, stream);
+        if (code) return code;
+    }
+    return ACL_SUCCESS;
+}
+#else
+static std::vector<Copy> plan(const Span *spans, size_t count)
+{
+    std::vector<Copy> pages, runs;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &s = spans[i];
+        pages.push_back({s.device, s.host, s.width, s.rows, s.pitch, s.width});
+    }
+    const auto rows = ordered_rows(spans, count);
     for (size_t i = 0; i < rows.size();) {
         const auto a = rows[i];
         size_t end = i + 1, dp = a.width, hp = a.width;
@@ -79,24 +154,30 @@ static std::vector<Copy> plan(const Span *spans, size_t count)
     }
     return runs.size() <= pages.size() ? runs : pages;
 }
-extern "C" int copy_cache_batch(const Span *spans, size_t count, int kind,
-    aclrtStream stream, uint64_t *ticks, size_t *planned)
+static int submit(const std::vector<Copy> &commands, aclrtMemcpyKind kind, bool store,
+                  aclrtStream stream, size_t *submitted)
 {
-    ticks[0] = now();
-    const auto commands = plan(spans, count);
-    *planned = commands.size();
-    int code = 0;
-    const bool store = kind == ACL_MEMCPY_DEVICE_TO_HOST;
     for (const auto &c : commands) {
         void *dst = reinterpret_cast<void *>(store ? c.host : c.device);
         void *src = reinterpret_cast<void *>(store ? c.device : c.host);
         const size_t dp = c.rows == 1 ? c.width : (store ? c.host_pitch : c.device_pitch);
         const size_t sp = c.rows == 1 ? c.width : (store ? c.device_pitch : c.host_pitch);
         // Use the same 2D path for strided and contiguous spans over imported VMM.
-        code = aclrtMemcpy2dAsync(dst, dp, src, sp, c.width, c.rows,
-                                 static_cast<aclrtMemcpyKind>(kind), stream);
-        if (code) break;
+        ++*submitted;
+        if (auto code = aclrtMemcpy2dAsync(dst, dp, src, sp, c.width, c.rows, kind, stream)) return code;
     }
+    return ACL_SUCCESS;
+}
+#endif
+
+extern "C" int copy_cache_batch(const Span *spans, size_t count, int kind,
+    aclrtStream stream, uint64_t *ticks, size_t *planned)
+{
+    ticks[0] = now();
+    const auto commands = plan(spans, count);
+    *planned = 0;
+    const auto code = submit(commands, static_cast<aclrtMemcpyKind>(kind),
+                             kind == ACL_MEMCPY_DEVICE_TO_HOST, stream, planned);
     ticks[1] = now();
     // Even an accepted prefix must be stopped before a failed batch can retire.
     const auto completed = aclrtSynchronizeStream(stream);

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -328,14 +329,24 @@ class HostEngramResources:
             scale_values.append(pack_mx_scale(scale.view(torch.uint8).t().repeat_interleave(32, dim=1))
                                  .view(torch.float8_e8m0fnu))
             gate_values.append((q * k).to(torch.float32))
-        def shared(value):
-            return value.unsqueeze(0).expand(topology.world, *value.shape).contiguous().share_memory_()
-        self.wkv = shared(torch.stack(wkv_values))
+        raw_wkv = torch.stack(wkv_values)
         # The Engram ABI flattens the two layer scale matrices along the
         # group axis: [2 * (ENGRAM_K // 32), KV_OUT].  The weight and gate
         # tensors keep an explicit layer dimension, so their layouts cannot
         # be handled by the same stack operation.
-        self.wkv_scale = shared(torch.cat(scale_values, dim=0))
+        raw_wkv_scale = torch.cat(scale_values, dim=0)
+        try:
+            pack_engram_projection = importlib.import_module(
+                "models.deepseek_v4_1_flash.engram"
+            ).pack_engram_projection
+        except (ImportError, AttributeError):
+            pack_engram_projection = None
+        if pack_engram_projection is not None:
+            raw_wkv, raw_wkv_scale = pack_engram_projection(raw_wkv, raw_wkv_scale)
+        def shared(value):
+            return value.unsqueeze(0).expand(topology.world, *value.shape).contiguous().share_memory_()
+        self.wkv = shared(raw_wkv)
+        self.wkv_scale = shared(raw_wkv_scale)
         self.weight = shared(torch.stack(gate_values))
         self.token_map = self.host.token_map.to(torch.int32).contiguous().share_memory_()
         self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
@@ -395,7 +406,7 @@ class ResidentEngramWeights:
                         workspace_engines=(),
                         window_sources=sources,
                     )
-                self.scales = self._domain.tensor("engram_scale")
+                self.scales = self._domain.tensor("engram_scales")
                 self.payload = self._domain.tensor("engram_payload")
         except BaseException:
             self.close()
@@ -743,7 +754,7 @@ def make_input_host_resources(topology: SegmentTopology, hidden_size: int) -> In
     if not isinstance(topology, SegmentTopology) or type(hidden_size) is not int or hidden_size <= 0:
         raise ValueError("input staging requires a topology and positive hidden size")
     residual = torch.empty((topology.world, topology.local_capacity, 4, hidden_size),
-                           dtype=torch.float32).share_memory_()
+                           dtype=torch.bfloat16).share_memory_()
     pre_mix = torch.empty((topology.world, topology.local_capacity, 4),
                           dtype=torch.float32).share_memory_()
     return InputHostResources(topology, residual, pre_mix)
@@ -755,11 +766,11 @@ class InputStateRuntime:
     def __init__(self, worker, host: InputHostResources):
         if not isinstance(host, InputHostResources):
             raise ValueError("input state requires pre-fork host resources")
-        for tensor in host.inherited_host_tensors:
+        for tensor, expected_dtype in ((host.residual, torch.bfloat16), (host.pre_mix, torch.float32)):
             if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
-                    or tensor.dtype != torch.float32
+                    or tensor.dtype != expected_dtype
                     or not tensor.is_shared() or not tensor.is_contiguous()):
-                raise ValueError("input staging must be contiguous shared CPU FP32")
+                raise ValueError("input staging must be contiguous shared CPU BF16 residual and FP32 pre_mix")
         topology = host.topology
         if (host.residual.shape[:3] != (topology.world, topology.local_capacity, 4)
                 or host.pre_mix.shape != host.residual.shape[:-1]):
@@ -768,7 +779,7 @@ class InputStateRuntime:
         self.failed = False
         self._resident = []
         try:
-            self.residual = alloc_device_buffer(worker, host.residual.shape, torch.float32, stacked=True)
+            self.residual = alloc_device_buffer(worker, host.residual.shape, torch.bfloat16, stacked=True)
             self._resident.append(self.residual)
             self.pre_mix = alloc_device_buffer(worker, host.pre_mix.shape, torch.float32, stacked=True)
             self._resident.append(self.pre_mix)
@@ -878,6 +889,7 @@ class PrefillMetadataResources:
         shared("window_slots", (world, tokens), torch.int64, -1)
         shared("window_indices", (world, tokens, 128), torch.int32, -1)
         shared("window_restore_slots", (world, tokens), torch.int64, -1)
+        self._active_index_tables = {}
         for prefix in self.compressed_pages:
             block_tokens = 128
             # Columns cover one request's history; entries address the whole physical pool.
@@ -892,6 +904,11 @@ class PrefillMetadataResources:
             ):
                 if prefix == "c2a" or name in ("compressed_slots", "index_block_table"):
                     shared(prefix + "_" + name, shape, dtype, fill)
+            if full_hidden_size is not None:
+                key = prefix + "_index_block_table"
+                self._active_index_tables[key] = self.fields[key].view(-1)[:world * max_requests].view(
+                    world, max_requests, 1,
+                )
         self.tables = {"": rope_tables}
         for suffix, base, compressed in zip(("cos", "sin"), rope_tables,
                                              compressed_rope_tables):
@@ -899,6 +916,14 @@ class PrefillMetadataResources:
                             (world, 2, max_seq_len, width), torch.float32)
             tables[:, 0].copy_(base[:max_seq_len])
             tables[:, 1].copy_(compressed[:max_seq_len])
+        qkv_rope = shared("qkv_rope_tables", (world, 2, max_seq_len, 2 * width), torch.float32)
+        qkv_rope[:, 0].copy_(torch.cat(
+            (rope_tables[0][:max_seq_len], rope_tables[1][:max_seq_len]), dim=-1,
+        ))
+        qkv_rope[:, 1].copy_(torch.cat(
+            (compressed_rope_tables[0][:max_seq_len], compressed_rope_tables[1][:max_seq_len]), dim=-1,
+        ))
+        shared("decode_window_slots", (world, tokens), torch.int32, -1)
         if full_hidden_size is not None:
             shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
             embedding_ids = shared("full_embedding_ids", (world, tokens), torch.int64)
@@ -923,6 +948,7 @@ class PrefillMetadataResources:
             shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, -1)
             shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, -1)
             shared("full_main_map", (world, 2, 2, map_rows), torch.int32, -1)
+            self._main_map_view = self.fields["full_main_map"].view(-1)[:world * 4].view(world, 2, 2, 1)
             self._history_slots_view = self.fields["full_history_slots_buf"][:world * 2].view(world, 2, 1)
             self._main_slots_view = self.fields["full_main_slots_buf"][:world * 2 * 2].view(world, 2, 2, 1)
         else:
@@ -947,6 +973,7 @@ class PrefillMetadataResources:
                 step, self.topology, cache_pages=self.window_pages, max_prepare_bytes=64 << 20,
                 scratch_base=self.window_scratch_base if step.phase == "prefill" else None)
             self.fields["window_slots"].copy_(swa.window_slots)
+            self.fields["decode_window_slots"].copy_(swa.window_slots)
             self.fields["window_indices"].copy_(swa.window_indices)
             self.fields["window_restore_slots"].copy_(swa.window_restore_slots)
             if self.full_hidden_size is None:
@@ -969,8 +996,15 @@ class PrefillMetadataResources:
                 source = metadata.index_block_table
                 if source.shape[2] > table.shape[2]:
                     raise ValueError("compressed page table exceeds its pre-fork capacity")
-                table.fill_(-1)
-                table[:, :, :source.shape[2]].copy_(source)
+                if self.full_hidden_size is None:
+                    table.fill_(-1)
+                    table[:, :, :source.shape[2]].copy_(source)
+                else:
+                    last = max((req.end for req in step.requests), default=0)
+                    width = min(source.shape[2], max(1, (last + 127) // 128))
+                    active = source[:, :, :width]
+                    view = table.view(-1)[:active.numel()].view_as(active)
+                    self._active_index_tables[prefix + "_index_block_table"] = view.copy_(active)
             return swa.group_counts
 
     def stage_full(self, step, embeddings=None, engram=None):
@@ -1166,7 +1200,12 @@ class PrefillMetadataResources:
                 world, 2, 2, main_cap,
             )
             self._main_slots_view.fill_(-1)
-            f["full_main_map"].fill_(-1)
+            storage = f["full_main_map"]
+            c2a_end = (int(self._active_index_tables["c2a_index_block_table"].max()) + 1) * 64
+            c1a_end = (int(self._active_index_tables["c1a_index_block_table"].max()) + 1) * 128
+            rows = max(1, c2a_end, c1a_end)
+            self._main_map_view = storage.view(-1)[:world * 2 * 2 * rows].view(world, 2, 2, rows)
+            self._main_map_view.fill_(-1)
             for dp_rank in range(self.topology.dp):
                 for stage in (0, 1):
                     q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
@@ -1187,10 +1226,10 @@ class PrefillMetadataResources:
                         for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
                             _fill_prefill_main_plan(
                                 self._main_slots_view[rank, stage, family_idx],
-                                f["full_main_map"][rank, stage, family_idx],
+                                self._main_map_view[rank, stage, family_idx],
                                 query_lens=q_lens,
                                 end_positions=end_positions,
-                                block_table=f[prefix + "_index_block_table"][rank],
+                                block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
                                 ratio=ratio,
                                 pre_filled=True,
                             )
@@ -1251,11 +1290,8 @@ class PrefillMetadataResources:
             "position_ids": "full_position_ids", "freqs_cos": "full_freqs_cos",
             "freqs_sin": "full_freqs_sin", "window_slots": "full_window_slots",
             "window_indices": "full_window_indices",
-            "main_map": "full_main_map",
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
-            "c2a_index_block_table": "c2a_index_block_table",
-            "c1a_index_block_table": "c1a_index_block_table",
             "c2a_compressed_slots": "c2a_compressed_slots",
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
@@ -1267,8 +1303,7 @@ class PrefillMetadataResources:
             if name in f:
                 names[name] = name
         result = {name: f[source] for name, source in names.items()}
-        result["history_slots"] = self._history_slots_view
-        result["main_slots"] = self._main_slots_view
+        result.update(self.dynamic_full_arguments())
         return result
 
     def dynamic_full_arguments(self):
@@ -1278,4 +1313,6 @@ class PrefillMetadataResources:
         return {
             "history_slots": self._history_slots_view,
             "main_slots": self._main_slots_view,
+            **self._active_index_tables,
+            "main_map": self._main_map_view,
         }

@@ -46,7 +46,7 @@ def test_eplb_rejects_invalid_json_and_unknown_fields(dspark_args, value):
 @pytest.mark.parametrize("family", ["qwen", "deepseek_v41"])
 def test_eplb_rejects_unsupported_model(dspark_args, tmp_path, family):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": family}))
-    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}', tokens=5)
+    args = dspark_args("--enable-eplb", "--eplb-config", '{"max_migration_bytes": 1024}', tokens=3)
     if family == "qwen":
         args.speculative_config = None
     with pytest.raises(ValueError, match="requires the DeepSeek V4 DSpark"):
