@@ -268,3 +268,53 @@ def test_prefill_metadata_skips_full_embedding_and_lazy_main_buffers():
         meta.fields["full_embedding_ids"][0, :4],
         torch.tensor([1, 2, 3, 4], dtype=torch.int64),
     )
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pack_qkv_proj_weights_raw_bit_exact_with_nz_roundtrip(indexed):
+    from pypto_serving.model.deepseek_v41.weight_loader import pack_nz
+    from pypto_serving.model.deepseek_v41.weight_spec import (
+        fp8_input_major,
+        pack_qkv_proj_weights,
+        pack_qkv_proj_weights_raw,
+    )
+
+    def _rand_fp8(n, k):
+        w = torch.randint(0, 200, (n, k), dtype=torch.uint8).view(torch.float8_e4m3fn)
+        s = torch.randint(1, 240, (n // 32, k // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        return w, s
+
+    wq_a, wq_a_s = _rand_fp8(64, 128)
+    wq_b, wq_b_s = _rand_fp8(96, 64)
+    wkv, wkv_s = _rand_fp8(32, 128)
+    q_norm = torch.randn(64, dtype=torch.bfloat16)
+
+    wq_a_nz, wq_a_ps = fp8_input_major(wq_a, wq_a_s)
+    wq_b_nz, wq_b_ps = fp8_input_major(wq_b, wq_b_s)
+    wkv_nz, wkv_ps = fp8_input_major(wkv, wkv_s)
+    wq_a_nz = pack_nz(wq_a_nz)
+    wq_b_nz = pack_nz(wq_b_nz)
+    wkv_nz = pack_nz(wkv_nz)
+
+    if indexed:
+        idx_w, idx_s = _rand_fp8(64, 64)
+        idx_nz, idx_ps = fp8_input_major(idx_w, idx_s)
+        idx_nz = pack_nz(idx_nz)
+        expected = pack_qkv_proj_weights(
+            wq_a_nz, wq_a_ps, wq_b_nz, wq_b_ps, wkv_nz, wkv_ps, q_norm,
+            index_wq_b=idx_nz, index_wq_b_scale=idx_ps,
+        )
+        actual = pack_qkv_proj_weights_raw(
+            wq_a, wq_a_s, wq_b, wq_b_s, wkv, wkv_s, q_norm,
+            index_wq_b=idx_w, index_wq_b_scale=idx_s,
+        )
+    else:
+        expected = pack_qkv_proj_weights(
+            wq_a_nz, wq_a_ps, wq_b_nz, wq_b_ps, wkv_nz, wkv_ps, q_norm,
+        )
+        actual = pack_qkv_proj_weights_raw(
+            wq_a, wq_a_s, wq_b, wq_b_s, wkv, wkv_s, q_norm,
+        )
+
+    assert actual.dtype == expected.dtype == torch.uint8
+    assert torch.equal(actual, expected)

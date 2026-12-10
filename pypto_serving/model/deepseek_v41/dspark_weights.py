@@ -373,11 +373,13 @@ class V41DSparkWeightContract:
 
         result: dict[str, torch.Tensor] = {}
         for suffix, abi_name in DSPARK_LAYER_SOURCE_TO_ABI.items():
-            if suffix.endswith(".scale"):
+            if suffix.endswith(".scale") or suffix in (
+                "attn.wq_a.weight", "attn.wq_b.weight", "attn.q_norm.weight",
+            ):
                 continue
             value = source(suffix)
             if suffix in (
-                "attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight",
+                "attn.wkv.weight",
                 "ffn.shared_experts.w1.weight",
                 "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight",
             ):
@@ -409,16 +411,14 @@ class V41DSparkWeightContract:
             else:
                 result[abi_name] = value.contiguous()
 
-        from .weight_spec import pack_qkv_proj_weights
+        from .weight_spec import pack_qkv_proj_weights_raw
 
-        result["wqkv"] = pack_qkv_proj_weights(
-            result["wq_a"], result["wq_a_scale"],
-            result["wq_b"], result["wq_b_scale"],
-            result["wkv"], result["wkv_scale"],
-            result["q_norm_weight"],
+        result["wqkv"] = pack_qkv_proj_weights_raw(
+            source("attn.wq_a.weight"), source("attn.wq_a.scale"),
+            source("attn.wq_b.weight"), source("attn.wq_b.scale"),
+            source("attn.wkv.weight"), source("attn.wkv.scale"),
+            source("attn.q_norm.weight"),
         )
-        for obsolete in ("wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale"):
-            result.pop(obsolete)
         del layer_raw
         return result
 
