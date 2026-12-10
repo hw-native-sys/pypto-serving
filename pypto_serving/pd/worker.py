@@ -361,7 +361,7 @@ class Services:
 
     def is_host_only_command(self, operation):
         # Allocate in Worker order with lease release, without draining old output.
-        return operation == "reserve_state"
+        return operation == "reserve_state" and not getattr(self.extension, "reserve_state_requires_drain", False)
 
     def set_profile_active(self, active):
         # Owner transfer spans use the same on-demand profile lifecycle.
