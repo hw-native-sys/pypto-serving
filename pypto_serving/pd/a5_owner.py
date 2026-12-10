@@ -109,7 +109,7 @@ class A5Owner:
     def call(self, operation, **payload):
         if operation == "prepare":
             if self.data is not None:
-                self.channel.call("authorize", pids=(self.data.pid,))
+                self.authorize((self.data.pid,))
                 self.data.channel.call("prepare", regions=tuple(self.local_regions))
             return None
         if operation == "install":
@@ -117,7 +117,7 @@ class A5Owner:
             if self.data is not None:
                 self.data.channel.call("install", regions=regions)
             else:
-                self.channel.call("authorize", pids=source_data_pids(regions))
+                self.authorize(source_data_pids(regions))
             return None
         if operation == "write":
             observation = payload["observation"]
@@ -131,14 +131,20 @@ class A5Owner:
             return result
         raise ValueError(f"unsupported A5 rank operation {operation!r}")
 
+    def authorize(self, pids):
+        self.channel.call("authorize", pids=pids)
+
+    def describe(self, tensor):
+        return self.channel.call("register", base=tensor.data_ptr - tensor.byte_offset,
+                                 capacity=int(tensor.buffer.nbytes), offset=tensor.byte_offset, extent=tensor.nbytes)
+
     def register(self, runtime, tensor, name):
         address = tensor.data_ptr - tensor.byte_offset
         if address not in self.retained:
             worker = runtime._w
             token, _ = worker.retain_service_buffer(tensor.buffer)
             self.retained[address] = (worker, token)
-        handle = self.channel.call("register", base=address, capacity=int(tensor.buffer.nbytes),
-                                   offset=tensor.byte_offset, extent=tensor.nbytes)
+        handle = self.describe(tensor)
         region = Region(self.settings.boot, self.rank, name, tensor.nbytes, handle)
         if self.data is not None:
             # The peer needs the caller PID for its write grant. Source descriptors

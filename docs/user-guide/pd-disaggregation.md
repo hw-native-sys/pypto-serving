@@ -142,8 +142,8 @@ available launch option does not establish end-to-end correctness or speedup.
 
 Use separate Prefill and Decode hosts in the same SuperPoD and set
 `"provider": "fabric_v2"` in the shared PD configuration. Each instance
-uses TP1 with matching DP and EP sizes of 4 or 8, greedy sampling, and disabled
-Prefix Cache and DDR offload. Use the same speculative configuration on both nodes.
+uses TP1 with matching DP and EP sizes of 4 or 8 and greedy sampling.
+Use the same speculative configuration on both nodes.
 
 Compute ranks own the exportable Fabric V2 pools. A data process on each
 Prefill device imports both windows into its ACL context and issues
@@ -183,6 +183,12 @@ pypto-serving \
 On the Decode host, use `--pd-role decode` and its configured port. For eight
 devices, use `--dp 8 --ep 8` and the assigned devices. Start the Router with the
 same file. After draining, stop the Router, Prefill, then Decode.
+
+The example runs with prefix caching disabled. To use DDR on either model node,
+replace `--no-enable-prefix-caching` with `--enable-prefix-caching` and set a
+positive `--kv-offload-bytes` budget. Prefill and Decode configure their
+[DDR pools](kv-cache-offload.md) independently. SSD offload is available in
+ordinary serving.
 
 For DSpark K3, add `--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
 to both model commands. Prefill sends the private draft window in the final

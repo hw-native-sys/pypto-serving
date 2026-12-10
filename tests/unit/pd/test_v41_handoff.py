@@ -6,11 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+import asyncio
 import ctypes as ct
 from dataclasses import replace
 from multiprocessing import Pipe
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import torch
@@ -21,7 +22,7 @@ from pypto_serving.model.deepseek_v41.engram import HostEngram
 from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, plan_decode_cache_pools
 from pypto_serving.model.deepseek_v41.pd import V41Adapter, V41Extension, cache_regions
 from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkCache, V41ResidentResources
-from pypto_serving.model.deepseek_v41.task_args import RequestLedger, build_cache_groups
+from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestLedger, RequestSlice, build_cache_groups
 from pypto_serving.pd import a5_fabric
 from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, NativeFabric
 from pypto_serving.pd.a5_owner import A5Owner, source_data_pids
@@ -32,31 +33,37 @@ from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Region, TransferError
 from pypto_serving.pd.worker import Services, WorkerSettings
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.serving.memory.tiering.cache import TieredCache
 
 
 @pytest.mark.parametrize("ranks", (4, 8))
 @pytest.mark.parametrize("tokens", (0, 3))
-def test_v41_fabric_accepts_supported_deployments(ranks, tokens):
-    runtime = SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=0)
+@pytest.mark.parametrize("prefix,ddr", ((False, 0), (True, 0), (True, 4096)))
+def test_v41_fabric_accepts_supported_deployments(ranks, tokens, prefix, ddr):
+    runtime = SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=ddr, kv_ssd_bytes=0)
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
-                             runtime_config=runtime, enable_prefix_cache=False)
+                             runtime_config=runtime, enable_prefix_cache=prefix)
     for role in ("prefill", "decode"):
         assert V41Adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), role) == (tokens, {})
 
 
-@pytest.mark.parametrize("tokens,prefix,ddr,provider", ((5, False, 0, "fabric_v2"), (3, True, 0, "fabric_v2"),
-    (3, False, 1, "fabric_v2"), (3, False, 0, "mooncake")))
-def test_v41_pd_rejects_unsupported_k3_configuration(tokens, prefix, ddr, provider):
+@pytest.mark.parametrize("tokens,prefix,ddr,ssd,provider", ((5, False, 0, 0, "fabric_v2"),
+    (3, False, 4096, 0, "fabric_v2"), (3, True, 4096, 4096, "fabric_v2"), (3, False, 0, 0, "mooncake")))
+def test_v41_pd_rejects_unsupported_configuration(tokens, prefix, ddr, ssd, provider):
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(4), enable_prefix_cache=prefix,
-                             runtime_config=SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=ddr))
+                             runtime_config=SimpleNamespace(num_speculative_tokens=tokens,
+                                                            kv_offload_bytes=ddr, kv_ssd_bytes=ssd))
     with pytest.raises(ValueError):
         V41Adapter.deployment(engine, SimpleNamespace(provider=provider), "decode")
 
 
-def test_v41_pd_executor_publishes_after_terminal_prefill_and_retires_transport_first(monkeypatch):
+@pytest.mark.parametrize("ddr", (False, True))
+def test_v41_pd_executor_publishes_after_terminal_prefill_and_retires_transport_first(monkeypatch, ddr):
     from pypto_serving.model.deepseek_v41 import npu_executor
+    from pypto_serving.serving.memory.tiering.integration import initialize_loaded
 
     extension = Mock(exportable_cache_fields=V41Extension.exportable_cache_fields)
+    extension.model_ready.side_effect = lambda: V41Extension.model_ready(extension)
     factories = {rank: object() for rank in range(4)}
     extension.chip_service_factories.return_value = factories
     runner = Mock()
@@ -75,10 +82,21 @@ def test_v41_pd_executor_publishes_after_terminal_prefill_and_retires_transport_
     model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})
     record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=groups, max_batch_size=4),
                              runtime_model=model)
-    executor = npu_executor.DeepSeekV41PyptoExecutor(
-        device_ids=range(4), bindings=bindings, runner_extension_factory=Mock(return_value=extension))
+    offload_factory = Mock() if ddr else None
+    executor = npu_executor.DeepSeekV41PyptoExecutor(device_ids=range(4), bindings=bindings,
+        runner_extension_factory=Mock(return_value=extension), cache_offload_factory=offload_factory)
     assert executor.register_model("m", record) == 16
     extension.transfer.worker_ready.assert_called_once_with()
+    assert executor.runtime_extensions() == (extension,)
+    if ddr:
+        offload_factory.assert_called_once_with(runner=runner, fabric_owners=extension.transfer.owners)
+        initialize_loaded(executor)
+        offload_factory.return_value.model_ready.assert_called_once_with()
+        offload_factory.return_value.close.side_effect = RuntimeError("DDR completion unknown")
+        with pytest.raises(RuntimeError, match="DDR completion unknown"):
+            executor.close()
+        extension.transfer.close.assert_not_called()
+        offload_factory.return_value.close.side_effect = None
     executor.run_prefill_in_slot(model, None, buffer_slot=1)
     extension.prefill_complete.assert_not_called()
     executor.finalize_prefill(model, ("r",), (7,))
@@ -107,7 +125,10 @@ def geometry(slots):
 
 
 @pytest.mark.parametrize("k3", (False, True))
-def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3):
+@pytest.mark.parametrize("p_start,d_hit", ((0, 0), (0, 1024), (768, 0), (768, 1024)))
+def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3, p_start, d_hit):
+    from tests.unit.pd.test_service import warm
+
     p_groups, p = geometry(1)
     d_groups, d = geometry(2)
     assert d["c1a_kv"].offset == p["c1a_kv"].offset * 33 // 17
@@ -125,7 +146,7 @@ def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3):
         k0 = revise(decode, contract=adapter.contract("m", destination[:-1]))
         assert not prefill.compatible(k0)
         assert prefill.compatible(decode)
-    cache = KvCacheManager(enable_prefix_cache=False)
+    cache = KvCacheManager(enable_prefix_cache=bool(d_hit))
     cache.init_groups(tuple(replace(g, num_blocks=g.max_blocks_per_seq * 2) for g in d_groups),
                       max_batch_size=8)
     config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
@@ -135,31 +156,37 @@ def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3):
     entry = service.register_http(binding, {})
     entry.continuation = Continuation(tuple(range(1025)), {"max_new_tokens": 3}, None, None)
     entry.normalized_digest = digest(entry.continuation)
+    history = ("c2a", "c1a")
+    warm(cache, entry.continuation.tokens, d_hit, group_names=history)
     entry.prefix = adapter.prefix_spec(entry.continuation.tokens, cache)
-    entry.reservation = cache.reserve_group_cache(binding.request, binding.request, 1028, prompt_token_count=1025)
+    hashes = {name: [bytes.fromhex(value) for value in values] for name, values in entry.prefix.hashes.items()}
+    entry.reservation = cache.reserve_group_cache(binding.request, binding.request, 1028,
+        prompt_token_count=1025, prefix_block_hashes=hashes, shareable_group_names=tuple(hashes))
+    assert entry.reservation.prefix_hit_tokens == d_hit
     entry.state_slots = {"compressor": 1}
-    placement = Placement(binding.request, 0, entry.reservation.partition,
+    placement = Placement(binding.request, d_hit, entry.reservation.partition,
                           entry.reservation.block_ids_by_group, entry.state_slots)
     partition = placement.partition
-    for chunk_id, start, end in ((0, 0, 1024), (1, 1024, 1025)):
+    for chunk_id, start, end in ((0, p_start, 1024), (1, 1024, 1025)):
         final = end == 1025
         tables = {"window": (0, 1, 2), "c2a": tuple(range((end + 127) // 128)),
                   "c1a": tuple(range((end + 127) // 128))}
         chunk = Chunk(binding.request, chunk_id, start, end, final, 7 if final else None,
                       tables, 3, {"compressor": 0})
-        plan = plan_chunk(binding, chunk, placement, prefill.contract, p_groups, source, destination, 0,
+        plan = plan_chunk(binding, chunk, placement, prefill.contract, p_groups, source, destination, p_start,
                           ((3, partition),), entry.normalized_digest, {})
         expected = (
             {"window", "compressor", "c1a_kv", "c1a_index", "c1a_scale"} if final else
-            {"c1a_kv", "c1a_index", "c1a_scale", "c2a_kv", "c2a_index", "c2a_scale"})
+            {c.name for c in prefill.contract.components if c.group in history and not d_hit})
         if final and k3:
             expected.add(DSPARK_DRAFT_WINDOW)
         assert {c.component for c in plan.copies} == expected
-        service.validate_plan(entry, plan, source, 0, topology)
-        if not final:
+        service.validate_plan(entry, plan, source, p_start, topology)
+        if not final and not d_hit:
+            assert plan.start == 0
             damaged = revise(plan, copies=tuple(c for c in plan.copies if c.component != "c2a_scale"))
             with pytest.raises(ValueError, match="cover"):
-                service.validate_plan(entry, damaged, source, 0, topology)
+                service.validate_plan(entry, damaged, source, p_start, topology)
         if final and k3:
             draft = tuple(c for c in plan.copies if c.component == DSPARK_DRAFT_WINDOW)
             size = 198 * 1024
@@ -169,7 +196,7 @@ def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3):
                            plan.copies + (draft[0],),
                            tuple(revise(c, destination_offset=0) if c is draft[0] else c for c in plan.copies)):
                 with pytest.raises(ValueError):
-                    service.validate_plan(entry, revise(plan, copies=copies), source, 0, topology)
+                    service.validate_plan(entry, revise(plan, copies=copies), source, p_start, topology)
         entry.end, entry.chunk = end, chunk_id + 1
 
 
@@ -187,6 +214,84 @@ def region_geometry(regions, *, k3, draft_slots):
     return result
 
 
+@pytest.mark.parametrize("role", ("prefill", "decode"))
+def test_v41_pd_waits_for_complete_ddr_history(role):
+    from pypto_serving.pd.scheduler import PrefillScheduler
+    from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
+    from tests.unit.pd.test_service import warm
+    from tests.unit.serving.memory.test_cache_offload import Backend, attach, evict, until
+
+    async def run():
+        length = 641
+        tokens = tuple(range(length))
+        adapter = V41Adapter()
+        groups, regions = geometry(2)
+        geom = tuple(region.geometry for region in regions.values())
+        cache = KvCacheManager(enable_prefix_cache=True)
+        cache.init_groups(tuple(replace(group, num_blocks=group.max_blocks_per_seq * 2) for group in groups),
+                          max_batch_size=8)
+        backend = Backend()
+        cache.tiering = tier = TieredCache(cache, backend, 1 << 20)
+        session = attach(tier)
+        warm(cache, tokens, 640, group_names=("c2a", "c1a"))
+        await until(lambda: len(tier.tier.pages) == 10 and all(page.ready for page in tier.tier.pages.values()))
+        assert {name for name, _ in tier.tier.pages} == {"c2a", "c1a"}
+        evict(cache)
+        backend.hold = True
+        if role == "prefill":
+            scheduler = PrefillScheduler(config=SchedulerConfig(max_num_running_reqs=8, max_seq_len=2048,
+                max_num_scheduled_tokens=512, long_prefill_token_threshold=128,
+                max_prefill_tokens_per_request=128, enable_prefix_cache=True,
+                speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True), kv_cache_manager=cache)
+            request = Request("r", list(tokens), max_new_tokens=3)
+            scheduler.add_request(request)
+            assert not scheduler.schedule().scheduled_requests and tier.loads
+            for future in backend.waiting:
+                future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+            await until(lambda: not tier.loads)
+            step, = scheduler.schedule().scheduled_requests
+            assert request.prefix_cache_hit_tokens == 512 and step.num_computed_tokens == 384
+            scheduler.abort_request(request.request_id)
+            scheduler.discard_scheduled_request(step)
+            await session.close()
+            return
+        config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
+        core = SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True,
+                               config=SimpleNamespace(max_num_running_reqs=8),
+                               scheduler=SimpleNamespace(requests={}))
+        service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter, core, None)
+        topology = Topology.for_tp(4, 1)
+        peer, service.node = (Node(name, role, name, adapter.contract("m", geom), name + "-reg",
+                                  topology, "fabric_v2", True)
+                              for name, role in (("p", "prefill"), ("d", "decode")))
+        service.state_slot_capacity = adapter.state_slot_capacity(geom)
+        entry = service.register_http(Binding.create(peer, service.node, {}), {})
+        entry.continuation = Continuation(tokens, {"max_new_tokens": 3}, None, None)
+        service.worker = AsyncMock(return_value={"compressor": 1})
+        reserve = asyncio.create_task(service._reserve_decode(entry, length, 3))
+        await until(lambda: bool(tier.loads))
+        assert entry.reservation is None
+        service.worker.assert_not_called()
+        assert {name for _, name, _ in tier.loads} == {"c2a", "c1a"}
+        *completed, last = backend.waiting
+        assert completed
+        for future in completed:
+            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        await until(lambda: sum(load.ready for load in tier.loads.values()) == len(completed))
+        assert not reserve.done() and entry.reservation is None
+        service.worker.assert_not_called()
+        last.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        reservation = await reserve
+        assert reservation.prefix_hit_tokens == 640
+        for name in ("c2a", "c1a"):
+            assert len(reservation.writable_block_ids_by_group[name]) == 1
+        await service.abort(entry, stopped=True)
+        await session.close()
+        assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
+
+    asyncio.run(run())
+
+
 def test_v41_exported_draft_reset_covers_one_slot_per_layer():
     cache = ResidentDSparkCache.__new__(ResidentDSparkCache)
     cache.worker = Mock()
@@ -199,6 +304,22 @@ def test_v41_exported_draft_reset_covers_one_slot_per_layer():
         call(shard.data_ptr, zeros.data_ptr(), size, dst_offset=(layer * 16 + 2) * size, worker_id=6)
         for layer in range(3)
     ]
+
+
+def test_v41_exported_draft_resets_at_nonzero_prefill_replay(monkeypatch):
+    monkeypatch.setattr("pypto_serving.model.deepseek_v41.resident_resources.prepare_final_output_rows",
+                        lambda *_args, **_kwargs: None)
+    resources = V41ResidentResources.__new__(V41ResidentResources)
+    resources.closed, resources._step, resources._prefill_binding = False, None, (None,)
+    resources._draft_slot_reset, resources.dspark_cache = object(), Mock()
+    resources.engram_host = None
+    resources.prefill_host = Mock(topology=SimpleNamespace(dp=1, local_capacity=1024, tp=1))
+    resources.final = Mock()
+    first = RequestSlice("r", 0, 2, 128, (1,), 513, {}, shared_prefix_tokens=256)
+    for request in (first, replace(first, start=129)):
+        resources.begin_step(None, ForwardStep("prefill", (request,), 1), pre_staged=True)
+        resources._step = None
+    resources.dspark_cache.clear_slot.assert_called_once_with(0, 2, resources._draft_slot_reset)
 
 
 def test_v41_k3_import_initializes_the_destination_slot_before_decode():
@@ -230,7 +351,7 @@ def test_v41_k3_import_initializes_the_destination_slot_before_decode():
     with pytest.raises(ValueError, match="completed prefill"):
         runner._dspark_decode_owner(ledger, "r")
     tokens = tuple(range(1025))
-    extension.handle("commit_state", dict(request="r", tokens=tokens, pages=pages, hit=0, first_token=104))
+    extension.handle("commit_state", dict(request="r", tokens=tokens, pages=pages, hit=1024, first_token=104))
     owner = runner._dspark_decode_owner(ledger, "r")
     assert (owner.partition, owner.slot, owner.length, owner.anchor_token) == (3, 1, 1025, 104)
     assert state.tokens[3, 1, 0].item() == 104
@@ -239,20 +360,23 @@ def test_v41_k3_import_initializes_the_destination_slot_before_decode():
     extension.transfer.close()
 
 
-def test_v41_import_keeps_slot_and_continues_at_first_generated_token():
+@pytest.mark.parametrize("length,hit", ((127, 0), (128, 128), (129, 128), (1025, 1024)))
+def test_v41_import_keeps_slot_and_continues_at_first_generated_token(length, hit):
     ledger = RequestLedger(max_requests=2, max_seq_len=2048, partitions=4, sliding_groups=("window",))
-    owner = ledger.reserve_import("r", 3, 1025)
-    pages = {"window": (1, 2, 3), "c2a": tuple(range(9)), "c1a": tuple(range(9))}
-    args = ("r", 3, 1025, 104, pages)
+    owner = ledger.reserve_import("r", 3, length)
+    history = tuple(range(length // 128 + 1))
+    pages = {"window": (1, 2, 3), "c2a": history, "c1a": history}
+    args = ("r", 3, length, 104, pages)
     with pytest.raises(ValueError, match="completed prefill"):
         ledger.begin_decode((args,))
     with pytest.raises(ValueError, match="pending imported"):
-        ledger.begin_prefill((("r", 3, 0, (10,), 1025, pages),))
-    with pytest.raises(ValueError, match="invalid imported"):
-        ledger.commit_import("r", tuple(range(1025)), pages, 128)
-    ledger.commit_import("r", tuple(range(1025)), pages, 0)
+        ledger.begin_prefill((("r", 3, 0, (10,), length, pages),))
+    for invalid in (True, -128, 1, 2048):
+        with pytest.raises(ValueError, match="invalid imported"):
+            ledger.commit_import("r", tuple(range(length)), pages, invalid)
+    ledger.commit_import("r", tuple(range(length)), pages, hit)
     step = ledger.begin_decode((args,))
-    assert step.positions == (1025,) and step.token_ids == (104,)
+    assert step.positions == (length,) and step.token_ids == (104,)
     assert step.requests[0].state_slot == owner.slot
     ledger.commit(step)
     reset = Mock()

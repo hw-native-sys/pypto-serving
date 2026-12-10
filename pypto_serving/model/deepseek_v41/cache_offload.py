@@ -33,13 +33,33 @@ def history_regions(plan):
 
 
 class V41CacheOffload(CacheCopyOwners):
-    def __init__(self, runner, endpoints, metadata, pool):
+    def __init__(self, runner, endpoints, metadata, pool, *, fabric_owners=()):
         super().__init__(endpoints, metadata, pool)
         self.runner = runner
+        self.fabric_owners = fabric_owners
+        self.fabric_leases = []
 
     def model_ready(self):
         resources = self.runner.resources
         cache = resources.cache
         groups = history_regions(cache.plan)
         self.start(resources.worker, self.runner.device_ids)
+        if self.fabric_owners:
+            for owner, endpoint in zip(self.fabric_owners, self.endpoints, strict=True):
+                owner.authorize((endpoint.call("fabric_pid"),))
         self.register({name: cache.full(name) for name in HISTORY_BACKINGS}, groups, tp=1)
+
+    def _register_shard(self, name, rank, endpoint, shard):
+        if not self.fabric_owners:
+            return super()._register_shard(name, rank, endpoint, shard)
+        handle = self.fabric_owners[rank].describe(shard)
+        # DDR holds its own lease, independent of PD registry retirement.
+        token, _ = self.worker._w.retain_service_buffer(shard.buffer)
+        self.fabric_leases.append(token)
+        endpoint.call("register", (name, handle, shard.nbytes))
+
+    def close(self):
+        super().close()
+        while self.fabric_leases:
+            self.worker._w.release_service_buffer(self.fabric_leases[-1])
+            self.fabric_leases.pop()

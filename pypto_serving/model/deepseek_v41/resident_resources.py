@@ -1416,7 +1416,7 @@ class V41ResidentResources:
             if step.phase == "prefill":
                 if self._draft_slot_reset is not None:
                     for request in step.requests:
-                        if request.start == 0:
+                        if request.starts_prefill:
                             self.dspark_cache.clear_slot(request.partition, request.state_slot, self._draft_slot_reset)
                 if pre_staged:
                     if self.engram_host is not None:
