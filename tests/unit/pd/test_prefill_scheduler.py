@@ -88,6 +88,26 @@ def test_prefill_bypasses_once_per_round_until_head_leaves(monkeypatch, window):
     assert len(sched.schedule().scheduled_requests) == int(window > 1)
 
 
+def test_prefill_unrelated_busy_partition_does_not_block_restore_bypass():
+    cache, tier, backend = fixture()
+    cache.enable_dplb = True
+    tokens = prompt(1, 512)
+    assert warm(cache, tokens) > 0
+    evict(cache)
+    sched = scheduler(cache)
+    running = add(sched, "running", prompt(2, 256))
+    confirm(sched, sched.schedule())
+    running.scheduling_held = True
+    sched.held_with_inflight_chunk.add(running.request_id)
+    head = add(sched, "head", prompt(3, 384))
+    later = add(sched, "later", tokens)
+    backend.hold = True
+
+    assert sched.schedule().is_empty
+    assert list(sched.waiting) == [head]
+    assert set(tier.pending) == {later.request_id}
+
+
 @pytest.mark.parametrize("partitions", [1, 2])
 def test_prefill_starts_multiple_loads_and_admits_in_compute_ready_order(partitions):
     cache, tier, backend = fixture(partitions)

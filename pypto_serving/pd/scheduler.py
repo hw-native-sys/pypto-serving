@@ -10,6 +10,7 @@
 
 from collections import defaultdict, deque
 from dataclasses import replace
+from enum import Enum, auto
 from itertools import chain, islice
 from math import ceil
 
@@ -17,9 +18,16 @@ from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
 from pypto_serving.serving.sched.scheduler import RequestStatus, ScheduledRequest, Scheduler
 
 
+class _Assignment(Enum):
+    ASSIGNED = auto()
+    BLOCKED = auto()
+    WAIT_FOR_PREFIX = auto()
+
+
 class PrefillScheduler(Scheduler):
     def __init__(self, *, config, kv_cache_manager, waiting_window=5):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
+        self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
         self.waiting_window = waiting_window
@@ -87,7 +95,7 @@ class PrefillScheduler(Scheduler):
         if partition_token_budgets is not None:
             for partition, available in partition_token_budgets.items():
                 self._remaining[partition] = min(self._remaining[partition], available)
-        self._assign_waiting(token_budget)
+        self._assign_waiting(output, token_budget)
         for partition in range(cache.group_partition_count):
             ready = self._ready.get(partition)
             while ready:
@@ -107,23 +115,55 @@ class PrefillScheduler(Scheduler):
             cache.tiering.tier.revision if cache.tiering is not None else 0,
         )
 
-    def _assign_waiting(self, token_budget):
+    def _assign_waiting(self, output, token_budget):
         while self.waiting and len(self.running) + len(self._prepared) < self.config.max_num_running_reqs:
+            available = token_budget
+            for partition, ready in self._ready.items():
+                budget = self._group_budget(partition, available)
+                rows = self._rows[partition]
+                for request_id in islice(ready, rows):
+                    step = self._prepared[request_id]
+                    if step.num_new_tokens > budget:
+                        break
+                    available -= step.num_new_tokens
+                    budget -= step.num_new_tokens
+                    if step.request.num_computed_tokens + step.num_new_tokens < step.request.num_prefill_tokens:
+                        break
             head = self.waiting[0]
             self._track_waiting_head(head)
-            if self._blocked == self._admission_state():
+            wait_for_prefix = self._busy_prefix_partitions(output)
+            admission_state = (self._admission_state(), wait_for_prefix)
+            if self._blocked == admission_state:
                 return
-            if self._try_assign(head, token_budget):
+            admission = self._try_assign(head, available, wait_for_prefix=wait_for_prefix)
+            if admission is _Assignment.ASSIGNED:
                 self.waiting.popleft()
                 continue
             for request in islice(self.waiting, 1, self._lookahead + 1):
-                if self._try_assign(request, token_budget):
+                bypass = self._try_assign(request, available,
+                                          finish_only=admission is _Assignment.WAIT_FOR_PREFIX)
+                if bypass is _Assignment.ASSIGNED:
                     self.waiting.remove(request)
                     self._lookahead -= 1
                     break
             # An idle engine may poll repeatedly before any group progresses.
-            self._blocked = self._admission_state()
+            self._blocked = (self._admission_state(), wait_for_prefix)
             return
+
+    def _busy_prefix_partitions(self, output):
+        if not self.kv_cache_manager.enable_dplb or not self._continuing:
+            return frozenset()
+        advances = defaultdict(int)
+        for step in output.scheduled_requests:
+            advances[step.request.request_id] += step.num_new_tokens
+        partitions = set()
+        for partition, blocker in self._continuing.items():
+            active = self.requests[blocker]
+            advance = advances[blocker]
+            left = active.num_prefill_tokens - active.num_computed_tokens - advance
+            if 0 < left <= self._chunk and (advance or blocker in self.held_with_inflight_chunk):
+                partitions.add(partition)
+        return frozenset(partitions)
 
     def _group_loads(self):
         cache = self.kv_cache_manager
@@ -166,11 +206,13 @@ class PrefillScheduler(Scheduler):
             for group in cache.group_specs:
                 if group.sliding_window is not None:
                     margin[group.name] = max(margin[group.name], full[group.name])
-        if not cache.can_place_group_prefix(partition, tables, hit, end, fresh, headroom=margin):
+        if not cache.can_place_group_prefix(
+            partition, tables, hit, end, fresh, headroom=None if cache.enable_dplb and not occupied else margin,
+        ):
             return None
         return match, chunk, needs_load, size
 
-    def _choose_placement(self, request, token_budget):
+    def _choose_placement(self, request, token_budget, *, wait_for_prefix=(), finish_only=False):
         cache = self.kv_cache_manager
         tiering = cache.tiering
         boundary = request.group_checkpoint_boundary
@@ -181,8 +223,13 @@ class PrefillScheduler(Scheduler):
         full = cache.required_group_block_counts(request.num_prefill_tokens)
         work, headroom = self._group_loads()
         best, best_score = None, None
-        for offset in range(cache.group_partition_count):
-            partition = (self._next_partition + offset) % cache.group_partition_count
+        deferred, deferred_score = None, None
+        warm_wait = False
+        partitions = [(self._next_partition + offset) % cache.group_partition_count
+                      for offset in range(cache.group_partition_count)]
+        if cache.enable_dplb:
+            partitions = cache._rank_group_partitions(partitions, request.num_prompt_tokens)
+        for offset, partition in enumerate(partitions):
             match = ({}, 0, partition)
             if boundaries is not None:
                 match = tiering.match_prefix(hashes, boundary, partition=partition, score=False,
@@ -194,12 +241,36 @@ class PrefillScheduler(Scheduler):
                 match = {}, 0, partition
             candidate = self._candidate(request, match, token_budget, full, headroom[partition],
                                         occupied=bool(work[partition]))
-            if candidate is None and match[1]:
+            while cache.enable_dplb and candidate is None and match[1]:
+                maximum = match[1] - cache.group_prefix_cache_alignment
+                if boundaries is not None:
+                    match = tiering.match_prefix(hashes, maximum, partition=partition, score=False,
+                                                 checkpoint_boundaries=boundaries)
+                else:
+                    match = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=maximum,
+                                                            partition=partition)
+                if match[1]:
+                    candidate = self._candidate(request, match, token_budget, full, headroom[partition],
+                                                occupied=bool(work[partition]))
+            if candidate is None:
                 candidate = self._candidate(request, ({}, 0, partition), token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
             if candidate is None:
                 continue
             (_, hit, _), _, needs_load, size = candidate
+            runnable = candidate[1] <= self._group_budget(partition, token_budget) and not self._ready.get(partition)
+            suffix = request.num_prefill_tokens - self._prefill_start(request, hit)
+            if not runnable and not needs_load:
+                if hit and not cache.enable_dplb:
+                    chunks = ceil((request.num_prefill_tokens - self._prefill_start(request, hit)) / self._chunk)
+                    score = (work[partition] + chunks, -hit, size, offset)
+                    if deferred_score is None or score < deferred_score:
+                        deferred, deferred_score = candidate, score
+                elif partition in wait_for_prefix and hit and suffix <= self._chunk:
+                    warm_wait = True
+                continue
+            if finish_only and (not runnable or needs_load or candidate[1] < suffix):
+                continue
             # LOAD can run while earlier chunks execute. At this scale one
             # compute round is about 700 ms and copy throughput is 6.6 GB/s.
             copy = (max(1, size / 4.62e9) + tiering.restore_queue_rounds(partition)) if needs_load else 0
@@ -207,16 +278,30 @@ class PrefillScheduler(Scheduler):
             score = (max(work[partition], copy) + chunks, -hit, size, offset)
             if best_score is None or score < best_score:
                 best, best_score = candidate, score
+        if warm_wait:
+            if best is None:
+                return _Assignment.WAIT_FOR_PREFIX
+            (_, hit, _), chunk, _, _ = best
+            if request.num_prefill_tokens - self._prefill_start(request, hit) > chunk + 2 * self._chunk:
+                return _Assignment.WAIT_FOR_PREFIX
+        if best is None and not cache.enable_dplb:
+            return deferred
         return best
 
-    def _try_assign(self, request, token_budget):
+    def _try_assign(self, request, token_budget, *, wait_for_prefix=(), finish_only=False):
         cache = self.kv_cache_manager
         tiering = cache.tiering
         if tiering is not None and tiering.tier.error:
             raise RuntimeError("DDR work is quarantined") from tiering.tier.error
-        plan = self._choose_placement(request, token_budget)
+        if not wait_for_prefix and not finish_only:
+            plan = self._choose_placement(request, token_budget)
+        else:
+            plan = self._choose_placement(request, token_budget, wait_for_prefix=wait_for_prefix,
+                                          finish_only=finish_only)
+        if plan is _Assignment.WAIT_FOR_PREFIX:
+            return plan
         if plan is None:
-            return False
+            return _Assignment.BLOCKED
         match, chunk, needs_load, _ = plan
         tables, hit, partition = match
         request_id = request.request_id
@@ -225,7 +310,7 @@ class PrefillScheduler(Scheduler):
         def reserve_step(blocks):
             if hit:
                 self._record_waiting_group_prefix(request, cache.claim_group_prefix_blocks(
-                    request_id, blocks, hit, partition,
+                    request_id, blocks, hit, partition, load_tokens=request.num_prompt_tokens,
                 ))
             elif self.config.enable_prefix_cache:
                 self._record_waiting_group_prefix(request, ({}, 0, partition))
@@ -246,12 +331,12 @@ class PrefillScheduler(Scheduler):
                 self._mark_ready(request_id)
         except KVCacheCapacityError:
             self._release_waiting_prefix_blocks(request)
-            return False
+            return _Assignment.BLOCKED
         except BaseException:
             self._release_waiting_prefix_blocks(request)
             raise
         self._next_partition = (partition + 1) % cache.group_partition_count
-        return True
+        return _Assignment.ASSIGNED
 
     def _mark_ready(self, request_id):
         partition = self._prepared[request_id].request.cache_partition
@@ -285,16 +370,13 @@ class PrefillScheduler(Scheduler):
         )
 
     def _try_allocate_request_blocks(self, request, num_new_tokens, *, scheduled=None):
-        cache = self.kv_cache_manager
-        if cache.has_groups and request.cache_partition is None:
-            candidates = [partition for partition, tokens in enumerate(self._remaining)
+        partitions = None
+        if self.kv_cache_manager.has_groups and request.cache_partition is None:
+            partitions = [partition for partition, tokens in enumerate(self._remaining)
                           if tokens >= num_new_tokens and self._can_admit_waiting_partition(partition)]
-            partition = cache.select_group_partition(request.request_id,
-                request.num_computed_tokens + num_new_tokens, partitions=candidates)
-            if partition is None:
-                return False
-            request.cache_partition = partition
-        return super()._try_allocate_request_blocks(request, num_new_tokens, scheduled=scheduled)
+        return super()._try_allocate_request_blocks(
+            request, num_new_tokens, scheduled=scheduled, partitions=partitions,
+        )
 
     def _on_scheduled(self, scheduled):
         self._blocked = None
