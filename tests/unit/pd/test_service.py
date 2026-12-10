@@ -307,6 +307,46 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
+def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+    async def run():
+        s, p, d = service()
+        s.node, s.role, s.adapter = p, "prefill", Mock()
+        s.config = replace(s.config, handoff_timeout=.02)
+        entry = s.register_http(Binding.create(p, d, {}), {})
+        stopped = asyncio.Event()
+        operations = []
+
+        async def rpc(operation, payload):
+            operations.append(operation)
+            if operation == "begin":
+                if stage == "decode_begin":
+                    await asyncio.Event().wait()
+                return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
+            assert operation == "abort" and payload["stopped"]
+            return {}
+
+        @asynccontextmanager
+        async def use(*args):
+            yield SimpleNamespace(call=rpc, geometry=())
+
+        async def restore(*args, **kwargs):
+            await stopped.wait()
+            yield None
+
+        monkeypatch.setattr(s.peers, "use", use)
+        s.core.add_request = Mock(side_effect=restore)
+        s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
+        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        assert operations == ["begin", "abort"]
+        assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
+        assert stopped.is_set() and not s.pins.active and not s.requests
+
+    asyncio.run(run())
+
+
 def test_active_handoff_capacity_uses_the_retryable_error():
     s, p, d = service()
     s.config = replace(s.config, capacity=1)

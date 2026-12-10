@@ -96,8 +96,6 @@ class V41Adapter:
         runtime = engine.runtime_config
         if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
             raise ValueError("V4.1 PD requires K0 or DSpark K3")
-        if runtime.kv_ssd_bytes:
-            raise ValueError("SSD offload requires ordinary serving")
         if runtime.kv_offload_bytes and not engine.enable_prefix_cache:
             raise ValueError("DDR offload requires prefix caching")
         if config.provider != "fabric_v2":

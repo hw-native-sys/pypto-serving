@@ -29,6 +29,7 @@ class PrefillScheduler(Scheduler):
         self._blocked = None
         self._prepared = {}
         self._ready = defaultdict(deque)
+        self._hbm_fallback = set()
 
     @property
     def num_waiting_reqs(self):
@@ -87,6 +88,13 @@ class PrefillScheduler(Scheduler):
         if partition_token_budgets is not None:
             for partition, available in partition_token_budgets.items():
                 self._remaining[partition] = min(self._remaining[partition], available)
+        # Restore can complete during assignment. Requeue failed steps here
+        # after their original waiting entries have been removed.
+        for request_id in self._hbm_fallback:
+            step = self._prepared.get(request_id)
+            if step is not None:
+                self._release_waiting_prefix_blocks(step.request)
+                self.waiting.appendleft(step.request)
         self._assign_waiting(token_budget)
         for partition in range(cache.group_partition_count):
             ready = self._ready.get(partition)
@@ -176,7 +184,8 @@ class PrefillScheduler(Scheduler):
         boundary = request.group_checkpoint_boundary
         hashes = request.group_block_hashes
         boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary) if (
-            boundary and tiering is not None and tiering.tier.pages
+            boundary and tiering is not None and tiering.has_offloaded_pages
+            and request.request_id not in self._hbm_fallback
         ) else None
         full = cache.required_group_block_counts(request.num_prefill_tokens)
         work, headroom = self._group_loads()
@@ -238,12 +247,13 @@ class PrefillScheduler(Scheduler):
         try:
             if needs_load:
                 tiering.start_restore(request_id, request.group_block_hashes, request.num_prompt_tokens,
-                                      match, reserve_step=reserve_step, on_ready=self._mark_ready)
+                                      match, reserve_step=reserve_step, on_complete=self._restore_complete)
             else:
                 if tiering is not None:
                     tiering.touch_prefix(tables)
                 reserve_step(tables)
                 self._mark_ready(request_id)
+                self._hbm_fallback.discard(request_id)
         except KVCacheCapacityError:
             self._release_waiting_prefix_blocks(request)
             return False
@@ -253,6 +263,13 @@ class PrefillScheduler(Scheduler):
         self._next_partition = (partition + 1) % cache.group_partition_count
         return True
 
+    def _restore_complete(self, request_id, succeeded):
+        if succeeded:
+            self._mark_ready(request_id)
+        else:
+            self._hbm_fallback.add(request_id)
+            self._blocked = None
+
     def _mark_ready(self, request_id):
         partition = self._prepared[request_id].request.cache_partition
         self._ready[partition].append(request_id)
@@ -260,6 +277,8 @@ class PrefillScheduler(Scheduler):
 
     def _free_request_blocks(self, request):
         request_id = request.request_id
+        if request.status.is_finished:
+            self._hbm_fallback.discard(request_id)
         step = self._prepared.pop(request_id, None)
         if step is not None:
             ready = self._ready.get(request.cache_partition)

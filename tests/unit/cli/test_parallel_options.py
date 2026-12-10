@@ -32,6 +32,14 @@ def test_bounded_decoder_replay_reaches_runtime_config(flags, enabled):
     assert runtime.num_speculative_tokens == 5
 
 
+@pytest.mark.parametrize("role", ("prefill", "decode"))
+def test_v41_pd_ssd_options_reach_runtime_config(role, tmp_path):
+    args = _parse_cli_args(["--model", "model", "--pd-role", role, "--kv-offload-bytes", "8192",
+                            "--kv-ssd-bytes", "16384", "--kv-ssd-path", str(tmp_path)])
+    runtime = cli._build_runtime_config(args, model_family="deepseek_v41", num_speculative_tokens=3)
+    assert (runtime.kv_offload_bytes, runtime.kv_ssd_bytes, runtime.kv_ssd_path) == (8192, 16384, str(tmp_path))
+
+
 @pytest.mark.parametrize(("role", "specified", "expected"), [
     (None, None, 16), ("prefill", None, 16), ("decode", None, 72),
     (None, 32, 32), ("prefill", 8, 8), ("decode", 16, 16),

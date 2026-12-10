@@ -7,6 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 import asyncio
+from concurrent.futures import Future
 import ctypes as ct
 from dataclasses import replace
 from multiprocessing import Pipe
@@ -28,19 +29,20 @@ from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, 
 from pypto_serving.pd.a5_owner import A5Owner, source_data_pids
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import plan_chunk
-from pypto_serving.pd.protocol import Binding, Continuation, Copy, Node, Placement, Topology, digest
+from pypto_serving.pd.protocol import Binding, CapacityExhausted, Continuation, Copy, Node, Placement, Topology, digest
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Region, TransferError
 from pypto_serving.pd.worker import Services, WorkerSettings
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.serving.memory.tiering.archive import FilePage, FileReadError
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 
 
 @pytest.mark.parametrize("ranks", (4, 8))
 @pytest.mark.parametrize("tokens", (0, 3))
-@pytest.mark.parametrize("prefix,ddr", ((False, 0), (True, 0), (True, 4096)))
-def test_v41_fabric_accepts_supported_deployments(ranks, tokens, prefix, ddr):
-    runtime = SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=ddr, kv_ssd_bytes=0)
+@pytest.mark.parametrize("prefix,ddr,ssd", ((False, 0, 0), (True, 0, 0), (True, 4096, 0), (True, 4096, 8192)))
+def test_v41_fabric_accepts_supported_deployments(ranks, tokens, prefix, ddr, ssd):
+    runtime = SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=ddr, kv_ssd_bytes=ssd)
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
                              runtime_config=runtime, enable_prefix_cache=prefix)
     for role in ("prefill", "decode"):
@@ -48,7 +50,7 @@ def test_v41_fabric_accepts_supported_deployments(ranks, tokens, prefix, ddr):
 
 
 @pytest.mark.parametrize("tokens,prefix,ddr,ssd,provider", ((5, False, 0, 0, "fabric_v2"),
-    (3, False, 4096, 0, "fabric_v2"), (3, True, 4096, 4096, "fabric_v2"), (3, False, 0, 0, "mooncake")))
+    (3, False, 4096, 0, "fabric_v2"), (3, False, 4096, 4096, "fabric_v2"), (3, False, 0, 0, "mooncake")))
 def test_v41_pd_rejects_unsupported_configuration(tokens, prefix, ddr, ssd, provider):
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(4), enable_prefix_cache=prefix,
                              runtime_config=SimpleNamespace(num_speculative_tokens=tokens,
@@ -214,8 +216,12 @@ def region_geometry(regions, *, k3, draft_slots):
     return result
 
 
-@pytest.mark.parametrize("role", ("prefill", "decode"))
-def test_v41_pd_waits_for_complete_ddr_history(role):
+@pytest.mark.parametrize("role,source", (
+    ("prefill", "ddr"), ("decode", "ddr"), ("prefill", "ssd"), ("decode", "ssd"),
+    ("prefill", "read_error"), ("prefill", "immediate_error"), ("decode", "read_error"), ("decode", "full"),
+    ("prefill", "cancel"), ("decode", "cancel"),
+))
+def test_v41_pd_waits_for_complete_history(role, source, monkeypatch):
     from pypto_serving.pd.scheduler import PrefillScheduler
     from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
     from tests.unit.pd.test_service import warm
@@ -231,13 +237,46 @@ def test_v41_pd_waits_for_complete_ddr_history(role):
         cache.init_groups(tuple(replace(group, num_blocks=group.max_blocks_per_seq * 2) for group in groups),
                           max_batch_size=8)
         backend = Backend()
-        cache.tiering = tier = TieredCache(cache, backend, 1 << 20)
+        tier = TieredCache(cache, backend, 1 << 20)
         session = attach(tier)
-        warm(cache, tokens, 640, group_names=("c2a", "c1a"))
-        await until(lambda: len(tier.tier.pages) == 10 and all(page.ready for page in tier.tier.pages.values()))
-        assert {name for name, _ in tier.tier.pages} == {"c2a", "c1a"}
-        evict(cache)
+        read_error = source in ("read_error", "immediate_error", "full")
+        reads = {}
+        if source == "ddr":
+            cache.tiering = tier
+            warm(cache, tokens, 640, group_names=("c2a", "c1a"))
+            await until(lambda: len(tier.tier.pages) == 10 and all(page.ready for page in tier.tier.pages.values()))
+            evict(cache)
+        else:
+            hashes = cache.compute_group_block_hashes(list(tokens), group_names=("c2a", "c1a"))
+            keys = [(name, value) for name, values in hashes.items() for value in values]
+            pages = {key: FilePage(key, handle, 1, 1) for handle, key in enumerate(keys, 1)}
+            archive = tier.archive = Mock(entries=pages, lookup=pages.get)
+
+            def load(page, destination, request):
+                future = Future()
+                reads[(destination[1], *page.key)] = future
+                return future
+
+            archive.load.side_effect = load
+            archive.pop_loaded.side_effect = lambda: tuple(key for key, future in reads.items() if future.done())
+            if read_error and source != "immediate_error":
+                warm(cache, tokens, 128, group_names=("c2a", "c1a"))
+            assert not tier.tier.pages
+        cache.tiering = tier
         backend.hold = True
+
+        def finish_loads():
+            proof = dict(bytes=1, stopped=True, native_completed=True)
+            for future in backend.waiting:
+                future.set_result(proof)
+            for key, future in reads.items():
+                if read_error:
+                    pages.pop(key[1:], None)
+                    future.set_exception(FileReadError("file read stopped"))
+                else:
+                    future.set_result(proof)
+            tier.progress()
+
         if role == "prefill":
             scheduler = PrefillScheduler(config=SchedulerConfig(max_num_running_reqs=8, max_seq_len=2048,
                 max_num_scheduled_tokens=512, long_prefill_token_threshold=128,
@@ -245,19 +284,39 @@ def test_v41_pd_waits_for_complete_ddr_history(role):
                 speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True), kv_cache_manager=cache)
             request = Request("r", list(tokens), max_new_tokens=3)
             scheduler.add_request(request)
-            assert not scheduler.schedule().scheduled_requests and tier.loads
-            for future in backend.waiting:
-                future.set_result(dict(bytes=1, stopped=True, native_completed=True))
-            await until(lambda: not tier.loads)
-            step, = scheduler.schedule().scheduled_requests
-            assert request.prefix_cache_hit_tokens == 512 and step.num_computed_tokens == 384
-            scheduler.abort_request(request.request_id)
-            scheduler.discard_scheduled_request(step)
+            if source == "immediate_error":
+                start = tier.start_restore
+
+                def immediate(*args, **kwargs):
+                    started = start(*args, **kwargs)
+                    finish_loads()
+                    return started
+
+                monkeypatch.setattr(tier, "start_restore", immediate)
+            assert not scheduler.schedule().scheduled_requests
+            if source == "cancel":
+                scheduler.abort_request(request.request_id)
+                assert tier.loads and all(load.block.ref_cnt and not load.waiters for load in tier.loads.values())
+            if source != "immediate_error":
+                assert tier.loads
+                finish_loads()
+            assert not tier.loads
+            steps = scheduler.schedule().scheduled_requests
+            if source == "cancel":
+                assert not steps and not scheduler.num_waiting_reqs
+            else:
+                step, = steps
+                expected_hit = 0 if source == "immediate_error" else 128 if read_error else 512
+                assert request.prefix_cache_hit_tokens == expected_hit
+                assert step.num_computed_tokens == max(0, expected_hit - 128)
+                scheduler.abort_request(request.request_id)
+                scheduler.discard_scheduled_request(step)
             await session.close()
+            assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
             return
         config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
         core = SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True,
-                               config=SimpleNamespace(max_num_running_reqs=8),
+                               config=SimpleNamespace(max_num_running_reqs=1 if source == "full" else 8),
                                scheduler=SimpleNamespace(requests={}))
         service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter, core, None)
         topology = Topology.for_tp(4, 1)
@@ -273,13 +332,31 @@ def test_v41_pd_waits_for_complete_ddr_history(role):
         assert entry.reservation is None
         service.worker.assert_not_called()
         assert {name for _, name, _ in tier.loads} == {"c2a", "c1a"}
-        for future in backend.waiting:
-            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
-        reservation = await reserve
-        assert reservation.prefix_hit_tokens == 640
-        for name in ("c2a", "c1a"):
-            assert len(reservation.writable_block_ids_by_group[name]) == 1
-        await service.abort(entry, stopped=True)
+        if source == "cancel":
+            await service.abort(entry, stopped=True)
+            assert all(load.block.ref_cnt and not load.waiters for load in tier.loads.values())
+        if source == "full":
+            other = service.register_http(Binding.create(peer, service.node, {}), {})
+            other.continuation = Continuation((3000, 3001), {"max_new_tokens": 3}, None, None)
+            await service._reserve_decode(other, 2, 3)
+        finish_loads()
+        if source == "full":
+            with pytest.raises(CapacityExhausted):
+                await reserve
+            assert entry.reservation is None
+            await service.abort(other, stopped=True)
+        elif source == "cancel":
+            with pytest.raises(ValueError, match="cancelled"):
+                await reserve
+            service.worker.assert_not_called()
+        else:
+            reservation = await reserve
+            hit = 128 if read_error else 640
+            assert reservation.prefix_hit_tokens == hit
+            for name in ("c2a", "c1a"):
+                assert len(reservation.writable_block_ids_by_group[name]) == (768 - hit) // 128
+        if source != "cancel":
+            await service.abort(entry, stopped=True)
         await session.close()
         assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
 

@@ -262,14 +262,17 @@ class Service:
                     request, requirements["prefix_block_hashes"], prompt_tokens,
                     maximum=prompt_tokens, groups=requirements["shareable_group_names"], partitions=partitions,
                     cancelled=lambda: entry.cancelled or not self.is_ready())
-                if restored_partition is not None:
-                    # Waiting for LOAD may have changed both the slot and page budgets.
-                    partitions = self._decode_partitions(excluded)
-                    if not partitions:
-                        break
-                    if restored_partition not in partitions:
-                        excluded.add(restored_partition)
-                        continue
+                if entry.cancelled:
+                    raise ValueError("request cancelled during cache restore")
+                if not self.is_ready():
+                    raise NodeUnavailable("PD node is unavailable")
+                # A failed LOAD can also have waited while other requests took slots.
+                partitions = self._decode_partitions(excluded)
+                if not partitions:
+                    break
+                if restored_partition is not None and restored_partition not in partitions:
+                    excluded.add(restored_partition)
+                    continue
             try:
                 reservation = self.cache.reserve_group_cache(
                     request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
