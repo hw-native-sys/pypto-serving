@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import socket
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -159,8 +160,13 @@ class Server(ServingServer):
                 entry.diag_request_start_ns = resolve_started
                 entry.diag_tokenizer_end_ns = tokenizer_end
                 if metrics is not None:
+                    # The metrics clock is independent of the diag switch:
+                    # fall back to the plain monotonic clock when the diag
+                    # samplers are disabled (now_ns() returns None then).
                     metrics.start_request(0, binding.request,
-                                          arrival_monotonic=resolve_started / 1e9,
+                                          arrival_monotonic=(resolve_started / 1e9
+                                                             if resolve_started is not None
+                                                             else time.monotonic()),
                                           num_prompt_tokens=len(tokens))
                 continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                             constraint.to_wire() if constraint else None)
@@ -174,10 +180,11 @@ class Server(ServingServer):
                 response = JSONResponse(dict(request=binding.request, status="ready"))
                 pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="prefill")
                 if metrics is not None:
+                    finished_at = tokenizer_end / 1e9 if tokenizer_end is not None else time.monotonic()
                     metrics.record_output(0, binding.request, completion_tokens=1,
-                                          timestamp=tokenizer_end / 1e9)
+                                          timestamp=finished_at)
                     metrics.finish_request(0, binding.request, "stop",
-                                           timestamp=tokenizer_end / 1e9)
+                                           timestamp=finished_at)
                 return response
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
@@ -196,7 +203,9 @@ class Server(ServingServer):
             continuation = entry.continuation
             if metrics is not None:
                 metrics.start_request(0, binding.request,
-                                      arrival_monotonic=resolve_started / 1e9,
+                                      arrival_monotonic=(resolve_started / 1e9
+                                                         if resolve_started is not None
+                                                         else time.monotonic()),
                                       num_prompt_tokens=len(continuation.tokens))
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
@@ -242,7 +251,8 @@ class Server(ServingServer):
                             output_count += 1
                             if metrics is not None:
                                 metrics.record_output(0, request_id, completion_tokens=output_count,
-                                                      timestamp=now / 1e9)
+                                                      timestamp=now / 1e9 if now is not None
+                                                      else time.monotonic())
                             timing_outputs = output_count < 4
                     yield chunk
             pd_diag.interval("http_complete", resolve_started, rid=request_id, role="decode")
