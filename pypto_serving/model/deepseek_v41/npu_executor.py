@@ -408,10 +408,11 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         sampling_params=None,
     ) -> None:
         model_id = model.config.model_id
-        self.runners[model_id].finalize_prefill(request_ids, sampled_token_ids, sampling_params)
         extension = self._pd_extensions.get(model_id)
         if extension is not None:
             extension.prefill_complete(request_ids)
+        else:
+            self.runners[model_id].finalize_prefill(request_ids, sampled_token_ids, sampling_params)
 
     def run_decode(self, model, batch):
         runner = self.runners[model.config.model_id]

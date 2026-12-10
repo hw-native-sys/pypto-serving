@@ -1010,8 +1010,8 @@ def test_pd_host_reservation_bypasses_the_output_reclaim_lane():
     from pypto_serving.pd.worker import Services
 
     worker = WorkerProcess.__new__(WorkerProcess)
-    worker._services = Services.__new__(Services)
-    worker._services.handle_command = lambda operation, _: operation.encode()
+    transfer = SimpleNamespace(start_progress=lambda: None, handle=lambda operation, _: operation.encode())
+    worker._services = Services((SimpleNamespace(transfer=transfer),), None)
     worker.profile_output_queue = Queue()
     commands = Queue()
     commands.put((ControlCommand(1, "reserve_state"), None, {}))

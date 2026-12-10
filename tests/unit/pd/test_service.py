@@ -399,10 +399,12 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
     asyncio.run(run())
 
 
-def test_imported_model_state_precedes_decode_cache_commit():
+@pytest.mark.parametrize("outcome", ("ready", "cancelled", "failed"))
+def test_imported_model_state_precedes_decode_cache_commit(outcome):
     async def run():
         case = handoff(128, enabled=False)
         service, entry, plan = case.destination, case.entry, case.plans[-1]
+        service.core.scheduler = SimpleNamespace(requests={})
         service.adapter.commit_received_state = True
         request = entry.binding.request
         entry.pending, entry.pending_digest = plan, digest(plan)
@@ -417,12 +419,19 @@ def test_imported_model_state_precedes_decode_cache_commit():
             if operation == "release_write":
                 assert value == {"key": permit}
                 return
+            if operation == "discard_state":
+                assert value == request
+                assert entry.source_done.is_set()
+                return
             assert operation == "commit_state"
             assert entry.transfer_permit is None
             assert value["pages"] == entry.reservation.block_ids_by_group
             assert value["tokens"] == case.tokens
+            assert value["first_token"] == plan.first_token
             in_worker.set()
             await finish.wait()
+            if outcome == "failed":
+                raise RuntimeError("draft slot initialization failed")
 
         service.worker = worker
         completion = Completion(entry.pending_digest, plan.units)
@@ -435,6 +444,10 @@ def test_imported_model_state_precedes_decode_cache_commit():
             assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
             with pytest.raises(ValueError, match="no authorized chunk"):
                 await asyncio.wait_for(service.control(case.nodes[0], (), "complete", payload), 2)
+            if outcome == "cancelled":
+                await service.abort(entry)
+                assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+                assert not entry.worker_release_ack.is_set()
         except BaseException:
             task.cancel()
             raise
@@ -442,10 +455,16 @@ def test_imported_model_state_precedes_decode_cache_commit():
             finish.set()
             completed, _ = await asyncio.wait((task,), timeout=2)
         assert task in completed, "final completion did not retire"
-        task.result()
-        assert entry.transferred.is_set() and entry.first_token == plan.first_token
-        assert service.cache.group_cache_reservation(request).state.value == "READY"
-        assert operations == ["release_write", "commit_state"]
+        result = task.result()
+        assert result == ({"error": "draft slot initialization failed"} if outcome == "failed" else {})
+        if outcome == "ready":
+            assert entry.transferred.is_set() and entry.first_token == plan.first_token
+            assert service.cache.group_cache_reservation(request).state.value == "READY"
+            assert operations == ["release_write", "commit_state"]
+        else:
+            assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
+            assert service.cache.group_cache_reservation(request) is None
+            assert operations == ["release_write", "commit_state", "discard_state"]
 
     asyncio.run(run())
 
