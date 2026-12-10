@@ -245,9 +245,9 @@ class ReplicaRegistry:
     def total_routed(self) -> int:
         return self._routed
 
-    def record_route(self, *names: str) -> None:
+    def record_route(self, *names: str, new_request: bool = True) -> None:
         """Count a client request once, with a dispatch on each selected node."""
-        self._routed += 1
+        self._routed += int(new_request)
         for name in names:
             self._by_name[name].routed += 1
 

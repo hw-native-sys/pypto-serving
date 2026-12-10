@@ -15,7 +15,7 @@ import uuid
 
 import msgspec
 
-VERSION = 5
+VERSION = 6
 MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
