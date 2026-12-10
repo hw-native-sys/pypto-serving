@@ -96,8 +96,10 @@ class V41Adapter:
         runtime = engine.runtime_config
         if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
             raise ValueError("V4.1 PD requires K0 or DSpark K3")
-        if engine.enable_prefix_cache or runtime.kv_offload_bytes:
-            raise ValueError("V4.1 PD requires Prefix Cache and DDR offload disabled")
+        if runtime.kv_ssd_bytes:
+            raise ValueError("SSD offload requires ordinary serving")
+        if runtime.kv_offload_bytes and not engine.enable_prefix_cache:
+            raise ValueError("DDR offload requires prefix caching")
         if config.provider != "fabric_v2":
             raise ValueError("V4.1 PD requires the fabric_v2 provider")
         return runtime.num_speculative_tokens, {}
@@ -130,12 +132,16 @@ class V41Extension:
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
+        self.cache_offload = None
         self._source_slots = {}
         self._source_lock = Lock()
         self._regions = None
 
     def worker(self):
         return self.runner.resources.worker
+
+    def model_ready(self):
+        self.cache_offload.model_ready()
 
     def chip_service_factories(self):
         self.transfer.owners = tuple(A5Owner(self.transfer.settings, rank, device)

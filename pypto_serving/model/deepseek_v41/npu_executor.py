@@ -166,8 +166,6 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
-        if cache_offload_factory is not None and runner_extension_factory is not None:
-            raise ValueError("V4.1 PD and DDR offload cannot share an executor")
         self.device_ids = tuple(device_ids)
         self.bindings = bindings
         self.lm_head_tp_size = lm_head_tp_size
@@ -244,8 +242,12 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             pages = runner.preflight()
             if extension is not None:
                 extension.transfer.worker_ready()
-            elif self.cache_offload_factory is not None:
-                self._cache_offload = self.cache_offload_factory(runner=runner)
+            if self.cache_offload_factory is not None:
+                if extension is None:
+                    self._cache_offload = self.cache_offload_factory(runner=runner)
+                else:
+                    self._cache_offload = self.cache_offload_factory(runner=runner, fabric_owners=extension.transfer.owners)
+                    extension.cache_offload = self._cache_offload
         except Exception:
             if not runner.closed:
                 self._failed_runners.append(runner)
@@ -258,7 +260,9 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return pages
 
     def runtime_extensions(self):
-        return tuple(self._pd_extensions.values()) if self._cache_offload is None else (self._cache_offload,)
+        if self._pd_extensions:
+            return tuple(self._pd_extensions.values())
+        return () if self._cache_offload is None else (self._cache_offload,)
 
     def lookup_embeddings(self, model, token_ids):
         return self.runners[model.config.model_id].lookup_embeddings(token_ids)

@@ -30,6 +30,13 @@ def check_acl(status, operation, *, uncertain=False):
         raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
 
 
+def device_pid(acl):
+    pid = ct.c_int32()
+    bare_pid = acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))
+    check_acl(bare_pid(ct.byref(pid)), "get Fabric data PID")
+    return pid.value
+
+
 def _build_dir():
     return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"])
 
@@ -71,8 +78,11 @@ class NativeFabric:
 
     def close(self, maps):
         for descriptor in tuple(maps):
-            check_acl(self.unmap(maps[descriptor][2]), "unmap Fabric V2", uncertain=True)
+            self.close_mapping(maps[descriptor][2])
             del maps[descriptor]
+
+    def close_mapping(self, mapping):
+        check_acl(self.unmap(mapping), "unmap Fabric V2", uncertain=True)
 
 
 class FabricOwner:
@@ -151,10 +161,7 @@ class FabricStore:
         check_acl(acl_function(acl, "aclInit", ct.c_char_p)(None), "initialize Fabric ACL")
         try:
             check_acl(acl_function(acl, "aclrtSetDevice", ct.c_int32)(device), "set Fabric device")
-            pid = ct.c_int32()
-            bare_pid = acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))
-            check_acl(bare_pid(ct.byref(pid)), "get Fabric data PID")
-            self.pid = pid.value
+            self.pid = device_pid(acl)
         except Exception:
             check_acl(self.finalize(), "finalize Fabric ACL")
             raise

@@ -77,7 +77,7 @@ class Endpoint:
             if not success:
                 # A confirmed non-poisoned failure can leave partial imports
                 # to retire. Keep data commands gated while allowing cleanup.
-                confirmed_cleanup = operation in ("register", "stop") and poisoned is False
+                confirmed_cleanup = operation in ("fabric_pid", "register", "stop") and poisoned is False
                 self.failed.value = _STOP_ONLY if confirmed_cleanup else _UNKNOWN
                 raise RuntimeError(f"cache owner failed: {message}")
             if operation == "stop":
