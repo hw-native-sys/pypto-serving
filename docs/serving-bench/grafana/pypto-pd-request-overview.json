@@ -1,0 +1,1062 @@
+{
+  "description": "按请求展示 P/D 阶段时延、时间跨度、累计耗时及逐轮执行记录。",
+  "editable": true,
+  "id": 2704607074844672,
+  "panels": [
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "panels": [],
+      "title": "时段概况",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求的数量。单位为个。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 0,
+        "y": 1
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT count() as value FROM pypto_pd.request_doc WHERE closed='complete' AND $__timeFilter(ts)",
+          "refId": "A"
+        }
+      ],
+      "title": "请求数",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求的端到端首 token 时延第 95 百分位。起点为 Router 接收请求，流式请求的终点为首个有效输出，非流式请求的终点为完整响应就绪。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 5,
+        "y": 1
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(quantile(0.95)(ttft_ms), 3) as value FROM pypto_pd.request_doc WHERE closed='complete' AND $__timeFilter(ts)",
+          "refId": "A"
+        }
+      ],
+      "title": "端到端 TTFT P95",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求的 P 侧首 token 时延第 95 百分位。从 P 侧开始解析请求到末次 Prefill 首 token 采样就绪，覆盖该请求的 Prefill 计算轮次。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 10,
+        "y": 1
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(quantile(0.95)(p_total_ms), 3) as value FROM pypto_pd.request_doc WHERE closed='complete' AND $__timeFilter(ts)",
+          "refId": "A"
+        }
+      ],
+      "title": "P TTFT P95",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求的 D 侧首 token 时延第 95 百分位。从 D 侧开始解析请求到首次 detokenizer 完成，包含 KV 准备及交接等待。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 15,
+        "y": 1
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(quantile(0.95)(d_total_ms), 3) as value FROM pypto_pd.request_doc WHERE closed='complete' AND $__timeFilter(ts)",
+          "refId": "A"
+        }
+      ],
+      "title": "D TTFT P95",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成且具有有效 TPOT 记录的请求的平均 TPOT。每个请求先对已记录的首 token 后有效输出间隔求平均，再对请求求平均。单位为毫秒；缺失记录不视为零。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(avg(tpot_ms), 3) as value FROM pypto_pd.request_doc WHERE closed='complete' AND $__timeFilter(ts) AND tpot_ms > 0",
+          "refId": "A"
+        }
+      ],
+      "title": "TPOT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求在 P 侧各阶段的耗时分布。样本数为该阶段具有有效耗时记录的请求数，P50、P90、P99 分别为对应百分位耗时。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "id": 7,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT 'P' as side, segment,\n    countIf(ms IS NOT NULL) as samples,\n    round(quantile(0.5)(ms), 3) as p50_ms,\n    round(quantile(0.9)(ms), 3) as p90_ms,\n    round(quantile(0.99)(ms), 3) as p99_ms\n    FROM pypto_pd.request_doc\n    ARRAY JOIN [\n        'router', 'req_resolve', 'tokenizer', 'pd_prepare_wait', 'add_request',\n        'hash', 'schedule', 'queue_time', 'lookup', 'alloc', 'dispatch',\n        'forward', 'kv_handoff_wait', 'sampling'\n    ] as segment,\n    [\n        p_router_ms, p_req_resolve_ms, p_tokenizer_ms, p_pd_prepare_wait_ms, p_add_request_ms,\n        p_hash_ms, p_schedule_ms, p_schedule_queue_time_ms, p_schedule_lookup_ms,\n        p_schedule_alloc_ms, p_schedule_dispatch_ms,\n        p_forward_ms, p_kv_handoff_wait_ms, p_sampling_ms\n    ] as ms\n    WHERE closed='complete' AND $__timeFilter(ts)\n    GROUP BY segment\n    ORDER BY segment",
+          "refId": "A"
+        }
+      ],
+      "title": "P 侧分段时延分布",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内，已完成请求在 D 侧首 token 路径各阶段的耗时分布。样本数为该阶段具有有效耗时记录的请求数，P50、P90、P99 分别为对应百分位耗时。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "id": 8,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT 'D' as side, segment,\n    countIf(ms IS NOT NULL) as samples,\n    round(quantile(0.5)(ms), 3) as p50_ms,\n    round(quantile(0.9)(ms), 3) as p90_ms,\n    round(quantile(0.99)(ms), 3) as p99_ms\n    FROM pypto_pd.request_doc\n    ARRAY JOIN [\n        'router', 'req_resolve', 'prepare', 'wait_for_kv', 'add_request', 'detokenizer'\n    ] as segment,\n    [\n        d_router_ms, d_req_resolve_ms, d_prepare_ms, d_wait_for_kv_ms, d_add_request_ms, d_detokenizer_ms\n    ] as ms\n    WHERE closed='complete' AND $__timeFilter(ts)\n    GROUP BY segment\n    ORDER BY segment",
+          "refId": "A"
+        }
+      ],
+      "title": "D 侧分段时延分布",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "id": 9,
+      "panels": [],
+      "title": "最慢 Top 20",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选时间范围内的请求记录，包含完成状态、输入及输出 token 数、结束原因，以及端到端和两侧处理时延。时延单位为毫秒。未完成请求的缺失指标不视为零。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "request_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "查看该请求拆解",
+                    "url": "/d/pypto-pd-request-overview?from=now-24h&to=now&var-request_id=${__data.fields.request_id}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 13,
+        "w": 24,
+        "x": 0,
+        "y": 15
+      },
+      "id": 10,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT\n    request_id,\n    if(closed = 'complete', '已完成', if(closed = 'incomplete', '未完成', closed)) AS `状态`,\n    formatDateTime(ts, '%Y-%m-%d %H:%M:%S') as time,\n    round(ttft_ms, 2) as ttft_ms,\n    round(e2e_ms, 2) as e2e_ms,\n    round(p_total_ms, 2) as p_total_ms,\n    round(d_total_ms, 2) as d_total_ms,\n    prompt_tokens, output_tokens, finish_reason\n    FROM pypto_pd.request_doc FINAL\n    WHERE closed IN ('complete', 'incomplete') AND $__timeFilter(ts)\n    ORDER BY closed ASC, ttft_ms DESC LIMIT 20",
+          "refId": "A"
+        }
+      ],
+      "title": "请求列表（点击 request_id 联动下方拆解；含未完成）",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "id": 11,
+      "panels": [],
+      "title": "单请求拆解 · $request_id",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求从 Router 接收请求到首个有效输出的时间。非流式请求以完整响应就绪为终点。单位为毫秒。P、D 侧存在并行区间，不能通过各阶段耗时相加重建此指标。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 30
+      },
+      "id": 12,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(ttft_ms, 3) as value FROM pypto_pd.request_doc FINAL WHERE request_id = '${request_id}'",
+          "refId": "A"
+        }
+      ],
+      "title": "端到端 TTFT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求从 P 侧开始解析到末次 Prefill 首 token 采样就绪的时间，覆盖该请求参与的 Prefill 轮次，不包含采样完成后的全部交接收尾。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 30
+      },
+      "id": 13,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(p_total_ms, 3) as value FROM pypto_pd.request_doc FINAL WHERE request_id = '${request_id}'",
+          "refId": "A"
+        }
+      ],
+      "title": "P TTFT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求从 D 侧开始解析到首次 detokenizer 完成的时间，包含 KV 准备、交接等待和请求入队。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 30
+      },
+      "id": 14,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT round(d_total_ms, 3) as value FROM pypto_pd.request_doc FINAL WHERE request_id = '${request_id}'",
+          "refId": "A"
+        }
+      ],
+      "title": "D TTFT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求的首个有效输出与下一次有效输出之间的时间间隔。单位为毫秒。未记录第二次有效输出时，该指标无有效值。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "light-blue",
+            "mode": "fixed"
+          },
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 30
+      },
+      "id": 15,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT\n    round(JSONExtractUInt(sp, 'duration_ns') / 1000000.0, 3) as value\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) as sp\n    WHERE request_id = '${request_id}'\n    AND JSONExtractString(sp, 'span') = 'output_interval'\n    AND JSONExtractUInt(sp, 'output_index') = 1",
+          "refId": "A"
+        }
+      ],
+      "title": "首 token 后首个输出间隔",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求在 P、D 两侧各阶段的时间分布。横向位置表示相对开始时刻，条长表示时间跨度，即结束时刻减开始时刻；累计耗时表示组成区间的实际耗时合计。合并后的 add_request 跨度可包含 hash 所在区间，其累计耗时不包含 hash。lookup 按所属调度批次合并。step_id 为引擎批次号，decode_step 为请求内 Decode 轮次，其中 0 表示首 token 路径。Router 派发至入口区间由 Router 转发准备边界与接收侧解析起点计算，包含任务调度、HTTP 传递和入口前处理，并非纯网络传输时间。仅在具有可定位的 Router 入口时展示相应区间；缺少入口时以可核实的本地事件为时间基准。时间单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "fillOpacity": 90
+          },
+          "unit": "ms"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "offset_ms"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "rgba(0,0,0,0)",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": true,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#669DFF",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "D"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#46C8A5",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "等待"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8C8C8C",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 45
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "派发"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#AD91BB",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 55
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "active_ms"
+            },
+            "properties": [
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": true
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 18,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "id": 16,
+      "options": {
+        "barWidth": 0.8,
+        "groupWidth": 0.72,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "orientation": "horizontal",
+        "showValue": "never",
+        "stacking": "normal",
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "xField": "stage"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "format": "table",
+          "rawSql": "WITH batch_list AS (\n    SELECT arraySort(groupUniqArray(JSONExtractUInt(event, 'step_id'))) AS ids\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS event\n    WHERE request_id = '${request_id}' AND closed = 'complete'\n      AND JSONExtractString(event, 'role') = 'prefill'\n      AND JSONExtractString(event, 'span') = 'schedule'\n      AND JSONExtractUInt(event, 'step_id') > 0\n), spans AS (\n    SELECT\n        JSONExtractString(sp, 'role') AS role,\n        JSONExtractString(sp, 'span') AS span_name,\n        toInt64(JSONExtractUInt(sp, 'start_ns')) AS start_ns,\n        toInt64(JSONExtractUInt(sp, 'end_ns')) AS end_ns,\n        toInt64(JSONExtractUInt(sp, 'duration_ns')) AS dur_ns,\n        coalesce(JSONExtract(sp, 'request_step', 'Nullable(UInt64)'),\n           JSONExtract(sp, 'decode_step', 'Nullable(UInt64)'),\n           if(JSONExtractString(sp, 'role') = 'prefill',\n              nullIf(indexOf((SELECT ids FROM batch_list), JSONExtractUInt(sp, 'step_id')), 0), NULL)) AS local_step,\n        isNotNull(local_step) AS has_step,\n        toInt64(ifNull(local_step, 0)) AS step_id,\n        JSONHas(sp, 'decode_step') AS has_dstep,\n        toInt64(JSONExtractUInt(sp, 'decode_step')) AS decode_step,\n        toInt64(JSONExtractUInt(sp, 'chunk')) AS chunk,\n        JSONExtractString(sp, 'status') AS status,\n        toInt64(JSONExtractUInt(sp, 'entry_mono_ns')) AS entry_mono_ns\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS sp\n    WHERE request_id = '${request_id}'\n      AND JSONExtractString(sp, 'span') IN (\n        'router','req_resolve','tokenizer','pd_prepare_wait','add_request','hash',\n        'schedule.queue_time','schedule.lookup','schedule.alloc','schedule.dispatch',\n        'forward','kv_handoff_wait','sampling',\n        'prepare','wait_for_kv','detokenizer','end_to_end_ttft')\n),\nentry AS (\n    SELECT coalesce(\n        nullIf((SELECT min(entry_mono_ns) FROM spans WHERE span_name = 'router'), 0),\n        (SELECT nullIf(min(start_ns), 0) FROM spans\n         WHERE span_name = 'end_to_end_ttft' AND start_ns > 0)\n    ) AS router_entry\n),\ntimed AS (\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           start_ns AS t_start, end_ns AS t_end\n    FROM spans\n    WHERE span_name != 'end_to_end_ttft' AND start_ns > 0 AND span_name != 'router'\n    UNION ALL\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           (SELECT router_entry FROM entry),\n           (SELECT router_entry FROM entry) + dur_ns\n    FROM spans\n    WHERE span_name = 'router' AND (SELECT router_entry FROM entry) IS NOT NULL\n),\nmerged AS (\n    SELECT\n        role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n        any(status) AS g_status,\n        min(t_start) AS g_begin,\n        max(t_end) AS g_end,\n        sum(dur_ns) AS g_active\n    FROM timed\n    GROUP BY role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n             if(span_name = 'add_request', 'req',\n                if(span_name = 'schedule.lookup' AND has_step, 'step' || toString(step_id),\n                   toString(t_start)))\n),\nlabeled AS (\n    SELECT role, span_name, has_step, step_id, has_dstep, decode_step, chunk, g_status,\n           g_begin, g_end, g_active, (g_end - g_begin) AS g_elapsed,\n           if(span_name IN ('pd_prepare_wait','kv_handoff_wait','wait_for_kv'), 'wait',\n              if(span_name = 'router', 'dispatch', 'main')) AS cls\n    FROM merged\n),\nt0 AS (\n    SELECT min(g_begin) AS v FROM labeled\n)\n, legs AS (\n    SELECT 'P' AS side,\n        (SELECT g_end FROM labeled WHERE role='prefill' AND span_name='router' LIMIT 1) AS leg_start,\n        (SELECT g_begin FROM labeled WHERE role='prefill' AND span_name='req_resolve' ORDER BY g_begin LIMIT 1) AS leg_end\n    UNION ALL\n    SELECT 'D',\n        (SELECT g_end FROM labeled WHERE role='decode' AND span_name='router' LIMIT 1),\n        (SELECT g_begin FROM labeled WHERE role='decode' AND span_name='req_resolve' ORDER BY g_begin LIMIT 1)\n)\nSELECT stage, offset_ms, `P`, `D`, `等待`, `派发`, active_ms FROM (\n    SELECT\n        concat(\n            if(role = 'prefill', 'P·', 'D·'),\n            span_name,\n            if(has_step AND NOT has_dstep AND span_name NOT IN ('router','req_resolve','tokenizer','pd_prepare_wait','prepare','wait_for_kv'),\n               concat('(step ', toString(step_id), ')'), ''),\n            if(has_dstep,\n               if(decode_step = 0, '(首token)', concat('(轮', toString(decode_step), ')')), '')\n        ) AS stage,\n        round((g_begin - (SELECT v FROM t0)) / 1000000.0, 3) AS offset_ms,\n        if(cls = 'main' AND role = 'prefill', round(g_elapsed / 1000000.0, 3), null) AS `P`,\n        if(cls = 'main' AND role = 'decode', round(g_elapsed / 1000000.0, 3), null) AS `D`,\n        if(cls = 'wait', round(g_elapsed / 1000000.0, 3), null) AS `等待`,\n        if(cls = 'dispatch', round(g_elapsed / 1000000.0, 3), null) AS `派发`,\n        round(g_active / 1000000.0, 3) AS active_ms\n    FROM labeled\n    UNION ALL\n    SELECT\n        concat(side, '·Router 派发至入口') AS stage,\n        round((leg_start - (SELECT v FROM t0)) / 1000000.0, 3) AS offset_ms,\n        null, null, null,\n        round((leg_end - leg_start) / 1000000.0, 3) AS `派发`,\n        round((leg_end - leg_start) / 1000000.0, 3) AS active_ms\n    FROM legs\n    WHERE leg_start IS NOT NULL AND leg_end IS NOT NULL AND leg_end > leg_start\n)\nORDER BY startsWith(stage, 'P·') DESC, offset_ms ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "P / D 时间线（起点=开始时刻，长度=时间跨度；悬浮显示累计耗时）",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求各阶段的相对开始时刻、结束时刻、时间跨度及累计耗时。时间跨度为最晚结束减最早开始；累计耗时为组成记录的实际耗时合计，不包含段间间隔。step 列表示引擎批次号，缺失值显示为“—”。请求状态行表示文档完成状态，并列出最后记录的阶段。时间单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "id": 17,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "WITH batch_list AS (\n    SELECT arraySort(groupUniqArray(JSONExtractUInt(event, 'step_id'))) AS ids\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS event\n    WHERE request_id = '${request_id}' AND closed = 'complete'\n      AND JSONExtractString(event, 'role') = 'prefill'\n      AND JSONExtractString(event, 'span') = 'schedule'\n      AND JSONExtractUInt(event, 'step_id') > 0\n), spans AS (\n    SELECT\n        JSONExtractString(sp, 'role') AS role,\n        JSONExtractString(sp, 'span') AS span_name,\n        toInt64(JSONExtractUInt(sp, 'start_ns')) AS start_ns,\n        toInt64(JSONExtractUInt(sp, 'end_ns')) AS end_ns,\n        toInt64(JSONExtractUInt(sp, 'duration_ns')) AS dur_ns,\n        coalesce(JSONExtract(sp, 'request_step', 'Nullable(UInt64)'),\n           JSONExtract(sp, 'decode_step', 'Nullable(UInt64)'),\n           if(JSONExtractString(sp, 'role') = 'prefill',\n              nullIf(indexOf((SELECT ids FROM batch_list), JSONExtractUInt(sp, 'step_id')), 0), NULL)) AS local_step,\n        isNotNull(local_step) AS has_step,\n        toInt64(ifNull(local_step, 0)) AS step_id,\n        JSONHas(sp, 'decode_step') AS has_dstep,\n        toInt64(JSONExtractUInt(sp, 'decode_step')) AS decode_step,\n        toInt64(JSONExtractUInt(sp, 'chunk')) AS chunk,\n        JSONExtractString(sp, 'status') AS status,\n        toInt64(JSONExtractUInt(sp, 'entry_mono_ns')) AS entry_mono_ns\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS sp\n    WHERE request_id = '${request_id}'\n      AND JSONExtractString(sp, 'span') IN (\n        'router','req_resolve','tokenizer','pd_prepare_wait','add_request','hash',\n        'schedule.queue_time','schedule.lookup','schedule.alloc','schedule.dispatch',\n        'forward','kv_handoff_wait','sampling',\n        'prepare','wait_for_kv','detokenizer','end_to_end_ttft')\n),\nentry AS (\n    SELECT coalesce(\n        nullIf((SELECT min(entry_mono_ns) FROM spans WHERE span_name = 'router'), 0),\n        (SELECT nullIf(min(start_ns), 0) FROM spans\n         WHERE span_name = 'end_to_end_ttft' AND start_ns > 0)\n    ) AS router_entry\n),\ntimed AS (\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           start_ns AS t_start, end_ns AS t_end\n    FROM spans\n    WHERE span_name != 'end_to_end_ttft' AND start_ns > 0 AND span_name != 'router'\n    UNION ALL\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           (SELECT router_entry FROM entry),\n           (SELECT router_entry FROM entry) + dur_ns\n    FROM spans\n    WHERE span_name = 'router' AND (SELECT router_entry FROM entry) IS NOT NULL\n),\nmerged AS (\n    SELECT\n        role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n        any(status) AS g_status,\n        min(t_start) AS g_begin,\n        max(t_end) AS g_end,\n        sum(dur_ns) AS g_active\n    FROM timed\n    GROUP BY role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n             if(span_name = 'add_request', 'req',\n                if(span_name = 'schedule.lookup' AND has_step, 'step' || toString(step_id),\n                   toString(t_start)))\n),\nlabeled AS (\n    SELECT role, span_name, has_step, step_id, has_dstep, decode_step, chunk, g_status,\n           g_begin, g_end, g_active, (g_end - g_begin) AS g_elapsed,\n           if(span_name IN ('pd_prepare_wait','kv_handoff_wait','wait_for_kv'), 'wait',\n              if(span_name = 'router', 'dispatch', 'main')) AS cls\n    FROM merged\n),\nt0 AS (\n    SELECT min(g_begin) AS v FROM labeled\n)\nSELECT side, stage, step, begin_ms, end_ms, elapsed_ms, active_ms, note FROM (\n    SELECT\n        if(role = 'prefill', 'P', 'D') AS side,\n        span_name AS stage,\n        if(has_step, toString(step_id), '—') AS step,\n        round((g_begin - (SELECT v FROM t0)) / 1000000.0, 3) AS begin_ms,\n        round((g_end - (SELECT v FROM t0)) / 1000000.0, 3) AS end_ms,\n        round(g_elapsed / 1000000.0, 3) AS elapsed_ms,\n        round(g_active / 1000000.0, 3) AS active_ms,\n        if(cls = 'wait', '等待', if(cls = 'dispatch', '派发', '')) AS note\n    FROM labeled\n    ORDER BY side, g_begin\n)\nUNION ALL\nSELECT '请求' AS side,\n    multiIf(closed = 'complete', '已完成', closed = 'incomplete', '未完成', closed) AS stage,\n    '—', null, null, null, null,\n    concat('最后记录: ', ifNull(last_span, '无')) AS note\nFROM (\n    SELECT closed,\n           (SELECT concat(span_name, if(has_step, concat('(step ', toString(step_id), ')'), ''))\n            FROM labeled ORDER BY g_end DESC LIMIT 1) AS last_span\n    FROM pypto_pd.request_doc FINAL WHERE request_id = '${request_id}'\n)",
+          "refId": "A"
+        }
+      ],
+      "title": "P / D 分段事件（开始/结束/跨度/累计/step/状态）",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求在 P 侧各引擎批次中的阶段记录，包括排队、调度、前向计算、KV 交接等待及采样。step 为原始引擎批次号，不等同于请求内轮次。时间跨度和累计耗时分别表示阶段起止范围及组成记录的耗时合计。kv_handoff_wait 表示分块 Prefill 中已记录的 KV 交接等待区间。单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 64
+      },
+      "id": 19,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "WITH batch_list AS (\n    SELECT arraySort(groupUniqArray(JSONExtractUInt(event, 'step_id'))) AS ids\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS event\n    WHERE request_id = '${request_id}' AND closed = 'complete'\n      AND JSONExtractString(event, 'role') = 'prefill'\n      AND JSONExtractString(event, 'span') = 'schedule'\n      AND JSONExtractUInt(event, 'step_id') > 0\n), spans AS (\n    SELECT\n        JSONExtractString(sp, 'role') AS role,\n        JSONExtractString(sp, 'span') AS span_name,\n        toInt64(JSONExtractUInt(sp, 'start_ns')) AS start_ns,\n        toInt64(JSONExtractUInt(sp, 'end_ns')) AS end_ns,\n        toInt64(JSONExtractUInt(sp, 'duration_ns')) AS dur_ns,\n        coalesce(JSONExtract(sp, 'request_step', 'Nullable(UInt64)'),\n           JSONExtract(sp, 'decode_step', 'Nullable(UInt64)'),\n           if(JSONExtractString(sp, 'role') = 'prefill',\n              nullIf(indexOf((SELECT ids FROM batch_list), JSONExtractUInt(sp, 'step_id')), 0), NULL)) AS local_step,\n        isNotNull(local_step) AS has_step,\n        toInt64(ifNull(local_step, 0)) AS step_id,\n        JSONHas(sp, 'decode_step') AS has_dstep,\n        toInt64(JSONExtractUInt(sp, 'decode_step')) AS decode_step,\n        toInt64(JSONExtractUInt(sp, 'chunk')) AS chunk,\n        JSONExtractString(sp, 'status') AS status,\n        toInt64(JSONExtractUInt(sp, 'entry_mono_ns')) AS entry_mono_ns\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS sp\n    WHERE request_id = '${request_id}'\n      AND JSONExtractString(sp, 'span') IN (\n        'router','req_resolve','tokenizer','pd_prepare_wait','add_request','hash',\n        'schedule.queue_time','schedule.lookup','schedule.alloc','schedule.dispatch',\n        'forward','kv_handoff_wait','sampling',\n        'prepare','wait_for_kv','detokenizer','end_to_end_ttft')\n),\nentry AS (\n    SELECT coalesce(\n        nullIf((SELECT min(entry_mono_ns) FROM spans WHERE span_name = 'router'), 0),\n        (SELECT nullIf(min(start_ns), 0) FROM spans\n         WHERE span_name = 'end_to_end_ttft' AND start_ns > 0)\n    ) AS router_entry\n),\ntimed AS (\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           start_ns AS t_start, end_ns AS t_end\n    FROM spans\n    WHERE span_name != 'end_to_end_ttft' AND start_ns > 0 AND span_name != 'router'\n    UNION ALL\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           (SELECT router_entry FROM entry),\n           (SELECT router_entry FROM entry) + dur_ns\n    FROM spans\n    WHERE span_name = 'router' AND (SELECT router_entry FROM entry) IS NOT NULL\n),\nmerged AS (\n    SELECT\n        role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n        any(status) AS g_status,\n        min(t_start) AS g_begin,\n        max(t_end) AS g_end,\n        sum(dur_ns) AS g_active\n    FROM timed\n    GROUP BY role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n             if(span_name = 'add_request', 'req',\n                if(span_name = 'schedule.lookup' AND has_step, 'step' || toString(step_id),\n                   toString(t_start)))\n),\nlabeled AS (\n    SELECT role, span_name, has_step, step_id, has_dstep, decode_step, chunk, g_status,\n           g_begin, g_end, g_active, (g_end - g_begin) AS g_elapsed,\n           if(span_name IN ('pd_prepare_wait','kv_handoff_wait','wait_for_kv'), 'wait',\n              if(span_name = 'router', 'dispatch', 'main')) AS cls\n    FROM merged\n),\nt0 AS (\n    SELECT min(g_begin) AS v FROM labeled\n)\nSELECT\n    if(has_step, toString(step_id), '—') AS step,\n    span_name AS span,\n    round((g_begin - (SELECT v FROM t0)) / 1000000.0, 3) AS start_ms,\n    round((g_end - (SELECT v FROM t0)) / 1000000.0, 3) AS end_ms,\n    round(g_elapsed / 1000000.0, 3) AS elapsed_ms,\n    round(g_active / 1000000.0, 3) AS active_ms,\n    g_status AS status\nFROM labeled\nWHERE role = 'prefill'\nORDER BY step_id, g_begin",
+          "refId": "A"
+        }
+      ],
+      "title": "P · Prefill 逐 Step（含 kv_handoff_wait；分组与时间线一致）",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求在 P 侧直接记录的设备前向计算或采样耗时，按计算轮次、TP rank 和设备标识展示。单位为毫秒。仅展示具有有效设备标识及计时的记录；“未采集”表示不存在符合条件的设备计时，不代表耗时为零。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 70
+      },
+      "id": 20,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "WITH batch_list AS (\n    SELECT arraySort(groupUniqArray(JSONExtractUInt(event, 'step_id'))) AS ids\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS event\n    WHERE request_id = '${request_id}' AND closed = 'complete'\n      AND JSONExtractString(event, 'role') = 'prefill'\n      AND JSONExtractString(event, 'span') = 'schedule'\n      AND JSONExtractUInt(event, 'step_id') > 0\n), device_rows AS (\nSELECT\n    coalesce(JSONExtract(sp, 'request_step', 'Nullable(UInt64)'),\n           JSONExtract(sp, 'decode_step', 'Nullable(UInt64)'),\n           if(JSONExtractString(sp, 'role') = 'prefill',\n              nullIf(indexOf((SELECT ids FROM batch_list), JSONExtractUInt(sp, 'step_id')), 0), NULL)) AS step,\n    JSONExtractUInt(sp, 'tp_rank') as tp_rank,\n    JSONExtractUInt(sp, 'device_id') as device_id,\n    JSONExtractString(sp, 'span') as event,\n    round(JSONExtractUInt(sp, 'duration_ns') / 1000000.0, 3) as duration_ms\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) as sp\n    WHERE request_id = '${request_id}'\n    AND JSONExtractString(sp, 'role') = 'prefill'\n    AND JSONExtractString(sp, 'span') IN ('device.forward', 'device.sampling')\n    AND JSONType(sp, 'tp_rank') IN ('Int64', 'UInt64') AND JSONExtractInt(sp, 'tp_rank') >= 0\n    AND JSONType(sp, 'device_id') IN ('Int64', 'UInt64') AND JSONExtractInt(sp, 'device_id') >= 0\n    AND JSONType(sp, 'duration_ns') IN ('Int64', 'UInt64') AND JSONExtractInt(sp, 'duration_ns') >= 0\n    AND JSONExtractString(sp, 'status') = 'ok'\n)\nSELECT * FROM (SELECT step, tp_rank, device_id, event, duration_ms FROM device_rows\nUNION ALL\nSELECT NULL, NULL, NULL, '未采集', NULL\nWHERE NOT EXISTS (SELECT 1 FROM device_rows)\n  AND EXISTS (SELECT 1 FROM pypto_pd.request_doc FINAL WHERE request_id = '${request_id}')\n) ORDER BY step, tp_rank, event",
+          "refId": "A"
+        }
+      ],
+      "title": "P · 按 TP 的设备时间",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求在 D 侧首 token 路径的阶段记录，包括可定位的 Router 阶段、请求解析、准备、KV 等待、入队及首次 detokenizer。请求级事件与 decode_step=0 的首 token 事件分别标识，不将缺失轮次解释为第 0 轮。相对开始时刻和时间跨度的单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 76
+      },
+      "id": 21,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "WITH spans AS (\n    SELECT\n        JSONExtractString(sp, 'role') AS role,\n        JSONExtractString(sp, 'span') AS span_name,\n        toInt64(JSONExtractUInt(sp, 'start_ns')) AS start_ns,\n        toInt64(JSONExtractUInt(sp, 'end_ns')) AS end_ns,\n        toInt64(JSONExtractUInt(sp, 'duration_ns')) AS dur_ns,\n        JSONHas(sp, 'step_id') AS has_step,\n        toInt64(JSONExtractUInt(sp, 'step_id')) AS step_id,\n        JSONHas(sp, 'decode_step') AS has_dstep,\n        toInt64(JSONExtractUInt(sp, 'decode_step')) AS decode_step,\n        toInt64(JSONExtractUInt(sp, 'chunk')) AS chunk,\n        JSONExtractString(sp, 'status') AS status,\n        toInt64(JSONExtractUInt(sp, 'entry_mono_ns')) AS entry_mono_ns\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS sp\n    WHERE request_id = '${request_id}'\n      AND JSONExtractString(sp, 'span') IN (\n        'router','req_resolve','tokenizer','pd_prepare_wait','add_request','hash',\n        'schedule.queue_time','schedule.lookup','schedule.alloc','schedule.dispatch',\n        'forward','kv_handoff_wait','sampling',\n        'prepare','wait_for_kv','detokenizer','end_to_end_ttft')\n),\nentry AS (\n    SELECT coalesce(\n        nullIf((SELECT min(entry_mono_ns) FROM spans WHERE span_name = 'router'), 0),\n        (SELECT nullIf(min(start_ns), 0) FROM spans\n         WHERE span_name = 'end_to_end_ttft' AND start_ns > 0)\n    ) AS router_entry\n),\ntimed AS (\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           start_ns AS t_start, end_ns AS t_end\n    FROM spans\n    WHERE span_name != 'end_to_end_ttft' AND start_ns > 0 AND span_name != 'router'\n    UNION ALL\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           (SELECT router_entry FROM entry),\n           (SELECT router_entry FROM entry) + dur_ns\n    FROM spans\n    WHERE span_name = 'router' AND (SELECT router_entry FROM entry) IS NOT NULL\n),\nmerged AS (\n    SELECT\n        role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n        any(status) AS g_status,\n        min(t_start) AS g_begin,\n        max(t_end) AS g_end,\n        sum(dur_ns) AS g_active\n    FROM timed\n    GROUP BY role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n             if(span_name = 'add_request', 'req',\n                if(span_name = 'schedule.lookup' AND has_step, 'step' || toString(step_id),\n                   toString(t_start)))\n),\nlabeled AS (\n    SELECT role, span_name, has_step, step_id, has_dstep, decode_step, chunk, g_status,\n           g_begin, g_end, g_active, (g_end - g_begin) AS g_elapsed,\n           if(span_name IN ('pd_prepare_wait','kv_handoff_wait','wait_for_kv'), 'wait',\n              if(span_name = 'router', 'dispatch', 'main')) AS cls\n    FROM merged\n),\nt0 AS (\n    SELECT min(g_begin) AS v FROM labeled\n)\nSELECT\n    span_name AS span,\n    if(has_dstep,\n       if(decode_step = 0, '0（首token）', toString(decode_step)),\n       '请求级') AS dstep_label,\n    round((g_begin - (SELECT v FROM t0)) / 1000000.0, 3) AS start_ms,\n    round(g_elapsed / 1000000.0, 3) AS elapsed_ms\nFROM labeled\nWHERE role = 'decode'\n  AND (NOT has_dstep OR decode_step = 0)\nORDER BY g_begin",
+          "refId": "A"
+        }
+      ],
+      "title": "D · 首 token 路径（含 Router/req_resolve；请求级≠第0轮）",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求在首个有效输出之后记录的前三次相邻有效输出间隔。每条记录表示同一请求连续两次有效输出之间的经过时间，单位为毫秒。有效输出计数与引擎调度批次号是不同概念。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 76
+      },
+      "id": 22,
+      "options": {
+        "groupWidth": 0.72,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "orientation": "horizontal",
+        "showValue": "always",
+        "xField": "output"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "SELECT\n    concat('输出 ', toString(JSONExtractUInt(sp, 'output_index'))) as output,\n    round(JSONExtractUInt(sp, 'duration_ns') / 1000000.0, 3) as interval_ms\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) as sp\n    WHERE request_id = '${request_id}'\n    AND JSONExtractString(sp, 'span') = 'output_interval'\n    ORDER BY JSONExtractUInt(sp, 'output_index')",
+          "refId": "A"
+        }
+      ],
+      "title": "D · 前三次有效输出间隔",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "pypto-clickhouse"
+      },
+      "description": "所选请求后续第 1 至第 3 轮 Decode 的前向计算、采样和反分词阶段，轮次直接采用记录中的 decode_step。不同轮次的时间区间可能重叠。仅展示已记录的阶段，缺少独立采样计时不表示采样耗时为零。相对开始时刻和时间跨度的单位为毫秒。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 84
+      },
+      "id": 23,
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "pypto-clickhouse"
+          },
+          "rawSql": "WITH spans AS (\n    SELECT\n        JSONExtractString(sp, 'role') AS role,\n        JSONExtractString(sp, 'span') AS span_name,\n        toInt64(JSONExtractUInt(sp, 'start_ns')) AS start_ns,\n        toInt64(JSONExtractUInt(sp, 'end_ns')) AS end_ns,\n        toInt64(JSONExtractUInt(sp, 'duration_ns')) AS dur_ns,\n        JSONHas(sp, 'step_id') AS has_step,\n        toInt64(JSONExtractUInt(sp, 'step_id')) AS step_id,\n        JSONHas(sp, 'decode_step') AS has_dstep,\n        toInt64(JSONExtractUInt(sp, 'decode_step')) AS decode_step,\n        toInt64(JSONExtractUInt(sp, 'chunk')) AS chunk,\n        JSONExtractString(sp, 'status') AS status,\n        toInt64(JSONExtractUInt(sp, 'entry_mono_ns')) AS entry_mono_ns\n    FROM pypto_pd.request_doc FINAL\n    ARRAY JOIN JSONExtractArrayRaw(JSONExtractString(doc, 'pypto_spans')) AS sp\n    WHERE request_id = '${request_id}'\n      AND JSONExtractString(sp, 'span') IN (\n        'router','req_resolve','tokenizer','pd_prepare_wait','add_request','hash',\n        'schedule.queue_time','schedule.lookup','schedule.alloc','schedule.dispatch',\n        'forward','kv_handoff_wait','sampling',\n        'prepare','wait_for_kv','detokenizer','end_to_end_ttft')\n),\nentry AS (\n    SELECT coalesce(\n        nullIf((SELECT min(entry_mono_ns) FROM spans WHERE span_name = 'router'), 0),\n        (SELECT nullIf(min(start_ns), 0) FROM spans\n         WHERE span_name = 'end_to_end_ttft' AND start_ns > 0)\n    ) AS router_entry\n),\ntimed AS (\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           start_ns AS t_start, end_ns AS t_end\n    FROM spans\n    WHERE span_name != 'end_to_end_ttft' AND start_ns > 0 AND span_name != 'router'\n    UNION ALL\n    SELECT role, span_name, dur_ns, has_step, step_id, has_dstep, decode_step, chunk, status,\n           (SELECT router_entry FROM entry),\n           (SELECT router_entry FROM entry) + dur_ns\n    FROM spans\n    WHERE span_name = 'router' AND (SELECT router_entry FROM entry) IS NOT NULL\n),\nmerged AS (\n    SELECT\n        role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n        any(status) AS g_status,\n        min(t_start) AS g_begin,\n        max(t_end) AS g_end,\n        sum(dur_ns) AS g_active\n    FROM timed\n    GROUP BY role, span_name, has_step, step_id, has_dstep, decode_step, chunk,\n             if(span_name = 'add_request', 'req',\n                if(span_name = 'schedule.lookup' AND has_step, 'step' || toString(step_id),\n                   toString(t_start)))\n),\nlabeled AS (\n    SELECT role, span_name, has_step, step_id, has_dstep, decode_step, chunk, g_status,\n           g_begin, g_end, g_active, (g_end - g_begin) AS g_elapsed,\n           if(span_name IN ('pd_prepare_wait','kv_handoff_wait','wait_for_kv'), 'wait',\n              if(span_name = 'router', 'dispatch', 'main')) AS cls\n    FROM merged\n),\nt0 AS (\n    SELECT min(g_begin) AS v FROM labeled\n)\nSELECT\n    concat('第', toString(decode_step), '轮') AS round,\n    span_name AS span,\n    round((g_begin - (SELECT v FROM t0)) / 1000000.0, 3) AS start_ms,\n    round(g_elapsed / 1000000.0, 3) AS elapsed_ms\nFROM labeled\nWHERE role = 'decode' AND has_dstep AND decode_step BETWEEN 1 AND 3\nORDER BY decode_step,\n    multiIf(span_name = 'forward', 1, span_name = 'sampling', 2, 3)",
+          "refId": "A"
+        }
+      ],
+      "title": "D · 后续前三轮 Decode",
+      "type": "table"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": [
+    "pypto",
+    "request-metrics",
+    "live"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "pypto-clickhouse"
+        },
+        "definition": "SELECT DISTINCT request_id FROM pypto_pd.request_doc WHERE closed IN ('complete','incomplete') ORDER BY ts DESC LIMIT 50",
+        "includeAll": false,
+        "label": "Request ID",
+        "multi": false,
+        "name": "request_id",
+        "options": [],
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT request_id FROM pypto_pd.request_doc WHERE closed IN ('complete','incomplete') ORDER BY ts DESC LIMIT 50",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "sort": 0,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "PyPTO 请求拆解面板",
+  "uid": "pypto-pd-request-overview",
+  "version": 45
+}

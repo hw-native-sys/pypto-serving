@@ -1,0 +1,6 @@
+{
+  "replicas": [
+    {"host": "127.0.0.1", "port": 17241, "role": "prefill"},
+    {"host": "127.0.0.1", "port": 17242, "role": "decode"}
+  ]
+}

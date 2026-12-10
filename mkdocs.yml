@@ -129,4 +129,5 @@ nav:
       - JIT Cache: developer-guide/jit-cache.md
       - Serving Bench:
           - Request Metrics Pipeline: serving-bench/README.md
+          - Deployment Manual: serving-bench/deployment.md
           - Data Pipeline Contract: serving-bench/data-pipeline.md

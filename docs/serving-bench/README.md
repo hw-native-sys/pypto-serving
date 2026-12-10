@@ -11,7 +11,7 @@ serving 侧打点（[PD_DIAG] span 行）
 
 链路改造自 ServingBench 面板二：fetcher 复用其 **v4.2** 上游采集进程（PyPTO 行格式适配器），ingest 由其 **v4.3**（commit `ae5121f`）适配，ClickHouse 建表对应改为 `pypto_pd` 库。
 
-`scripts/` 下的四个脚本是 `tools/` 同名脚本的**归档快照**，维护源仍在 `tools/`。记录格式、阶段语义与指标口径详见 [data-pipeline.md](data-pipeline.md)。
+`scripts/` 下的四个脚本是 `tools/` 同名脚本的**归档快照**，维护源仍在 `tools/`。部署操作单（采集端 + 注入端）见 [deployment.md](deployment.md)，记录格式、阶段语义与指标口径详见 [data-pipeline.md](data-pipeline.md)。
 
 ## 1. 数据链路总览
 
@@ -177,6 +177,6 @@ nohup python3 -u tools/pd_ingest.py run --dir ./state/pipeline/ingest \
 本归档**不包含**（获取方式）：
 
 - `segments.json` 现场值：部署机 fetcher 工作目录（`state/pipeline/fetcher/segments.json`）；归档内 `scripts/examples/segments.json` 是 2026-12 验证部署的副本，仅作起点；
-- 监控机侧 compose、看板生成与 Grafana 预置：ServingBench 仓库 `panel2-v4/v4.3/`；
+- Grafana 看板：三块板（请求总览 / P 服务 / D 服务）与数据源 provisioning 示例已收进 [`grafana/`](grafana/)（2026-12 实测环境导出）；Grafana / Prometheus / ClickHouse 自身的部署不在本归档；
 - 任何口令：`clickhouse.env` 实值只存在于部署机，示例文件为占位符；
 - 与 pypto-serving 部署无关的冒烟/模拟工具（CPU 冒烟 kit、请求模拟器）。

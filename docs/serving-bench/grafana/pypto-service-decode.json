@@ -1,0 +1,2392 @@
+{
+  "id": 2704607188090880,
+  "panels": [
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 0,
+      "panels": [],
+      "title": "实时总览",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每秒结束的请求数量，按最近 1 分钟计数器增长速率计算，单位为请求/秒。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(rate(vllm:request_success_total{job=\"pypto-serving\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "请求吞吐",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输入 prompt token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(rate(vllm:prompt_tokens_total{job=\"pypto-serving\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "Prefill TPS (Tokens/s)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出生成 token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(rate(pypto:generation_tokens_total{job=\"pypto-serving\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "Decode TPS (Tokens/s)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "首 token 时延（TTFT）：从本侧请求计时起点到首 token 输出边界的经过时间。P 侧以首 token 采样就绪为边界，D 侧包含 KV 等待及首个生成内容的处理时间。该指标不等同于客户端观测的端到端 TTFT。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99",
+          "refId": "C"
+        }
+      ],
+      "title": "TTFT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求平均输出 token 耗时（TPOT）：首 token 后的 Decode 阶段时长除以输出 token 数减一。仅具有有效观测的请求参与统计。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 5
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99",
+          "refId": "C"
+        }
+      ],
+      "title": "TPOT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出间隔时延（ITL）：同一请求连续两次输出更新之间的经过时间。一次更新可能包含多个 token，因此输出更新间隔不必等同于单 token 计算时间。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 5
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99",
+          "refId": "C"
+        }
+      ],
+      "title": "ITL",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Prometheus 当前成功抓取的服务目标数量，由各目标 up 值相加得到。单目标 up=1 表示最近一次抓取成功，up=0 表示抓取失败；该指标不直接代表推理请求处理能力。单位为个。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 5
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(up{job=\"pypto-serving\",model_name=~\"$model\"})",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "服务实例在线",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "所选时间范围内，按结束原因分类的已结束请求数量及构成。结束原因由 finished_reason 标签表示，可能包含正常停止、达到长度上限、中止或错误。单位为个。统计范围以查询中的角色、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 5
+      },
+      "id": 8,
+      "options": {
+        "displayLabels": [],
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "pie",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (finished_reason)(increase(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "{{finished_reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "结束原因",
+      "type": "piechart"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧调度器当前处于运行状态的请求数量，属于瞬时值，不是时间范围内累计请求数。单位为个。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 9
+      },
+      "id": 9,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(pypto:num_requests_running{job=\"pypto-serving\",model_name=~\"$model\"})",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "运行中请求",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧调度器当前等待队列中的请求数量，属于瞬时值，不包含已经结束的请求。单位为个。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 9
+      },
+      "id": 10,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(pypto:num_requests_waiting{job=\"pypto-serving\",model_name=~\"$model\"})",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "等待中请求",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "KV 缓存块的当前占用比例，原始取值范围为 0 至 1。当前查询以最大值表示所选目标的使用情况；该指标是缓存块占用比例，不是进程全部 HBM 内存的占用比例。统计范围以查询中的模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 9
+      },
+      "id": 11,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max(pypto:kv_cache_usage_perc{job=\"pypto-serving\",model_name=~\"$model\"})",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "KV Cache 使用率（HBM）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "前缀缓存命中 token 数与查询 token 数之比，按 token 数量而非请求数量计算。采用最近 1 分钟计数器增长速率计算。统计范围以查询中的角色、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 9
+      },
+      "id": 12,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(rate(pypto:prefix_cache_hits_total{job=\"pypto-serving\",model_name=~\"$model\",role=\"prefill\"}[1m])) / clamp_min(sum(rate(pypto:prefix_cache_queries_total{job=\"pypto-serving\",model_name=~\"$model\",role=\"prefill\"}[1m])), 1e-9)",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "KV Cache 命中率（P 侧）",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "id": 113,
+      "panels": [],
+      "title": "时延",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "首 token 时延（TTFT）：从本侧请求计时起点到首 token 输出边界的经过时间。P 侧以首 token 采样就绪为边界，D 侧包含 KV 等待及首个生成内容的处理时间。该指标不等同于客户端观测的端到端 TTFT。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "id": 114,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "TTFT（D 侧） P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出间隔时延（ITL）：同一请求连续两次输出更新之间的经过时间。一次更新可能包含多个 token，因此输出更新间隔不必等同于单 token 计算时间。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "id": 115,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "ITL P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求平均输出 token 耗时（TPOT）：首 token 后的 Decode 阶段时长除以输出 token 数减一。仅具有有效观测的请求参与统计。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "id": 116,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:request_time_per_output_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "TPOT P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧请求端到端时延（E2E）：从本侧请求计时起点到请求完成的经过时间，不等同于客户端完整通信链路的观测时延。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "id": 117,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:e2e_request_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:e2e_request_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:e2e_request_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "E2E（D 侧） P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "请求在本侧调度等待队列中等待执行的时间，不表示 KV 数据传输时间。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 46
+      },
+      "id": 118,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:request_queue_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:request_queue_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:request_queue_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "排队时间 P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "请求被计入推理阶段的经过时间，包含 Prefill 和 Decode 阶段，不包含调度排队时间。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "id": 119,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:request_inference_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:request_inference_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:request_inference_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "推理时长 P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "请求从首 token 到生成结束的 Decode 阶段经过时间，不是设备内核执行时间的简单累加。面板展示最近 1 分钟直方图桶增长速率估算的 P50、P90、P99；分别表示约 50%、90%、99% 的观测不超过对应时延。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "id": 120,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(vllm:request_decode_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P50 · {{pd_instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(vllm:request_decode_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P90 · {{pd_instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(vllm:request_decode_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m])))",
+          "legendFormat": "P99 · {{pd_instance}}",
+          "refId": "C"
+        }
+      ],
+      "title": "decode 时间 P50 / P90 / P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "首 token 时延（TTFT）：从本侧请求计时起点到首 token 输出边界的经过时间。P 侧以首 token 采样就绪为边界，D 侧包含 KV 等待及首个生成内容的处理时间。该指标不等同于客户端观测的端到端 TTFT。热力图展示时延分布随时间的变化。颜色表示各统计窗口的观测数量。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 70
+      },
+      "id": 121,
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "cellValues": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "color": {
+          "exponent": 0.5,
+          "fill": "dark-orange",
+          "mode": "scheme",
+          "reverse": false,
+          "scale": "exponential",
+          "scheme": "Blues",
+          "steps": 64
+        },
+        "exemplars": {
+          "color": "rgba(255,0,255,0.7)"
+        },
+        "filterValues": {
+          "le": 1e-09
+        },
+        "legend": {
+          "show": true
+        },
+        "rowsFrame": {
+          "layout": "auto"
+        },
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": false,
+          "yHistogram": false
+        },
+        "yAxis": {
+          "axisPlacement": "left",
+          "reverse": false,
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(increase(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\",le=~\"${ttft_visible:raw}\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "TTFT 分布",
+      "type": "heatmap"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出间隔时延（ITL）：同一请求连续两次输出更新之间的经过时间。一次更新可能包含多个 token，因此输出更新间隔不必等同于单 token 计算时间。热力图展示时延分布随时间的变化。颜色表示各时延区间的观测速率。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 70
+      },
+      "id": 122,
+      "options": {
+        "calculate": false,
+        "cellValues": {
+          "unit": "ops"
+        },
+        "legend": {
+          "show": true
+        },
+        "yAxis": {
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(rate(vllm:inter_token_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\",le=~\"0[.]01|0[.]025|0[.]05|${latency_tail:raw}\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "instant": false,
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "ITL 分布",
+      "type": "heatmap"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "请求在本侧调度等待队列中等待执行的时间，不表示 KV 数据传输时间。热力图展示时延分布随时间的变化。颜色表示各时延区间的观测速率。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 70
+      },
+      "id": 123,
+      "options": {
+        "calculate": false,
+        "cellValues": {
+          "unit": "ops"
+        },
+        "legend": {
+          "show": true
+        },
+        "yAxis": {
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(rate(vllm:request_queue_time_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\",le=~\"0[.]0005|0[.]001|0[.]002|0[.]003|0[.]005|0[.]008|0[.]01|0[.]015|${latency_tail:raw}\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "instant": false,
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "排队时间分布",
+      "type": "heatmap"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 78
+      },
+      "id": 124,
+      "panels": [],
+      "title": "调度与批处理",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧调度器当前处于运行状态的请求数量，属于瞬时值，不是时间范围内累计请求数。单位为个。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 79
+      },
+      "id": 125,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max by (pd_instance)(pypto:num_requests_running{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"})",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "运行中请求",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧调度器当前等待队列中的请求数量，属于瞬时值，不包含已经结束的请求。单位为个。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 87
+      },
+      "id": 126,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max by (pd_instance)(pypto:num_requests_waiting{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"})",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "等待中请求",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每秒结束的请求数量，按最近 1 分钟计数器增长速率计算，单位为请求/秒。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 95
+      },
+      "id": 127,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "完成请求速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "调度器抢占事件的每秒速率，按最近 1 分钟累计计数器的增长速率计算。同一请求可能发生多次抢占，因此该值不等同于被抢占的独立请求数。单位为次/秒。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 103
+      },
+      "id": 128,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(pypto:num_preemptions_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "抢占速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出生成 token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 111
+      },
+      "id": 129,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(pypto:generation_tokens_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "生成 tokens 速率",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 119
+      },
+      "id": 130,
+      "panels": [],
+      "title": "KV Cache",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "KV 缓存块的当前占用比例，原始取值范围为 0 至 1。当前查询以最大值表示所选目标的使用情况；该指标是缓存块占用比例，不是进程全部 HBM 内存的占用比例。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 120
+      },
+      "id": 131,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max by (pd_instance)(pypto:kv_cache_usage_perc{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"})",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "KV Cache 使用率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "参与前缀缓存查询的 token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 128
+      },
+      "id": 132,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(pypto:prefix_cache_queries_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "前缀缓存查询速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "前缀缓存命中的 token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。当前查询仅统计命中 token 速率，没有除以查询 token 速率，因此该面板值不是命中率。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 136
+      },
+      "id": 133,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(pypto:prefix_cache_hits_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "本地命中率（HBM 前缀缓存）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 144
+      },
+      "id": 134,
+      "panels": [],
+      "title": "所选时间段统计",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "所选时间范围内已结束请求的数量，由请求计数器增量计算，单位为个。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 0,
+        "y": 145
+      },
+      "id": 135,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "完成请求",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出生成 token 的所选时间范围内累计数量，由计数器增量计算，单位为 token。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 4,
+        "y": 145
+      },
+      "id": 136,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(pypto:generation_tokens_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "输出 tokens",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "所选时间范围内，以中止或错误原因结束的请求数量，由 finished_reason 为 abort 或 error 的计数器增量合计得到。单位为个。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 8,
+        "y": 145
+      },
+      "id": 137,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\",finished_reason=~\"abort|error\"}[$__range]))",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "中止+错误",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求生成的输出 token 数量。展示所选时间范围内有效观测的平均值，单位为 token。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 12,
+        "y": 145
+      },
+      "id": 138,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(vllm:request_generation_tokens_sum{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])) / clamp_min(sum(increase(vllm:request_generation_tokens_count{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])), 1e-9)",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "平均输出长度",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求平均输出 token 耗时（TPOT）：首 token 后的 Decode 阶段时长除以输出 token 数减一。仅具有有效观测的请求参与统计。面板值为所选时间范围内观测时长合计与有效观测数的比值。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 16,
+        "y": 145
+      },
+      "id": 139,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(vllm:request_time_per_output_token_seconds_sum{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])) / clamp_min(sum(increase(vllm:request_time_per_output_token_seconds_count{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])), 1e-9)",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "平均 TPOT",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧请求端到端时延（E2E）：从本侧请求计时起点到请求完成的经过时间，不等同于客户端完整通信链路的观测时延。面板值为所选时间范围内观测时长合计与有效观测数的比值。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 20,
+        "y": 145
+      },
+      "id": 140,
+      "options": {
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum(increase(vllm:e2e_request_latency_seconds_sum{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])) / clamp_min(sum(increase(vllm:e2e_request_latency_seconds_count{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range])), 1e-9)",
+          "legendFormat": "value",
+          "refId": "A"
+        }
+      ],
+      "title": "平均 E2E",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "输出生成 token 的每秒速率，按最近 1 分钟累计计数器增长速率计算，单位为 token/秒。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "tokps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 151
+      },
+      "id": 141,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(pypto:generation_tokens_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Decode TPS",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求生成的输出 token 数量。柱形图展示所选时间范围内不超过各桶上界 le 的累计观测数；各桶为累积口径，不能直接相加为请求总数。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 159
+      },
+      "id": 142,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (le)(increase(vllm:request_generation_tokens_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "{{le}}",
+          "refId": "A"
+        }
+      ],
+      "title": "输出长度分布",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每请求生成的输出 token 数量。热力图展示各统计窗口的 token 数量分布。原始桶计数为不超过桶上界的累计观测数。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 159
+      },
+      "id": 143,
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "cellValues": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "color": {
+          "exponent": 0.5,
+          "fill": "dark-orange",
+          "mode": "scheme",
+          "reverse": false,
+          "scale": "exponential",
+          "scheme": "Blues",
+          "steps": 64
+        },
+        "exemplars": {
+          "color": "rgba(255,0,255,0.7)"
+        },
+        "filterValues": {
+          "le": 1e-09
+        },
+        "legend": {
+          "show": true
+        },
+        "rowsFrame": {
+          "layout": "auto"
+        },
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": false,
+          "yHistogram": false
+        },
+        "yAxis": {
+          "axisPlacement": "left",
+          "reverse": false,
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(increase(vllm:request_generation_tokens_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "输出长度热力图",
+      "type": "heatmap"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每次引擎调度迭代处理的 token 数量，表示批次工作量，不表示每请求的完整输入或输出长度。热力图展示各统计窗口的 token 数量分布。原始桶计数为不超过桶上界的累计观测数。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 159
+      },
+      "id": 144,
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "cellValues": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "color": {
+          "exponent": 0.5,
+          "fill": "dark-orange",
+          "mode": "scheme",
+          "reverse": false,
+          "scale": "exponential",
+          "scheme": "Blues",
+          "steps": 64
+        },
+        "exemplars": {
+          "color": "rgba(255,0,255,0.7)"
+        },
+        "filterValues": {
+          "le": 1e-09
+        },
+        "legend": {
+          "show": true
+        },
+        "rowsFrame": {
+          "layout": "auto"
+        },
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": false,
+          "yHistogram": false
+        },
+        "yAxis": {
+          "axisPlacement": "left",
+          "reverse": false,
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(increase(vllm:iteration_tokens_total_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "每步 tokens 热力图",
+      "type": "heatmap"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "本侧请求端到端时延（E2E）：从本侧请求计时起点到请求完成的经过时间，不等同于客户端完整通信链路的观测时延。热力图展示时延分布随时间的变化。颜色表示各统计窗口的观测数量。基础计时单位为秒，面板按配置显示相应时间单位。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 167
+      },
+      "id": 145,
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "cellValues": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "color": {
+          "exponent": 0.5,
+          "fill": "dark-orange",
+          "mode": "scheme",
+          "reverse": false,
+          "scale": "exponential",
+          "scheme": "Blues",
+          "steps": 64
+        },
+        "exemplars": {
+          "color": "rgba(255,0,255,0.7)"
+        },
+        "filterValues": {
+          "le": 1e-09
+        },
+        "legend": {
+          "show": true
+        },
+        "rowsFrame": {
+          "layout": "auto"
+        },
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": false,
+          "yHistogram": false
+        },
+        "yAxis": {
+          "axisPlacement": "left",
+          "reverse": false,
+          "unit": "s"
+        }
+      },
+      "pluginVersion": "12.4.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le)(increase(vllm:e2e_request_latency_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\",le=~\"0[.]3|0[.]5|0[.]8|1[.]0|1[.]5|2[.]0|2[.]5|5[.]0|10[.]0|15[.]0|20[.]0|30[.]0|40[.]0|50[.]0|60[.]0|120[.]0\"}[$__rate_interval]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "E2E 热力图",
+      "type": "heatmap"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "所选时间范围内，按结束原因分类的已结束请求数量及构成。结束原因由 finished_reason 标签表示，可能包含正常停止、达到长度上限、中止或错误。单位为个。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 175
+      },
+      "id": 146,
+      "options": {
+        "displayLabels": [],
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "pie",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (finished_reason)(increase(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "{{finished_reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "结束原因",
+      "type": "piechart"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "请求参数 max_tokens 指定的最大输出 token 数，不表示请求实际生成的 token 数。柱形图展示所选时间范围内不超过各桶上界 le 的累计观测数；各桶为累积口径，不能直接相加为请求总数。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 175
+      },
+      "id": 147,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (le)(increase(vllm:request_params_max_tokens_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))",
+          "legendFormat": "{{le}}",
+          "refId": "A"
+        }
+      ],
+      "title": "max_tokens 分布",
+      "type": "barchart"
+    },
+    {
+      "collapsed": false,
+      "description": "",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 181
+      },
+      "id": 148,
+      "panels": [],
+      "title": "API Server",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "每秒结束的请求数量，按最近 1 分钟计数器增长速率计算，单位为请求/秒。当前查询未按结束原因过滤，统计包含所有结束原因，不是单独的错误或中止请求统计。统计范围以查询中的角色、实例、模型筛选及聚合条件为准。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No samples",
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 182
+      },
+      "id": 149,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (pd_instance)(rate(vllm:request_success_total{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{pd_instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "abort / error 速率",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": [
+    "pypto",
+    "service-metrics",
+    "pd-smoke",
+    "decode"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "text": "CannLab PyPTO Prometheus",
+          "value": "pypto-prometheus"
+        },
+        "label": "Prometheus",
+        "name": "prometheus",
+        "query": "prometheus",
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${prometheus}"
+        },
+        "definition": "label_values(up{job=\"pypto-serving\",role=\"decode\"}, pd_instance)",
+        "includeAll": true,
+        "label": "Instance",
+        "name": "instance",
+        "query": {
+          "query": "label_values(up{job=\"pypto-serving\",role=\"decode\"}, pd_instance)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${prometheus}"
+        },
+        "definition": "label_values(pypto:num_requests_running{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\"}, model_name)",
+        "includeAll": true,
+        "label": "Model",
+        "name": "model",
+        "query": {
+          "query": "label_values(pypto:num_requests_running{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\"}, model_name)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "text": "自动 (P99)",
+          "value": "0"
+        },
+        "includeAll": false,
+        "label": "TTFT 纵轴",
+        "multi": false,
+        "name": "ttft_zoom",
+        "options": [
+          {
+            "selected": true,
+            "text": "自动 (P99)",
+            "value": "0"
+          },
+          {
+            "selected": false,
+            "text": "10 ms",
+            "value": "0.01"
+          },
+          {
+            "selected": false,
+            "text": "40 ms",
+            "value": "0.04"
+          },
+          {
+            "selected": false,
+            "text": "250 ms",
+            "value": "0.25"
+          },
+          {
+            "selected": false,
+            "text": "全范围",
+            "value": "2560"
+          }
+        ],
+        "query": "自动 (P99) : 0, 10 ms : 0.01, 40 ms : 0.04, 250 ms : 0.25, 全范围 : 2560",
+        "type": "custom"
+      },
+      {
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${prometheus}"
+        },
+        "definition": "query_result(bottomk(1, (label_replace(vector(0.001), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001\", \"\", \"\") or label_replace(vector(0.002), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002\", \"\", \"\") or label_replace(vector(0.005), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005\", \"\", \"\") or label_replace(vector(0.01), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01\", \"\", \"\") or label_replace(vector(0.02), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02\", \"\", \"\") or label_replace(vector(0.04), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04\", \"\", \"\") or label_replace(vector(0.1), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1\", \"\", \"\") or label_replace(vector(0.25), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25\", \"\", \"\") or label_replace(vector(1), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0\", \"\", \"\") or label_replace(vector(10), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0|2[.]5|5[.]0|7[.]5|10[.]0\", \"\", \"\") or label_replace(vector(80), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0|2[.]5|5[.]0|7[.]5|10[.]0|20[.]0|40[.]0|80[.]0\", \"\", \"\") or label_replace(vector(2560), \"bucketset\", \"[0-9].*\", \"\", \"\")) >= scalar((vector(${ttft_zoom:raw}) > 0) or (histogram_quantile(0.99,sum by(le)(increase(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))) >= 0) or vector(0.01))))",
+        "hide": 2,
+        "includeAll": false,
+        "multi": false,
+        "name": "ttft_visible",
+        "options": [],
+        "query": {
+          "query": "query_result(bottomk(1, (label_replace(vector(0.001), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001\", \"\", \"\") or label_replace(vector(0.002), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002\", \"\", \"\") or label_replace(vector(0.005), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005\", \"\", \"\") or label_replace(vector(0.01), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01\", \"\", \"\") or label_replace(vector(0.02), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02\", \"\", \"\") or label_replace(vector(0.04), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04\", \"\", \"\") or label_replace(vector(0.1), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1\", \"\", \"\") or label_replace(vector(0.25), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25\", \"\", \"\") or label_replace(vector(1), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0\", \"\", \"\") or label_replace(vector(10), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0|2[.]5|5[.]0|7[.]5|10[.]0\", \"\", \"\") or label_replace(vector(80), \"bucketset\", \"0[.]0001|0[.]0002|0[.]0003|0[.]0005|0[.]00075|0[.]001|0[.]0015|0[.]002|0[.]003|0[.]004|0[.]005|0[.]0075|0[.]01|0[.]015|0[.]02|0[.]03|0[.]04|0[.]06|0[.]08|0[.]1|0[.]25|0[.]5|0[.]75|1[.]0|2[.]5|5[.]0|7[.]5|10[.]0|20[.]0|40[.]0|80[.]0\", \"\", \"\") or label_replace(vector(2560), \"bucketset\", \"[0-9].*\", \"\", \"\")) >= scalar((vector(${ttft_zoom:raw}) > 0) or (histogram_quantile(0.99,sum by(le)(increase(vllm:time_to_first_token_seconds_bucket{job=\"pypto-serving\",role=\"decode\",pd_instance=~\"$instance\",model_name=~\"$model\"}[$__range]))) >= 0) or vector(0.01))))",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "/bucketset=\"([^\"]+)\"/",
+        "skipUrlSync": true,
+        "type": "query"
+      },
+      {
+        "current": {
+          "text": "常用范围",
+          "value": "0"
+        },
+        "includeAll": false,
+        "label": "排队 / 计算时延范围",
+        "multi": false,
+        "name": "latency_tail",
+        "options": [
+          {
+            "selected": true,
+            "text": "常用范围",
+            "value": "0"
+          },
+          {
+            "selected": false,
+            "text": "全部桶",
+            "value": "[0-9].*"
+          }
+        ],
+        "query": "常用范围 : 0, 全部桶 : [0-9].*",
+        "type": "custom"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "PyPTO 服务监控 · Decode",
+  "uid": "pypto-service-decode",
+  "version": 7,
+  "description": "基于服务端 Prometheus 指标展示Decode 服务的吞吐、时延、调度与 KV 缓存状态。"
+}
