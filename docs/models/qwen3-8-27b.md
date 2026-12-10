@@ -85,16 +85,24 @@ groups are allocated for the configured concurrency and context limit; reduce
 those limits if allocation exceeds the device memory budget. Mutable GDN state
 must not be shared between requests as a cached prefix.
 
+For the 2048-token prefill configuration above, budget about 30 GiB for
+resident weights and 12.25 GiB for the default output ring heaps, plus the
+hybrid cache, scratch buffers and runtime overhead. The default configuration
+exceeds a 32 GiB device's capacity. Use an idle A2/A3 NPU with enough free
+device memory, such as a 64 GiB device, and select it with `--device`. Check
+usage with `npu-smi info` on the NPU host. Reducing the request count or
+context length saves cache memory. The resident weights are the same size
+at every request count and context length.
+
 Prefill and decode run in separate scheduling steps. Full prefill chunks are
 preserved when another request leaves only a partial token budget. A fused
 launch consists of complete 256-token request spans whose starting positions
 also align to 256 tokens. Each owner keeps its own RoPE positions, attention
-pages and GDN state. Entries are compiled for each possible owner count, up to
-the smaller of the batch limit and the prefill extent divided by 256.
-
-Unaligned tails, or spans that cannot fill a fused launch, use exact one-token
-decode steps. Synthetic padding must not advance live recurrent state.
-Intermediate prompt tokens skip vocabulary logits when they would be discarded.
+pages and GDN state. When aligned request spans cannot fill the configured
+fused extent, a scratch owner fills the remaining slots using reserved
+attention pages and GDN state. Live requests advance by their real token counts.
+Remaining unaligned tokens use one-token decode steps, which skip vocabulary
+logits for intermediate prompt tokens.
 A generated token uses three NPU programs: embedding, the complete decoder,
 and final normalization with vocabulary projection. Model arithmetic and cache
 updates run on the NPU; the CPU prepares metadata and samples tokens.

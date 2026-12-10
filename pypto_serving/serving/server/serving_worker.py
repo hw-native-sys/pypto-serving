@@ -40,6 +40,7 @@ from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
 from pypto_serving.serving.utils.env import configure_runtime_logging
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
+    WORKER_INIT_FAILED,
     DecodeRequest,
     NewRequestData,
     ControlCommand,
@@ -1790,8 +1791,10 @@ def _worker_entry(
     )
     configure_runtime_logging()
 
-    worker = WorkerProcess(config, input_queue, output_queue, profile_output_queue, services_factory)
+    worker = None
+    initialized = False
     try:
+        worker = WorkerProcess(config, input_queue, output_queue, profile_output_queue, services_factory)
         num_pages = worker.init_device_and_model()
         sizes = worker.executor.cache_group_sizes(config.model_id)
         groups = config.resolve_runtime_config().kv_cache_groups
@@ -1813,14 +1816,19 @@ def _worker_entry(
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
         # gc.freeze() does not cross the spawn boundary.
         freeze_gc_heap()
+        initialized = True
         ready_event.set()
         worker.busy_loop()
     except Exception as e:
         logger.error(f"Worker process failed: {e}", exc_info=True)
-        ready_event.set()
+        if not initialized:
+            cache_capacity[0] = WORKER_INIT_FAILED
+            output_queue.put(f"{type(e).__name__}: {e}")
+            ready_event.set()
     finally:
         try:
-            worker.close()
+            if worker is not None:
+                worker.close()
         except Exception:
             logger.exception("Worker process cleanup failed")
         get_profiler(initially_active=False).stop()
@@ -1833,6 +1841,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     through one shared array after model initialization. The main process
     initializes allocator metadata from these exact sizes. Profile replies use a
     dedicated output queue so they cannot be mistaken for inference results.
+    If initialization fails, the primary capacity carries a failure marker and
+    the output queue carries the startup error.
     """
     ctx = mp.get_context("spawn")
     input_queue = ctx.Queue()

@@ -41,6 +41,32 @@ from pypto_serving.model.qwen3_8_27b.weight_spec import (
 )
 
 
+def test_insufficient_device_memory_fails_before_weight_upload(monkeypatch):
+    runner = object.__new__(Qwen38ModelRunner)
+    runner.model_id = "qwen38"
+    runner._cache = None
+    runner._device_id = 7
+    runner._layout = Qwen38Layout(max_seq_len=4096, max_batch_size=2,
+                                  prefill_tokens=2048, num_kv_pages=64)
+    runner._compiled = SimpleNamespace(prefill_ring_heap=(2**28, 2**32, 2**32, 2**32))
+    runner._static_host = {"weights": torch.empty(30 * 2**30, dtype=torch.int8, device="meta")}
+
+    def unexpected_allocation(*args, **kwargs):
+        pytest.fail("attempted a device allocation with insufficient memory")
+
+    worker = SimpleNamespace(alloc_tensor=unexpected_allocation,
+                             device_memory_info=lambda rank: (20 * 2**30, 32 * 2**30))
+    closed = []
+    monkeypatch.setattr(runner, "_shared_l3_worker", lambda: worker)
+    monkeypatch.setattr(runner, "_upload_static", unexpected_allocation)
+    monkeypatch.setattr(runner, "close", lambda: closed.append(True))
+    runtime = SimpleNamespace(total_kv_pages=None, ring_heap=None, ring_task_window=None,
+                              ring_dep_pool=None, npu_memory_utilization=0.9)
+    with pytest.raises(RuntimeError, match=r"NPU 7: resident weights and tables need 30\.00 GiB"):
+        runner.init_kv_cache("qwen38", SimpleNamespace(num_hidden_layers=64), runtime)
+    assert closed == [True]
+
+
 def test_cache_row_geometry_and_task_arg_order():
     layout = Qwen38Layout(max_seq_len=8192, max_batch_size=16,
                           prefill_tokens=2048, num_kv_pages=16 * 64)
@@ -56,27 +82,34 @@ def test_cache_row_geometry_and_task_arg_order():
     assert decode_task_args(layout, lambda name: name).names == _DECODE_ORDER
 
 
-@pytest.mark.parametrize("lengths,starts,bases", [
-    ([2048], [256], [48]),
-    ([256, 1792], [0, 512], [48, 0]),
-    ([256] * 8, [256 * row for row in range(8)], [48 * row for row in reversed(range(8))]),
+@pytest.mark.parametrize("prefill_tokens,lengths,starts,bases", [
+    (2048, [256, 512], [256, 0], [48, 0]),
+    (4096, [256], [512], [48]),
+    (2048, [2048], [256], [48]),
+    (2048, [256, 1792], [0, 512], [48, 0]),
+    (2048, [256] * 8, [256 * row for row in range(8)], [48 * row for row in reversed(range(8))]),
 ])
-def test_prefill_descriptors_address_each_owner_and_layer(lengths, starts, bases):
+def test_prefill_descriptors_address_each_owner_and_layer(prefill_tokens, lengths, starts, bases):
     rows = len(lengths)
     layout = Qwen38Layout(max_seq_len=4096, max_batch_size=max(2, rows),
-                          prefill_tokens=2048, num_kv_pages=32 * max(2, rows))
+                          prefill_tokens=prefill_tokens, num_kv_pages=32 * max(2, rows))
     runner = object.__new__(Qwen38ModelRunner)
     runner._layout = layout
-    task = prefill_task_args(layout, lambda name: runner._active_values[name], rows)
+    padding = layout.prefill_tokens - sum(lengths)
+    kernel_rows = rows + int(padding > 0)
+    assert kernel_rows <= layout.max_prefill_kernel_rows
+    task = prefill_task_args(layout, lambda name: runner._active_values[name], kernel_rows)
     task.allocate_host_shared(layout)
     buffers = task.tensors
-    runner._prefill_tasks = {rows: task}
+    runner._prefill_tasks = {kernel_rows: task}
     kernel = SimpleNamespace(param_names=("valid_rows", *_PREFILL_ORDER[:-1]))
-    runner._compiled = SimpleNamespace(weights={}, prefill_by_rows={rows: kernel})
+    runner._compiled = SimpleNamespace(weights={}, prefill_by_rows={kernel_rows: kernel})
     runner._device = dict.fromkeys(_PREFILL_ORDER, "static")
     runner._device["zero_prefill_residual"] = "zero"
     runner._scratch = {"prefill_residual": "residual", "prefill_delta": "delta"}
     runner._cache = SimpleNamespace(conv_state="conv", final_state="final", k_pages="k", v_pages="v")
+    resets = []
+    runner._zero_state_range = lambda first, count: resets.append((first, count))
 
     def dispatch(callable_spec, *args):
         assert callable_spec is kernel and len(args) == len(_PREFILL_ORDER)
@@ -91,7 +124,7 @@ def test_prefill_descriptors_address_each_owner_and_layer(lengths, starts, bases
     pages = [list(reversed(range(32 * row, 32 * (row + 1)))) for row in range(rows)]
     logits = runner._run_prefill_chunk(SimpleNamespace(config=SimpleNamespace(rope_theta=1e7)),
                                        spans, starts, pages, bases)
-    assert buffers["input_ids"].tolist() == torch.cat(spans).tolist()
+    assert buffers["input_ids"].tolist() == torch.cat(spans).tolist() + [0] * padding
     end = 0
     for row, (start, length) in enumerate(zip(starts, lengths, strict=True)):
         base = end
@@ -106,7 +139,22 @@ def test_prefill_descriptors_address_each_owner_and_layer(lengths, starts, bases
         positions = torch.arange(start, start + length, dtype=torch.float64)
         assert torch.allclose(buffers["rope_cos"][base:end, 0], positions.cos().float())
         assert torch.allclose(buffers["rope_sin"][base:end, 0], positions.sin().float())
-    assert buffers["state_rows"].tolist() == [base + layer for layer in range(48) for base in bases]
+    kernel_bases = list(bases)
+    if padding:
+        kernel_bases.append(layout.prefill_scratch_state_base)
+        assert resets == [(layout.prefill_scratch_state_base, 48)]
+        assert torch.all(buffers["row_base"][end:] == end)
+        assert torch.all(buffers["row_owner"][end:] == rows)
+        assert buffers["row_ends"][rows] == layout.prefill_tokens
+        assert buffers["page_bases"][rows] == 0
+        assert buffers["visible_pages"][rows] == padding // 128
+        scratch_pages = list(range(layout.num_kv_pages, layout.num_kv_pages + padding // 128))
+        assert buffers["block_table"][rows, :len(scratch_pages)].tolist() == scratch_pages
+        assert scratch_pages[-1] < layout.kv_layer_stride // 128
+        assert buffers["logit_ids"][rows] == layout.prefill_tokens - 1
+    else:
+        assert not resets
+    assert buffers["state_rows"].tolist() == [base + layer for layer in range(48) for base in kernel_bases]
     assert runner._active_values["conv_state"] == "conv"
     assert runner._active_values["final_state"] == "final"
     assert runner._active_values["valid_rows"] == rows
@@ -315,6 +363,21 @@ def test_prefill_uses_full_chunk_then_exact_token_tail():
     assert runner._logit_requests == [([0], False), ([0], True)]
 
 
+@pytest.mark.parametrize("prefix", [0, 2048])
+def test_prefill_uses_aligned_tail_before_single_token_remainder(prefix):
+    layout = Qwen38Layout(max_seq_len=4096, max_batch_size=1,
+                          prefill_tokens=2048, num_kv_pages=32)
+    runner, calls = _recording_runner(layout)
+    result = runner.run_prefill(SimpleNamespace(), _batch([prefix + 1793]))
+    expected = [("zero", 0, 48)]
+    if prefix:
+        expected.append(("prefill", [list(range(prefix))], [0], [0], [0]))
+    last = prefix + 1792
+    expected.append(("prefill", [list(range(prefix, last))], [prefix], [0], [0]))
+    assert calls == [*expected, ("decode", [last], [last + 1], [0], [0])]
+    assert result.logits.tolist() == [[float(last)]]
+
+
 def test_prefill_packs_mixed_owners_and_routes_logits_in_request_order():
     layout = Qwen38Layout(max_seq_len=4096, max_batch_size=3,
                           prefill_tokens=2048, num_kv_pages=96)
@@ -376,7 +439,8 @@ def test_prefill_consumes_every_real_token_once_in_owner_order(lengths, starts):
             continue
         if kind == "prefill":
             spans, positions, pages, bases = args
-            assert sum(len(span) for span in spans) == 2048
+            extent = sum(len(span) for span in spans)
+            assert 0 < extent <= 2048
             for span, position, page, base in zip(spans, positions, pages, bases, strict=True):
                 owner = base // 48
                 assert page == 32 * owner

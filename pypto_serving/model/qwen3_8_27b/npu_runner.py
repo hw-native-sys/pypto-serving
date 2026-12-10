@@ -56,6 +56,7 @@ QWEN38_GDN_HEAD_DIM = 128
 QWEN38_CONV_STATE_LEN = 3
 QWEN38_DECODE_TILE = 16
 QWEN38_DECODE_MAX_BATCH = 128
+QWEN38_PREFILL_ALIGNMENT = 256
 
 
 def resident_view(tensor: DeviceTensor, offset: int, shape: tuple[int, ...]) -> Any:
@@ -117,7 +118,12 @@ class Qwen38Layout:
     @property
     def max_prefill_rows(self) -> int:
         # Every owner must contribute at least one complete attention tile.
-        return min(self.max_batch_size, self.prefill_tokens // 256)
+        return min(self.max_batch_size, self.prefill_tokens // QWEN38_PREFILL_ALIGNMENT)
+
+    @property
+    def max_prefill_kernel_rows(self) -> int:
+        # A partial launch can carry one additional scratch owner.
+        return min(self.max_prefill_rows + 1, self.prefill_tokens // QWEN38_PREFILL_ALIGNMENT)
 
     @property
     def decode_batch_pad(self) -> int:
@@ -125,9 +131,9 @@ class Qwen38Layout:
 
     @property
     def kv_layer_stride(self) -> int:
-        # Inactive decode rows need distinct pages so parallel appends never
-        # race with a live request or with one another.
-        return (self.num_kv_pages + self.decode_batch_pad) * QWEN38_KV_PAGE_TOKENS
+        # Prefill and decode run serially and share scratch pages beyond the live pool.
+        scratch_pages = max(self.decode_batch_pad, self.prefill_tokens // QWEN38_KV_PAGE_TOKENS)
+        return (self.num_kv_pages + scratch_pages) * QWEN38_KV_PAGE_TOKENS
 
     @property
     def kv_pool_shape(self) -> tuple[int, int]:
@@ -347,23 +353,25 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
     def _upload_static(self) -> None:
         worker = self._shared_l3_worker()
         for name, tensor in self._static_host.items():
-            self._device[name] = resolve_l3_arg(
-                worker, StaticDeviceTensor(tensor), self._l3_static_tensors, stacked=False
-            )
+            try:
+                self._device[name] = resolve_l3_arg(
+                    worker, StaticDeviceTensor(tensor), self._l3_static_tensors, stacked=False
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"Qwen3.8 upload of {name} ({tensor.nbytes} bytes) to NPU {self._device_id} failed: {exc}"
+                ) from exc
 
-    def _alloc_scratch(self) -> None:
-        worker = self._shared_l3_worker()
+    def _scratch_specs(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         t = self._layout.prefill_tokens
         b = self._layout.decode_batch_pad
-        shapes = {
+        return {
             "prefill_residual": ((t, QWEN38_HIDDEN_SIZE), torch.float32),
             "prefill_delta": ((t, QWEN38_HIDDEN_SIZE), torch.bfloat16),
             "decode_delta_a": ((b, QWEN38_HIDDEN_SIZE), torch.bfloat16),
             "decode_delta_b": ((b, QWEN38_HIDDEN_SIZE), torch.bfloat16),
             "decode_residual_b": ((b, QWEN38_HIDDEN_SIZE), torch.float32),
         }
-        for name, (shape, dtype) in shapes.items():
-            self._scratch[name] = worker.alloc_tensor(shape, dtype)
 
     def init_kv_cache(self, model_id: str, config: ModelConfig, runtime: RuntimeConfig) -> int:
         """Allocate fixed-shape K/V and GDN pools after resident weights and rings."""
@@ -383,31 +391,45 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         self._l3_run_config = self._run_config
         worker = self._shared_l3_worker()
         try:
-            self._upload_static()
-            self._alloc_scratch()
-            free_bytes, total_bytes = worker.device_memory_info(0)
             layout = self._layout
-            needed = (
-                2 * math.prod(layout.kv_pool_shape) * torch.bfloat16.itemsize
-                + math.prod(layout.conv_pool_shape) * torch.bfloat16.itemsize
-                + math.prod(layout.recurrent_pool_shape) * torch.float32.itemsize
+            cache_specs = (
+                (layout.kv_pool_shape, torch.bfloat16, self._alloc_kv_cache_tensor),
+                (layout.kv_pool_shape, torch.bfloat16, self._alloc_kv_cache_tensor),
+                (layout.conv_pool_shape, torch.bfloat16, worker.alloc_tensor),
+                (layout.recurrent_pool_shape, torch.float32, worker.alloc_tensor),
             )
+            scratch_specs = self._scratch_specs()
+            static_bytes = sum(tensor.nbytes for tensor in self._static_host.values())
+            scratch_bytes = sum(prod(shape) * dtype.itemsize for shape, dtype in scratch_specs.values())
+            cache_bytes = sum(prod(shape) * dtype.itemsize for shape, dtype, _ in cache_specs)
+            free_bytes, total_bytes = worker.device_memory_info(0)
             budget = int(total_bytes * runtime.npu_memory_utilization) - (total_bytes - free_bytes)
-            if needed > budget:
+            if static_bytes + scratch_bytes + cache_bytes > budget:
                 raise RuntimeError(
-                    f"Qwen3.8 fixed hybrid cache needs {needed} bytes, but only {budget} bytes "
+                    f"Qwen3.8 cannot fit on NPU {self._device_id}: resident weights and tables need "
+                    f"{static_bytes / 2**30:.2f} GiB, scratch needs {scratch_bytes / 2**30:.2f} GiB, "
+                    f"and the hybrid cache needs {cache_bytes / 2**30:.2f} GiB. "
+                    f"After runtime initialization, {free_bytes / 2**30:.2f} of "
+                    f"{total_bytes / 2**30:.2f} GiB is free and "
+                    f"{max(0, budget) / 2**30:.2f} GiB is inside --npu-memory-utilization "
+                    f"({runtime.npu_memory_utilization:g}). Use an idle NPU with enough memory. "
+                    "If weights and scratch fit, lowering --max-num-seqs or --max-model-len reduces cache usage."
+                )
+            self._upload_static()
+            for name, (shape, dtype) in scratch_specs.items():
+                self._scratch[name] = worker.alloc_tensor(shape, dtype)
+            free_bytes, total_bytes = worker.device_memory_info(0)
+            budget = int(total_bytes * runtime.npu_memory_utilization) - (total_bytes - free_bytes)
+            if cache_bytes > budget:
+                raise RuntimeError(
+                    f"Qwen3.8 fixed hybrid cache needs {cache_bytes} bytes, but only {max(0, budget)} bytes "
                     "remain inside npu_memory_utilization; reduce max_num_seqs or max_model_len"
                 )
             allocated: list[DeviceTensor] = []
             try:
                 # The K/V pools are cleared on allocation; the GDN pools are cleared per
                 # block, by _zero_state_range below and when a sequence takes a slot.
-                for shape, dtype, alloc in (
-                    (layout.kv_pool_shape, torch.bfloat16, self._alloc_kv_cache_tensor),
-                    (layout.kv_pool_shape, torch.bfloat16, self._alloc_kv_cache_tensor),
-                    (layout.conv_pool_shape, torch.bfloat16, worker.alloc_tensor),
-                    (layout.recurrent_pool_shape, torch.float32, worker.alloc_tensor),
-                ):
+                for shape, dtype, alloc in cache_specs:
                     allocated.append(alloc(shape, dtype))
             except Exception:
                 for tensor in allocated:
@@ -456,7 +478,8 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         layout = self._layout
         self._zero_state_range(layout.prefill_scratch_state_base, _GDN_COUNT)
         tokens = torch.zeros(layout.prefill_tokens, dtype=torch.int32)
-        pages = list(range(layout.prefill_tokens // 128))
+        pages = list(range(layout.num_kv_pages,
+                           layout.num_kv_pages + layout.prefill_tokens // QWEN38_KV_PAGE_TOKENS))
         self._run_prefill_chunk(model, [tokens], [0], [pages], [layout.prefill_scratch_state_base])
         self._zero_state_range(layout.decode_scratch_state_row(0), layout.decode_batch_pad)
         self._run_decode_tokens(model, torch.zeros(1, dtype=torch.int32), [1],
@@ -483,13 +506,24 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         from pypto_serving.model.qwen3_8_27b.task_args import _PREFILL_ORDER  # noqa: PLC0415
 
         layout = self._layout
-        rows = len(tokens)
+        live_rows = len(tokens)
         lengths = [span.numel() for span in tokens]
-        if (rows not in self._prefill_tasks or len(starts) != rows or len(page_ids) != rows
-                or len(state_bases) != rows or sum(lengths) != layout.prefill_tokens
-                or any(length <= 0 or length % 256 for length in lengths)
-                or any(start < 0 or start % 256 for start in starts)):
-            raise ValueError("Qwen3.8 text prefill requires aligned spans filling one complete chunk")
+        padding = layout.prefill_tokens - sum(lengths)
+        rows = live_rows + int(padding > 0)
+        if (padding < 0 or not live_rows or rows not in self._prefill_tasks
+                or len(starts) != live_rows or len(page_ids) != live_rows or len(state_bases) != live_rows
+                or any(length <= 0 or length % QWEN38_PREFILL_ALIGNMENT for length in lengths)
+                or any(start < 0 or start % QWEN38_PREFILL_ALIGNMENT for start in starts)):
+            raise ValueError("Qwen3.8 text prefill requires aligned spans matching a compiled shape")
+        if padding:
+            self._zero_state_range(layout.prefill_scratch_state_base, _GDN_COUNT)
+            tokens = [*tokens, tokens[0].new_zeros(padding)]
+            lengths.append(padding)
+            starts = [*starts, 0]
+            scratch_pages = range(layout.num_kv_pages,
+                                  layout.num_kv_pages + padding // QWEN38_KV_PAGE_TOKENS)
+            page_ids = [*page_ids, list(scratch_pages)]
+            state_bases = [*state_bases, layout.prefill_scratch_state_base]
         cache = self._require_cache()
         task = self._prefill_tasks[rows]
         buffers = task.tensors
@@ -516,7 +550,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             + torch.tensor(state_bases, dtype=torch.int32)[None, :]
         ).reshape(-1))
         buffers["logit_ids"].fill_(layout.prefill_tokens - 1)
-        buffers["logit_ids"][:rows].copy_(buffers["row_ends"] - 1)
+        buffers["logit_ids"][:live_rows].copy_(buffers["row_ends"][:live_rows] - 1)
         values: dict[str, Any] = dict(self._device)
         values.update({
             name: self._full_weight(name) for name in _PREFILL_ORDER if name in self._compiled.weights
@@ -529,11 +563,11 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             "v_pages": cache.v_pages,
             "residual_out": self._scratch["prefill_residual"],
             "mlp_out": self._scratch["prefill_delta"],
-            "valid_rows": rows,
+            "valid_rows": live_rows,
         })
         self._active_values = values
         self._run_task(self._compiled.prefill_by_rows[rows], task)
-        return buffers["logits"][:rows].clone()
+        return buffers["logits"][:live_rows].clone()
 
     @staticmethod
     def _group_ids(row: dict[str, list[int]], layout: Qwen38Layout, seq_len: int) -> tuple[list[int], int]:
@@ -641,7 +675,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         return head.tensors["logits"][:batch_size, :QWEN38_VOCAB_SIZE].clone()
 
     def run_prefill(self, model: RuntimeModel, batch: PrefillBatch) -> PrefillResult:
-        """Fill fused chunks from aligned spans; decode exact unaligned tokens and tails."""
+        """Prefill aligned spans and handle remaining tokens with decode."""
         count = len(batch.request_ids)
         if not 0 < count <= self._layout.max_batch_size or len(batch.block_ids_by_group) != count:
             raise ValueError("Qwen3.8 prefill needs a nonempty batch with grouped cache IDs")
@@ -690,6 +724,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
 
         consumed = [0] * count
         logits: list[torch.Tensor | None] = [None] * count
+        alignment = QWEN38_PREFILL_ALIGNMENT
         while any(consumed[row] < lengths[row] for row in range(count)):
             packed_rows: list[int] = []
             packed_lengths: list[int] = []
@@ -697,14 +732,17 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             for row in range(count):
                 position = starts[row] + consumed[row]
                 remaining = lengths[row] - consumed[row]
-                length = min(budget, remaining // 256 * 256) if position % 256 == 0 else 0
+                length = min(budget, remaining - remaining % alignment) if position % alignment == 0 else 0
                 if length:
                     packed_rows.append(row)
                     packed_lengths.append(length)
                     budget -= length
                 if budget == 0:
                     break
-            if budget == 0:
+            active = [row for row in range(count) if consumed[row] < lengths[row]]
+            # Give an unaligned owner a chance to contribute to the full extent.
+            unaligned = [row for row in active if (starts[row] + consumed[row]) % alignment]
+            if packed_rows and (budget == 0 or not unaligned):
                 spans = [token_ids[offsets[row] + consumed[row]:offsets[row] + consumed[row] + length]
                          for row, length in zip(packed_rows, packed_lengths, strict=True)]
                 packed_logits = self._run_prefill_chunk(
@@ -717,9 +755,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                     consumed[row] += length
                 continue
 
-            active = [row for row in range(count) if consumed[row] < lengths[row]]
-            # Keep aligned spans available while other owners advance to a tile boundary.
-            decode_rows = [row for row in active if (starts[row] + consumed[row]) % 256] or active
+            decode_rows = unaligned or active
             if decode_rows:
                 tokens = torch.stack([
                     token_ids[offsets[row] + consumed[row]] for row in decode_rows

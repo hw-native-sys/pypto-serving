@@ -12,6 +12,7 @@ import ast
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from pypto_serving.model import model_loader
@@ -27,8 +28,13 @@ from pypto_serving.model.qwen3_8_27b.task_args import (
 from pypto_serving.model.qwen3_8_27b.weight_spec import qwen38_layer_weight_names
 
 
-def test_executor_builds_all_kernel_entries_without_loading_full_checkpoint(monkeypatch,
-                                                                            qwen38_tiny_tensor):
+@pytest.mark.parametrize("batch_size,prefill_rows,active_decode_rows", [
+    (1, 2, (1,)),
+    (16, 8, (1, 2)),
+])
+def test_executor_builds_all_kernel_entries_without_loading_full_checkpoint(
+    monkeypatch, qwen38_tiny_tensor, batch_size, prefill_rows, active_decode_rows,
+):
     class TinyStore:
         def __init__(self, **_kwargs):
             pass
@@ -60,7 +66,7 @@ def test_executor_builds_all_kernel_entries_without_loading_full_checkpoint(monk
     executor = executor_module.Qwen38PyptoExecutor()
     compiler = executor._compiler
     runtime = model_loader.RuntimeConfig(
-        page_size=128, max_seq_len=2048, max_batch_size=16,
+        page_size=128, max_seq_len=2048, max_batch_size=batch_size,
         max_num_batched_tokens=2048, max_prefill_tokens_per_request=2048,
         kv_cache_groups=build_qwen38_cache_group_specs(2048),
     )
@@ -71,18 +77,21 @@ def test_executor_builds_all_kernel_entries_without_loading_full_checkpoint(monk
         extra={"family": "qwen3_8_27b", "model_dir": "unused", "weight_map": {}},
     )
     compiled = executor._compile_model(model)
-    assert set(compiled.prefill_by_rows) == set(range(1, 9))
-    assert compiler.names[:8] == [
-        f"qwen38_prefill_text_packed_t2048_r{rows}_p16_k34816_s832" for rows in range(1, 9)
+    state_rows = (batch_size + 1) * 48 + 16
+    kv_stride = (batch_size + 1) * 2048
+    assert set(compiled.prefill_by_rows) == set(range(1, prefill_rows + 1))
+    assert compiler.names[:prefill_rows] == [
+        f"qwen38_prefill_text_packed_t2048_r{rows}_p16_k{kv_stride}_s{state_rows}"
+        for rows in range(1, prefill_rows + 1)
     ]
-    assert compiler.names[8:] == [
-        "qwen38_decode_fwd_b16_g16_p16_k557056_s832",
-        "qwen38_decode_fwd_b16_g16_p16_k557056_s832_r1_h2",
-        "qwen38_decode_fwd_b16_g16_p16_k557056_s832_r2_h2",
+    decode_name = f"qwen38_decode_fwd_b16_g16_p16_k{16 * kv_stride}_s{state_rows}"
+    assert compiler.names[prefill_rows:] == [
+        decode_name,
+        *(f"{decode_name}_r{rows}_h2" for rows in active_decode_rows),
         "qwen38_decode_embedding", "qwen38_decode_final_head",
     ]
-    assert set(compiled.decode_fwd_by_rows) == {1, 2, 16}
-    assert compiled.layout.kv_pool_shape == (16 * (16 * 16 + 16) * 128, 1024)
+    assert set(compiled.decode_fwd_by_rows) == {16, *active_decode_rows}
+    assert compiled.layout.kv_pool_shape == (16 * kv_stride, 1024)
     assert compiled.weights["decode_w_qkv"].shape == (16 * 6, 2)
     assert set(compiled.globals) == {"embed_weight", "final_norm_w", "lm_w"}
 

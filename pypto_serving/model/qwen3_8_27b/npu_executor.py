@@ -188,7 +188,7 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
             head_module = _load_pypto_lib_qwen38_module("rms_lm_head", kernel_dir)
 
             prefill_by_rows = {}
-            for rows in range(1, layout.max_prefill_rows + 1):
+            for rows in range(1, layout.max_prefill_kernel_rows + 1):
                 prefill_by_rows[rows] = self._compiler.compile(
                     f"qwen38_prefill_text_packed_t{layout.prefill_tokens}_r{rows}"
                     f"_p{layout.max_blocks_per_seq}_k{layout.kv_layer_stride}"
