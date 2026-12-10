@@ -55,6 +55,7 @@ from .metadata import (
 from .topology import (
     LayerState,
     MissingCompositeInterface,
+    SAMPLING_EPS,
     SegmentTopology,
     _LOG,
     _SAMPLING_INPUTS,
@@ -293,7 +294,7 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
                       + topology.world * hidden * 2
                       + topology.world * max_logit_rows * vocab * 4
                       + topology.world * max_logit_rows * (1 + sampled_pad) * 4
-                      + topology.world * max_logit_rows * (2 * 4 + 3 * 4))
+                      + topology.world * max_logit_rows * (2 * 4 + 2 * 4 + 8))
     if required_bytes > max_host_bytes:
         raise ValueError(f"final output host buffers require {required_bytes} bytes")
 
@@ -303,11 +304,13 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
     logits = torch.zeros((topology.world, max_logit_rows, vocab), dtype=torch.float32).share_memory_()
     sampled = torch.full((topology.world, max_logit_rows, sampled_pad), -1,
                          dtype=torch.int32).share_memory_()
-    # Default to greedy for rows without a request sampling policy.
-    sampling_temperatures = torch.zeros((topology.world, max_logit_rows), dtype=torch.float32).share_memory_()
-    sampling_top_ks = torch.full((topology.world, max_logit_rows), vocab, dtype=torch.int32).share_memory_()
+    # Default to normalized greedy controls for rows without a request sampling policy.
+    sampling_temperatures = torch.full(
+        (topology.world, max_logit_rows), SAMPLING_EPS, dtype=torch.float32,
+    ).share_memory_()
+    sampling_top_ks = torch.full((topology.world, max_logit_rows), -1, dtype=torch.int32).share_memory_()
     sampling_top_ps = torch.ones((topology.world, max_logit_rows), dtype=torch.float32).share_memory_()
-    sampling_seeds = torch.zeros((topology.world, max_logit_rows), dtype=torch.int32).share_memory_()
+    sampling_seeds = torch.zeros((topology.world, max_logit_rows), dtype=torch.int64).share_memory_()
     sampling_positions = torch.zeros((topology.world, max_logit_rows), dtype=torch.int32).share_memory_()
 
     norm_value = loader.load("norm.weight").weight
@@ -361,7 +364,7 @@ class FinalOutputWeights:
                 or host.sampling_top_ks.shape != (world, 16)
                 or host.sampling_top_ps.dtype != torch.float32
                 or host.sampling_top_ps.shape != (world, 16)
-                or host.sampling_seeds.dtype != torch.int32
+                or host.sampling_seeds.dtype != torch.int64
                 or host.sampling_seeds.shape != (world, 16)
                 or host.sampling_positions.dtype != torch.int32
                 or host.sampling_positions.shape != (world, 16)):
@@ -765,6 +768,10 @@ class ResidentDSparkBuffers:
                 generations=host_resources.state.generations,
                 tokens=self._alloc(host_resources.state.tokens),
                 meta=self._alloc(host_resources.state.meta),
+                mtp_token_ids_pool=self._alloc(host_resources.state.mtp_token_ids_pool),
+                mtp_confidence_pool=self._alloc(host_resources.state.mtp_confidence_pool),
+                mtp_logprobs_index_pool=self._alloc(host_resources.state.mtp_logprobs_index_pool),
+                mtp_logprobs_pool=self._alloc(host_resources.state.mtp_logprobs_pool),
             )
             self.decode_workspace = {
                 name: self._alloc(host_resources.decode_workspace[name])
@@ -1190,7 +1197,7 @@ class V41ResidentResources:
             device_state = self.supports_device_dspark_state
             zero_names = (
                 "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
-                "attention_num_tokens", "moe_num_tokens", "sampling_temperatures",
+                "attention_num_tokens", "moe_num_tokens",
                 "sampling_seeds",
             )
             if not device_state:
@@ -1200,7 +1207,7 @@ class V41ResidentResources:
             sampling_params = batch.sampling_params
             if sampling_params and len(sampling_params) != len(request_ids):
                 raise ValueError("DSpark decode sampling parameters must match request order")
-            workspace["sampling_top_ks"].fill_(resources.layout.vocab_size)
+            workspace["sampling_temperatures"].fill_(SAMPLING_EPS)
             workspace["sampling_top_ps"].fill_(1.0)
             workspace["state_block_table"].fill_(-1)
             if not device_state:
@@ -1235,16 +1242,20 @@ class V41ResidentResources:
                 slot_buffers.slot_ids[rank, row] = slot
                 slot_buffers.generations[rank, row] = generation
                 if sampling_params:
-                    start = row * DSPARK_ROWS_PER_REQUEST
-                    # Key each draw by the predicted token position, including
-                    # positions that the verifier may revisit after a mismatch.
                     _stage_sampling(
-                        workspace, rank, slice(start, start + sampling_width), request_id,
+                        workspace, rank, slice(row, row + 1), request_id,
                         sampling_params[index],
-                        position=positions[index] + 1, width=sampling_width,
+                        position=positions[index] + 1, width=1,
                         vocab_size=resources.layout.vocab_size,
-                        include_positions=not device_state,
+                        include_positions=False,
+                        include_top_k=False,
                     )
+                    if not device_state:
+                        start = row * DSPARK_ROWS_PER_REQUEST
+                        workspace["sampling_positions"][rank, start:start + sampling_width] = torch.arange(
+                            positions[index] + 1, positions[index] + 1 + sampling_width,
+                            dtype=torch.int32,
+                        )
                 workspace["state_block_table"][rank, row, 0] = slot
                 workspace["attention_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
                 workspace["moe_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
@@ -1466,8 +1477,8 @@ class V41ResidentResources:
         """Stage controls at the LM-head output slots in absolute token positions."""
         vocab_size = self.final.host.logits.shape[-1]
         inputs = {name: getattr(self.final.host, name) for name in _SAMPLING_INPUTS}
-        inputs["sampling_temperatures"].zero_()
-        inputs["sampling_top_ks"].fill_(vocab_size)
+        inputs["sampling_temperatures"].fill_(SAMPLING_EPS)
+        inputs["sampling_top_ks"].fill_(-1)
         inputs["sampling_top_ps"].fill_(1.0)
         inputs["sampling_seeds"].zero_()
         inputs["sampling_positions"].zero_()
@@ -1564,6 +1575,10 @@ class V41ResidentResources:
                 bound = dict(arguments)
                 bound["state_tokens"] = self.dspark_buffers.state.tokens
                 bound["state_meta"] = self.dspark_buffers.state.meta
+                bound["mtp_token_ids_pool"] = self.dspark_buffers.state.mtp_token_ids_pool
+                bound["mtp_confidence_pool"] = self.dspark_buffers.state.mtp_confidence_pool
+                bound["mtp_logprobs_index_pool"] = self.dspark_buffers.state.mtp_logprobs_index_pool
+                bound["mtp_logprobs_pool"] = self.dspark_buffers.state.mtp_logprobs_pool
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
@@ -1619,6 +1634,10 @@ class V41ResidentResources:
             generations=slot_buffers.generations,
             state_tokens=resources.state.tokens,
             state_meta=resources.state.meta,
+            mtp_token_ids_pool=resources.state.mtp_token_ids_pool,
+            mtp_confidence_pool=resources.state.mtp_confidence_pool,
+            mtp_logprobs_index_pool=resources.state.mtp_logprobs_index_pool,
+            mtp_logprobs_pool=resources.state.mtp_logprobs_pool,
             target_embedding_weight=target["embedding_weight"],
             target_window_table=slot_buffers.cache_tables["target_window"],
             target_c2a_table=slot_buffers.cache_tables["target_c2a"],
@@ -1635,6 +1654,10 @@ class V41ResidentResources:
         if self.dspark_buffers is not None:
             arguments["state_tokens"] = self.dspark_buffers.state.tokens
             arguments["state_meta"] = self.dspark_buffers.state.meta
+            arguments["mtp_token_ids_pool"] = self.dspark_buffers.state.mtp_token_ids_pool
+            arguments["mtp_confidence_pool"] = self.dspark_buffers.state.mtp_confidence_pool
+            arguments["mtp_logprobs_index_pool"] = self.dspark_buffers.state.mtp_logprobs_index_pool
+            arguments["mtp_logprobs_pool"] = self.dspark_buffers.state.mtp_logprobs_pool
             arguments["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
             for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                 arguments[name] = self.dspark_buffers.decode_workspace[name]
@@ -1782,6 +1805,10 @@ class V41ResidentResources:
         arguments.update(
             slot_ids=lowered.state.slot_ids, generations=lowered.state.generations,
             state_tokens=lowered.state.tokens, state_meta=lowered.state.meta,
+            mtp_token_ids_pool=lowered.state.mtp_token_ids_pool,
+            mtp_confidence_pool=lowered.state.mtp_confidence_pool,
+            mtp_logprobs_index_pool=lowered.state.mtp_logprobs_index_pool,
+            mtp_logprobs_pool=lowered.state.mtp_logprobs_pool,
             target_embedding_weight=target["embedding_weight"],
             target_window_table=lowered.cache_tables["target_window"],
             target_c2a_table=lowered.cache_tables["target_c2a"],

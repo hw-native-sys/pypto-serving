@@ -99,7 +99,7 @@ def precompile_v41_programs(
     dp: int = 4,
     max_num_batched_tokens: int = 1024,
     num_speculative_tokens: int = 3,
-    chip_runtime: str = "tensormap_and_ringbuffer",
+    chip_runtime: str = "host_build_graph",
     lm_head_tp: int | None = None,
     lib_root: str | Path | None = None,
     skip_if_uncacheable: bool = False,
@@ -145,6 +145,7 @@ def precompile_v41_programs(
         "--ep", str(prefill_topology.world),
         "--dp", str(prefill_topology.dp),
         "--capacity", str(prefill_topology.local_capacity),
+        "--max-requests", "16",
         "--moe-tokens", str(decode_topology.local_capacity),
     ]
     try:
@@ -210,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--num-speculative-tokens", type=int, default=3)
     parser.add_argument(
         "--chip-runtime",
-        default="tensormap_and_ringbuffer",
+        default="host_build_graph",
         choices=("tensormap_and_ringbuffer", "host_build_graph"),
     )
     parser.add_argument("--lm-head-tp", type=int, default=None)
