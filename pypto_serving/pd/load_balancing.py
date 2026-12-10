@@ -12,21 +12,23 @@ from pypto_serving.serving.memory.reservation import GroupReservationState
 
 
 def decode_partition_load(cache, requests, incoming_tokens=0):
-    """Separate runnable work from future receivers without ignoring capacity.
+    """Rank assigned load first, then use handoff progress to break ties.
 
-    READY/IN_USE leases contribute fully to compute pressure. CONSTRUCTING
-    leases contribute by confirmed Prefill progress, exposed by the existing
-    handoff protocol. Their full ownership always constrains slots and pages;
-    total owners/lengths also break compute ties to spread future arrivals.
+    Every assigned request contributes to the primary count or KV length,
+    including requests restoring KV before reservation. READY/IN_USE leases
+    count fully toward imminent compute, while CONSTRUCTING leases contribute
+    their confirmed Prefill fraction. Physical capacity is checked separately.
     """
     loads = [[0.0, 0.0, 0, 0] for _ in range(cache.group_partition_count)]
     reservations = {
         r.request_id: r for r in cache.reservations._group_reservations.values()
     }
-    for request_id, partition in cache._group_request_partitions.items():
-        length = cache._group_request_tokens.get(request_id, 0)
+    for request_id, partition, length in cache.iter_group_load():
         lease = reservations.get(request_id)
-        if lease is None or lease.state in (GroupReservationState.READY, GroupReservationState.IN_USE):
+        if lease is None:
+            # A restore without a cache owner has yet to receive a reservation.
+            weight = float(request_id in cache._group_request_partitions)
+        elif lease.state in (GroupReservationState.READY, GroupReservationState.IN_USE):
             weight = 1.0
         elif lease.state is GroupReservationState.CONSTRUCTING:
             entry = requests.get(request_id)
@@ -40,8 +42,12 @@ def decode_partition_load(cache, requests, incoming_tokens=0):
         row[1] += weight * length
         row[2] += 1
         row[3] += length
-    short = incoming_tokens * sum(row[0] for row in loads) <= sum(row[1] for row in loads)
-    return {
-        p: (*((row[0], -row[1]) if short else (row[1], row[0])), row[2], row[3])
-        for p, row in enumerate(loads)
-    }
+    short = incoming_tokens * sum(row[2] for row in loads) <= sum(row[3] for row in loads)
+
+    def score(row):
+        imminent_count, imminent_tokens, assigned_count, assigned_tokens = row
+        if short:
+            return assigned_count, imminent_count, -assigned_tokens, -imminent_tokens
+        return assigned_tokens, imminent_tokens, assigned_count, imminent_count
+
+    return {partition: score(row) for partition, row in enumerate(loads)}

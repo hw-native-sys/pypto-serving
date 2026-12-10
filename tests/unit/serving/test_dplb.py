@@ -179,12 +179,59 @@ def test_prefill_reuses_shorter_prefix_when_longest_does_not_fit(scheduler_type)
 
 
 @pytest.mark.parametrize("scheduler_type", [Scheduler, PrefillScheduler], ids=["local", "pd"])
+@pytest.mark.parametrize("enabled", [False, True], ids=["legacy", "dplb"])
+@pytest.mark.parametrize("speculative", [False, True], ids=["no-chunking", "speculative"])
+@pytest.mark.parametrize("per_partition", [False, True], ids=["global-budget", "partition-budget"])
+def test_single_dispatch_prefill_defers_prefix_until_batch_budget_fits(
+    scheduler_type, enabled, speculative, per_partition,
+):
+    manager = cache(enabled=enabled)
+    tokens = list(range(35))
+    allocate(manager, "seed", 32, 0)
+    manager.cache_group_blocks("seed", manager.compute_group_block_hashes(tokens), 32, {})
+    manager.release_all_group_requests("seed")
+    scheduler = scheduler_type(
+        config=SchedulerConfig(
+            max_num_scheduled_tokens=8 if per_partition else 4,
+            max_num_scheduled_tokens_per_partition=4 if per_partition else None,
+            max_seq_len=128, enable_chunk_prefill=speculative,
+            num_speculative_tokens=int(speculative), supports_chunked_prefill_with_speculation=False,
+            speculative_prefix_cache_replay_tokens=int(speculative), prefix_cache_replay_before_hit=speculative,
+        ),
+        kv_cache_manager=manager,
+    )
+    short = Request("short", [100, 101], max_new_tokens=1)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    cold = Request("cold", list(range(200, 235)), max_new_tokens=1)
+    for request in (short, incoming, cold):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert [step.request for step in output.scheduled_requests] == [short]
+    assert set(output.rejected_requests) == {cold.request_id}
+    assert list(scheduler.waiting) == [incoming]
+    assert manager.group_request_partition(incoming.request_id) is None
+    assert not incoming.single_prefill_prefix_retried
+    scheduler.abort_request(short.request_id)
+
+    step, = scheduler.schedule().scheduled_requests
+    assert step.request is incoming
+    assert (step.num_computed_tokens, step.num_new_tokens) == (32 - int(speculative), 3 + int(speculative))
+
+
+@pytest.mark.parametrize("scheduler_type", [Scheduler, PrefillScheduler], ids=["local", "pd"])
 @pytest.mark.parametrize("slots_full", [False, True], ids=["pages", "slots"])
-def test_single_dispatch_prefill_waits_for_temporarily_blocked_prefix(scheduler_type, slots_full):
+@pytest.mark.parametrize("unblock", [True, False], ids=["unblocked", "still-blocked"])
+@pytest.mark.parametrize("speculative", [False, True], ids=["no-chunking", "speculative"])
+def test_single_dispatch_prefill_retries_blocked_prefix_once(scheduler_type, slots_full, unblock, speculative):
     tokens = list(range(33))
     manager, _ = cache_with_equal_prefixes(tokens, first_has_room=slots_full, request_limit=1 if slots_full else None)
     scheduler = scheduler_type(
-        config=SchedulerConfig(max_num_scheduled_tokens=1, max_seq_len=128, enable_chunk_prefill=False),
+        config=SchedulerConfig(
+            max_num_scheduled_tokens=2, max_seq_len=128, enable_chunk_prefill=speculative,
+            num_speculative_tokens=int(speculative), supports_chunked_prefill_with_speculation=False,
+            speculative_prefix_cache_replay_tokens=int(speculative),
+        ),
         kv_cache_manager=manager,
     )
     request = Request("incoming", tokens, max_new_tokens=1)
@@ -197,7 +244,57 @@ def test_single_dispatch_prefill_waits_for_temporarily_blocked_prefix(scheduler_
     assert list(scheduler.waiting) == [request]
     assert manager.group_request_partition(request.request_id) is None
 
-    manager.release_all_group_requests("seed-0")
-    step, = scheduler.schedule().scheduled_requests
-    assert step.request is request
-    assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, 32, 1)
+    if unblock:
+        manager.release_all_group_requests("seed-0")
+        step, = scheduler.schedule().scheduled_requests
+        assert step.request is request
+        assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, 32, 1)
+    else:
+        output = scheduler.schedule()
+        assert "uncached prompt length 33" in output.rejected_requests[request.request_id]
+        assert request.status.is_finished
+        assert not scheduler.waiting
+
+
+def test_single_dispatch_rejects_prefix_only_on_blocked_partition(monkeypatch):
+    tokens = list(range(33))
+    manager, hashes = cache_with_equal_prefixes(tokens)
+    pool = manager._group_pools["kv"]
+    for block_hash in hashes["kv"]:
+        block = pool.hash_to_block.get((1, block_hash))
+        if block is not None:
+            manager._invalidate_group_block(pool, 1, block)
+    scheduler = PrefillScheduler(
+        config=SchedulerConfig(max_num_scheduled_tokens=1, max_seq_len=128, enable_chunk_prefill=False),
+        kv_cache_manager=manager,
+    )
+    monkeypatch.setattr(scheduler, "_can_admit_waiting_partition", lambda partition: partition == 1)
+    request = Request("incoming", tokens, max_new_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert set(output.rejected_requests) == {request.request_id}
+    assert not scheduler.waiting
+
+
+def test_non_dplb_reservation_keeps_legacy_prefix_capacity_check(monkeypatch):
+    tokens = list(range(33))
+    manager, hashes = cache_with_equal_prefixes(tokens)
+    manager.enable_dplb = False
+    calls = []
+    select = manager.select_group_prefix_blocks
+
+    def tracked(*args, **kwargs):
+        calls.append(kwargs)
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "select_group_prefix_blocks", tracked)
+    reservation = manager.reserve_group_cache(
+        "incoming", "incoming", 34, prompt_token_count=33,
+        prefix_block_hashes=hashes, shareable_group_names=("kv",), partitions=(0, 1),
+    )
+
+    assert reservation.partition == 0
+    assert calls[-1]["allocation_tokens"] is None
+    assert calls[-1]["score"] is not None

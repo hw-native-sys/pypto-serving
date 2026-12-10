@@ -10,6 +10,7 @@
 
 import asyncio
 from collections import deque
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,7 @@ from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
-from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
+from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
 from pypto_serving.serving.memory.reservation import GroupReservationState
 from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
 
@@ -212,7 +213,7 @@ def test_prefill_busy_prefix_fallback_resumes_or_releases(enabled, cancel):
     assert all(not block.ref_cnt for pool in manager._group_pools.values() for block in pool.blocks)
 
 
-def test_prefill_capacity_fallback_scans_each_partition_once(monkeypatch):
+def test_prefill_capacity_fallback_scans_history_linearly(monkeypatch):
     manager = cache()
     for request_id in ("held-0", "held-1"):
         manager.ensure_group_blocks(request_id, 63488, partition=0)
@@ -222,18 +223,59 @@ def test_prefill_capacity_fallback_scans_each_partition_once(monkeypatch):
     incoming = Request("incoming", tokens, max_new_tokens=1)
     sched.add_request(incoming)
     scans = []
+    page_reads = 0
     select = manager.select_group_prefix_blocks
+    ref_count = KVCacheBlock.ref_cnt
 
     def tracked(*args, **kwargs):
         scans.append(kwargs.get("partition"))
         return select(*args, **kwargs)
 
+    def read_ref_count(block):
+        nonlocal page_reads
+        page_reads += 1
+        return ref_count.__get__(block)
+
     monkeypatch.setattr(manager, "select_group_prefix_blocks", tracked)
+    monkeypatch.setattr(KVCacheBlock, "ref_cnt", property(read_ref_count, ref_count.__set__))
     step, = sched.schedule().scheduled_requests
 
     assert step.request is incoming
     assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (1, 0, 8192)
     assert sorted(scans) == [0, 1]
+    assert page_reads < 4 * (4096 // 32) + 3 * (8192 // 32)
+
+
+def test_decode_fixed_prompt_capacity_failure_skips_shorter_boundaries():
+    manager = KvCacheManager(enable_dplb=True)
+    manager.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(128, 128, 1), 8192,
+        num_blocks=8192, num_partitions=1, max_requests_per_partition=2,
+    ),), max_batch_size=2)
+    tokens = list(range(1_048_576))
+    cached_tokens = 8191 * 128
+    manager.ensure_group_blocks("occupied", cached_tokens, partition=0)
+    hashes = manager.compute_group_block_hashes(tokens)
+    manager.cache_group_blocks("occupied", hashes, cached_tokens, {})
+    manager.ensure_group_blocks("full", 128, partition=0)
+    calls = 0
+    original = manager._prefix_fits_allocation
+
+    def tracked(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    manager._prefix_fits_allocation = tracked
+    started = monotonic()
+    result = manager.select_group_prefix_blocks(
+        hashes, max_cache_hit_tokens=len(tokens), partition=0,
+        allocation_tokens=len(tokens),
+    )
+    elapsed = monotonic() - started
+    assert result == ({}, 0, None)
+    assert calls == 0
+    assert elapsed < 1.0
 
 
 def test_prefill_core_reuses_busy_prefix_after_inflight_chunk_drains(monkeypatch):
@@ -327,6 +369,22 @@ def test_prefill_preserves_depth_two_pipeline_and_terminal_barriers():
     assert not manager._group_request_partitions
 
 
+def test_after_dispatch_preparation_keeps_idle_partition_schedulable():
+    sched = scheduler(cache(), async_scheduling=True)
+    continuing = owner(sched, "continuing", 16384, 8192, 0)
+    upcoming = Request("upcoming", list(range(40000, 40064)), max_new_tokens=1)
+    sched.add_request(upcoming)
+
+    first = sched.schedule()
+    terminal, = first.scheduled_requests
+    assert terminal.request is continuing and terminal.num_new_tokens == 8192
+    sched.advance_after_schedule(first)
+    sched.prepare_after_dispatch()
+
+    second, = sched.schedule().scheduled_requests
+    assert second.request is upcoming and second.cache_partition == 1
+
+
 def test_blocked_new_admission_does_not_strand_continuation():
     manager = cache(slots=1)
     sched = scheduler(manager)
@@ -351,20 +409,18 @@ def ready(manager, request_id):
     manager.commit_group_cache(request_id)
 
 
-def test_decode_reservation_is_memory_load_before_it_is_compute_load():
+def test_decode_handoff_progress_breaks_ties_between_equal_reservations():
     manager = cache()
     service = decode_service(manager)
     manager.reserve_group_cache("future", "future", 1024, prompt_token_count=512, partition=0)
-    manager.reserve_group_cache("active", "active", 128, prompt_token_count=64, partition=1)
+    manager.reserve_group_cache("active", "active", 1024, prompt_token_count=512, partition=1)
     ready(manager, "active")
     manager.adopt_group_cache("active")
     service.requests["future"] = SimpleNamespace(end=0)
     assert manager.select_group_partition("probe", 1024) == 0
     assert manager._group_request_tokens["future"] == 512
-    assert manager.dplb_partition_load()[0][0] == 0
     ready(manager, "future")
     assert manager.select_group_partition("probe", 1024) == 1
-    assert manager.dplb_partition_load()[0][0] == 1
 
 
 @pytest.mark.parametrize("incoming,selected", [(16, 1), (1536, 0)])
@@ -416,6 +472,30 @@ def test_future_arrivals_spread_even_when_none_are_runnable():
     placements = [manager.reserve_group_cache(str(i), str(i), 128, prompt_token_count=64).partition
                   for i in range(8)]
     assert sorted(placements.count(p) for p in range(4)) == [2, 2, 2, 2]
+
+
+def test_decode_reservations_spread_with_uneven_runnable_load():
+    manager = cache(partitions=4)
+    service = decode_service(manager)
+    for partition in (1, 2, 3):
+        request = f"active-{partition}"
+        manager.reserve_group_cache(request, request, 2048, prompt_token_count=1024, partition=partition)
+        ready(manager, request)
+        manager.adopt_group_cache(request)
+
+    arrivals = [f"arriving-{index}" for index in range(6)]
+    for request in arrivals:
+        service.requests[request] = SimpleNamespace(end=0)
+        manager.reserve_group_cache(request, request, 2048, prompt_token_count=1024)
+
+    for request in arrivals:
+        ready(manager, request)
+        manager.adopt_group_cache(request)
+    runnable = [0] * 4
+    for lease in manager.reservations._group_reservations.values():
+        assert lease.state is GroupReservationState.IN_USE
+        runnable[lease.partition] += 1
+    assert sorted(runnable) == [2, 2, 2, 3]
 
 
 def test_local_scheduler_retains_original_policy():

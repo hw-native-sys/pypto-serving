@@ -142,7 +142,8 @@ class PrefillScheduler(Scheduler):
             head = self.waiting[0]
             self._track_waiting_head(head)
             busy_prefix_partitions = self._busy_prefix_partitions(output) if wait_for_prefix is None else wait_for_prefix
-            if self._blocked == (self._admission_state(), busy_prefix_partitions):
+            admission_state = (self._admission_state(), busy_prefix_partitions)
+            if self._blocked == admission_state:
                 return
             join_batch = output is not None and bool(output.scheduled_requests)
             if join_batch and not any(self._group_budget(p, token_budget) and not self._ready.get(p)
@@ -159,9 +160,14 @@ class PrefillScheduler(Scheduler):
                 if output is not None:
                     token_budget = self._take_ready(output, token_budget)
                 continue
+            finish_only = admission is _Assignment.WAIT_FOR_PREFIX
+            if finish_only and len(self.running) + len(self._prepared) + 1 >= self.config.max_num_running_reqs:
+                # A finished Prefill keeps its slot until handoff completes.
+                if output is not None and not output.scheduled_requests:
+                    self._blocked = admission_state
+                return
             for request in islice(self.waiting, 1, self._lookahead + 1):
-                bypass = self._try_assign(request, token_budget, join_batch=join_batch,
-                                          finish_only=admission is _Assignment.WAIT_FOR_PREFIX)
+                bypass = self._try_assign(request, token_budget, join_batch=join_batch, finish_only=finish_only)
                 if bypass is None:
                     self._after_dispatch = busy_prefix_partitions
                     return
@@ -172,7 +178,8 @@ class PrefillScheduler(Scheduler):
                         self._take_ready(output, token_budget)
                     break
             # An idle engine may poll repeatedly before any group progresses.
-            self._blocked = (self._admission_state(), busy_prefix_partitions)
+            if output is not None and not output.scheduled_requests:
+                self._blocked = (self._admission_state(), busy_prefix_partitions)
             return
 
     def _busy_prefix_partitions(self, output):
@@ -213,12 +220,20 @@ class PrefillScheduler(Scheduler):
                 headroom[partition][name] = max(headroom[partition].get(name, 0), growth)
         return work, headroom
 
-    def _candidate(self, request, match, token_budget, full, headroom, *, occupied, resident=False):
+    def _candidate(self, request, match, token_budget, full, headroom, *, occupied, resident=False, history=None):
         tables, hit, partition = match
         cache = self.kv_cache_manager
         tiering = cache.tiering
         fresh, size, needs_load = (tiering.restore_demand(tables, partition)
                                    if tiering is not None and not resident else (None, 0, False))
+        history_demand = None
+        if history:
+            def measure(page):
+                return tiering.prefix_page_demand(partition, page) if tiering is not None else (not page.ref_cnt, 0, False)
+
+            history_demand, history_bytes, history_load = cache.group_prefix_history_demand(history, hit, measure)
+            size += history_bytes
+            needs_load |= history_load
         start = self._prefill_start(request, hit)
         # Once a waiting request is admitted, plan the next request as if
         # that step were still queued so it keeps its original chunk size.
@@ -240,6 +255,7 @@ class PrefillScheduler(Scheduler):
                     margin[group.name] = max(margin[group.name], full[group.name])
         if not cache.can_place_group_prefix(
             partition, tables, hit, end, fresh, headroom=None if cache.enable_dplb and not occupied else margin,
+            history_demand=history_demand,
         ):
             return None
         return match, chunk, needs_load, size
@@ -295,10 +311,10 @@ class PrefillScheduler(Scheduler):
         for offset, partition in enumerate(partitions):
             candidate = None
 
-            def feasible(owner, tables, hit):
+            def feasible(owner, tables, hit, history):
                 nonlocal candidate
                 candidate = self._candidate(request, (tables, hit, owner), token_budget, full,
-                                            headroom[owner], occupied=bool(work[owner]))
+                                            headroom[owner], occupied=bool(work[owner]), history=history)
                 return candidate is not None
 
             candidate_filter = feasible if cache.enable_dplb else None
@@ -311,7 +327,9 @@ class PrefillScheduler(Scheduler):
                                                         partition=partition, candidate_filter=candidate_filter)
             if not match[1]:
                 match = {}, 0, partition
-            if candidate is None:
+            if match[1] and candidate is not None:
+                candidate = (match, *candidate[1:])
+            else:
                 candidate = self._candidate(request, match, token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
             if candidate is None:

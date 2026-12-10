@@ -17,10 +17,11 @@ import msgspec
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.serving.memory.tiering.archive import FilePage
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.memory.tiering.manager import CacheTier
 from pypto_serving.serving.memory.tiering.integration import Session
-from pypto_serving.serving.sched.scheduler import Request
+from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
 from tests.unit.serving.test_dplb import cache as dplb_cache
 from tests.unit.serving.test_grouped_prefix_cache import _finish_prefill, _prefill_scheduler, manager, prompt
 
@@ -196,6 +197,37 @@ def test_dplb_prefill_skips_ddr_restore_when_equal_prefix_is_resident():
     assert step.num_computed_tokens == 32
 
 
+def test_single_dispatch_prefill_defers_ddr_restore_until_batch_budget_fits():
+    cache, backend = dplb_cache(), Backend()
+    cache.tiering = tier = TieredCache(cache, backend, 200_000)
+    tokens = list(range(35))
+    publish_prefix(cache, cache.compute_group_block_hashes(tokens), 0)
+    tier.progress()
+    tier.progress()
+    evict(cache)
+    scheduler = Scheduler(SchedulerConfig(max_num_scheduled_tokens=4, max_seq_len=128,
+                                          enable_chunk_prefill=False), cache)
+    scheduler.add_request(Request('short', [100, 101], max_new_tokens=1))
+    incoming = Request('incoming', tokens, max_new_tokens=1)
+    scheduler.add_request(incoming)
+
+    output = scheduler.schedule()
+    assert not output.rejected_requests
+    assert list(scheduler.waiting) == [incoming]
+    assert not tier.pending
+    assert tier.tier.counters['loads'] == 0
+    scheduler.abort_request('short')
+
+    output = scheduler.schedule()
+    assert not output.rejected_requests
+    assert not output.scheduled_requests
+    assert incoming.request_id in tier.pending
+    tier.progress()
+
+    step, = scheduler.schedule().scheduled_requests
+    assert step.request is incoming
+    assert (step.num_computed_tokens, step.num_new_tokens) == (32, 3)
+
 
 def test_dplb_prefill_prefers_fewer_restore_bytes_for_equal_hits():
     cache, tier, backend, scheduler = dplb_offload_fixture((1,))
@@ -207,6 +239,30 @@ def test_dplb_prefill_prefers_fewer_restore_bytes_for_equal_hits():
     assert not scheduler.schedule().scheduled_requests
     assert tier.pending['incoming'].partition == 0
     assert len(backend.waiting) == 1
+
+
+@pytest.mark.parametrize('decode', [False, True], ids=['prefill', 'decode'])
+@pytest.mark.parametrize('enabled', [False, True], ids=['legacy', 'dplb'])
+def test_ssd_prefix_capacity_check(decode, enabled, monkeypatch):
+    cache = dplb_cache(enabled=enabled)
+    tier = TieredCache(cache, Backend(), 200_000)
+    hashes = cache.compute_group_block_hashes(list(range(17)))
+    key = ('kv', hashes['kv'][0])
+    page = FilePage(key, handle=1, size=1, charge=1)
+    entries = {key: page}
+    tier.archive = SimpleNamespace(entries=entries, lookup=entries.get)
+    options = {'token_count': 17} if decode else {'prefill_target': lambda _owner, _boundary: 17}
+    checks = []
+    check_capacity = cache.can_place_group_prefix
+
+    def tracked(*args, **kwargs):
+        checks.append(args[3])
+        return check_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(cache, 'can_place_group_prefix', tracked)
+
+    assert tier.match_prefix(hashes, 16, partition=0, **options) == ({'kv': [page]}, 16, 0)
+    assert checks == ([17] if decode and not enabled else [])
 
 
 @pytest.mark.parametrize('decode', [False, True], ids=['prefill', 'decode'])
@@ -247,6 +303,39 @@ def test_uses_feasible_ddr_prefix_when_equal_hbm_hit_cannot_grow(decode):
         assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (1, 32, 1)
 
     assert tier.tier.counters['loads'] == 2
+
+
+def test_dplb_spreads_distinct_decode_restores_and_reuses_inflight_loads():
+    from tests.unit.pd.test_load_balancing import decode_service
+
+    cache, backend = dplb_cache(), Backend()
+    decode_service(cache)
+    cache.tiering = tier = TieredCache(cache, backend, 200_000)
+    prompts = [list(range(start, start + 33)) for start in range(0, 600, 100)]
+    hashes = [cache.compute_group_block_hashes(tokens) for tokens in prompts]
+    for prefix in hashes:
+        publish_prefix(cache, prefix, 0)
+        tier.progress()
+        tier.progress()
+    evict(cache)
+    backend.hold = True
+
+    def prepare(request, prefix):
+        assert tier.prepare(request, prefix, 33, maximum=32, partitions=(0, 1)) == (False, None)
+        return tier.pending[request].partition
+
+    destinations = [prepare(f"request-{index}", prefix) for index, prefix in enumerate(hashes)]
+    assert [destinations.count(partition) for partition in (0, 1)] == [3, 3]
+    load_count = len(backend.waiting)
+    assert prepare("repeated-prefix", hashes[0]) == destinations[0]
+    assert len(backend.waiting) == load_count
+
+    for future in backend.waiting:
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    for request in tuple(tier.pending):
+        tier.cancel(request)
+    assert not tier.loads
 
 
 @pytest.mark.parametrize('outcome', ['shared', 'unknown'])

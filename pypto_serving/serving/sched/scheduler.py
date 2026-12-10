@@ -193,6 +193,7 @@ class Request:
     cache_reservation_id: str = ""
     requires_initial_step: bool = False
     num_replay_tokens: int = 0
+    single_prefill_prefix_retried: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -666,9 +667,12 @@ class Scheduler:
             rejection = self._single_prefill_rejection(request)
             if rejection is not None:
                 self._release_waiting_prefix_blocks(request)
-                if best_prefix_computed and self._single_prefill_rejection(
-                    request, computed_tokens=best_prefix_computed,
-                ) is None:
+                if (
+                    not request.single_prefill_prefix_retried
+                    and best_prefix_computed
+                    and self._single_prefill_rejection(request, computed_tokens=best_prefix_computed) is None
+                ):
+                    request.single_prefill_prefix_retried = True
                     remaining_waiting.append(request)
                     continue
                 request.status = RequestStatus.FINISHED_ABORTED
@@ -797,6 +801,7 @@ class Scheduler:
             request.prefix_cache_metrics_recorded = True
 
         request.status = RequestStatus.RUNNING
+        request.single_prefill_prefix_retried = False
         self.running.append(request)
         scheduled.num_computed_tokens = request.num_computed_tokens
         scheduled.block_ids = request.cached_block_ids + request.allocated_block_ids
@@ -827,35 +832,57 @@ class Scheduler:
         cache = self.kv_cache_manager
         partition = None
         best_prefix = 0
+        deferred_for_budget = False
         single_dispatch = self._requires_single_prefill_dispatch()
+        dispatch_limit = self._single_prefill_dispatch_limit() if single_dispatch else 0
+        needs_prefix = single_dispatch and request.num_prefill_tokens > dispatch_limit
+        probe_blocked = single_dispatch and not request.single_prefill_prefix_retried
 
-        def target(owner, hit):
-            nonlocal best_prefix
-            computed = self._prefill_start(request, hit)
-            best_prefix = max(best_prefix, computed)
-            if not self._can_admit_waiting_partition(owner):
-                return 0
+        def scheduled_tokens(owner, computed):
             budget = token_budget if partition_token_budgets is None else min(
                 token_budget, partition_token_budgets.get(owner, 0),
             )
-            new_tokens = self._limit_scheduled_tokens(request, budget, computed=computed, partition=owner)
+            return self._limit_scheduled_tokens(request, budget, computed=computed, partition=owner)
+
+        def target(owner, hit):
+            nonlocal best_prefix
+            if not self._can_admit_waiting_partition(owner):
+                return 0
+            computed = self._prefill_start(request, hit)
+            new_tokens = scheduled_tokens(owner, computed)
+            if new_tokens:
+                best_prefix = max(best_prefix, computed)
+            elif needs_prefix:
+                new_tokens = Scheduler._limit_scheduled_tokens(self, request, dispatch_limit, computed=computed)
             return computed + new_tokens if new_tokens else 0
 
+        def fits_batch_budget(owner, _tables, hit, _history):
+            nonlocal deferred_for_budget
+            if scheduled_tokens(owner, self._prefill_start(request, hit)):
+                return True
+            deferred_for_budget = True
+            return False
+
         prefill_target = target if cache.enable_dplb or single_dispatch else None
+        candidate_filter = fits_batch_budget if needs_prefix else None
         if cache.tiering is not None:
             ready, partition = cache.tiering.prepare(
                 request.request_id, request.group_block_hashes, request.num_prompt_tokens,
                 maximum=request.group_checkpoint_boundary,
-                prefill_target=prefill_target, probe_slot_blocked_prefixes=single_dispatch,
+                prefill_target=prefill_target, probe_slot_blocked_prefixes=probe_blocked,
+                candidate_filter=candidate_filter,
             )
             if not ready:
                 return False, best_prefix
-        self._record_waiting_group_prefix(request, cache.acquire_group_prefix_blocks(
+        match = cache.acquire_group_prefix_blocks(
             request.request_id, request.group_block_hashes,
             max_cache_hit_tokens=request.group_checkpoint_boundary, preferred_partition=partition,
             load_tokens=request.num_prompt_tokens, prefill_target=prefill_target,
-            probe_slot_blocked_prefixes=single_dispatch,
-        ))
+            probe_slot_blocked_prefixes=probe_blocked, candidate_filter=candidate_filter,
+        )
+        if deferred_for_budget and not match[1]:
+            return False, best_prefix
+        self._record_waiting_group_prefix(request, match)
         return True, best_prefix
 
     def _record_waiting_group_prefix(self, request, match) -> None:
