@@ -928,7 +928,7 @@ class KvCacheManager:
         lookup=None, shared_checkpoint_boundaries=(), score=None, preferred_partition=None,
         equivalent_partitions=(), partitions=None, load_tokens=None,
         allocation_tokens=None, prefill_target=None, page_needs_block=None,
-        probe_slot_blocked_prefixes=False,
+        probe_slot_blocked_prefixes=False, candidate_filter=None,
     ):
         """Select the longest feasible grouped prefix without mutating ownership.
 
@@ -944,6 +944,8 @@ class KvCacheManager:
 
         When probing slot-blocked prefixes, report their hits to
         ``prefill_target`` so the scheduler can defer single-dispatch requests.
+        ``candidate_filter`` can reject a match using additional admission
+        budgets; shorter matches reuse the same full-history lookup.
         """
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
@@ -1008,7 +1010,8 @@ class KvCacheManager:
                 tables, boundary, owner, target, page_needs_block, prefill=prefill_target is not None,
             )
 
-        check_capacity = allocation_tokens is not None or prefill_target is not None
+        check_capacity = (allocation_tokens is not None or prefill_target is not None
+                          or candidate_filter is not None)
         for candidate_partition in candidate_partitions:
             slots_full = (
                 request_limit is not None
@@ -1085,9 +1088,11 @@ class KvCacheManager:
                             break
                         candidate_blocks[name] = selected
 
-                    if valid and (not check_capacity or eligible(
+                    if (valid and (not check_capacity or eligible(
                         candidate_partition, candidate_blocks, candidate, slots_full,
-                    )):
+                    )) and (candidate_filter is None or candidate_filter(
+                        candidate_partition, candidate_blocks, candidate,
+                    ))):
                         break
                     candidate = 0
                     if valid and slots_full:

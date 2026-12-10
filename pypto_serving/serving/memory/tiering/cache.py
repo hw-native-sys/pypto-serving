@@ -233,12 +233,12 @@ class TieredCache:
         return remaining
 
     def _select(self, hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                load_tokens, prefill_target, probe_slot_blocked_prefixes):
+                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None):
         pressure = Counter(self.cache._group_request_partitions.values())
         pressure.update(value.partition for value in self.pending.values())
         capacity_checked = prefill_target is not None or token_count is not None
         ddr_only = (self._ddr_only_partitions(hashes, maximum, partitions)
-                    if partition is None and not capacity_checked else set())
+                    if partition is None and not capacity_checked and candidate_filter is None else set())
         loading = {key[0] for key in self.loads} if ddr_only else set()
         shared_cost = None
         ranks = None
@@ -267,6 +267,7 @@ class TieredCache:
             allocation_tokens=token_count, prefill_target=prefill_target,
             page_needs_block=self._page_needs_block,
             probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
+            candidate_filter=candidate_filter,
         )
 
     def _page_needs_block(self, partition, page):
@@ -306,7 +307,8 @@ class TieredCache:
 
     def match_prefix(self, hashes, maximum, *, groups=None, partition=None, score=True,
                      partitions=None, token_count=None, checkpoint_boundaries=None,
-                     load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False):
+                     load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False,
+                     candidate_filter=None):
         """Read a candidate, reusing DDR boundaries only within the same selection pass."""
         if maximum <= 0 or not self.tier.pages:
             return {}, 0, None
@@ -314,10 +316,11 @@ class TieredCache:
                       if checkpoint_boundaries is None else checkpoint_boundaries)
         if score:
             return self._select(hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                                load_tokens, prefill_target, probe_slot_blocked_prefixes)
+                                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter)
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, shared_checkpoint_boundaries=boundaries, partitions=partitions,
+            candidate_filter=candidate_filter,
         )
 
     def restore_demand(self, tables, partition):

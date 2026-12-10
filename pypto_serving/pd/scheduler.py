@@ -230,28 +230,27 @@ class PrefillScheduler(Scheduler):
         if cache.enable_dplb:
             partitions = cache._rank_group_partitions(partitions, request.num_prompt_tokens)
         for offset, partition in enumerate(partitions):
+            candidate = None
+
+            def feasible(owner, tables, hit):
+                nonlocal candidate
+                candidate = self._candidate(request, (tables, hit, owner), token_budget, full,
+                                            headroom[owner], occupied=bool(work[owner]))
+                return candidate is not None
+
+            candidate_filter = feasible if cache.enable_dplb else None
             match = ({}, 0, partition)
             if boundaries is not None:
                 match = tiering.match_prefix(hashes, boundary, partition=partition, score=False,
-                                             checkpoint_boundaries=boundaries)
+                                             checkpoint_boundaries=boundaries, candidate_filter=candidate_filter)
             elif boundary:
                 match = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=boundary,
-                                                        partition=partition)
+                                                        partition=partition, candidate_filter=candidate_filter)
             if not match[1]:
                 match = {}, 0, partition
-            candidate = self._candidate(request, match, token_budget, full, headroom[partition],
-                                        occupied=bool(work[partition]))
-            while cache.enable_dplb and candidate is None and match[1]:
-                maximum = match[1] - cache.group_prefix_cache_alignment
-                if boundaries is not None:
-                    match = tiering.match_prefix(hashes, maximum, partition=partition, score=False,
-                                                 checkpoint_boundaries=boundaries)
-                else:
-                    match = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=maximum,
-                                                            partition=partition)
-                if match[1]:
-                    candidate = self._candidate(request, match, token_budget, full, headroom[partition],
-                                                occupied=bool(work[partition]))
+            if candidate is None:
+                candidate = self._candidate(request, match, token_budget, full, headroom[partition],
+                                            occupied=bool(work[partition]))
             if candidate is None:
                 candidate = self._candidate(request, ({}, 0, partition), token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))

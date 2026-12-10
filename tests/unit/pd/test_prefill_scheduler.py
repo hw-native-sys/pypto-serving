@@ -13,8 +13,9 @@ import pytest
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
-from pypto_serving.serving.sched.scheduler import Request
-from tests.unit.serving.memory.test_cache_offload import evict, fixture, warm
+from pypto_serving.serving.memory.tiering.cache import TieredCache
+from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
+from tests.unit.serving.memory.test_cache_offload import Backend, evict, fixture, warm
 from tests.unit.serving.test_grouped_prefix_cache import _prefill_scheduler, manager, prompt
 
 
@@ -106,6 +107,43 @@ def test_prefill_unrelated_busy_partition_does_not_block_restore_bypass():
     assert sched.schedule().is_empty
     assert list(sched.waiting) == [head]
     assert set(tier.pending) == {later.request_id}
+
+
+def test_prefill_restores_shorter_ddr_prefix_with_first_step_capacity():
+    cache = KvCacheManager(enable_dplb=True)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 16, 1), 8, num_blocks=8,
+    ),), max_batch_size=1)
+    backend = Backend()
+    cache.tiering = tier = TieredCache(cache, backend, 200_000)
+    tokens = list(range(65))
+    cache.ensure_group_blocks("seed", 64, partition=0)
+    cache.cache_group_blocks("seed", cache.compute_group_block_hashes(tokens), 64, {})
+    cache.release_all_group_requests("seed")
+    tier.progress()
+    tier.progress()
+    evict(cache)
+    cache.ensure_group_blocks("occupied", 64, partition=0)
+    sched = PrefillScheduler(config=SchedulerConfig(
+        max_num_scheduled_tokens=16, max_seq_len=128,
+    ), kv_cache_manager=cache)
+    incoming = add(sched, "incoming", tokens)
+    backend.hold = True
+
+    assert sched.schedule().is_empty
+    assert tier.pending[incoming.request_id].boundary == 48
+    assert len(tier.loads) == 3
+    assert cache.group_request_partition(incoming.request_id) == 0
+    for load in tier.loads.values():
+        load.future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    output = sched.schedule()
+    step, = output.scheduled_requests
+    assert (step.request, step.num_computed_tokens, step.num_new_tokens) == (incoming, 48, 16)
+    confirm(sched, output)
+    cache.release_all_group_requests("occupied")
+    confirm(sched, sched.schedule())
+    assert not sched.has_work() and not tier.loads and not tier.pending
 
 
 @pytest.mark.parametrize("partitions", [1, 2])
