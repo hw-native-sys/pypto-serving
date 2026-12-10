@@ -437,7 +437,7 @@ class EplbRuntime:
                 next_epoch = self._epoch + 1
                 args = align_positional_args(
                     transfer, ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale",
-                               "routes", "installs", "epoch0"),
+                               "routes", "installs", "epoch"),
                     (*views, self._routes, self._installs, next_epoch),
                 )
                 self._epoch = next_epoch

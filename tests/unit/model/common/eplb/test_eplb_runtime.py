@@ -352,7 +352,7 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure, kernel
         for name in ("eplb_mapping", "eplb_replicas")
     }
     banks = ("w1", "w1_scale", "w3", "w3_scale", "w2", "w2_scale")
-    names = kernel_signature((*banks, "routes", "installs", "epoch0"), inout=banks, scalars=("epoch0",))
+    names = kernel_signature((*banks, "routes", "installs", "epoch"), inout=banks, scalars=("epoch",))
     transfer = SimpleNamespace(compiled=object(), param_names=names)
     events = []
 
@@ -360,7 +360,7 @@ def test_maintenance_publishes_only_after_all_rank_table_uploads(failure, kernel
         def run(self, program, *args, **kwargs):
             assert program is transfer.compiled
             expected = dict(zip(banks, range(6)))
-            expected.update(routes=runtime._routes, installs=runtime._installs, epoch0=1)
+            expected.update(routes=runtime._routes, installs=runtime._installs, epoch=1)
             assert args == tuple(expected[name] for name in names)
             events.append("install")
             if failure == "transfer":
