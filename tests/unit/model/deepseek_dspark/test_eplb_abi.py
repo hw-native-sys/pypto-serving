@@ -11,6 +11,8 @@
 
 from types import SimpleNamespace
 
+import json
+
 import pytest
 
 from pypto_serving.model.deepseek_dspark.eplb_abi import EPLB_ABI_VERSION, validate_kernel_contract
@@ -112,3 +114,46 @@ def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monke
     )
     with pytest.raises(RuntimeError, match="ABI mismatch in eplb"):
         executor._compile_model(model)
+
+
+@pytest.mark.parametrize("invalid", [None, "layers", "missing_expert", "float", "redundant"])
+def test_executor_loads_static_placement_before_compilation(monkeypatch, tmp_path, invalid):
+    from pypto_serving.config.types import EplbConfig
+    from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
+
+    row = list(reversed(range(256)))
+    mapping = [row.copy() for _ in range(43)]
+    if invalid == "layers":
+        mapping.pop()
+    elif invalid == "missing_expert":
+        mapping[0][0] = mapping[0][1]
+    elif invalid == "float":
+        mapping[0][0] = 255.5
+    elif invalid == "redundant":
+        mapping = [row + row[:16] for _ in range(43)]
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps(mapping))
+    monkeypatch.setattr(executor_module, "DSparkWeightStore", lambda **_kwargs: SimpleNamespace(
+        validate_startup_contract=lambda **_kwargs: None,
+    ))
+    monkeypatch.setattr(executor_module, "_find_pypto_lib_dspark_dir", lambda: tmp_path)
+    executor = executor_module.DeepSeekV4DSparkPyptoExecutor(
+        device_ids=range(16), eplb_config=EplbConfig(enabled=True, static_placement=str(path)),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=4096, num_hidden_layers=43, num_attention_heads=64,
+                               num_key_value_heads=1, head_dim=512, vocab_size=129280,
+                               max_position_embeddings=1_048_576),
+        runtime=SimpleNamespace(max_batch_size=1, page_size=32, max_seq_len=1024),
+        extra={"family": "deepseek_v4", "checkpoint_format": "w8a8-compressed-tensors",
+               "compress_ratios": (0,) * 44, "weight_map": {}, "model_dir": "unused",
+               "config_data": {"n_routed_experts": 256, "moe_intermediate_size": 2048}},
+    )
+    if invalid is not None:
+        with pytest.raises(ValueError):
+            executor._compile_model(model)
+    else:
+        compiled = executor._compile_model(model)
+        assert compiled.eplb_placement.physical_to_logical.tolist() == mapping
+        assert compiled.eplb_placement.local_slots == 16
+        assert compiled.eplb_transfer is None

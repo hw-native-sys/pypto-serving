@@ -2929,7 +2929,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 run_config = getattr(self, "_l3_run_config", None)
                 profiles = [run_config, getattr(self, "_decode_run_config", None),
                             getattr(self, "_drafter_run_config", None), getattr(self, "_markov_run_config", None)]
-                if self._eplb is not None:
+                if self._eplb is not None and not self._eplb.static_placement:
                     profiles.append(self._eplb.run_config)
                 heaps = []
                 for profile in profiles:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import json
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -418,10 +419,17 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
                 logical_experts=n_routed_experts, ranks=layout.ranks,
                 tp_size=layout.tp_size, execution_role=self._execution_role,
             )
-            eplb_placement = Placement.initial(
-                layers=model.config.num_hidden_layers, logical_experts=n_routed_experts, ranks=layout.ranks,
-                redundant_experts=self._eplb_config.num_redundant_experts,
-            )
+            if self._eplb_config.static_placement is not None:
+                placement_file = Path(self._eplb_config.static_placement)
+                mapping = json.loads(placement_file.read_text())
+                eplb_placement = Placement.from_map(mapping, logical_experts=n_routed_experts, ranks=layout.ranks)
+                if eplb_placement.physical_to_logical.shape != (model.config.num_hidden_layers, n_routed_experts):
+                    raise ValueError("Static EPLB needs one slot per expert and one row per target layer")
+            else:
+                eplb_placement = Placement.initial(
+                    layers=model.config.num_hidden_layers, logical_experts=n_routed_experts, ranks=layout.ranks,
+                    redundant_experts=self._eplb_config.num_redundant_experts,
+                )
         num_hash_layers = (
             int(config_data.get("num_hash_layers", 3)) if isinstance(config_data, dict) else 3
         )
@@ -518,7 +526,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
                 decode = self._compile_l3_callable(
                     "dspark_decode", getattr(modules["decode_fwd"], "l3_decode_fwd" + suffix),
                 )
-            if eplb_placement is not None:
+            if eplb_placement is not None and self._eplb_config.static_placement is None:
                 transfer = modules["eplb"].make_eplb_transfer(
                     ranks=layout.ranks, local_slots=eplb_placement.local_slots,
                     hidden_size=model.config.hidden_size,
