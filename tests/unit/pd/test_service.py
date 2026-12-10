@@ -355,7 +355,7 @@ def test_probe_keeps_decode_permit_until_confirmed(monkeypatch, completed):
         frames = [dict(node=msgspec.to_builtins(p), registry=registry, link_only=True),
                   dict(id=1, op="link_begin", payload={"plan_digest": key})]
         if completed:
-            frames.append(dict(id=2, op="link_end", payload={}))
+            frames.append(dict(id=2, op="link_end", payload={"plan_digest": key}))
         async def receive(_):
             await asyncio.sleep(0)
             if not frames:
@@ -366,28 +366,123 @@ def test_probe_keeps_decode_permit_until_confirmed(monkeypatch, completed):
         s.worker = AsyncMock(return_value={"admitted": True})
         writer = Mock(wait_closed=AsyncMock())
         await s._accept(None, writer)
-        assert s.probe_writer is (None if completed else writer)
+        assert s.link_probe == (None if completed else (p.key, key))
         assert [call.args for call in s.worker.await_args_list] == (
             [("reserve_write", {"key": "in:" + key}), ("release_write", {"key": "in:" + key})]
             if completed else [("reserve_write", {"key": "in:" + key})])
+        if not completed:
+            with pytest.raises(RuntimeError, match="active/uncertain"):
+                await s.close()
+            frames.extend([dict(node=msgspec.to_builtins(p), registry=registry, link_only=True),
+                           dict(id=1, op="link_end", payload={"plan_digest": key})])
+            await s._accept(None, Mock(wait_closed=AsyncMock()))
+            assert s.link_probe is None
+            s.worker.assert_awaited_with("release_write", {"key": "in:" + key})
     asyncio.run(run())
 
 
-def test_uncertain_pd_shutdown_retires_independent_ddr():
+@pytest.mark.parametrize("unknown", [False, True])
+def test_probe_stop_survives_a_lost_control_connection(unknown):
+    async def run():
+        destination, p, d = service()
+        destination.worker = AsyncMock(return_value={"admitted": True})
+        adapter = SimpleNamespace(mapping=lambda *_: ((0, 0),))
+        observer = SimpleNamespace(wait=AsyncMock(side_effect=lambda job: Completion(job, ())))
+        if unknown:
+            observer.wait.side_effect = TransferError("probe completion unknown", uncertain=True)
+        source = Service(destination.config, destination.config.endpoint("prefill"), "prefill",
+                         adapter, destination.core, observer)
+        source.node = p
+        source.worker = AsyncMock(side_effect=lambda op, payload: (
+            digest(payload) if op == "submit" else {"admitted": True}))
+        closed = asyncio.Event()
+
+        async def control(operation, payload):
+            return await destination._control_link_probe(p, operation, payload, closed)
+
+        async def lose_stop(operation, payload):
+            if operation == "link_end":
+                raise ConnectionError("lost probe stop")
+            return await control(operation, payload)
+
+        sessions = [SimpleNamespace(call=call, close=AsyncMock()) for call in (lose_stop, control, control)]
+        source.connect = AsyncMock(side_effect=sessions)
+        if unknown:
+            with pytest.raises(TransferError, match="probe completion unknown"):
+                await source.verify_link(p.key, d)
+            assert source.gated and not source.probe_stops and destination.link_probe is not None
+            return
+        with pytest.raises(ConnectionError, match="lost probe stop"):
+            await source.verify_link(p.key, d)
+        identity, plan_digest = source.probe_stops[d.node_id]
+        assert identity == d.key and destination.link_probe == (p.key, plan_digest)
+        await destination._control_link_probe(msgspec.structs.replace(p, boot="other"),
+                                              "link_end", {"plan_digest": plan_digest}, closed)
+        assert destination.link_probe == (p.key, plan_digest)
+        await source.verify_link(p.key, d)
+        assert source.connect.await_args_list[1].kwargs == {"link_only": True, "install": False}
+        assert observer.wait.await_count == 2 and not source.probe_stops and destination.link_probe is None
+    asyncio.run(run())
+
+
+def test_full_progress_lane_admits_write_retirement():
+    async def run():
+        progress = Progress(None, 1, 1)
+        progress._exchange = Mock(return_value=b"ok")
+        async with progress.lock:
+            busy = asyncio.create_task(progress.call("reserve_write", b""))
+            await asyncio.sleep(0)
+            assert progress.calls == 1
+            with pytest.raises(TransferError, match="capacity"):
+                await progress.call("reserve_write", b"")
+            release = asyncio.create_task(progress.call("release_write", b""))
+            await asyncio.sleep(0)
+            assert not release.done()
+        assert await asyncio.gather(busy, release) == [b"ok", b"ok"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["uncertain", "probe", "ready", "generating"])
+def test_pd_rejected_stop_preserves_active_decode(stage):
     async def run():
         app = Application.__new__(Application)
-        app.channel = app.progress = None
+        app.channel = None
+        app.progress = SimpleNamespace(close=AsyncMock())
         app.engine_started, app.engine_start_failed = True, False
-        app.service = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("uncertain transfer")))
+        app.service, p, d = service()
+        app.service.worker = AsyncMock()
         app.server = SimpleNamespace(close_inputs=AsyncMock())
         app.engine = SimpleNamespace(stop=AsyncMock())
         app.core = ReplicaEngineCore.__new__(ReplicaEngineCore)
         app.core._running, app.core._loop_task = True, None
         tiering = app.core._cache_tiering = SimpleNamespace(close=AsyncMock())
-        with pytest.raises(RuntimeError, match="uncertain transfer"):
+        if stage == "uncertain":
+            app.service.gated = True
+        elif stage == "probe":
+            app.service.link_probe = (p.key, "a" * 64)
+        else:
+            entry = app.service.register_http(Binding.create(p, d, {}), {})
+            entry.source_done.set()
+            entry.admitted = stage == "generating"
+        with pytest.raises(RuntimeError, match="active/uncertain handoffs"):
             await app.stop()
-        tiering.close.assert_awaited_once()
         app.engine.stop.assert_not_awaited()
+        if stage in ("uncertain", "probe"):
+            tiering.close.assert_awaited_once()
+        if stage == "uncertain":
+            app.progress.close.assert_awaited_once()
+        else:
+            app.progress.close.assert_not_awaited()
+            if stage == "probe":
+                await app.service._control_link_probe(p, "link_end", {"plan_digest": "a" * 64}, asyncio.Event())
+            else:
+                assert app.core._running
+                tiering.close.assert_not_awaited()
+                app.service.finish(entry)
+            assert app.service.closing
+            await app.stop()
+            app.engine.stop.assert_awaited_once()
+            app.progress.close.assert_awaited_once()
     asyncio.run(run())
 
 

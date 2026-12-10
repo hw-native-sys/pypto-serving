@@ -249,7 +249,6 @@ class PDCoordinator:
         binding = Binding.create(p, d, payload, retry_prefill=replay)
         endpoints = tuple(self.registry.state(n.node_id).spec for n in (p, d))
         release = self.registry.acquire(*(endpoint.name for endpoint in endpoints))
-        self.registry.record_route(*(e.name for e in endpoints))
         record(logger, "route", request=binding.request, prefill=p.node_id, decode=d.node_id,
                policy=self.config.policy, reason=reason, prefill_identity=p.key, decode_identity=d.key,
                retry_prefill=replay)
@@ -351,6 +350,13 @@ class PDCoordinator:
         queue = self.reservations
         waiter = None
         replay = False
+        routed = False
+
+        def record_dispatch(endpoints):
+            nonlocal routed
+            self.registry.record_route(*(endpoint.name for endpoint in endpoints), new_request=not routed)
+            routed = True
+
         try:
             if queue:
                 waiter = ReservationWaiter()
@@ -362,7 +368,7 @@ class PDCoordinator:
                 generation = queue.generation
                 try:
                     return await self._attempt(request, path, owner, payload, session_id, waiter, deadline,
-                                               replay=replay)
+                                               replay=replay, record_dispatch=record_dispatch)
                 except _PrefillReplay as exc:
                     if not exc.uncertain:
                         queue.released()  # Prefill confirmed the old Decode lease was retired.
@@ -455,7 +461,8 @@ class PDCoordinator:
         self.reservations.leave(waiter)
         return False
 
-    async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline, *, replay):
+    async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline, *,
+                       replay, record_dispatch):
         admission = self._admit(payload, replay=replay)
         if admission is None:
             admission = await self._wait_for_admission(
@@ -535,6 +542,7 @@ class PDCoordinator:
             remaining = admission_deadline - loop.time()
             if remaining <= 0:
                 raise _reservation_timeout()
+            record_dispatch(endpoints)
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(remaining), stream=False))
             p_task.add_done_callback(lambda _: release(endpoints[0].name))

@@ -440,10 +440,12 @@ class Progress:
     async def call(self, operation, payload):
         if self.closed or (not self.accepting and operation != "poll"):
             raise TransferError("transfer observer is closing", uncertain=False)
-        if operation != "poll" and self.calls >= self.capacity:
+        # Completion and permit release must be able to retire admitted work
+        # even while all ordinary command slots are occupied.
+        counted = operation not in ("poll", "release_write")
+        if counted and self.calls >= self.capacity:
             error = SubmitRejected if operation == "submit" else TransferError
             raise error("transfer command capacity exceeded")
-        counted = operation != "poll"
         self.calls += counted
         self.sequence += 1
         sequence = self.sequence

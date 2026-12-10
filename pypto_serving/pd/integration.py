@@ -376,6 +376,12 @@ class Application:
                 try:
                     await self.service.close()
                 except BaseException:
+                    decode_work = self.service.has_decode_work()
+                    if decode_work or self.service.link_probe is not None:
+                        # Preserve control while Decode serves or a probe stop can still arrive.
+                        cleanup.pop_all()
+                    if decode_work:
+                        raise
                     # DDR can drain independently of the registered PD memory.
                     try:
                         await self.core.retire_cache_tiering()

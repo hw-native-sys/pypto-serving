@@ -108,7 +108,8 @@ class Service:
         self.listener = None
         self.connections = set()
         self.link_lock = asyncio.Lock()
-        self.probe_writer = None
+        self.link_probe = None
+        self.probe_stops = {}
         self.preflight = None
 
     async def worker(self, operation, value=None):
@@ -148,6 +149,12 @@ class Service:
     def is_ready(self):
         return (self.node is not None and not self.gated and not self.closing
                 and self.core.is_ready())
+
+    def has_decode_work(self):
+        return self.role == "decode" and self.core.is_ready() and any(
+            entry.admitted or (entry.source_done.is_set() and not entry.cancelled
+                               and not entry.response_closed and entry.error is None)
+            for entry in self.requests.values())
 
     def status(self, request):
         """Copy current facts without advancing execution or querying a native owner."""
@@ -312,7 +319,7 @@ class Service:
             excluded.add(reservation.partition)
         raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
-    async def connect(self, node, *, link_only=False):
+    async def connect(self, node, *, link_only=False, install=True):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
 
@@ -329,8 +336,9 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
-            await self.worker("install", dict(node_id=peer.node_id, registry=hello["registry"],
-                                              replace_previous=link_only))
+            if install:
+                await self.worker("install", dict(node_id=peer.node_id, registry=hello["registry"],
+                                                  replace_previous=link_only))
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
@@ -347,6 +355,17 @@ class Service:
         async with self.link_lock:
             if not self.is_ready() or self.node.key != expected or not self.node.compatible(peer):
                 raise NodeUnavailable("PD identities changed before link verification")
+            pending = self.probe_stops.get(peer.node_id)
+            if pending is not None:
+                identity, plan_digest = pending
+                if identity == peer.key:
+                    cleanup = await self.connect(peer, link_only=True, install=False)
+                    try:
+                        await self._send_probe_stop(peer, cleanup, plan_digest)
+                    finally:
+                        await cleanup.close()
+                else:
+                    self.probe_stops.pop(peer.node_id)
             mapping = tuple(sorted({rank_pair
                 for source in range(len(self.node.topology.groups))
                 for destination in range(len(peer.topology.groups))
@@ -361,9 +380,11 @@ class Service:
             plan_digest = digest(plan)
             key = "out:" + plan_digest
             stopped = True
+            begin_sent = False
             try:
                 if not (await self.worker("reserve_write", dict(key=key)))["admitted"]:
                     raise NodeUnavailable("Prefill transfer lane is busy")
+                begin_sent = True
                 await asyncio.wait_for(session.call("link_begin", dict(plan_digest=plan_digest)),
                                        self.config.handoff_timeout)
                 stopped = False
@@ -378,8 +399,9 @@ class Service:
                 try:
                     if stopped:
                         try:
-                            if not session.closed:
-                                await asyncio.wait_for(session.call("link_end", {}), self.config.handoff_timeout)
+                            if begin_sent:
+                                self.probe_stops[peer.node_id] = (peer.key, plan_digest)
+                                await self._send_probe_stop(peer, session, plan_digest)
                         finally:
                             await self.worker("release_write", dict(key=key))
                     else:
@@ -388,16 +410,48 @@ class Service:
                 finally:
                     await session.close()
 
+    async def _send_probe_stop(self, peer, session, plan_digest):
+        await asyncio.wait_for(session.call("link_end", dict(plan_digest=plan_digest)),
+                               self.config.handoff_timeout)
+        self.probe_stops.pop(peer.node_id)
+
+    async def _control_link_probe(self, peer, operation, payload, closed):
+        if operation not in ("link_begin", "link_end"):
+            raise ValueError("unknown link probe operation")
+        plan_digest = payload["plan_digest"]
+        owner = peer.key, plan_digest
+        permit = dict(key="in:" + plan_digest)
+        async with self.link_lock:
+            if operation == "link_end":
+                if self.link_probe == owner:
+                    await self.worker("release_write", permit)
+                    self.link_probe = None
+                return
+            if closed.is_set() or not self.is_ready() or self.link_probe is not None:
+                raise NodeUnavailable("Decode link probe buffer is unavailable")
+            # Remember the identity before reserve_write can yield or lose its reply.
+            self.link_probe = owner
+            try:
+                admitted = (await self.worker("reserve_write", permit))["admitted"]
+            except TransferError as exc:
+                if not exc.uncertain:
+                    self.link_probe = None
+                raise
+            if not admitted:
+                self.link_probe = None
+                raise NodeUnavailable("Decode transfer lane is busy")
+            if closed.is_set() or not self.is_ready():
+                await self.worker("release_write", permit)
+                self.link_probe = None
+                raise NodeUnavailable("Decode link probe buffer is unavailable")
+
     async def _accept(self, reader, writer):
         self.connections.add(writer)
         tasks = set()
         closed = asyncio.Event()
         write_lock = asyncio.Lock()
         link_only = False
-        probe_permit = None
         try:
-            if self.closing:
-                return
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
             self.config.endpoint("prefill", peer.node_id)
@@ -408,35 +462,19 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             link_only = hello.get("link_only") is True
+            if self.closing and not link_only:
+                return
             await send(writer, dict(node=self.node, registry=self.registry))
             slots = asyncio.Semaphore(1 if link_only else self.config.capacity * 2)
 
             async def dispatch(message):
-                nonlocal probe_permit
                 try:
                     async with slots:
                         op = message["op"]
                         if not link_only:
                             value = await self.control(peer, geometry, op, message["payload"], closed=closed)
-                        elif op == "link_begin":
-                            if closed.is_set() or not self.is_ready() or self.probe_writer is not None:
-                                raise NodeUnavailable("Decode link probe buffer is unavailable")
-                            key = "in:" + message["payload"]["plan_digest"]
-                            if not (await self.worker("reserve_write", dict(key=key)))["admitted"]:
-                                raise NodeUnavailable("Decode transfer lane is busy")
-                            if closed.is_set() or not self.is_ready() or self.probe_writer is not None:
-                                await self.worker("release_write", dict(key=key))
-                                raise NodeUnavailable("Decode link probe buffer is unavailable")
-                            probe_permit = key
-                            self.probe_writer = writer
-                            value = None
-                        elif op == "link_end":
-                            if self.probe_writer is writer:
-                                await self.worker("release_write", dict(key=probe_permit))
-                                self.probe_writer = None
-                            value = None
                         else:
-                            raise ValueError("unknown link probe operation")
+                            value = await self._control_link_probe(peer, op, message["payload"], closed)
                     reply = dict(id=message["id"], result=value)
                 except Exception as exc:
                     reply = dict(id=message["id"], error=str(exc))
@@ -471,9 +509,10 @@ class Service:
                                 self.cache.tiering.cancel(entry.binding.request)
                 # Consume any complete/abort already read from the socket.
                 await asyncio.gather(*tasks, return_exceptions=True)
-                if self.probe_writer is writer:
-                    logger.error("peer control lost with an unconfirmed link probe")
-                if not link_only:
+                if link_only:
+                    if self.link_probe is not None and self.link_probe[0] == peer.key:
+                        logger.warning("link probe permit retained after control disconnect")
+                else:
                     await self._retire_disconnected(closed)
             finally:
                 try:
@@ -1093,8 +1132,6 @@ class Service:
 
     async def close(self):
         self.closing = True
-        if self.listener is not None:
-            self.listener.close()
         if self.cache.tiering is not None:
             self.cache.tiering.wake()
         if self.role == "prefill":
@@ -1105,7 +1142,7 @@ class Service:
             if retiring:
                 await asyncio.wait_for(asyncio.shield(asyncio.gather(*retiring, return_exceptions=True)),
                                        self.config.handoff_timeout)
-        if self.requests or self.pins.active or self.gated or self.probe_writer is not None or self.unconfirmed_reclaim:
+        if self.requests or self.pins.active or self.gated or self.link_probe is not None or self.unconfirmed_reclaim:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.role == "prefill":
             await self.worker("release")
@@ -1113,6 +1150,8 @@ class Service:
             await self.peers.close()
         else:
             # Closing blocks authorization. Idle control sockets hold no Plan.
+            if self.listener is not None:
+                self.listener.close()
             for writer in tuple(self.connections):
                 writer.transport.abort()
             if self.listener is not None:
