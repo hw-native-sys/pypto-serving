@@ -118,3 +118,26 @@ def test_eplb_tuning_rejects_operator_fields(dspark_args):
                      "--eplb-tuning", '{"window_size": 2}')
     with pytest.raises(ValueError, match="internal EPLB tuning fields"):
         eplb_config(args)
+
+
+def test_static_placement_uses_existing_expert_capacity(dspark_args, tmp_path):
+    mapping = tmp_path / "placement.json"
+    config = eplb_config(dspark_args(
+        "--enable-eplb", "--eplb-config", '{"load_collection_phase":"prefill"}',
+        "--eplb-tuning", json.dumps({"static_placement": str(mapping)}),
+    ))
+    assert config.static_placement == str(mapping)
+    assert config.num_redundant_experts == config.max_migration_bytes == 0
+    assert config.validate_topology(logical_experts=256, ranks=16, tp_size=4, execution_role="mixed") == 16
+
+
+@pytest.mark.parametrize("values", [
+    {"enabled": False}, {"num_redundant_experts": 16}, {"max_migration_bytes": 1024},
+    {"static_placement": ""}, {"static_placement": " "}, {"static_placement": True},
+])
+def test_static_placement_rejects_migration_replicas_and_invalid_paths(values):
+    from pypto_serving.config.types import EplbConfig
+
+    options = {"enabled": True, "static_placement": "placement.json", **values}
+    with pytest.raises(ValueError, match="Static EPLB|static_placement"):
+        EplbConfig(**options)

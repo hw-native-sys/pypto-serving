@@ -8,9 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """DSpark per-dispatch-class :class:`TaskArgs` builders.
 
-The ``_PREFILL_TENSOR_ORDER`` / ``_DECODE_TENSOR_ORDER`` tuples below ARE the
-positional contracts of ``l3_prefill_fwd`` (103 args) and ``l3_decode_fwd``
-(110 args). Fused decode also binds draft counts and resident state.
+The ``_PREFILL_TENSOR_ORDER`` / ``_DECODE_TENSOR_ORDER`` tuples below bind
+``l3_prefill_fwd`` and ``l3_decode_fwd`` (110 args) by name.
+The FP32-HC Prefill ABI omits the compact ``embedding`` argument and uses
+per-slot resident ``x_hc`` storage.
+Compiled HOST metadata supplies the final positional order. Fused decode
+also binds draft counts and resident state.
 Every argument declares its
 kind at registration: host-shared slots (per-step metadata), static weights
 (upload-once), worker-resident cache pools and scratch (runner materializers),
@@ -105,7 +108,7 @@ def _prefill_slots(layout, *, host_hidden: bool = False) -> dict[str, tuple[torc
     checkpoint_tiles = (tokens + DSPARK_CHECKPOINT_TILE_TOKENS - 1) // DSPARK_CHECKPOINT_TILE_TOKENS
     group_rope = (tokens, DSPARK_ROPE_HEAD_DIM)
     slot_specs = {
-        "x_hc": (torch.float32, (ranks, tokens, DSPARK_HC_MULT, layout.hidden_size)),
+        "embedding": (torch.bfloat16, (ranks, tokens, layout.hidden_size)),
         # Packed-prefill boundaries (pypto-lib#1095): one entry per request plus
         # the terminal logical length.
         "query_start_loc": (
@@ -220,21 +223,31 @@ def _prefill_scratch_sources(runner: DSparkModelRunner) -> dict[str, Any]:
     }
 
 
-def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
+def prefill_task_args(runner: DSparkModelRunner, *, resident_hc: bool = False) -> TaskArgs:
     """Build the ``TaskArgs`` for the packed ``l3_prefill_fwd`` dispatch."""
     layout = runner._compiled.layout
     slot_specs = _prefill_slots(
         layout, host_hidden=runner._compiled.prefill_async and runner._compiled.prefill_capture is None,
     )
+    if resident_hc:
+        del slot_specs["embedding"]
+        slot_specs["x_hc"] = (
+            torch.float32, (layout.ranks, layout.prefill_tokens, DSPARK_HC_MULT, layout.hidden_size),
+        )
     static_weights = set(_PREFILL_STATIC_WEIGHT_NAMES)
     cache_pools = set(_CACHE_POOL_NAMES)
     scratch = _prefill_scratch_sources(runner)
 
     ta = TaskArgs(stacked=True)
     for name in _PREFILL_TENSOR_ORDER:
+        if resident_hc and name == "embedding":
+            continue
         if name in slot_specs:
             dtype, shape = slot_specs[name]
-            ta.add_slot(Slot(name, Placement.HOST_SHARED, dtype, lambda _, s=shape: s))
+            placement = Placement.DEVICE_RESIDENT if resident_hc and name == "x_hc" else Placement.HOST_SHARED
+            ta.add_slot(Slot(name, placement, dtype, lambda _, s=shape: s))
+        elif name == "x_hc":
+            ta.add_arg(name, runner._require_prefill_hc_workspace)
         elif name in ("hc_attn_fn", "hc_ffn_fn", "wo_a", "wo_b", "csa_weights_proj"):
             # The prefill-only slabs: unpadded HC derivatives plus the layout-divergent
             # copies (ND o-projection pair, NZ CSA indexer projection) that decode
@@ -439,6 +452,7 @@ def _add_eplb_args(ta: TaskArgs, runner: DSparkModelRunner) -> None:
 # staging buffers, the output collapse and device LM head, and the
 # greedy-sampled ids.
 _PREFILL_TENSOR_ORDER = (
+    "embedding",
     "x_hc",
     "query_start_loc",
     "state_checkpoint_ends",

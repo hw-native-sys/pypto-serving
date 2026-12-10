@@ -94,6 +94,42 @@ def test_failed_and_unrecorded_dispatches_do_not_stall_the_ordered_window():
     assert runtime.take_ready_plan() is None
 
 
+def test_static_placement_prepares_without_transfer_or_maintenance_storage(monkeypatch):
+    from pypto_serving.model.common.eplb import runtime as runtime_module
+
+    mapping = [[3, 2, 5, 4, 7, 6, 1, 0]]
+    placement = Placement.from_map(mapping, logical_experts=8, ranks=4)
+    config = EplbConfig(enabled=True, static_placement="placement.json", load_collection_phase="prefill")
+    allocate = Mock(side_effect=AssertionError("Static placement allocated migration controls"))
+    monkeypatch.setattr(runtime_module, "shared_empty", allocate)
+    layout = SimpleNamespace(expert_bytes=24, receive_bytes_per_rank=0)
+    monkeypatch.setattr(ExpertBankLayout, "inspect", lambda *_args: layout)
+    worker = SimpleNamespace(alloc_stacked_tensor=lambda tensor: tensor.clone())
+    runtime = EplbRuntime(placement, config)
+    runtime.prepare(worker, {}, None)
+    assert runtime.inherited_tensors() == []
+    assert runtime.workspace_reserve_bytes == 0
+    table = runtime.tables["eplb_mapping"]
+    for logical in range(8):
+        physical = mapping[0].index(logical)
+        assert table[:, logical, 0].tolist() == [physical] * 4
+    record = Mock(side_effect=AssertionError("Static placement collected runtime load"))
+    monkeypatch.setattr(runtime.controller, "record", record)
+    output = torch.full((4, 1, 16), -1, dtype=torch.int32)
+    controls = [torch.empty((4, 2), dtype=torch.int32) for _ in range(2)]
+    contexts = [runtime.begin("prefill", output, control) for control in controls]
+    assert all(not context.record_enabled for context in contexts)
+    assert all(control[:, 1].tolist() == [0] * 4 for control in controls)
+    runtime.complete(contexts[1])
+    runtime.complete(contexts[0])
+    runtime.assert_quiescent()
+    assert runtime.take_ready_plan() is None
+    assert runtime._planner is None
+    with pytest.raises(RuntimeError, match="Static EPLB"):
+        runtime.validate(None)
+    runtime.close()
+
+
 def test_sample_stride_marks_only_selected_dispatches_for_collection():
     runtime, _ = runtime_fixture()
     runtime.config = replace(runtime.config, sample_stride=2)

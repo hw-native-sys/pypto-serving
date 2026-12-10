@@ -65,6 +65,7 @@ class EplbConfig:
     # of the policy's cooldown. High-frequency maintenance has been observed to
     # wedge the PD peer link after ~770-1000 migrations; 0 disables the ceiling.
     max_maintenances_per_minute: int = 12
+    static_placement: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("enabled", "balance_drafter"):
@@ -107,7 +108,12 @@ class EplbConfig:
             raise ValueError("EPLB only implements the device_maintenance backend")
         if self.balance_drafter:
             raise ValueError("EPLB drafter balancing is not supported")
-        if self.enabled and self.max_migration_bytes == 0:
+        if self.static_placement is not None:
+            if not isinstance(self.static_placement, str) or not self.static_placement.strip():
+                raise ValueError("EPLB static_placement must be a nonempty path")
+            if not self.enabled or self.num_redundant_experts or self.max_migration_bytes:
+                raise ValueError("Static EPLB requires enabled routing, one replica and no migration")
+        elif self.enabled and self.max_migration_bytes == 0:
             raise ValueError("Enabled EPLB requires an explicit positive max_migration_bytes")
 
     def phase_for_role(self, execution_role: str) -> str:

@@ -54,6 +54,7 @@ from pypto_serving.config.types import (
 from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import (
     StaticDeviceTensor,
+    alloc_device_buffer,
     copy_shared,
     resolve_l3_arg,
     shared_empty,
@@ -62,7 +63,7 @@ from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin, Pendi
 from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.deepseek_dspark.cache_capacity import cache_pool_bytes, plan_cache_pages
 from pypto_serving.model.deepseek_dspark.cache_tables import DecodeTableRows, DrafterTableRows
-from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillEmbeddingSlot
+from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillEmbeddingSlot, PrefillLocalHcSlot
 from pypto_serving.model.common.eplb.state import Placement as EplbPlacement
 from pypto_serving.model.deepseek_dspark.weight_loader import (
     DSparkStackedLayerWeights,
@@ -482,6 +483,7 @@ _PREFILL_REQUEST_DYNAMIC_NAMES = frozenset(
 # TP-aligned prefix described by query_start_loc.
 _PREFILL_GROUP_DYNAMIC_NAMES = frozenset(
     {
+        "embedding",
         "x_hc",
         "swa_freqs_cos",
         "swa_freqs_sin",
@@ -1560,6 +1562,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                  execution_role: str = "mixed") -> None:
         super().__init__()
         self._compiled = compiled
+        # FP32-HC entries consume x_hc directly; compact entries initialize it from embedding.
+        prefill_names = callable_param_names(compiled.prefill) if compiled.prefill is not None else ()
+        self._prefill_local_hc_upload = "x_hc" in prefill_names and "embedding" not in prefill_names
+        self._prefill_local_hc_slots: dict[TaskArgs, PrefillLocalHcSlot] = {}
         self._execution_role = execution_role
         self.cache_metadata = DSparkCacheMetadataBuilder(layout=compiled.layout)
         self._init_l3_dispatch(stacked=True)
@@ -1583,6 +1589,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._prefill_task_args: TaskArgs | None = None
         self._prefill_task_arg_slots: list[TaskArgs] = []
         self._prefill_embedding_slots: dict[torch.Tensor, PrefillEmbeddingSlot] = {}
+        self._prefill_hc_workspace: StackedDeviceTensor | None = None
         self._prefill_prepare_buffers: _DSparkPrefillPrepareBuffers | None = None
         self._prefill_descriptor_slots: list[torch.Tensor] = []
         self._prefill_prepared_device: dict[str, StackedDeviceTensor] = {}
@@ -2036,11 +2043,18 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
             self._prefill_task_arg_slots = []
             self._prefill_embedding_slots.clear()
+            self._prefill_local_hc_slots.clear()
+            layout = self._compiled.layout
             for slot in range(2 if self._compiled.prefill_async else 1):
-                task_args = prefill_task_args(self)
+                task_args = prefill_task_args(self, resident_hc=self._prefill_local_hc_upload)
                 task_args.allocate_host_shared(None)
-                task_args.tensors["x_hc"].zero_()
-                self._prefill_embedding_slots[task_args.tensors["x_hc"]] = PrefillEmbeddingSlot()
+                if self._prefill_local_hc_upload:
+                    shape = (layout.ranks, layout.prefill_local_tokens, DSPARK_HC_MULT, layout.hidden_size)
+                    self._prefill_local_hc_slots[task_args] = PrefillLocalHcSlot(shape, layout.tp_size)
+                else:
+                    embedding = task_args.tensors["embedding"]
+                    embedding.zero_()
+                    self._prefill_embedding_slots[embedding] = PrefillEmbeddingSlot()
                 task_args.tensors["grammar_mask"].fill_(-1)
                 self._prefill_task_arg_slots.append(task_args)
             self._prefill_task_args = self._prefill_task_arg_slots[0]
@@ -2566,6 +2580,17 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         for task_args in (*self._prefill_task_arg_slots, *self._decode_task_args):
             if task_args is not None:
                 task_args.allocate_device(worker, None)
+        for slot in self._prefill_local_hc_slots.values():
+            slot.bind(worker)
+        if (self._compiled.prefill is not None and not self._prefill_local_hc_upload
+                and self._prefill_hc_workspace is None):
+            # Prefill dispatches fence earlier device work before reusing scratch.
+            # Tail capture consumes the separate dspark_target_hidden output.
+            layout = self._compiled.layout
+            self._prefill_hc_workspace = alloc_device_buffer(
+                worker, (layout.ranks, layout.prefill_tokens, DSPARK_HC_MULT, layout.hidden_size),
+                torch.float32, stacked=True,
+            )
         for marker in self._default_grammar_args.values():
             resolve_l3_arg(worker, marker, self._l3_static_tensors)
         if self._compiled.prefill_publish is not None:
@@ -2917,7 +2942,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 run_config = getattr(self, "_l3_run_config", None)
                 profiles = [run_config, getattr(self, "_decode_run_config", None),
                             getattr(self, "_drafter_run_config", None), getattr(self, "_markov_run_config", None)]
-                if self._eplb is not None:
+                if self._eplb is not None and not self._eplb.static_placement:
                     profiles.append(self._eplb.run_config)
                 heaps = []
                 for profile in profiles:
@@ -2933,7 +2958,12 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                                          ring_heap=[max(values) for values in zip(*heaps, strict=True)])
                 if run_config is not None:
                     worker_kwargs["config"] = run_config
-                worker = DistributedWorker(compiled, **worker_kwargs)
+                worker_cls = DistributedWorker
+                if getattr(self, "_prefill_local_hc_upload", False):
+                    from pypto_serving.model.deepseek_dspark.persistent_hc_worker import PersistentHcWorker
+
+                    worker_cls = PersistentHcWorker
+                worker = worker_cls(compiled, **worker_kwargs)
             self._l3_worker = worker
             if self.runtime_extension is not None:
                 self.runtime_extension.worker_ready()
@@ -3134,15 +3164,21 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._trace_prefill_chunk(prepared.inputs, status="started")
         with profile_span("DSparkModelRunner.prefill.l3_dispatch", cat="executor",
                           args={"actual_tokens": max(prepared.inputs.actual_tokens), "async": True}):
+            self._upload_prefill_local_hc(args, prepared.inputs)
             dispatch = self._submit_l3(self._compiled.prefill, *dispatch_args)
         with self._pending_prefill_dispatch_lock:
             if prepared.buffer_slot in self._pending_prefill_dispatches:
                 dispatch.wait()
                 raise RuntimeError(f"DSpark prefill buffer {prepared.buffer_slot} was reused before reclaim")
             self._pending_prefill_dispatches[prepared.buffer_slot] = dispatch
+        capture_fence = inputs.source_tail_capture or (
+            self._prefill_local_hc_upload
+            and self._compiled.prefill_capture is not None
+            and inputs.source_tail_capture is False
+        )
         return _DSparkPendingPrefill(
             dispatch=dispatch, plan=prepared, batch=batch,
-            capture_done=Future() if inputs.source_tail_capture else None,
+            capture_done=Future() if capture_fence else None,
         )
 
     def reclaim_prepared_prefill(self, pending: _DSparkPendingPrefill) -> PrefillResult:
@@ -3168,9 +3204,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         else:
             if pending.capture_done is not None:
                 pending.capture_done.set_result(None)
-            self._complete_prefill_embeddings(
-                self._prefill_task_arg_slots[pending.plan.buffer_slot], pending.plan.inputs,
-            )
         finally:
             self._consume_eplb_dispatch(pending.dispatch, success=completed)
             self._forget_pending_prefill_dispatch(pending.plan.buffer_slot, pending.dispatch)
@@ -3182,10 +3215,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             sampled_token_ids=torch.tensor(tokens, dtype=torch.long),
         )
 
-    def _complete_prefill_embeddings(self, args: TaskArgs, inputs: DSparkPreparedPrefillInputs) -> None:
-        slot = self._prefill_embedding_slots.get(args.tensors["x_hc"])
+    def _upload_prefill_local_hc(self, args: TaskArgs, inputs: DSparkPreparedPrefillInputs) -> None:
+        if not self._prefill_local_hc_upload:
+            return
+        slot = self._prefill_local_hc_slots.get(args)
         if slot is not None:
-            slot.completed(inputs.physical_tokens, inputs.group_lengths, self._compiled.layout.tp_size)
+            with profile_span("DSparkModelRunner.prefill.upload_local_hc", cat="executor"):
+                slot.upload(self._shared_l3_worker(), args.tensors["x_hc"], inputs.physical_tokens)
 
     def _execute_prefill_step(
         self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0,
@@ -3241,6 +3277,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                         ],
                     },
                 ):
+                    self._upload_prefill_local_hc(task_args, inputs)
                     self._run_l3(self._compiled.prefill, *args)
             except RuntimeError as exc:
                 raise RuntimeError(
@@ -3299,7 +3336,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     "DSpark prefill sampled tokens: %s",
                     json.dumps(dict(zip(inputs.request_ids, tokens, strict=True)), sort_keys=True),
                 )
-            self._complete_prefill_embeddings(task_args, inputs)
             self._trace_prefill_chunk(inputs, status="completed")
             return PrefillResult(
                 last_hidden=None,
@@ -3370,6 +3406,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             (tensor.full_shape[0], *shard_shape),
             tensor.worker_ids,
         )
+
+    def _require_prefill_hc_workspace(self) -> StackedDeviceTensor:
+        if self._prefill_hc_workspace is None:
+            raise RuntimeError("DSpark prefill HC workspace is unavailable")
+        return self._prefill_hc_workspace
 
     def _prefill_dispatch_args(
         self, physical_tokens: int, request_rows: int,
@@ -3786,16 +3827,23 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         # Repacking is required because a simple [:, :P] view retains the max-P
         # rank stride and cannot cross the address-free tensor wire ABI.
         layout = self._compiled.layout
-        if "x_hc" not in self._prefill_prepared_device:
-            backing = tensors["x_hc"]
-            x_hc = self._packed_host_prefix(backing, inputs.physical_tokens)
+        local_hc = self._prefill_local_hc_slots.get(task_args) if self._prefill_local_hc_upload else None
+        if local_hc is not None:
+            with profile_span("DSparkModelRunner.prefill.stage_local_hc", cat="executor"):
+                local_hc.stage(
+                    inputs.physical_tokens, inputs.group_lengths, inputs.groups,
+                    inputs.packed_offsets, inputs.embeddings,
+                )
+        else:
+            backing = tensors["embedding"]
+            embedding = self._packed_host_prefix(backing, inputs.physical_tokens)
             slot = self._prefill_embedding_slots.get(backing)
             if slot is None:
                 # A supplied buffer may not have gone through preflight.
                 slot = PrefillEmbeddingSlot(dirty_rows=backing.shape[0] * backing.shape[1])
                 self._prefill_embedding_slots[backing] = slot
             with profile_span("DSparkModelRunner.prefill.stage_embeddings", cat="executor"):
-                slot.stage(x_hc, inputs.group_lengths, inputs.groups, inputs.packed_offsets, inputs.embeddings)
+                slot.stage(embedding, inputs.group_lengths, inputs.groups, inputs.packed_offsets, inputs.embeddings)
         for name, value in values.items():
             if name in self._prefill_prepared_device:
                 continue
@@ -7354,6 +7402,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             self.runtime_extension.close()
         # UNKNOWN/failed retirement must retain the worker and its buffers.
         if worker is not None:
+            for slot in self._prefill_local_hc_slots.values():
+                slot.close(worker)
             worker.close()
         self._l3_worker = None
         self._cache_group_num_blocks.clear()
@@ -7380,6 +7430,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             task_args.close()
         self._prefill_task_arg_slots.clear()
         self._prefill_embedding_slots.clear()
+        self._prefill_local_hc_slots.clear()
+        self._prefill_hc_workspace = None
         self._prefill_task_args = None
         self._pending_prefill_dispatches.clear()
         for task_args in self._decode_task_args:

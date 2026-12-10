@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from pypto_serving.config.types import DecodeBatch, EplbConfig, PrefillBatch, RuntimeConfig
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.deepseek_dspark import task_args as task_args_module
 from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
@@ -461,17 +462,21 @@ def test_prefill_to_decode_staging_contract() -> None:
     checkpoint_ends = runner._packed_host_prefix(staged_prefill["state_checkpoint_ends"], 1)
     assert torch.count_nonzero(checkpoint_ends).item() == 0
 
-    x_hc = runner._packed_host_prefix(staged_prefill["x_hc"], 96)
-    expected_0 = embeddings[:tokens].unsqueeze(1).expand(-1, layout.hc_mult, -1)
-    expected_2 = embeddings[tokens:].unsqueeze(1).expand(-1, layout.hc_mult, -1)
-    torch.testing.assert_close(x_hc[0, :tokens], expected_0)
-    torch.testing.assert_close(x_hc[8, :tokens], expected_2)
-    assert bool(torch.count_nonzero(x_hc[:, tokens:]) == 0)
+    assert "x_hc" not in staged_prefill
+    embedding = runner._packed_host_prefix(staged_prefill["embedding"], 96)
+    assert embedding.shape == (layout.ranks, 96, layout.hidden_size)
+    assert embedding.dtype == torch.bfloat16
+    expected_0 = embeddings[:tokens].to(torch.bfloat16).expand(layout.tp_size, -1, -1)
+    expected_2 = embeddings[tokens:].to(torch.bfloat16).expand(layout.tp_size, -1, -1)
+    torch.testing.assert_close(embedding[:4, :tokens], expected_0)
+    torch.testing.assert_close(embedding[8:12, :tokens], expected_2)
+    assert bool(torch.count_nonzero(embedding[:, tokens:]) == 0)
 
     # Groups 1 and 3 are idle: the kernel skips their attention and sampling
     # tails natively (pypto-lib#1161), so their staging stays zero-initialized
     # (query_start_loc terminal 0) instead of mirroring an active group.
-    assert bool(torch.count_nonzero(x_hc[4]) == 0)
+    assert bool(torch.count_nonzero(embedding[4:8]) == 0)
+    assert bool(torch.count_nonzero(embedding[12:]) == 0)
     terminals = runner._packed_host_prefix(staged_prefill["query_start_loc"], 2)[:, -1].tolist()
     assert terminals == [tokens] * 4 + [0] * 4 + [tokens] * 4 + [0] * 4
     assert staged_prefill["logit_row_indices"][0, 0].item() == tokens - 1
@@ -634,17 +639,28 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
 
     runner._stage_prefill_inputs(inputs)
     staged = runner._prefill_task_args.tensors
-    x_hc = runner._packed_host_prefix(staged["x_hc"], 12)
-    expected = torch.cat([batch.input_embeddings[:5], batch.input_embeddings[12:]])
-    torch.testing.assert_close(x_hc[0, :11, 0], expected)
-    assert bool((x_hc[0, 11:] == 0).all())
+    embedding = runner._packed_host_prefix(staged["embedding"], 12)
+    expected = torch.cat([batch.input_embeddings[:5], batch.input_embeddings[12:]]).to(torch.bfloat16)
+    torch.testing.assert_close(embedding[0, :11], expected)
+    assert bool((embedding[0, 11:] == 0).all())
     for name, value in inputs.block_tables.items():
         torch.testing.assert_close(runner._packed_host_prefix(staged[name], 2), value)
-    # Exercise the host ABI descriptors without loading weights/device scratch.
+    layout = runner._compiled.layout
+    shard_shape = (layout.prefill_tokens, layout.hc_mult, layout.hidden_size)
+    shards = []
+    for rank in range(layout.ranks):
+        owner = SimpleNamespace(base=0x10000 * (rank + 1), tensor=Mock())
+        shards.append(runner_module.DeviceTensor(owner.base, shard_shape, torch.float32, buffer=owner))
+    workspace = runner_module.StackedDeviceTensor(shards, (layout.ranks, *shard_shape), range(layout.ranks))
+    runner._prefill_hc_workspace = workspace
+    # Exercise the dispatch descriptors without loading resident weights.
+    staged_args = dict(staged, x_hc=runner._require_prefill_hc_workspace())
     monkeypatch.setattr(runner, "_prefill_task_args", SimpleNamespace(
-        names=tuple(staged), tensors=staged, build=lambda: tuple(staged.values()),
+        names=tuple(staged_args), tensors=staged, build=lambda: tuple(staged_args.values()),
     ))
     args = dict(zip(runner._prefill_task_args.names, runner._prefill_dispatch_args(12, 2)))
+    assert args["embedding"].shape == (16, 12, layout.hidden_size)
+    assert args["x_hc"].full_shape == (16, 12, layout.hc_mult, layout.hidden_size)
     assert args["query_start_loc"].shape == (16, 3)
     assert args["ori_block_table"].shape[:2] == (16, 2)
     assert args["input_ids"].shape == (16, 3)
@@ -653,11 +669,27 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
     smaller = runner.prepare_prefill_inputs(model, _packed_prefill_batch((3,), (0,), (0,)))
     runner._stage_prefill_inputs(smaller)
     args = dict(zip(runner._prefill_task_args.names, runner._prefill_dispatch_args(4, 1)))
+    assert args["embedding"].shape == (16, 4, layout.hidden_size)
+    torch.testing.assert_close(args["embedding"][0, :3], smaller.embeddings[0].to(torch.bfloat16))
+    assert bool((args["embedding"][:4, 3:] == 0).all())
+    assert bool((args["embedding"][4:] == 0).all())
+    assert args["x_hc"].full_shape == (16, 4, layout.hc_mult, layout.hidden_size)
+    for view, shard in zip(args["x_hc"].shards, workspace.shards, strict=True):
+        assert view.dtype == torch.float32
+        assert view.data_ptr == shard.data_ptr
+        assert view.buffer is shard.buffer
     assert args["query_start_loc"][0].tolist() == [0, 3]
     assert args["query_start_loc"][8].tolist() == [0, 0]
     assert args["ori_block_table"].shape[:2] == (16, 1)
     assert bool((args["ori_block_table"][8] == -1).all())
     assert bool((args["logit_row_indices"][0, 1:] == -1).all())
+
+    # Regrowing the bucket re-exposes rows outside the smaller dispatch's prefix.
+    bigger = runner.prepare_prefill_inputs(model, _packed_prefill_batch((10,), (3,), (0,)))
+    runner._stage_prefill_inputs(bigger)
+    embedding = runner._packed_host_prefix(staged["embedding"], 12)
+    assert bool((embedding[:12] == 0).all())
+    assert bool((embedding[12:, 10:] == 0).all())
 
 
 def test_packed_prefill_reads_each_requests_sampled_slot(monkeypatch):
@@ -774,18 +806,24 @@ def _pypto_lib_function(module_name: str, function_name: str) -> ast.FunctionDef
     )
 
 
+def _check_host_binding_order(function: ast.FunctionDef, serving_names: tuple[str, ...]) -> None:
+    names = tuple(arg.arg for arg in function.args.args)
+    handle = SimpleNamespace(param_names=names)
+    assert align_positional_args(handle, serving_names, serving_names) == names
+
+
 @_requires_dspark_kernels
 def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
-    """The pinned tuples are the exact positional l3_prefill/decode contracts."""
+    """Serving bindings align with the compiled HOST parameter order."""
     prefill = _pypto_lib_function("prefill_fwd", "l3_prefill_fwd")
     decode = _pypto_lib_function("decode_fwd", "l3_decode_fwd")
-    assert tuple(arg.arg for arg in prefill.args.args) == (
-        task_args_module._PREFILL_TENSOR_ORDER
-    )
-    assert tuple(arg.arg for arg in decode.args.args) == (
-        task_args_module._DECODE_TENSOR_ORDER
-    )
-    assert len(task_args_module._PREFILL_TENSOR_ORDER) == 103
+    names = task_args_module._PREFILL_TENSOR_ORDER
+    if "embedding" not in {arg.arg for arg in prefill.args.args}:
+        names = tuple(name for name in names if name != "embedding")
+    _check_host_binding_order(prefill, names)
+    _check_host_binding_order(decode, task_args_module._DECODE_TENSOR_ORDER)
+    assert task_args_module._PREFILL_TENSOR_ORDER[:2] == ("embedding", "x_hc")
+    assert len(task_args_module._PREFILL_TENSOR_ORDER) == 104
     assert len(task_args_module._DECODE_TENSOR_ORDER) == 110
 
 
@@ -796,15 +834,17 @@ def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
 @_requires_dspark_kernels
 def test_disabled_host_driver_preserves_output_contract(module, name):
     host = _pypto_lib_function(module, name)
-    if module != "decode_fwd_dspark":
-        returns = [node for node in ast.walk(host) if isinstance(node, ast.Return)]
-        assert len(returns) == 1
-        assert isinstance(returns[0].value, ast.Tuple)
-        assert tuple(item.id for item in returns[0].value.elts) == (
-            "x_out", "logits", "sampled_ids", "dspark_target_hidden",
-        )
     writable = {arg.arg for arg in host.args.args
                 if any(tag in ast.unparse(arg.annotation) for tag in ("pl.Out[", "pl.InOut["))}
+    assert {"x_out", "logits", "sampled_ids", "dspark_target_hidden"} <= writable
+    if module != "decode_fwd_dspark":
+        returns = [node for node in ast.walk(host) if isinstance(node, ast.Return)]
+        if returns:
+            assert len(returns) == 1
+            assert isinstance(returns[0].value, ast.Tuple)
+            assert tuple(item.id for item in returns[0].value.elts) == (
+                "x_out", "logits", "sampled_ids", "dspark_target_hidden",
+            )
     dispatched = [node for node in ast.walk(host) if isinstance(node, ast.Call)
                   and any(keyword.arg == "device" for keyword in node.keywords)]
     assert dispatched
@@ -822,7 +862,7 @@ def test_disabled_host_driver_preserves_output_contract(module, name):
 def test_fused_dspark_args_match_pypto_lib_abi() -> None:
     """Check the K7 target, state, prepare and drafter arguments against the pinned entry."""
     fused = _pypto_lib_function("decode_fwd_dspark", "l3_decode_fwd_dspark")
-    assert tuple(arg.arg for arg in fused.args.args) == _fused_legacy_names()
+    _check_host_binding_order(fused, _fused_legacy_names())
 
 
 @pytest.mark.parametrize("speculative", [False, True], ids=["k0", "k7"])
@@ -849,10 +889,9 @@ def test_eplb_kernel_signatures_append_controls():
                          ("decode_fwd_dspark", "l3_decode_fwd_dspark")):
         base = _pypto_lib_function(module, name)
         enabled = _pypto_lib_function(module, name + "_eplb")
-        assert tuple(arg.arg for arg in enabled.args.args) == (
-            *(arg.arg for arg in base.args.args), *_EPLB_NAMES,
-        )
-        assert "pl.Out" in ast.unparse(enabled.args.args[-2].annotation)
+        _check_host_binding_order(enabled, (*(arg.arg for arg in base.args.args), *_EPLB_NAMES))
+        load = next(arg for arg in enabled.args.args if arg.arg == "eplb_load")
+        assert "pl.Out" in ast.unparse(load.annotation)
 
 
 def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monkeypatch):
@@ -879,15 +918,11 @@ def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monke
 
 @_requires_dspark_kernels
 def test_drafter_and_markov_task_arg_orders_match_pypto_lib_abis() -> None:
-    """The pinned drafter/markov tuples are the exact l3 positional contracts."""
+    """Drafter and Markov bindings align with the compiled HOST contracts."""
     drafter = _pypto_lib_function("dspark_drafter", "l3_dspark_drafter")
     markov = _pypto_lib_function("dspark_markov", "l3_distributed_markov_sample")
-    assert tuple(arg.arg for arg in drafter.args.args) == (
-        task_args_module._DRAFTER_TENSOR_ORDER
-    )
-    assert tuple(arg.arg for arg in markov.args.args) == (
-        task_args_module._MARKOV_TENSOR_ORDER
-    )
+    _check_host_binding_order(drafter, task_args_module._DRAFTER_TENSOR_ORDER)
+    _check_host_binding_order(markov, task_args_module._MARKOV_TENSOR_ORDER)
     assert len(task_args_module._DRAFTER_TENSOR_ORDER) == 59
     assert len(task_args_module._MARKOV_TENSOR_ORDER) == 12
 
@@ -1557,3 +1592,222 @@ def test_integrated_drafter_binds_markov_and_state_tail(migrated):
     runner._run_l3 = lambda program, *args, **kwargs: calls.append(args)
     runner._run_drafter_and_markov(1, 1, rows_by_rank=[])
     assert calls == [names]
+
+
+class _HcCopyBuffer:
+    def __init__(self, nbytes):
+        self.nbytes = nbytes
+        self.data = bytearray(nbytes)
+        self.released = False
+
+    def host_view(self):
+        return memoryview(self.data)
+
+
+class _HcCopyBackend:
+    def __init__(self):
+        self.sources = []
+        self.copies = []
+
+    def create_buffer(self, nbytes):
+        buffer = _HcCopyBuffer(nbytes)
+        self.sources.append(buffer)
+        return buffer
+
+    def release_buffer(self, buffer):
+        buffer.released = True
+
+    def copy_to(self, dest, source, *, dst_offset, src_offset, nbytes):
+        dest.data[dst_offset:dst_offset + nbytes] = source.data[src_offset:src_offset + nbytes]
+        self.copies.append((dest, dst_offset, src_offset, nbytes))
+
+
+def _hc_copy_worker(monkeypatch, *, rows=32, hidden=16, ranks=16):
+    from pypto_serving.model.deepseek_dspark.persistent_hc_worker import PersistentHcWorker
+
+    worker = PersistentHcWorker.__new__(PersistentHcWorker)
+    worker._closed = True
+    worker._w = _HcCopyBackend()
+    monkeypatch.setattr(worker, "_require_open", lambda operation: None)
+    buffers = [_HcCopyBuffer(rows * 4 * hidden * torch.float32.itemsize) for _ in range(ranks)]
+    worker_ids = tuple(range(16, 16 + ranks))
+    monkeypatch.setattr(worker, "_device_buffer", lambda ptr, worker_id, operation: (
+        buffers[worker_ids.index(worker_id)] if ptr == worker_ids.index(worker_id) else None
+    ))
+    device = SimpleNamespace(shards=[SimpleNamespace(data_ptr=i) for i in range(ranks)], worker_ids=worker_ids)
+    return worker, device, buffers
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_prefill_local_hc_upload_covers_dynamic_padding_and_rank_ownership(monkeypatch, tp):
+    from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillLocalHcSlot
+
+    ranks, maximum, hidden = 4 * tp, 32, 16
+    worker, device, buffers = _hc_copy_worker(monkeypatch, ranks=ranks, rows=maximum, hidden=hidden)
+    slot = PrefillLocalHcSlot((ranks, maximum // tp, 4, hidden), tp)
+    slot.bind(worker)
+    slot.bind(worker)
+    assert len(worker._w.sources) == 1
+    cases = [(32, (32, 17, 0, 31)), (8, (8, 0, 7, 3)), (32, (19, 32, 1, 0)),
+             (16, (0, 0, 0, 0)), (32, (29, 27, 32, 5))]
+    for index, (rows, lengths) in enumerate(cases):
+        groups, offsets, embeddings = [], [], []
+        reference = torch.zeros(ranks, rows, 4, hidden, dtype=torch.float32)
+        for group, length in enumerate(lengths):
+            split = length // 2
+            for first, last in ((0, split), (split, length)):
+                if first == last:
+                    continue
+                embedding = (torch.arange((last - first) * hidden).view(last - first, hidden)
+                             + group * 100 + index).to(torch.bfloat16)
+                groups.append(group)
+                offsets.append(first)
+                embeddings.append(embedding)
+                reference[group * tp:(group + 1) * tp, first:last].copy_(embedding.unsqueeze(1))
+        for buffer in buffers:
+            buffer.data[:] = b"\x7f" * buffer.nbytes
+        slot.stage(rows, lengths, tuple(groups), tuple(offsets), tuple(embeddings))
+        slot.upload(worker, device, rows)
+        local = rows // tp
+        row_bytes = 4 * hidden * torch.float32.itemsize
+        for rank, buffer in enumerate(buffers):
+            first = (rank % tp) * local
+            actual = torch.frombuffer(buffer.data, dtype=torch.float32).view(maximum, 4, hidden)
+            assert torch.equal(actual[first:first + local], reference[rank, first:first + local])
+            assert buffer.data[:first * row_bytes] == b"\x7f" * (first * row_bytes)
+            stop = (first + local) * row_bytes
+            assert buffer.data[stop:] == b"\x7f" * (buffer.nbytes - stop)
+    slot.close(worker)
+    assert slot.storage is None and slot.source is None
+    assert worker._w.sources[0].released
+
+
+@pytest.mark.parametrize("dst_offset,src_offset,nbytes", [(-1, 0, 4), (0, -1, 4), (0, 0, 0),
+                                                          (2047, 0, 4), (0, 15, 4)])
+def test_hc_copy_source_rejects_invalid_ranges(monkeypatch, dst_offset, src_offset, nbytes):
+    worker, device, buffers = _hc_copy_worker(monkeypatch, rows=8, hidden=16, ranks=1)
+    source = worker.allocate_host_copy_source(16)
+    with pytest.raises(ValueError):
+        worker.upload_host_copy_source(0, source, nbytes, dst_offset=dst_offset,
+                                       src_offset=src_offset, worker_id=device.worker_ids[0])
+    assert worker._w.copies == []
+    worker.release_host_copy_source(source)
+
+
+def test_hc_copy_source_tracks_worker_generation_and_active_uploads(monkeypatch):
+    worker, device, buffers = _hc_copy_worker(monkeypatch, ranks=1)
+    source = worker.allocate_host_copy_source(16)
+    backend = worker._w
+    worker._w = _HcCopyBackend()
+    with pytest.raises(ValueError, match="different worker generation"):
+        source._check_owner(worker)
+    worker._w = backend
+    with source._borrow(worker, 0, 16):
+        with pytest.raises(RuntimeError, match="still being uploaded"):
+            worker.release_host_copy_source(source)
+    worker.release_host_copy_source(source)
+    worker.release_host_copy_source(source)
+    with pytest.raises(ValueError, match="released"):
+        source.host_view()
+
+
+def test_prefill_local_hc_drains_other_copies_after_one_copy_fails(monkeypatch):
+    from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillLocalHcSlot
+
+    worker, device, buffers = _hc_copy_worker(monkeypatch)
+    slot = PrefillLocalHcSlot((16, 8, 4, 16), 4)
+    slot.bind(worker)
+    slot.stage(32, (0, 0, 0, 0), (), (), ())
+    original = worker._w.copy_to
+
+    def copy(dest, source, **kwargs):
+        if dest is buffers[0]:
+            raise RuntimeError("copy failed")
+        original(dest, source, **kwargs)
+
+    monkeypatch.setattr(worker._w, "copy_to", copy)
+    with pytest.raises(RuntimeError, match="copy failed"):
+        slot.upload(worker, device, 32)
+    assert len(worker._w.copies) == 15
+    assert slot.source._active == 0
+    slot.close(worker)
+    assert worker._w.sources[0].released
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prefill_input_abi_selects_resident_hc_without_changing_compact_embedding(legacy):
+    from pypto_serving.model.common.runner.buffer_set import Placement
+
+    template = _runner()
+    names = tuple(n for n in task_args_module._PREFILL_TENSOR_ORDER if not legacy or n != "embedding")
+    compiled = replace(template._compiled, prefill=SimpleNamespace(param_names=names))
+    runner = DSparkModelRunner(compiled=compiled)
+    assert runner._prefill_local_hc_upload is legacy
+    args = task_args_module.prefill_task_args(runner, resident_hc=runner._prefill_local_hc_upload)
+    assert args.names == names
+    slots = {slot.name: slot for slot in args._slots}
+    if legacy:
+        assert "embedding" not in slots
+        assert slots["x_hc"].placement is Placement.DEVICE_RESIDENT
+        assert slots["x_hc"].dtype is torch.float32
+    else:
+        assert "x_hc" not in slots
+        assert slots["embedding"].placement is Placement.HOST_SHARED
+        assert slots["embedding"].dtype is torch.bfloat16
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prefill_hc_upload_precedes_submit_and_tail_capture_fences_reuse(monkeypatch, legacy):
+    runner = _runner()
+    runner._prefill_local_hc_upload = legacy
+    runner._compiled.prefill_async = True
+    runner._compiled.prefill = SimpleNamespace(param_names=("x_hc",))
+    runner._compiled.prefill_capture = object()
+    inputs = SimpleNamespace(physical_tokens=8, actual_tokens=(8,), query_start_loc=torch.zeros(16, 2),
+                             request_ids=(), sampled_slots=(), source_tail_capture=False)
+    plan = runner_module.DSparkPreparedPrefillPlan(
+        buffer_slot=0, inputs=inputs, request_ids=(), chunk_starts=(), chunk_lens=(), prompt_lens=(),
+        token_ids=torch.empty(0), groups=(), blocks=(),
+    )
+    events = []
+    args = task_args_module.TaskArgs()
+    args.add_arg("x_hc", 0)
+    args.tensors.update(x_hc=object(), sampled_ids=torch.zeros(16, 2, 16))
+    if legacy:
+        runner._prefill_local_hc_slots[args] = SimpleNamespace(upload=lambda *args: events.append("upload"))
+    runner._prefill_task_arg_slots = [args]
+    for name in ("_wait_for_pending_prefill_dispatches", "_wait_for_pending_decode_dispatches",
+                 "_ensure_l3_shared_buffers", "_grant_prefill_generations", "_stage_prefill_capture_descriptors",
+                 "_trace_prefill_chunk"):
+        monkeypatch.setattr(runner, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "_bind_prepared_prefill", lambda *args: inputs)
+    monkeypatch.setattr(runner, "_prefill_dispatch_args", lambda *args, **kwargs: (0,))
+    monkeypatch.setattr(runner, "_grammar_dispatch_args", lambda args, *rest, **kwargs: args)
+    monkeypatch.setattr(runner, "_shared_l3_worker", lambda: object())
+    dispatch = SimpleNamespace(wait=lambda: events.append("wait"))
+    monkeypatch.setattr(runner, "_submit_l3", lambda *args, **kwargs: events.append("submit") or dispatch)
+    monkeypatch.setattr(runner, "_capture_prefill_tails", lambda *args, **kwargs: events.append("capture"))
+    batch = SimpleNamespace(has_terminal_chunk=False, constraint_states=(), stop_token_masks=())
+    pending = runner.dispatch_prepared_prefill(SimpleNamespace(), batch, plan)
+    assert events == (["upload", "submit"] if legacy else ["submit"])
+    assert (pending.capture_done is not None) is legacy
+    runner.reclaim_prepared_prefill(pending)
+    assert events[-2:] == ["wait", "capture"]
+    if legacy:
+        assert pending.capture_done.done()
+
+
+def test_prefill_hc_sources_close_before_the_worker(monkeypatch):
+    from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillLocalHcSlot
+
+    runner = _runner()
+    worker, device, buffers = _hc_copy_worker(monkeypatch)
+    slot = PrefillLocalHcSlot((16, 8, 4, 16), 4)
+    slot.bind(worker)
+    runner._l3_worker = worker
+    runner._prefill_local_hc_slots[runner._prefill_task_args] = slot
+    monkeypatch.setattr(worker, "close", lambda: None if worker._w.sources[0].released else pytest.fail(
+        "worker closed before its HC source"))
+    runner.close()
+    assert runner._l3_worker is None and runner._prefill_local_hc_slots == {}
+    assert slot.storage is None and slot.source is None

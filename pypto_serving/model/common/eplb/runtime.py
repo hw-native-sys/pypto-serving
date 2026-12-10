@@ -51,6 +51,7 @@ class EplbRuntime:
         self.placement = placement
         self.config = config
         self.execution_role = execution_role
+        self.static_placement = config.static_placement is not None
         # None keeps the model family's default resident bank convention.
         self.bank = bank
         config.phase_for_role(execution_role)
@@ -80,10 +81,11 @@ class EplbRuntime:
         self._commits = 0
         self._commit_times: deque[float] = deque()
         ranks, slots = placement.ranks, placement.local_slots
-        self._sources = shared_empty((ranks, ranks, slots, 2), torch.int32, name="eplb_sources")
-        self._changed = shared_empty((ranks, ranks, slots), torch.int32, name="eplb_changed")
-        self._sources.zero_()
-        self._changed.zero_()
+        if not self.static_placement:
+            self._sources = shared_empty((ranks, ranks, slots, 2), torch.int32, name="eplb_sources")
+            self._changed = shared_empty((ranks, ranks, slots), torch.int32, name="eplb_changed")
+            self._sources.zero_()
+            self._changed.zero_()
 
     @property
     def run_config(self):
@@ -117,7 +119,7 @@ class EplbRuntime:
         return self.config.maintenance_workspace_bytes
 
     def inherited_tensors(self) -> list[torch.Tensor]:
-        return [self._sources, self._changed]
+        return [] if self.static_placement else [self._sources, self._changed]
 
     def check_healthy(self) -> None:
         if self._failure is not None:
@@ -142,7 +144,7 @@ class EplbRuntime:
         self.check_healthy()
         if self.controller is not None:
             return
-        if transfer is None:
+        if transfer is None and not self.static_placement:
             raise RuntimeError("Enabled EPLB requires a compiled device maintenance program")
         layout = ExpertBankLayout.inspect(banks, self.placement, self.bank)
         self.table(worker, "eplb_mapping")
@@ -150,7 +152,8 @@ class EplbRuntime:
         # program still allocates cross-rank windows and waits on barriers even when
         # every slot is unchanged; that no-op path can poison device startup.  The
         # real transfer remains in apply(), after a non-empty plan has been admitted.
-        logger.info("[eplb] prepared transfer views without zero-migration warmup")
+        if not self.static_placement:
+            logger.info("[eplb] prepared transfer views without zero-migration warmup")
         # The first real migration publishes one increment per peer.  With no
         # startup warmup, the signal epoch therefore starts at zero.
         self._epoch = 0
@@ -172,7 +175,7 @@ class EplbRuntime:
             self._next_dispatch += 1
             placement = self.controller.current()
             self._inflight.add(dispatch_id)
-            record = (record and phase == self.controller.phase
+            record = (record and not self.static_placement and phase == self.controller.phase
                       and (not self.config.max_rebalances or self._commits < self.config.max_rebalances))
             if record:
                 self._sample_dispatches += 1
@@ -212,6 +215,8 @@ class EplbRuntime:
     def take_ready_plan(self):
         """Poll one bounded CPU planning job without delaying native submissions."""
         self.check_healthy()
+        if self.static_placement:
+            return None
         if self.controller is None:
             return None
         if self.config.max_rebalances and self._commits >= self.config.max_rebalances:
@@ -300,6 +305,8 @@ class EplbRuntime:
 
     def validate(self, plan):
         self.check_healthy()
+        if self.static_placement:
+            raise RuntimeError("Static EPLB has no migration")
         if self.controller is None:
             raise RuntimeError("EPLB controller is not prepared")
         self.controller.validate_base(plan)
