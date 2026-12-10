@@ -194,43 +194,66 @@ def test_async_shared_restore_cancel_and_unknown(outcome):
 
 
 @pytest.mark.parametrize('cancelled', [False, True])
-def test_d_reserves_only_after_its_independent_history_restore(cancelled):
+@pytest.mark.parametrize('v41', [False, True], ids=['v4', 'v41'])
+def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
     from pypto_serving.pd.adapter import DeepSeekDSpark
     from pypto_serving.pd.protocol import Binding, Continuation
-    from tests.unit.pd.test_service import service
+    from tests.unit.pd.test_service import service, warm as warm_history
+
     async def run():
-        cache, tier, backend = fixture(partitions=4)
         tokens = prompt(0, 513)
-        warm(cache, tokens)
+        if v41:
+            from pypto_serving.model.deepseek_v41.pd import V41Adapter
+            from pypto_serving.serving.memory.kv_cache import KvCacheManager
+            from tests.unit.pd.test_v41_handoff import geometry
+
+            adapter, history = V41Adapter(), ("c2a", "c1a")
+            cache, backend = KvCacheManager(enable_prefix_cache=True), Backend()
+            cache.init_groups(geometry(2)[0], max_batch_size=8, primary_num_blocks=6)
+            cache.tiering = tier = TieredCache(cache, backend, 1 << 20)
+            warm_history(cache, tokens, 512, group_names=history)
+            tier.progress()  # Submit the STOREs, then retire their completed copies.
+            tier.progress()
+        else:
+            adapter, history = DeepSeekDSpark(), ("cmp_c128", "cmp_c4", "idx")
+            cache, tier, backend = fixture(partitions=4)
+            warm(cache, tokens)
         evict(cache)
         backend.hold = True
         session = attach(tier)
         node, source, destination = service()
         node.cache = node.core.kv_cache_manager = cache
         node.core.config = SimpleNamespace(max_num_running_reqs=8, runtime_config=SimpleNamespace(max_seq_len=655360))
-        node.adapter, calls = DeepSeekDSpark(), []
+        node.adapter, calls = adapter, []
         async def worker(operation, payload):
             calls.append(operation)
             assert not tier.pending
-            return {'bootstrap': 0}
+            return {'compressor': 0} if v41 else {'bootstrap': 0}
         node.worker = worker
         entry = node.register_http(Binding.create(source, destination, {}), {})
         task = asyncio.create_task(node.control(source, (), 'begin', dict(binding=msgspec.to_builtins(entry.binding),
             continuation=msgspec.to_builtins(Continuation(tuple(tokens), {'max_new_tokens': 32}, None, None)))))
         await until(lambda: bool(tier.loads))
         assert entry.reservation is None and not calls
-        assert all(name in ('cmp_c128', 'cmp_c4', 'idx') for _, name, _ in tier.loads)
+        assert {name for _, name, _ in tier.loads} == set(history)
         if cancelled:
             await node.abort(entry, stopped=True)
             with pytest.raises(ValueError, match='cancelled'):
                 await task
-        for future in backend.waiting:
-            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        *early, last = backend.waiting
+        done = dict(bytes=1, stopped=True, native_completed=True)
+        for future in early:
+            future.set_result(done)
+        if not cancelled:
+            await until(lambda: sum(load.ready for load in tier.loads.values()) == len(early))
+            assert not task.done() and entry.reservation is None and not calls
+        last.set_result(done)
         await until(lambda: not tier.loads)
         if not cancelled:
             assert (await task).hit == 512 and calls == ['reserve_state']
             await node.abort(entry, stopped=True)
         await session.close()
+        assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
     asyncio.run(run())
 
 
