@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from pypto_serving.config.types import DecodeBatch, EplbConfig, PrefillBatch, RuntimeConfig
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.deepseek_dspark import task_args as task_args_module
 from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
@@ -805,17 +806,19 @@ def _pypto_lib_function(module_name: str, function_name: str) -> ast.FunctionDef
     )
 
 
+def _check_host_binding_order(function: ast.FunctionDef, serving_names: tuple[str, ...]) -> None:
+    names = tuple(arg.arg for arg in function.args.args)
+    handle = SimpleNamespace(param_names=names)
+    assert align_positional_args(handle, serving_names, serving_names) == names
+
+
 @_requires_dspark_kernels
 def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
-    """The pinned tuples are the exact positional l3_prefill/decode contracts."""
+    """Serving bindings align with the compiled HOST parameter order."""
     prefill = _pypto_lib_function("prefill_fwd", "l3_prefill_fwd")
     decode = _pypto_lib_function("decode_fwd", "l3_decode_fwd")
-    assert tuple(arg.arg for arg in prefill.args.args) == (
-        task_args_module._PREFILL_TENSOR_ORDER
-    )
-    assert tuple(arg.arg for arg in decode.args.args) == (
-        task_args_module._DECODE_TENSOR_ORDER
-    )
+    _check_host_binding_order(prefill, task_args_module._PREFILL_TENSOR_ORDER)
+    _check_host_binding_order(decode, task_args_module._DECODE_TENSOR_ORDER)
     assert task_args_module._PREFILL_TENSOR_ORDER[:2] == ("embedding", "x_hc")
     assert len(task_args_module._PREFILL_TENSOR_ORDER) == 104
     assert len(task_args_module._DECODE_TENSOR_ORDER) == 110
@@ -828,15 +831,17 @@ def test_dspark_task_arg_orders_match_pypto_lib_abis() -> None:
 @_requires_dspark_kernels
 def test_disabled_host_driver_preserves_output_contract(module, name):
     host = _pypto_lib_function(module, name)
-    if module != "decode_fwd_dspark":
-        returns = [node for node in ast.walk(host) if isinstance(node, ast.Return)]
-        assert len(returns) == 1
-        assert isinstance(returns[0].value, ast.Tuple)
-        assert tuple(item.id for item in returns[0].value.elts) == (
-            "x_out", "logits", "sampled_ids", "dspark_target_hidden",
-        )
     writable = {arg.arg for arg in host.args.args
                 if any(tag in ast.unparse(arg.annotation) for tag in ("pl.Out[", "pl.InOut["))}
+    assert {"x_out", "logits", "sampled_ids", "dspark_target_hidden"} <= writable
+    if module != "decode_fwd_dspark":
+        returns = [node for node in ast.walk(host) if isinstance(node, ast.Return)]
+        if returns:
+            assert len(returns) == 1
+            assert isinstance(returns[0].value, ast.Tuple)
+            assert tuple(item.id for item in returns[0].value.elts) == (
+                "x_out", "logits", "sampled_ids", "dspark_target_hidden",
+            )
     dispatched = [node for node in ast.walk(host) if isinstance(node, ast.Call)
                   and any(keyword.arg == "device" for keyword in node.keywords)]
     assert dispatched
@@ -854,7 +859,7 @@ def test_disabled_host_driver_preserves_output_contract(module, name):
 def test_fused_dspark_args_match_pypto_lib_abi() -> None:
     """Check the K7 target, state, prepare and drafter arguments against the pinned entry."""
     fused = _pypto_lib_function("decode_fwd_dspark", "l3_decode_fwd_dspark")
-    assert tuple(arg.arg for arg in fused.args.args) == _fused_legacy_names()
+    _check_host_binding_order(fused, _fused_legacy_names())
 
 
 @pytest.mark.parametrize("speculative", [False, True], ids=["k0", "k7"])
@@ -881,10 +886,9 @@ def test_eplb_kernel_signatures_append_controls():
                          ("decode_fwd_dspark", "l3_decode_fwd_dspark")):
         base = _pypto_lib_function(module, name)
         enabled = _pypto_lib_function(module, name + "_eplb")
-        assert tuple(arg.arg for arg in enabled.args.args) == (
-            *(arg.arg for arg in base.args.args), *_EPLB_NAMES,
-        )
-        assert "pl.Out" in ast.unparse(enabled.args.args[-2].annotation)
+        _check_host_binding_order(enabled, (*(arg.arg for arg in base.args.args), *_EPLB_NAMES))
+        load = next(arg for arg in enabled.args.args if arg.arg == "eplb_load")
+        assert "pl.Out" in ast.unparse(load.annotation)
 
 
 def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monkeypatch):
@@ -911,15 +915,11 @@ def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monke
 
 @_requires_dspark_kernels
 def test_drafter_and_markov_task_arg_orders_match_pypto_lib_abis() -> None:
-    """The pinned drafter/markov tuples are the exact l3 positional contracts."""
+    """Drafter and Markov bindings align with the compiled HOST contracts."""
     drafter = _pypto_lib_function("dspark_drafter", "l3_dspark_drafter")
     markov = _pypto_lib_function("dspark_markov", "l3_distributed_markov_sample")
-    assert tuple(arg.arg for arg in drafter.args.args) == (
-        task_args_module._DRAFTER_TENSOR_ORDER
-    )
-    assert tuple(arg.arg for arg in markov.args.args) == (
-        task_args_module._MARKOV_TENSOR_ORDER
-    )
+    _check_host_binding_order(drafter, task_args_module._DRAFTER_TENSOR_ORDER)
+    _check_host_binding_order(markov, task_args_module._MARKOV_TENSOR_ORDER)
     assert len(task_args_module._DRAFTER_TENSOR_ORDER) == 59
     assert len(task_args_module._MARKOV_TENSOR_ORDER) == 12
 

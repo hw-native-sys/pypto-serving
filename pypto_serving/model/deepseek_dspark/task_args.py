@@ -8,9 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """DSpark per-dispatch-class :class:`TaskArgs` builders.
 
-The ``_PREFILL_TENSOR_ORDER`` / ``_DECODE_TENSOR_ORDER`` tuples below ARE the
-positional contracts of ``l3_prefill_fwd`` (104 args) and ``l3_decode_fwd``
-(110 args). Fused decode also binds draft counts and resident state.
+The ``_PREFILL_TENSOR_ORDER`` / ``_DECODE_TENSOR_ORDER`` tuples below bind
+``l3_prefill_fwd`` (104 args) and ``l3_decode_fwd`` (110 args) by name.
+Compiled HOST metadata supplies the final positional order. Fused decode
+also binds draft counts and resident state.
 Every argument declares its
 kind at registration: host-shared slots (per-step metadata), static weights
 (upload-once), worker-resident cache pools and scratch (runner materializers),
