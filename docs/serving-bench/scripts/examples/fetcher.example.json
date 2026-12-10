@@ -1,0 +1,9 @@
+{
+  "cluster": "pypto-bench",
+  "listen_port": 19300,
+  "instances": [
+    {"name": "p-0", "role": "prefill", "url": "http://127.0.0.1:17101"},
+    {"name": "d-0", "role": "decode", "url": "http://127.0.0.1:17102"},
+    {"name": "router-0", "role": "prefill", "url": "http://127.0.0.1:17110"}
+  ]
+}
