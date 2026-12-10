@@ -1,0 +1,93 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""CPU-only JIT precompilation for DeepSeek V4.1 A3 W8A8 serving programs."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from .lib_loader import build_a3_run_config, compile_a3_programs, load_w8a8_modules
+from .weights import AttentionFormat
+
+
+def precompile_v41_a3_programs(
+    *,
+    checkpoint: str | Path | None = None,
+    input_dtype: str = "I8",
+    rms_norm_eps: float = 1e-6,
+    tp_size: int = 4,
+    dp_size: int = 4,
+    ep_size: int = 16,
+    request_slots: int = 12,
+    decode_capacity: int = 16,
+    phases: tuple[str, ...] = ("prefill", "decode"),
+    lib_root: str | Path | None = None,
+    pypto_build_dir: str | None = None,
+) -> dict[str, object]:
+    """Compile A3 prefill/decode L3 programs on CPU into PyPTO's JIT cache."""
+    attention_format = (
+        AttentionFormat.read(checkpoint)
+        if checkpoint is not None
+        else AttentionFormat(input_dtype=input_dtype, rms_norm_eps=rms_norm_eps)
+    )
+    modules = load_w8a8_modules(
+        attention_format=attention_format,
+        tp_size=tp_size,
+        dp_size=dp_size,
+        ep_size=ep_size,
+        request_slots=request_slots,
+        decode_capacity=decode_capacity,
+        phases=phases,
+        lib_root=lib_root,
+    )
+    run_config = build_a3_run_config(
+        device_ids=list(range(ep_size)),
+        pypto_build_dir=pypto_build_dir,
+    )
+    return compile_a3_programs(
+        modules,
+        run_config=run_config,
+        phases=phases,
+        canonicalize_devices=True,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--input-dtype", choices=["I8", "BF16"], default="I8")
+    parser.add_argument("--rms-norm-eps", type=float, default=1e-6)
+    parser.add_argument("--tp", type=int, choices=[1, 2, 4], default=4)
+    parser.add_argument("--dp", type=int, default=4)
+    parser.add_argument("--ep", type=int, default=16)
+    parser.add_argument("--request-slots", type=int, default=12)
+    parser.add_argument("--decode-capacity", type=int, choices=[16, 32, 80], default=16)
+    parser.add_argument("--phase", choices=["all", "prefill", "decode"], default="all")
+    parser.add_argument("--lib-root", type=Path, default=None)
+    parser.add_argument("--build-dir", type=str, default=None)
+    args = parser.parse_args(argv)
+    phases = ("prefill", "decode") if args.phase == "all" else (args.phase,)
+    precompile_v41_a3_programs(
+        checkpoint=args.checkpoint,
+        input_dtype=args.input_dtype,
+        rms_norm_eps=args.rms_norm_eps,
+        tp_size=args.tp,
+        dp_size=args.dp,
+        ep_size=args.ep,
+        request_slots=args.request_slots,
+        decode_capacity=args.decode_capacity,
+        phases=phases,
+        lib_root=args.lib_root,
+        pypto_build_dir=args.build_dir,
+    )
+
+
+if __name__ == "__main__":
+    main()

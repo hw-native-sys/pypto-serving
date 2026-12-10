@@ -7,32 +7,40 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Resolve DeepSeek V4.1 A3 cache and packed-graph serving settings."""
+"""Resolve DeepSeek V4.1 A3 cache and serving settings for pypto-lib w8a8."""
 
 from dataclasses import replace
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
+A3_MAX_PREFILL_TOKENS = 8192
+
 
 def configure(options: ServingOptions) -> ModelServingConfig:
     """Build the A3 target-only model configuration from checkpoint metadata."""
     if options.platform not in ("a2a3", "a3"):
         raise ValueError("DeepSeek V4.1 A3 serving requires --platform a2a3 or a3")
-    if (len(options.devices) != 16 or len(set(options.devices)) != 16
-            or options.tp_size != 4 or options.dp_size != 4 or options.ep_size != 16):
-        raise ValueError("DeepSeek V4.1 A3 serving requires --tp 4 --dp 4 --ep 16 on 16 devices")
+    if (
+        len(options.devices) != 16
+        or len(set(options.devices)) != 16
+        or options.tp_size not in (1, 2, 4)
+        or options.ep_size != 16
+        or options.tp_size * options.dp_size != 16
+    ):
+        raise ValueError("DeepSeek V4.1 A3 serving requires EP16 with TP in (1, 2, 4) on 16 devices")
 
     runtime = options.runtime
     if runtime.page_size != 128:
         raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128")
+    max_requests_limit = min(options.dp_size * 16, 48 if options.dp_size == 4 else options.dp_size * 16)
     max_batch_size = runtime.max_batch_size
     if not options.max_requests_explicit and options.pd_role == "decode":
-        max_batch_size = 48
-    if not 1 <= max_batch_size <= 48:
-        raise ValueError("DeepSeek V4.1 A3 serving supports 1 to 48 requests")
+        max_batch_size = max_requests_limit
+    if not 1 <= max_batch_size <= max_requests_limit:
+        raise ValueError(f"DeepSeek V4.1 A3 serving supports 1 to {max_requests_limit} requests")
     if runtime.num_speculative_tokens:
-        raise ValueError("DeepSeek V4.1 A3 supports target-only generation")
+        raise ValueError("DeepSeek V4.1 A3 currently supports target-only generation")
 
     text = options.checkpoint.get("text_config", options.checkpoint)
     layers = tuple(range(int(text["num_hidden_layers"])))
@@ -41,21 +49,51 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     c2a = tuple(layer for layer in sources if ratios[layer] == 2)
     c1a = tuple(layer for layer in sources if ratios[layer] == 1)
 
-    slots = (max_batch_size + 3) // 4
-    blocks = (runtime.max_seq_len + 127) // 128
-    groups = tuple(
+    max_batched_tokens = min(runtime.max_num_batched_tokens, A3_MAX_PREFILL_TOKENS)
+    prefill_threshold = options.long_prefill_token_threshold or max_batched_tokens
+    max_prefill_per_req = min(max_batched_tokens, prefill_threshold, A3_MAX_PREFILL_TOKENS)
+
+    dp_size = options.dp_size
+    slots = (max_batch_size + dp_size - 1) // dp_size
+    c1a_blocks = (runtime.max_seq_len + 127) // 128
+    # w8a8 stores 128 compressed rows per physical page: 256 original tokens for C2A, 128 for C1A/SWA.
+    c2a_blocks = (runtime.max_seq_len + 255) // 256
+    window_blocks = min(c1a_blocks, max(3, (max_prefill_per_req + 127) // 128 + 2))
+
+    groups = (
         KVCacheGroupSpec(
-            name=name,
-            layer_indices=owner,
-            spec=KVCacheSpec(128, 16, ratio),
-            max_blocks_per_seq=blocks,
-            num_blocks=blocks * slots,
-            num_partitions=4,
+            name="window",
+            layer_indices=layers,
+            spec=KVCacheSpec(128, 16, 1),
+            max_blocks_per_seq=window_blocks,
+            num_blocks=window_blocks * slots,
+            num_partitions=dp_size,
             max_requests_per_partition=slots,
-            sliding_window=128 if name == "window" else None,
-            prefix_cacheable=name != "window",
-        )
-        for name, owner, ratio in (("window", layers, 1), ("c2a", c2a, 2), ("c1a", c1a, 1))
+            sliding_window=128,
+            prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=c2a,
+            spec=KVCacheSpec(256, 16, 2),
+            max_blocks_per_seq=c2a_blocks,
+            num_blocks=c2a_blocks * slots,
+            num_partitions=dp_size,
+            max_requests_per_partition=slots,
+            sliding_window=None,
+            prefix_cacheable=True,
+        ),
+        KVCacheGroupSpec(
+            name="c1a",
+            layer_indices=c1a,
+            spec=KVCacheSpec(128, 16, 1),
+            max_blocks_per_seq=c1a_blocks,
+            num_blocks=c1a_blocks * slots,
+            num_partitions=dp_size,
+            max_requests_per_partition=slots,
+            sliding_window=None,
+            prefix_cacheable=True,
+        ),
     )
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     return ModelServingConfig(
@@ -64,13 +102,18 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         runtime=replace(
             runtime,
             max_batch_size=max_batch_size,
-            max_num_batched_tokens=min(runtime.max_num_batched_tokens, 128),
-            max_prefill_tokens_per_request=min(runtime.max_num_batched_tokens, 128),
+            max_num_batched_tokens=max_batched_tokens,
+            max_prefill_tokens_per_request=max_prefill_per_req,
             requires_homogeneous_prefill_decode=True,
             kv_cache_groups=groups,
             num_speculative_tokens=0,
         ),
-        executor_kwargs={"prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role == "prefill")},
+        executor_kwargs={
+            "prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role == "prefill"),
+            "tp_size": options.tp_size,
+            "dp_size": options.dp_size,
+            "ep_size": options.ep_size,
+        },
         supports_prefix_cache=bool(options.enable_prefix_caching and options.pd_role),
-        supports_async_scheduling=bool(options.pd_role),
+        supports_async_scheduling=True,
     )

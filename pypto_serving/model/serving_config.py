@@ -89,7 +89,7 @@ def select_model(
                 speculative_config.get("num_speculative_tokens", 1)
                 if speculative_config is not None else 0
             )
-            return SelectedModel(configure, tokens, default_token_budget=128, default_max_requests=16)
+            return SelectedModel(configure, tokens, default_token_budget=4096, default_max_requests=16)
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
         tokens = resolve_draft_tokens(speculative_config, legacy_tokens)

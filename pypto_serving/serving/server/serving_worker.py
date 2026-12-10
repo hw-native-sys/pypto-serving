@@ -1358,11 +1358,13 @@ class WorkerProcess:
                 # num_prompt_tokens is len(prompt_token_ids), which we have in cache.
                 will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
                 if will_be_computed >= len(cached.prompt_token_ids):
-                    logits = (
-                        prefill_result.logits[i]
-                        if prefill_result.logits.dim() > 1
-                        else prefill_result.logits
-                    )
+                    logits = None
+                    if prefill_result.logits is not None:
+                        logits = (
+                            prefill_result.logits[i]
+                            if prefill_result.logits.dim() > 1
+                            else prefill_result.logits
+                        )
                     params = self._sampling_params(pr.request_id)
                     token_id = self._sample_result_row(
                         prefill_result,

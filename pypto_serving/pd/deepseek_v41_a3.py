@@ -6,32 +6,42 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A3 packed cache ABI at the boundary between the two model nodes."""
+"""Zero-copy native cache ABI at the PD boundary for DeepSeek V4.1 A3."""
+
+from __future__ import annotations
 
 from collections import OrderedDict
-from math import prod
-from types import SimpleNamespace
+import threading
 
 import torch
 
-from .planner import Geometry, rank_mapping
+from .planner import rank_mapping
 from .protocol import Component, Contract, Prefix, Topology, digest
 from .worker import WorkerRuntime
 
 
-# The graph packs both families into one native allocation per tensor. Index
-# queries have eight weight slices, but index keys have the same four producers as KV.
+# Native w8a8 buffers: window_cache/window_scales hold all 40 layers; compressed/index
+# buffers pack 3 C2A sources + 1 C1A source into one exportable allocation per tensor
+# and expose zero-copy sub-regions via byte_offset; state_cache holds 3 C2A sources.
 POOLS = {
     "window_payload": ("window", "window_cache"),
     "window_scale": ("window", "window_scales"),
-    **{f"{group}_{suffix}": (group, tensor)
-       for group in ("c2a", "c1a")
-       for suffix, tensor in (("payload", "compressed_cache"), ("scale", "compressed_scales"),
-                              ("index", "index_cache"), ("index_scale", "index_scales"))},
+    **{
+        f"{group}_{suffix}": (group, tensor)
+        for group in ("c2a", "c1a")
+        for suffix, tensor in (
+            ("payload", "compressed_cache"),
+            ("scale", "compressed_scales"),
+            ("index", "index_cache"),
+            ("index_scale", "index_scales"),
+        )
+    },
     "state": ("state", "state_cache"),
 }
-COMPONENTS = tuple(Component(name, group, group, final=group == "state")
-                   for name, (group, _) in POOLS.items())
+COMPONENTS = tuple(
+    Component(name, group, group, final=group == "state")
+    for name, (group, _) in POOLS.items()
+)
 
 
 class DeepSeekV41A3:
@@ -57,24 +67,39 @@ class DeepSeekV41A3:
             native_row = g.dtype, g.row_bytes
             if tensor_layouts.setdefault(tensor, native_row) != native_row:
                 raise ValueError("A3 components from one native tensor have incompatible rows")
-            if group != "state" and g.rows != (64 if group == "c2a" else 128):
+            if group != "state" and g.rows != 128:
                 raise ValueError("invalid A3 physical page stride")
         state = by_name["state"]
         if state.layers != by_name["c2a_payload"].layers:
             raise ValueError("A3 recurrent state must follow C2A layer order")
         layout = tuple(by_name[name].layout for name in POOLS)
-        return Contract("deepseek-v41-a3-target", model,
-                        digest(("tp4-dp4-ep16-v1", layout, state.blocks)), COMPONENTS)
+        return Contract(
+            "deepseek-v41-a3-target",
+            model,
+            digest(("a3-ep16-v2", layout)),
+            COMPONENTS,
+        )
 
     @staticmethod
-    def mapping(source, destination, source_partition, destination_partition):
-        if source != Topology.for_tp(16, 4) or destination != source:
-            raise ValueError("A3 requires TP4/DP4 on both nodes")
+    def drafter_capacity(geometry):
+        return next(region.blocks for region in geometry if region.name == "state")
+
+    @staticmethod
+    def _validate_topology(topology):
+        valid = tuple(Topology.for_tp(16, tp) for tp in (1, 2, 4))
+        if topology not in valid:
+            raise ValueError("A3 requires EP16 with TP in (1, 2, 4)")
+
+    @classmethod
+    def mapping(cls, source, destination, source_partition, destination_partition):
+        cls._validate_topology(source)
+        cls._validate_topology(destination)
         return rank_mapping(source, destination, source_partition, destination_partition)
 
     def validate_mapping(self, source, destination, placement, mapping):
-        if not mapping or self.mapping(source, destination, source.partition(mapping[0][0]),
-                                       placement.partition) != mapping:
+        if not mapping or self.mapping(
+            source, destination, source.partition(mapping[0][0]), placement.partition
+        ) != mapping:
             raise ValueError("incorrect A3 TP rank mapping")
 
     @staticmethod
@@ -84,9 +109,13 @@ class DeepSeekV41A3:
 
     @staticmethod
     def prefix_spec(tokens, cache):
-        hashes = (cache.compute_group_block_hashes(list(tokens), group_names=("c2a", "c1a"))
-                  if cache.enable_prefix_cache else {})
-        return Prefix(len(tokens), 128, {k: tuple(h.hex() for h in v) for k, v in hashes.items()})
+        hashes = (
+            cache.compute_group_block_hashes(list(tokens), group_names=("c2a", "c1a"))
+            if cache.enable_prefix_cache
+            else {}
+        )
+        alignment = getattr(cache, "group_prefix_cache_alignment", 256)
+        return Prefix(len(tokens), alignment, {k: tuple(h.hex() for h in v) for k, v in hashes.items()})
 
     @staticmethod
     def validate(config):
@@ -99,243 +128,195 @@ class DeepSeekV41A3:
 
 
 class A3Extension:
-    """Bridge scheduler pages and the packed graph's request-private, contiguous page tables."""
+    """Expose native exportable A3 cache pools directly to Mooncake RDMA with zero bounce copies."""
 
     ranks = 16
     tp = 4
 
     def __init__(self, *, runner, settings, progress_channel=None):
         self.runner = runner
-        self.packed = runner._session
-        self.graphs = self.packed.graphs
-        self._regions = {}
-        self._geometry = []
-        self._source_layers = {}
+        self.ranks = runner.ep_size
+        self.tp = runner.tp_size
         self.cache_prefix = False
-        self.checkpoints = OrderedDict()
-        self.ready_states = {}
-        self.pending = {}
+        self.checkpoints: OrderedDict = OrderedDict()
+        self._state_lock = threading.Lock()
+        self.ready_states: dict[str, int] = {}
+        self.pending: dict[str, tuple[int, ...]] = {}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
 
     def worker(self):
-        return self.graphs.runtime
+        return self.runner.worker
 
     def worker_ready(self):
         self.transfer.worker_ready()
         self.worker()._w._ensure_comm_base()
 
     def geometry(self):
-        if not self._regions:
-            self._allocate_regions()
-        return tuple(self._geometry)
+        return self.runner.cache_pools.pd_geometry
 
     def regions(self):
-        self.geometry()
-        return self._regions
+        return self.runner.cache_pools.pd_regions
 
-    def _allocate_regions(self):
-        from models.deepseek_v4_1_flash_a3.config import FLASH
-
-        sources = FLASH.kv_source_layer_ids
-        groups = self.runner.groups
-        for name, (group, tensor) in POOLS.items():
-            image = self.graphs.host_cache[0][tensor]
-            if group == "state":
-                layers = groups["c2a"].layer_indices
-                blocks, rows = image.shape[1:3]
-                source_indices = tuple(range(len(layers)))
-            else:
-                spec = groups[group]
-                layers, blocks, rows = spec.layer_indices, spec.num_blocks, spec.spec.storage_block_size
-                source_indices = (layers if group == "window" else tuple(sources.index(i) for i in layers))
-            if max(source_indices) >= image.shape[0]:
-                raise ValueError("A3 native cache producer exceeds the allocated tensor")
-            shape = (len(layers), blocks, rows, *image.shape[3:])
-            self._source_layers[name] = source_indices
-            self._geometry.append(Geometry(name, layers, blocks, rows,
-                prod(shape[3:]) * image.element_size(), str(image.dtype)))
-            shards = [self.worker().alloc_tensor(shape, image.dtype, worker_id=rank, exportable=True)
-                      for rank in range(self.ranks)]
-            self._regions[name] = SimpleNamespace(shards=shards)
-
-    def page_spans(self, tables, start, end, *, final):
-        """Snapshot scheduler page mappings without consulting mutable request slots."""
-        spans = []
-        for g in self.geometry():
-            group, _ = POOLS[g.name]
-            if group == "state":
-                if final:
-                    spans.append((g, 0, 0, g.rows))
-                continue
-            ratio = 2 if group == "c2a" else 1
-            first_page = start // 128
-            first_row = start // ratio
-            if group == "window":
-                if not final:
-                    continue
-                first_page = max(0, (end - 1) // 128 - 1, (end + 127) // 128 - len(tables[group]))
-                first_row = first_page * g.rows
-            for page in range(first_page, (end + 127) // 128):
-                row = max(0, first_row - page * g.rows)
-                count = min(g.rows, end // ratio - page * g.rows) - row
-                if count <= 0:
-                    continue
-                destination = tables[group][page % len(tables[group]) if group == "window" else page]
-                if not 0 <= destination < g.blocks:
-                    raise ValueError("A3 scheduler page outside transfer allocation")
-                spans.append((g, page * g.rows + row, destination * g.rows + row, count))
-        return tuple(spans)
-
-    def copy_pages(self, handle, tables, start, end, *, final, publish, spans=None):
-        if spans is None:
-            spans = self.page_spans(tables, start, end, final=final)
-        base = handle.slot * ((self.packed.context + 127) // 128)
-        for g, native_row, transfer_row, count in spans:
-            group, tensor = POOLS[g.name]
-            image = self.graphs.host_cache[0][tensor]
-            if group == "state":
-                native_row = transfer_row = handle.slot * g.rows
-            else:
-                native_row += base * image.shape[2]
-            buf = torch.empty(count * g.row_bytes, dtype=torch.uint8)
-            for rank in range(handle.dp * self.tp, (handle.dp + 1) * self.tp):
-                native = self.graphs.ranks[0][rank][tensor]
-                stage = self._regions[g.name].shards[rank]
-                for layer, source in enumerate(self._source_layers[g.name]):
-                    a = (source * image.shape[1] * image.shape[2] + native_row) * g.row_bytes
-                    b = (layer * g.blocks * g.rows + transfer_row) * g.row_bytes
-                    src, off, dst, target = (native, a, stage, b) if publish else (stage, b, native, a)
-                    self.worker().copy_from(buf.data_ptr(), src.data_ptr, buf.numel(),
-                                            worker_id=rank, src_offset=off)
-                    self.worker().copy_to(dst.data_ptr, buf.data_ptr(), buf.numel(),
-                                          worker_id=rank, dst_offset=target)
-
-    def _checkpoint_images(self, handle, boundary, images=None):
-        """Move one window page and the recurrent state between a private slot and host memory."""
-        pages_per_slot = (self.packed.context + 127) // 128
-        window_page = handle.slot * pages_per_slot + boundary // 128 - 1
+    def _checkpoint_images(self, dp_rank: int, state_slot: int, window_block: int, images=None):
+        """Move one rolling window page and one C2A state block between NPU and host memory."""
         saving = images is None
         if saving:
             images = {}
-        for tensor, block in (("window_cache", window_page), ("window_scales", window_page),
-                              ("state_cache", handle.slot)):
-            template = self.graphs.host_cache[0][tensor]
-            row_bytes = template[0, 0].nbytes
-            for rank in range(handle.dp * self.tp, (handle.dp + 1) * self.tp):
-                ptr = self.graphs.ranks[0][rank][tensor].data_ptr
+        pools = self.runner.cache_pools
+        for tensor_name, block in (
+            ("window_cache", window_block),
+            ("window_scales", window_block),
+            ("state_cache", state_slot),
+        ):
+            shape, dtype = pools.layout.prefill_specs()[tensor_name]
+            layers, blocks = shape[0], shape[1]
+            page_bytes = pools.reset_templates[tensor_name].nbytes
+            for rank in range(dp_rank * self.tp, (dp_rank + 1) * self.tp):
+                ptr = pools.prefill_shards[tensor_name][rank].data_ptr
                 if saving:
-                    images[rank, tensor] = torch.empty((template.shape[0], row_bytes), dtype=torch.uint8)
-                image = images[rank, tensor]
-                for layer in range(template.shape[0]):
-                    offset = (layer * template.shape[1] + block) * row_bytes
+                    images[rank, tensor_name] = torch.empty((layers, page_bytes), dtype=torch.uint8)
+                image = images[rank, tensor_name]
+                for layer in range(layers):
+                    offset = (layer * blocks + block) * page_bytes
                     if saving:
-                        self.worker().copy_from(image[layer].data_ptr(), ptr, row_bytes,
-                                                worker_id=rank, src_offset=offset)
+                        self.worker().copy_from(
+                            image[layer].data_ptr(), ptr, page_bytes, worker_id=rank, src_offset=offset
+                        )
                     else:
-                        self.worker().copy_to(ptr, image[layer].data_ptr(), row_bytes,
-                                              worker_id=rank, dst_offset=offset)
+                        self.worker().copy_to(
+                            ptr, image[layer].data_ptr(), page_bytes, worker_id=rank, dst_offset=offset
+                        )
         return images
 
-    def restore_prefix(self, handle, tokens, tables):
+    def restore_prefix(self, request_id: str, dp_rank: int, state_slot: int, tokens, tables) -> bool:
+        """Restore rolling window & C2A state from checkpoint if cached; c2a/c1a stay zero-copy in place.
+
+        Returns True if the checkpoint was restored, or False if evicted and the caller
+        must replay prefill chunks to reconstruct rolling window/state.
+        """
         boundary = len(tokens)
-        if not boundary or boundary % 128:
-            raise ValueError("A3 prefix must end at a full source page")
-        key = handle.dp, tables["c1a"][boundary // 128 - 1]
+        alignment = self.runner.prefix_alignment
+        if not boundary or boundary % alignment:
+            raise ValueError(f"A3 prefix must end at a multiple of {alignment} tokens")
+        key = dp_rank, tables["c1a"][boundary // 128 - 1]
         images = self.checkpoints.get(key)
         if images is None:
-            # A hash hit can outlive its rolling-state checkpoint. Reconstruct
-            # the private slot, without writing into any shared scheduler pages.
-            capacity = self.packed.capacities[0]
-            for start in range(0, boundary, capacity):
-                self.packed.advance_batch("prefill", [(handle, tokens[start:start + capacity])])
-            return
+            return False
         self.checkpoints.move_to_end(key)
-        self.copy_pages(handle, tables, 0, boundary, final=False, publish=False)
-        self._checkpoint_images(handle, boundary, images)
-        record = self.packed._lookup(handle)
-        base = handle.slot * ((self.packed.context + 127) // 128)
-        record.pages = list(range(base, base + boundary // 128))
-        self.graphs.engram.hash_ids(tokens, request_id=handle)
-        record.committed = boundary
+        window_table = tables["window"]
+        window_block = window_table[(boundary // 128 - 1) % len(window_table)]
+        self._checkpoint_images(dp_rank, state_slot, window_block, images)
+        self.runner.engram.hash_ids(tokens, request_id=request_id)
+        return True
 
-    def _publish_checkpoint(self, handle, tables, start, end):
-        # Invalidate old images before the scheduler may publish a reused block.
+    def _publish_checkpoint(self, dp_rank: int, state_slot: int, tables, start: int, end: int) -> None:
         for page in range(start // 128, (end + 127) // 128):
-            self.checkpoints.pop((handle.dp, tables["c1a"][page]), None)
-        if end % 128 == 0:
-            key = handle.dp, tables["c1a"][end // 128 - 1]
-            self.checkpoints[key] = self._checkpoint_images(handle, end)
-            if len(self.checkpoints) > self.packed.slots * (self.ranks // self.tp):
+            self.checkpoints.pop((dp_rank, tables["c1a"][page]), None)
+        alignment = self.runner.prefix_alignment
+        if end % alignment == 0 and end > 0:
+            window_table = tables["window"]
+            window_block = window_table[(end // 128 - 1) % len(window_table)]
+            key = dp_rank, tables["c1a"][end // 128 - 1]
+            self.checkpoints[key] = self._checkpoint_images(dp_rank, state_slot, window_block)
+            limit = self.runner.request_slots * (self.ranks // self.tp)
+            if len(self.checkpoints) > limit:
                 self.checkpoints.popitem(last=False)
 
-    def publish(self, batch, plans=None):
-        for rid, start, end, length, tables in zip(batch.request_ids, batch.chunk_starts, batch.seq_lens,
-                                                  batch.prompt_lens, batch.block_ids_by_group, strict=True):
-            handle = self.runner._handles[rid]
-            self.copy_pages(handle, tables, start, end, final=end == length, publish=True,
-                            spans=plans[rid] if plans is not None else None)
+    def publish(self, batch) -> None:
+        """Record completed prefill chunks; native KV pages are already in place for zero-copy RDMA."""
+        for rid, start, end, length, tables in zip(
+            batch.request_ids,
+            batch.chunk_starts,
+            batch.seq_lens,
+            batch.prompt_lens,
+            batch.block_ids_by_group,
+            strict=True,
+        ):
+            state = self.runner.request_state(rid)
             if self.cache_prefix:
-                self._publish_checkpoint(handle, tables, start, end)
+                self._publish_checkpoint(state.dp, state.state_slot, tables, start, end)
             if end == length:
-                self.ready_states[rid] = handle
+                with self._state_lock:
+                    self.ready_states[rid] = state.state_slot
 
-    def source_state(self, rid):
-        return {"state": self.ready_states[rid].slot}
+    def source_state(self, rid: str) -> dict[str, int]:
+        with self._state_lock:
+            return {"state": self.ready_states[rid]}
 
-    def reset_partial_pages(self, partition, length, blocks):
-        """Initialize only the unused rows of the reservation's private prompt tail."""
-        tail = length % 128
-        if not tail:
-            return
+    def reset_partial_pages(self, partition: int, length: int, blocks: dict[str, int]) -> None:
+        """Initialize only the unused trailing rows of partial pages directly in native caches."""
+        pools = self.runner.cache_pools
+        regions = self.regions()
         for g in self.geometry():
-            group, tensor = POOLS[g.name]
+            group, tensor_name = POOLS[g.name]
             if group == "state":
                 continue
+            token_capacity = 256 if group == "c2a" else 128
+            tail = length % token_capacity
+            if not tail:
+                continue
+            if group not in blocks:
+                raise ValueError(f"missing partial block for A3 group {group!r}")
             block = blocks[group]
             if not 0 <= block < g.blocks:
                 raise ValueError("invalid A3 partial page")
             first = tail // (2 if group == "c2a" else 1)
-            initial = self.graphs.host_io["reset_" + tensor][first:g.rows]
+            if first >= g.rows:
+                continue
+            initial = pools.reset_templates[tensor_name][first:g.rows].contiguous()
             for rank in range(partition * self.tp, (partition + 1) * self.tp):
-                target = self._regions[g.name].shards[rank]
+                target = regions[g.name].shards[rank]
+                base_offset = int(getattr(target, "byte_offset", 0))
+                base_ptr = target.data_ptr - base_offset
                 for layer in range(len(g.layers)):
                     row = (layer * g.blocks + block) * g.rows + first
-                    self.worker().copy_to(target.data_ptr, initial.data_ptr(), initial.nbytes,
-                                          worker_id=rank, dst_offset=row * g.row_bytes)
+                    self.worker().copy_to(
+                        base_ptr,
+                        initial.data_ptr(),
+                        initial.nbytes,
+                        worker_id=rank,
+                        dst_offset=base_offset + row * g.row_bytes,
+                    )
 
-    def handle(self, operation, value):
+    def handle(self, operation: str, value):
         if operation == "discard_state":
             self.runner.release((value,))
             return None
         if operation != "reserve_state":
             raise ValueError("unknown A3 PD operation")
         rid = value["request"]
-        tokens = value["tokens"]
+        tokens = tuple(value["tokens"])
         if len(tokens) != value["prompt_len"]:
             raise ValueError("invalid A3 prompt history")
-        self.reset_partial_pages(value["partition"], len(tokens), value["tail_blocks"])
-        handle = self.packed.admit(rid, value["partition"], len(tokens))
-        self.runner._handles[rid] = handle
+        partition = value["partition"]
+        state = self.runner.reserve_request(rid, partition, len(tokens))
+        if state is None:
+            return {"capacity_exhausted": True}
+        try:
+            self.reset_partial_pages(partition, len(tokens), value["tail_blocks"])
+        except Exception:
+            self.runner.release((rid,))
+            raise
         self.pending[rid] = tokens
-        return {"state": handle.slot}
+        return {"state": state.state_slot}
 
-    def restore(self, batch):
-        for row, rid in enumerate(batch.request_ids):
+    def restore(self, batch) -> None:
+        """Finalize handed-off Decode requests; KV pages were already RDMA-written into native pools."""
+        handoffs = {rid for rid, _ in getattr(batch, "prefill_first_tokens", ())}
+        for rid in batch.request_ids:
             if rid not in self.pending:
                 continue
-            if rid not in batch.initial_request_ids:
+            if rid not in handoffs:
                 raise ValueError("A3 Decode requires a committed initial handoff")
-            handle = self.runner._handles[rid]
-            tokens = self.pending[rid]
-            record = self.packed._lookup(handle)
-            pages = (len(tokens) + 127) // 128
-            base = handle.slot * ((self.packed.context + 127) // 128)
-            record.pages = list(range(base, base + pages))
-            self.copy_pages(handle, batch.block_ids_by_group[row], 0, len(tokens), final=True, publish=False)
-            self.graphs.engram.hash_ids(tokens, request_id=handle)
-            record.committed = len(tokens)
-            del self.pending[rid]
+            tokens = self.pending.pop(rid)
+            self.runner.engram.hash_ids(tokens, request_id=rid)
+            self.runner.mark_committed(rid, len(tokens))
 
-    def set_profile_active(self, active):
+    def release_request(self, request_id: str) -> None:
+        with self._state_lock:
+            self.ready_states.pop(request_id, None)
+        self.pending.pop(request_id, None)
+
+    def set_profile_active(self, active: bool) -> None:
         for owner in self.transfer.owners:
             owner.call("profile", active=active)

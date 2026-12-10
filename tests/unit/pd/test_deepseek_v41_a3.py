@@ -6,16 +6,27 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A3 target-only handoff at compressed-page and TP boundaries."""
+"""A3 target-only handoff at compressed-page, zero-copy RDMA, and async boundaries."""
 
+import ctypes
+from collections import OrderedDict
+from queue import Queue
+import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
+import torch
 
-from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.config.types import (
+    DecodeBatch,
+    GenerateConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+)
 from pypto_serving.pd.adapter import select_adapter
-from pypto_serving.pd.deepseek_v41_a3 import COMPONENTS
+from pypto_serving.pd.deepseek_v41_a3 import A3Extension, COMPONENTS
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import Geometry, plan_chunk
 from pypto_serving.pd.protocol import Binding, Continuation, Node, Placement, Topology, digest
@@ -27,124 +38,176 @@ from pypto_serving.pd.service import Request, Service
     ("window_scale", {"blocks": 5}, "page ownership"),
     ("c1a_scale", {"row_bytes": 8}, "incompatible rows"),
     ("c1a_index", {"dtype": "torch.int8"}, "incompatible rows"),
+    ("c2a_payload", {"rows": 64}, "page stride"),
     ("state", {"layers": (1, 0)}, "C2A layer order"),
 ])
 def test_contract_rejects_inconsistent_native_components(component, change, error):
-    rows = {"window": 128, "c1a": 128, "c2a": 64, "state": 16}
+    rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8}
     geometry = [Geometry(c.name, (0, 1), 8, rows[c.group], 4, "torch.uint8") for c in COMPONENTS]
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    assert adapter.drafter_capacity(geometry) == 8
     contract = adapter.contract("1017", geometry)
     assert contract == adapter.contract("1017", tuple(reversed(geometry)))
     wider_state_pool = [msgspec.structs.replace(g, blocks=16) if g.name == "state" else g for g in geometry]
-    assert contract != adapter.contract("1017", wider_state_pool)
+    # P and D may have independent per-DP slot capacities (e.g., TP4/DP4 vs TP1/DP16).
+    assert contract == adapter.contract("1017", wider_state_pool)
     changed = [msgspec.structs.replace(g, **change) if g.name == component else g for g in geometry]
     with pytest.raises(ValueError, match=error):
         adapter.contract("1017", changed)
 
 
-@pytest.mark.parametrize("length", [127, 128, 129, 130, 255])
+def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    p_topo = Topology.for_tp(16, 4)
+    d_topo = Topology.for_tp(16, 1)
+    for p_part in range(4):
+        for d_part in range(16):
+            mapping = adapter.mapping(p_topo, d_topo, p_part, d_part)
+            assert mapping == ((p_part * 4 + (d_part % 4), d_part),)
+            adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
+
+
+@pytest.mark.parametrize("length", [127, 128, 129, 255, 256, 385])
 @pytest.mark.parametrize("dp", range(4))
 def test_a3_partial_handoff(length, dp):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
-    groups = tuple(KVCacheGroupSpec(name, (0,), KVCacheSpec(128, 16, ratio), 4,
-                                    sliding_window=128 if name == "window" else None)
-                   for name, ratio in (("window", 1), ("c2a", 2), ("c1a", 1)))
-    rows = {"window": 128, "c1a": 128, "c2a": 64, "state": 16}
+    groups = (
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
+        KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
+    )
+    rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8}
     geometry = tuple(Geometry(c.name, (0,), 8, rows[c.group], 4, "float32") for c in COMPONENTS)
     topology = Topology.for_tp(16, 4)
     contract = adapter.contract("1017", geometry)
     p, d = [Node(role, role, role, contract, role, topology) for role in ("prefill", "decode")]
     binding = Binding.create(p, d, {})
     rid = binding.request
-    dst = {g.name: (5, 1) for g in groups}
-    src = {g.name: (3, 2) for g in groups}
+    dst = {"window": (5, 1, 6, 7), "c2a": (5, 1), "c1a": (5, 1, 6, 7)}
+    src = {"window": (3, 2, 4, 0), "c2a": (3, 2), "c1a": (3, 2, 4, 0)}
     placement = Placement(rid, 0, dp, dst, {"state": 3})
     continuation = Continuation(tuple(range(length)), {}, None, None)
-    entry = Request(binding, continuation=continuation, normalized_digest=digest(continuation),
-                    state_slots=placement.state_slots, reservation=SimpleNamespace(partition=dp,
-                    block_ids_by_group=dst, writable_block_ids_by_group=dst, prefix_hit_tokens=0))
+    entry = Request(
+        binding,
+        continuation=continuation,
+        normalized_digest=digest(continuation),
+        state_slots=placement.state_slots,
+        reservation=SimpleNamespace(
+            partition=dp,
+            block_ids_by_group=dst,
+            writable_block_ids_by_group=dst,
+            prefix_hit_tokens=0,
+        ),
+    )
     service = object.__new__(Service)
     service.node, service.geometry, service.adapter = d, geometry, adapter
-    service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=128)
+    service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
     mapping = adapter.mapping(topology, topology, (dp + 1) % 4, dp)
+    total_c2a_bytes = 0
     for index, start in enumerate(range(0, length, 128)):
         end = min(start + 128, length)
         final = end == length
         chunk = Chunk(rid, index, start, end, final, 17 if final else None, src, (dp + 1) % 4, {"state": 2})
-        plan = plan_chunk(binding, chunk, placement, contract, groups, geometry, geometry, 0, mapping,
-                          entry.normalized_digest, {}, partial_pages=True)
+        plan = plan_chunk(
+            binding, chunk, placement, contract, groups, geometry, geometry, 0, mapping,
+            entry.normalized_digest, {}, partial_pages=True,
+        )
         service.validate_plan(entry, plan, geometry, 0, topology)
         slices = [c for c in plan.copies if c.destination_rank == dp * 4]
-        assert sum(c.length for c in slices if c.component == "c2a_payload") == (end // 2 - start // 2) * 4
-        assert sum(c.length for c in slices if c.component == "state") == (64 if final else 0)
+        total_c2a_bytes += sum(c.length for c in slices if c.component == "c2a_payload")
+        assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
             copy = next(c for c in slices if c.component == "c1a_payload")
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
-            invalid = msgspec.structs.replace(plan, copies=tuple(oversized if c == copy else c for c in plan.copies))
+            invalid = msgspec.structs.replace(
+                plan, copies=tuple(oversized if c == copy else c for c in plan.copies)
+            )
             with pytest.raises(ValueError):
                 service.validate_plan(entry, invalid, geometry, 0, topology)
         entry.chunk += 1
         entry.end = end
+    assert total_c2a_bytes == (length // 2) * 4
 
 
-def test_compressed_cache_round_trip_uses_private_slot_and_actual_row_count():
-    import ctypes
-    import torch
-    from pypto_serving.pd.deepseek_v41_a3 import A3Extension
+def test_transfer_worker_deduplicates_shared_buffer_and_registers_subregions():
+    from dataclasses import dataclass
+    from pypto_serving.pd.transfer import Region, TransferWorker
 
-    class HostCopies:
-        def copy_from(self, dst, src, size, *, worker_id, src_offset):
-            ctypes.memmove(dst, src + src_offset, size)
+    worker = object.__new__(TransferWorker)
+    worker.boot = "boot"
+    worker.rank = 0
+    worker.retained = []
+    worker._exported_buffers = {}
 
-        def copy_to(self, dst, src, size, *, worker_id, dst_offset):
-            ctypes.memmove(dst + dst_offset, src, size)
+    backing = object()
+    exported_count = []
 
-    # One native page contains two compressed scheduler pages. Slot 1 starts
-    # after three whole native pages for this odd-page context.
-    extent = (4, 7, 128)
-    native = [torch.zeros(extent, dtype=torch.uint8) for _ in range(4)]
-    stage = [torch.full((3, 8, 64), 255, dtype=torch.uint8) for _ in range(4)]
-    ext = object.__new__(A3Extension)
-    ext.packed = SimpleNamespace(context=384)
-    ext.graphs = SimpleNamespace(host_cache=[{"compressed_cache": native[0]}], runtime=HostCopies(),
-                                 ranks=[[{"compressed_cache": SimpleNamespace(data_ptr=t.data_ptr())} for t in native]])
-    ext._regions = {"c2a_payload": SimpleNamespace(shards=[SimpleNamespace(data_ptr=t.data_ptr()) for t in stage])}
-    ext._geometry = [Geometry("c2a_payload", (2, 8, 14), 8, 64, 1, "torch.uint8")]
-    ext._source_layers = {"c2a_payload": (0, 1, 2)}
-    for rank, t in enumerate(native):
-        t[:3, 3] = torch.arange(128, dtype=torch.uint8) + rank
-    source = SimpleNamespace(slot=1, dp=0)
-    destination = SimpleNamespace(slot=0, dp=0)
-    tables = {"c2a": [5, 2]}
-    ext.copy_pages(source, tables, 0, 128, final=False, publish=True)
-    ext.copy_pages(source, tables, 128, 131, final=True, publish=True)
-    ext.copy_pages(destination, tables, 0, 131, final=True, publish=False)
-    for rank, t in enumerate(native):
-        assert torch.equal(t[:3, 0, :65], t[:3, 3, :65])
-        assert not t[:3, 0, 65:].any()
-        assert not t[3].any()
-        assert (stage[rank][:, 2, 1:] == 255).all()
+    @dataclass
+    class FakeExport:
+        device_id: int
+        nbytes: int
+
+    class FakeRuntime:
+        def export_buffer(self, tensor, *, worker_id):
+            exported_count.append((worker_id, tensor.byte_offset))
+            return FakeExport(0, 1024)
+
+        def release_export(self, exported):
+            pass
+
+    calls = []
+
+    def fake_call(op, **payload):
+        calls.append((op, payload))
+        if op == "register":
+            return msgspec.to_builtins(
+                Region("boot", 0, payload["name"], payload["extent"], {"address": 4096 + payload["byte_offset"]})
+            )
+        return None
+
+    worker.call = fake_call
+    runtime = FakeRuntime()
+
+    c2a_view = SimpleNamespace(buffer=backing, byte_offset=0, nbytes=768)
+    c1a_view = SimpleNamespace(buffer=backing, byte_offset=768, nbytes=256)
+    r1 = worker.register(runtime, c2a_view, "c2a_payload")
+    r2 = worker.register(runtime, c1a_view, "c1a_payload")
+    assert len(exported_count) == 1
+    assert len(worker.retained) == 1
+    assert calls[0][1]["exported"] is not None and calls[0][1]["byte_offset"] == 0
+    assert calls[1][1]["exported"] is None and calls[1][1]["byte_offset"] == 768
+    assert calls[0][1]["buffer_key"] == calls[1][1]["buffer_key"]
+    assert (r1.handle["address"], r1.extent) == (4096, 768)
+    assert (r2.handle["address"], r2.extent) == (4096 + 768, 256)
 
 
-def test_a3_sampling_requires_full_graph_logits_for_each_terminal_row():
-    import torch
-    from pypto_serving.model.deepseek_v41_a3.npu_executor import _A3Session
+def test_a3_extract_outputs_supports_device_greedy_and_host_logits():
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import _extract_outputs
 
-    logits = torch.tensor([1.0, 2.0, 3.0])
-    batch = _A3Session._rows({"terminal": logits}, ["chunk", "terminal"], 3, intermediate={"chunk"})
-    assert torch.equal(batch, torch.stack([torch.zeros_like(logits), logits]))
-    with pytest.raises(ValueError, match="no logits"):
-        _A3Session._rows({}, ["terminal"], 3)
-    with pytest.raises(ValueError, match="expected 3"):
-        _A3Session._rows({"terminal": logits[:2]}, ["terminal"], 3)
+    logits_buf = torch.zeros((4, 16, 3), dtype=torch.float32)
+    logits_buf[0, 0] = torch.tensor([1.0, 2.0, 3.0])
+    sampled_buf = torch.zeros((4, 16, 8), dtype=torch.int32)
+    sampled_buf[0, 0, 0] = 2
+
+    logits, sampled = _extract_outputs(
+        logits_buf, sampled_buf, [None, (0, 0)], 3, allow_device_greedy=False
+    )
+    assert sampled is None
+    assert torch.equal(logits, torch.tensor([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]]))
+
+    logits_g, sampled_g = _extract_outputs(
+        logits_buf, sampled_buf, [None, (0, 0)], 3, allow_device_greedy=True
+    )
+    assert logits_g is None
+    assert sampled_g.tolist() == [0, 2]
+
+    with pytest.raises(ValueError, match="expected 4"):
+        _extract_outputs(logits_buf, sampled_buf, [(0, 0)], 4, allow_device_greedy=False)
 
 
 @pytest.mark.parametrize("first_draw", [True, False])
 def test_seeded_sampler_continues_across_worker_handoff(first_draw):
-    from queue import Queue
-    import torch
-    from pypto_serving.config.types import GenerateConfig
     from pypto_serving.model.common.executor.sampler import Sampler
     from pypto_serving.pd.protocol import Plan
     from pypto_serving.serving.server.ipc import (
@@ -164,8 +227,9 @@ def test_seeded_sampler_continues_across_worker_handoff(first_draw):
     source.profile_output_queue = Queue()
     if first_draw:
         source.sampler.sample(logits, params, "r")
-    source._handle_control_command(ControlCommand(command_id=1, operation="snapshot_sampler",
-                                                  payload=msgspec.msgpack.encode("r")))
+    source._handle_control_command(
+        ControlCommand(command_id=1, operation="snapshot_sampler", payload=msgspec.msgpack.encode("r"))
+    )
     reply = decode_control_result(source.profile_output_queue.get_nowait())
     assert reply.error is None
     state = msgspec.msgpack.decode(reply.payload, type=bytes)
@@ -175,7 +239,9 @@ def test_seeded_sampler_continues_across_worker_handoff(first_draw):
     plan = msgspec.structs.replace(plain, sampler_state=state)
     received = msgspec.msgpack.decode(msgspec.msgpack.encode(plan), type=Plan)
     assert digest(received) == digest(plan) != digest(plain)
-    adopted = msgspec.structs.replace(registration, initialize_from_cache=True, sampler_state=received.sampler_state)
+    adopted = msgspec.structs.replace(
+        registration, initialize_from_cache=True, sampler_state=received.sampler_state
+    )
     destination._apply_command_lifecycle(StepCommand([adopted], [], [], []))
     for _ in range(12):
         assert destination.sampler.sample(logits, params, "r") == source.sampler.sample(logits, params, "r")
@@ -183,175 +249,213 @@ def test_seeded_sampler_continues_across_worker_handoff(first_draw):
         destination.sampler.restore_cpu_state("other", params.seed + 1, state)
 
 
-def test_first_decode_restores_prompt_history_once():
-    from unittest.mock import Mock
-    from pypto_serving.pd.deepseek_v41_a3 import A3Extension
-
+def test_first_decode_restores_prompt_history_once_zero_copy():
     ext = object.__new__(A3Extension)
-    handle = SimpleNamespace(slot=1)
-    tokens = [11, 23, 71]
-    record = SimpleNamespace(committed=0)
-    ext.runner = SimpleNamespace(_handles={"rid": handle})
+    tokens = (11, 23, 71)
+    committed = []
+    ext.runner = SimpleNamespace(
+        engram=Mock(),
+        mark_committed=lambda rid, length: committed.append((rid, length)),
+    )
     ext.pending = {"rid": tokens}
-    ext.packed = SimpleNamespace(context=256, _lookup=lambda h: record)
-    ext.graphs = SimpleNamespace(engram=Mock())
-    ext.copy_pages = Mock()
-    batch = SimpleNamespace(request_ids=["rid"], initial_request_ids=(), block_ids_by_group=[{}])
+    batch = SimpleNamespace(request_ids=["rid"], prefill_first_tokens=(), block_ids_by_group=[{}])
     with pytest.raises(ValueError, match="committed initial handoff"):
         ext.restore(batch)
-    batch.initial_request_ids = ("rid",)
+    batch.prefill_first_tokens = (("rid", 99),)
     ext.restore(batch)
     ext.restore(batch)
-    ext.copy_pages.assert_called_once_with(handle, {}, 0, 3, final=True, publish=False)
-    ext.graphs.engram.hash_ids.assert_called_once_with(tokens, request_id=handle)
-    assert (record.committed, record.pages) == (3, [2])
+    ext.runner.engram.hash_ids.assert_called_once_with(tokens, request_id="rid")
+    assert committed == [("rid", 3)]
 
 
-def test_async_decode_binds_sampled_token_after_prepare_and_serializes_release(monkeypatch):
-    from threading import Event
-    from unittest.mock import Mock
-    import torch
-    from pypto_serving.config.types import DecodeBatch
-    from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor, _A3Session
-
-    model = SimpleNamespace(config=SimpleNamespace(model_id="m"))
-    handle = type("Handle", (), {"dp": 3})()
-    record = SimpleNamespace(committed=128)
-    session = object.__new__(_A3Session)
-    session._handles = {"r": handle}
-    session._request_dp = {"r": 3}
-    session._vocab_size = 2
-    session.extension = None
-    session.close = Mock()
-    entered, finish = Event(), Event()
-    observed = []
-
-    def advance(phase, queries):
-        observed.append((phase, queries[0][1][0]))
-        entered.set()
-        assert finish.wait(5)
-        record.committed += 1
-        return {handle: torch.tensor([0.5, 1.0])}
-
-    session._session = SimpleNamespace(_lookup=lambda h: record, advance_batch=advance,
-                                        release=lambda h: observed.append(("release", h.dp)))
-    def pack(packed, rows, decode):
-        row, = rows
-        assert row.partition == 3 and not row.tokens and decode
-        return {3: row.start}
-    monkeypatch.setattr("pypto_serving.model.deepseek_v41_a3.npu_executor.prepare_inputs", pack)
-    def advance_prepared(phase, queries, layouts):
-        assert layouts == {3: record.committed}
-        return advance(phase, queries)
-    session._session.advance_prepared = advance_prepared
-    executor = DeepSeekV41A3PyptoExecutor(execution_role="decode")
-    executor._sessions["m"] = session
-    batch = DecodeBatch(["r"], torch.tensor([[0]]), None, torch.tensor([129]), cache_partitions=[3])
-    try:
-        first = executor.prepare_decode(model, batch, buffer_slot=0)
-        assert executor.prepared_decode_requires_token(first)
-        batch.token_ids = torch.tensor([[71]])
-        pending = executor.dispatch_prepared_decode(model, batch, first)
-        assert entered.wait(5)
-        following = DecodeBatch(["r"], torch.tensor([[0]]), None, torch.tensor([130]), cache_partitions=[3])
-        second = executor.prepare_decode(model, following, buffer_slot=1)
-        assert not pending.done()
-        finish.set()
-        assert executor.reclaim_prepared_decode(pending).logits.tolist() == [[0.5, 1.0]]
-        following.token_ids = torch.tensor([[23]])
-        pending = executor.dispatch_prepared_decode(model, following, second)
-        executor.release_finished_requests(["r"])
-        assert pending.done()
-        assert observed == [("decode", 71), ("decode", 23), ("release", 3)]
-    finally:
-        finish.set()
-        executor.close()
-
-
-def test_prepared_prefill_keeps_only_new_rows_of_partial_source_page():
-    import torch
-    from pypto_serving.pd.deepseek_v41_a3 import A3Extension
-    from pypto_serving.model.deepseek_v41_a3.npu_executor import _A3Session
-
+def test_partial_reset_writes_native_c2a_256_and_c1a_128_pages():
     ext = object.__new__(A3Extension)
-    ext._regions = {"c2a_payload": object()}
-    geometry = Geometry("c2a_payload", (0,), 8, 64, 4, "float32")
-    ext._geometry = [geometry]
-    session = object.__new__(_A3Session)
-    session.extension = ext
-    table = {"c2a": [5, 2]}
-    tokens = torch.arange(5)
-    batch = SimpleNamespace(request_ids=["r"], chunk_lens=[5], chunk_starts=[127], seq_lens=[132],
-                            prompt_lens=[160], block_ids_by_group=[table], token_ids=tokens)
-    plan = session.prepare_prefill(batch)
-    tokens.zero_()
-    table["c2a"][0] = 0
-    assert plan.chunks == ((0, 1, 2, 3, 4),)
-    assert plan.page_spans["r"] == ((geometry, 63, 383, 1), (geometry, 64, 128, 2))
+    ext.tp = 4
+    packed = [torch.full((3, 3, 128), 42, dtype=torch.uint8) for _ in range(8)]
+    c2a_stage = [t[:2] for t in packed]
+    c1a_stage = [t[2:] for t in packed]
+    c1a_byte_offset = 2 * 3 * 128
+    geometries = (
+        Geometry("c2a_index_scale", (2, 8), 3, 128, 1, "torch.uint8"),
+        Geometry("c1a_index_scale", (20,), 3, 128, 1, "torch.uint8"),
+    )
+    regions = {
+        "c2a_index_scale": SimpleNamespace(
+            shards=[SimpleNamespace(data_ptr=t.data_ptr(), byte_offset=0) for t in packed]
+        ),
+        "c1a_index_scale": SimpleNamespace(
+            shards=[
+                SimpleNamespace(data_ptr=t.data_ptr() + c1a_byte_offset, byte_offset=c1a_byte_offset)
+                for t in packed
+            ]
+        ),
+    }
 
-
-def test_partial_reset_leaves_prefix_pages_and_valid_rows_untouched():
-    import ctypes
-    import torch
-    from pypto_serving.pd.deepseek_v41_a3 import A3Extension
-
-    ext = object.__new__(A3Extension)
-    stage = [torch.full((2, 3, 64), 42, dtype=torch.uint8) for _ in range(8)]
-    ext._geometry = [Geometry("c2a_index_scale", (2, 8), 3, 64, 1, "torch.uint8")]
-    ext._regions = {"c2a_index_scale": SimpleNamespace(shards=[SimpleNamespace(data_ptr=t.data_ptr())
-                                                               for t in stage])}
     def copy(dst, src, size, *, worker_id, dst_offset):
         assert 4 <= worker_id < 8
+        assert dst == packed[worker_id].data_ptr()
         ctypes.memmove(dst + dst_offset, src, size)
-    initial = torch.full((128,), 127, dtype=torch.uint8)
-    ext.graphs = SimpleNamespace(runtime=SimpleNamespace(copy_to=copy), host_io={"reset_index_scales": initial})
-    ext.reset_partial_pages(1, 133, {"c2a": 2})
-    for rank, shard in enumerate(stage):
-        expected = torch.full_like(shard, 42)
+
+    ext.runner = SimpleNamespace(
+        worker=SimpleNamespace(copy_to=copy),
+        cache_pools=SimpleNamespace(
+            pd_geometry=geometries,
+            pd_regions=regions,
+            reset_templates={"index_scales": torch.full((128,), 127, dtype=torch.uint8)},
+        ),
+    )
+    # Prompt length 133: C2A tail = 133 % 256 = 133 -> first unused row = 66;
+    # C1A tail = 133 % 128 = 5 -> first unused row = 5.
+    ext.reset_partial_pages(1, 133, {"c2a": 2, "c1a": 1})
+    for rank in range(8):
+        exp_c2a = torch.full_like(c2a_stage[rank], 42)
+        exp_c1a = torch.full_like(c1a_stage[rank], 42)
         if rank >= 4:
-            expected[:, 2, 2:] = 127
-        assert torch.equal(shard, expected)
+            exp_c2a[:, 2, 66:] = 127
+            exp_c1a[:, 1, 5:] = 127
+        assert torch.equal(c2a_stage[rank], exp_c2a)
+        assert torch.equal(c1a_stage[rank], exp_c1a)
 
 
-def test_prefill_checkpoint_moves_private_state_and_replays_after_eviction():
-    import ctypes
-    from collections import OrderedDict
-    from unittest.mock import Mock
-    import torch
-    from pypto_serving.pd.deepseek_v41_a3 import A3Extension
-
+def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
     ext = object.__new__(A3Extension)
     ext.tp = ext.ranks = 1
-    native = {name: torch.zeros((2, blocks, 2), dtype=torch.uint8)
-              for name, blocks in (("window_cache", 6), ("window_scales", 6), ("state_cache", 2))}
+    ext.checkpoints = OrderedDict()
+    ext._state_lock = threading.Lock()
+    native = {
+        "window_cache": torch.zeros((2, 6, 2), dtype=torch.uint8),
+        "window_scales": torch.zeros((2, 6, 2), dtype=torch.uint8),
+        "state_cache": torch.zeros((2, 2, 2), dtype=torch.uint8),
+    }
+
     def read(dst, src, size, *, worker_id, src_offset):
         ctypes.memmove(dst, src + src_offset, size)
+
     def write(dst, src, size, *, worker_id, dst_offset):
         ctypes.memmove(dst + dst_offset, src, size)
-    ext.graphs = SimpleNamespace(host_cache=[native], runtime=SimpleNamespace(copy_from=read, copy_to=write),
-                                 ranks=[[{name: SimpleNamespace(data_ptr=t.data_ptr()) for name,t in native.items()}]],
-                                 engram=Mock())
-    ext.checkpoints = OrderedDict()
-    record = SimpleNamespace()
-    ext.packed = SimpleNamespace(context=384, slots=1, capacities=(64,16), _lookup=lambda h: record,
-                                 advance_batch=Mock())
-    source, dest = (SimpleNamespace(dp=0, slot=i) for i in (1,0))
-    tables = {"c1a": [4, 1]}
-    ext.copy_pages = Mock()
-    for name,t in native.items():
-        t[:, 1 if name == "state_cache" else 4] = torch.tensor([[1,2],[3,4]])
-    ext._publish_checkpoint(source, tables, 128, 256)
+
+    layout = SimpleNamespace(
+        prefill_specs=lambda: {k: (tuple(v.shape), v.dtype) for k, v in native.items()}
+    )
+    pools = SimpleNamespace(
+        layout=layout,
+        prefill_shards={k: [SimpleNamespace(data_ptr=v.data_ptr())] for k, v in native.items()},
+        reset_templates={k: torch.zeros((2,), dtype=torch.uint8) for k in native},
+    )
+    ext.runner = SimpleNamespace(
+        worker=SimpleNamespace(copy_from=read, copy_to=write),
+        cache_pools=pools,
+        engram=Mock(),
+        prefix_alignment=256,
+        request_slots=1,
+    )
+    tables = {"window": [4, 1], "c1a": [4, 1]}
+    for name, tensor in native.items():
+        tensor[:, 1] = torch.tensor([[1, 2], [3, 4]], dtype=torch.uint8)
+
+    ext._publish_checkpoint(0, 1, tables, 128, 256)
     tokens = tuple(range(256))
-    ext.restore_prefix(dest, tokens, tables)
-    assert (record.committed, record.pages) == (256, [0,1])
-    for name,t in native.items():
-        assert t[:, 0 if name == "state_cache" else 1].tolist() == [[1,2],[3,4]]
-    ext.copy_pages.assert_called_once_with(dest, tables, 0, 256, final=False, publish=False)
-    ext.graphs.engram.hash_ids.assert_called_once_with(tokens, request_id=dest)
-    # Reassigning a physical page invalidates its checkpoint even if the new
-    # prompt has only populated one row of it.
-    ext._publish_checkpoint(source, {"c1a":[1]}, 0, 1)
-    ext.restore_prefix(dest, tokens, tables)
-    assert [c.args[1][0][1] for c in ext.packed.advance_batch.call_args_list] == [
-        tokens[i:i+64] for i in range(0,256,64)]
-    assert ext.copy_pages.call_count == 1
+    assert ext.restore_prefix("req-2", 0, 0, tokens, tables) is True
+    for name, tensor in native.items():
+        target_block = 0 if name == "state_cache" else 1
+        assert tensor[:, target_block].tolist() == [[1, 2], [3, 4]]
+    ext.runner.engram.hash_ids.assert_called_once_with(tokens, request_id="req-2")
+
+    # Reassigning a physical page invalidates its checkpoint -> restore returns False for replay.
+    ext._publish_checkpoint(0, 1, {"window": [1], "c1a": [1]}, 0, 1)
+    assert ext.restore_prefix("req-3", 0, 0, tokens, tables) is False
+
+
+def test_async_decode_two_slot_ping_pong_and_release_drain():
+    from threading import Event
+    from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
+
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 4
+    runner.tp_size = 4
+    runner.ep_size = 16
+    runner.request_slots = 4
+    runner.decode_capacity = 16
+    runner.c2a_table_pages = 2
+    runner.c1a_table_pages = 2
+    runner.vocab_size = 2
+    runner._lock = threading.RLock()
+    runner._requests = {"r": RequestState("r", dp=3, state_slot=1, prompt_len=128, committed=128)}
+    runner._free_slots = [[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3], [0, 2, 3]]
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner.extension = None
+    runner.run_config = None
+    runner.programs = {"decode": SimpleNamespace(compiled="decode_prog")}
+    runner._decode_host_slots = [runner._alloc_decode_host_slot(), runner._alloc_decode_host_slot()]
+    runner._decode_bound_args = [(0,), (1,)]
+    runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
+    runner.engram = SimpleNamespace(
+        lookup=lambda toks, cap, start_pos=0, request_id=0: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+        release=Mock(),
+    )
+    runner.cache_pools = SimpleNamespace(reset_state_slot=Mock())
+
+    submitted = []
+    finish_first = Event()
+    finish_second = Event()
+
+    class FakeHandle:
+        def __init__(self, slot, event):
+            self.slot = slot
+            self.event = event
+            self.done = False
+
+        def result(self):
+            assert self.event.wait(5)
+            self.done = True
+
+    def submit(prog, slot_id, *, config):
+        submitted.append(slot_id)
+        runner._decode_host_slots[slot_id]["logits"][12, 0] = torch.tensor([0.5, 1.0 + slot_id])
+        runner._decode_host_slots[slot_id]["sampled_ids"][12, 0, 0] = 1
+        return FakeHandle(slot_id, finish_first if len(submitted) == 1 else finish_second)
+
+    runner.worker = SimpleNamespace(submit=submit, close=Mock())
+
+    executor = DeepSeekV41A3PyptoExecutor(execution_role="decode")
+    executor._runners["m"] = runner
+    model = SimpleNamespace(config=SimpleNamespace(model_id="m"))
+    tables = [{"window": (0, 1), "c2a": (0,), "c1a": (0, 1)}]
+
+    b1 = DecodeBatch(
+        ["r"], torch.tensor([[0]]), None, torch.tensor([129]),
+        block_ids_by_group=tables, cache_partitions=[3],
+    )
+    first = executor.prepare_decode(model, b1, buffer_slot=0)
+    assert executor.prepared_decode_requires_token(first)
+    b1.token_ids = torch.tensor([[71]])
+    pending1 = executor.dispatch_prepared_decode(model, b1, first)
+    assert submitted == [0]
+
+    # Second slot prepares concurrently without disturbing slot 0.
+    b2 = DecodeBatch(
+        ["r"], torch.tensor([[0]]), None, torch.tensor([130]),
+        block_ids_by_group=tables, cache_partitions=[3], allow_device_greedy_sampling=True,
+    )
+    second = executor.prepare_decode(model, b2, buffer_slot=1)
+    assert not pending1.handle.done
+
+    finish_first.set()
+    res1 = executor.reclaim_prepared_decode(pending1)
+    assert res1.logits.tolist() == [[0.5, 1.0]]
+    assert res1.sampled_token_ids is None
+
+    b2.token_ids = torch.tensor([[23]])
+    pending2 = executor.dispatch_prepared_decode(model, b2, second)
+    assert submitted == [0, 1]
+    finish_second.set()
+    res2 = executor.reclaim_prepared_decode(pending2)
+    assert res2.logits is None
+    assert res2.sampled_token_ids.tolist() == [1]
+
+    executor.release_finished_requests(["r"])
+    runner.engram.release.assert_called_once_with("r")
+    runner.cache_pools.reset_state_slot.assert_called_once_with(3, 1, tp_size=4)
+    executor.close()

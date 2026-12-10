@@ -152,8 +152,8 @@ class EngineConfig:
         max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
-            # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
-            v41_capacity = 4096
+            # Matches deepseek_v41 (4096) / deepseek_v41_a3 w8a8 (8192) without importing torch.
+            v41_capacity = 8192 if self.executor_cls == "PyptoDeepSeekV41A3Executor" else 4096
             partitions = (
                 runtime.kv_cache_groups[0].num_partitions
                 if runtime.kv_cache_groups else 1
@@ -302,7 +302,7 @@ class ReplicaEngineCore:
             self.config = self._cache_tiering.configure(self.config)
         self._async_scheduling = self.config.resolve_async_scheduling()
         max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
-        if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+        if self.config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
             max_num_scheduled_tokens = min(max_num_scheduled_tokens, runtime.max_num_batched_tokens)
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,

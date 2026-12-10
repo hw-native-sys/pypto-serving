@@ -218,6 +218,7 @@ class TransferWorker:
         self.lock = threading.Lock()
         self.sequence = 0
         self.retained = []
+        self._exported_buffers = {}
         self.uncertain = False
         self.profile_config = get_profiler(initially_active=False).config
         self.monitor_stop = threading.Event()
@@ -277,17 +278,35 @@ class TransferWorker:
 
     def register(self, runtime, tensor, name):
         from simpler.buffer_export import BufferExportError
-        try:
-            exported = runtime.export_buffer(tensor, worker_id=self.rank)
-        except BufferExportError as error:
-            self.retained.append((runtime, error.exported))
-            raise
-        self.retained.append((runtime, exported))
-        return decode(self.call("register", exported=asdict(exported),
-                                name=name, extent=tensor.nbytes), Region)
+        byte_offset = int(getattr(tensor, "byte_offset", 0))
+        backing = getattr(tensor, "buffer", None)
+        buffer_key = f"buf:{id(backing)}" if backing is not None else None
+        exported_payload = None
+        if buffer_key is None or buffer_key not in self._exported_buffers:
+            try:
+                exported = runtime.export_buffer(tensor, worker_id=self.rank)
+            except BufferExportError as error:
+                self.retained.append((runtime, error.exported))
+                raise
+            self.retained.append((runtime, exported))
+            exported_payload = asdict(exported)
+            if buffer_key is not None:
+                self._exported_buffers[buffer_key] = exported
+        return decode(
+            self.call(
+                "register",
+                exported=exported_payload,
+                buffer_key=buffer_key,
+                name=name,
+                extent=tensor.nbytes,
+                byte_offset=byte_offset,
+            ),
+            Region,
+        )
 
     def release(self):
         self.call("release")
+        self._exported_buffers.clear()
         while self.retained:
             runtime, exported = self.retained[0]
             runtime.release_export(exported)
@@ -326,6 +345,7 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
     from simpler.buffer_export import BufferExport, BufferImportError, BufferMapping
 
     mappings = []
+    mappings_by_key = {}
     sequence = 0
     try:
         context = DeviceContext(device_id)
@@ -360,15 +380,29 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                 if op == "probe":
                     reply["result"] = os.getpid()
                 elif op == "register":
-                    exported = BufferExport(**request["exported"])
-                    if exported.device_id != device_id:
-                        raise ValueError("export belongs to a different device")
-                    mapping = BufferMapping(exported)
-                    mappings.append(mapping)
-                    if mapping.descriptor.nbytes != request["extent"]:
+                    buffer_key = request.get("buffer_key")
+                    if request.get("exported") is not None:
+                        exported = BufferExport(**request["exported"])
+                        if exported.device_id != device_id:
+                            raise ValueError("export belongs to a different device")
+                        mapping = BufferMapping(exported)
+                        mappings.append(mapping)
+                        if buffer_key is not None:
+                            mappings_by_key[buffer_key] = mapping
+                    elif buffer_key is not None and buffer_key in mappings_by_key:
+                        mapping = mappings_by_key[buffer_key]
+                    else:
+                        raise ValueError("missing exported buffer for registration")
+                    byte_offset = int(request.get("byte_offset", 0))
+                    extent = int(request["extent"])
+                    if (byte_offset < 0 or extent <= 0 or byte_offset % 64 or extent % 64
+                            or byte_offset + extent > mapping.descriptor.nbytes):
+                        raise ValueError("registered extent differs from allocation")
+                    if (byte_offset == 0 and "byte_offset" not in request
+                            and mapping.descriptor.nbytes != extent):
                         raise ValueError("registered extent differs from allocation")
                     reply["result"] = provider.register(boot, rank, request["name"],
-                                                        mapping.base, request["extent"])
+                                                        mapping.base + byte_offset, extent)
                 elif op == "install":
                     provider.install(tuple(decode(r, Region) for r in request["regions"]))
                 elif op == "write":
@@ -381,6 +415,7 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                         provider.write(request["peer"], copies)
                 elif op == "release":
                     disconnect()
+                    mappings_by_key.clear()
                     while mappings:
                         try:
                             mappings[0].close()
