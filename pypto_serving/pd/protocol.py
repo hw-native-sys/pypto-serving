@@ -15,10 +15,11 @@ import uuid
 
 import msgspec
 
-VERSION = 4
+VERSION = 5
 MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
+PREFILL_REPLAY = "pd_prefill_replay"
 
 
 class CapacityExhausted(RuntimeError):
@@ -110,12 +111,13 @@ class Binding(msgspec.Struct, frozen=True):
     prefill: tuple[str, str, str]
     decode: tuple[str, str, str]
     input_digest: str
+    retry_prefill: bool = False
 
     @classmethod
-    def create(cls, p, d, payload):
+    def create(cls, p, d, payload, *, retry_prefill=False):
         if not p.compatible(d):
             raise ValueError("incompatible PD nodes")
-        return cls(uuid.uuid4().hex, p.key, d.key, digest(payload))
+        return cls(uuid.uuid4().hex, p.key, d.key, digest(payload), retry_prefill)
 
     def check(self, node, role):
         if getattr(self, role) != node.key or node.role != role:
