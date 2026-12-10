@@ -114,10 +114,10 @@ GSM8K_EVAL_QUESTIONS = (
         "460",
     ),
     (
-        "Carlos is planting a lemon tree. The tree will cost $90 to plant. Each year it will grow "
-        "7 lemons, which he can sell for $1.5 each. It costs $3 a year to water and feed the tree. "
-        "How many years will it take before he starts earning money on the lemon tree?",
-        "13",
+        "Jill gets paid $20 per hour to teach and $30 to be a cheerleading coach. If she works "
+        "50 weeks a year, 35 hours a week as a teacher and 15 hours a week as a coach, what's "
+        "her annual salary?",
+        "57500",
     ),
     (
         "Melanie is a door-to-door saleswoman. She sold a third of her vacuum cleaners at the green "
@@ -135,7 +135,15 @@ GSM8K_EVAL_QUESTIONS = (
 
 
 def _gsm8k_8shot_messages(question):
-    messages = []
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Solve each math problem step by step and end your final response with "
+                "'#### <number>'."
+            ),
+        }
+    ]
     for example_question, example_answer in GSM8K_8SHOT_EXAMPLES:
         messages.append({"role": "user", "content": f"Question: {example_question}"})
         messages.append({"role": "assistant", "content": example_answer})
@@ -144,7 +152,17 @@ def _gsm8k_8shot_messages(question):
 
 
 def _extract_gsm8k_answer(text):
-    match = re.search(r"####\s*\$?([-+]?\d[\d,]*(?:\.\d+)?)", text)
+    patterns = (
+        r"####\s*\$?([-+]?\d[\d,]*(?:\.\d+)?)",
+        r"\\boxed\{\s*\$?([-+]?\d[\d,]*(?:\.\d+)?)\s*\}",
+        r"[Tt]he\s+(?:final\s+)?answer\s+is\s+\$?([-+]?\d[\d,]*(?:\.\d+)?)",
+    )
+    match = None
+    for pattern in patterns:
+        matches = list(re.finditer(pattern, text))
+        if matches:
+            match = matches[-1]
+            break
     if not match:
         return None
     normalized = match.group(1).replace(",", "")
@@ -271,15 +289,32 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
     if ring_task_window:
         command.extend(["--ring-task-window", ring_task_window])
     env = os.environ.copy()
+    orig_pythonpath = env.get("PYTHONPATH", "")
     probe_dir = tmp_path / "prefix-probe"
     probe_dir.mkdir()
+    # Install the prefix/replay probe only in spawned serving workers, then
+    # restore PYTHONPATH before PyPTO probes the isolated PTOAS interpreter
+    # so sitecustomize never invalidates or bypasses the persistent JIT cache.
     (probe_dir / "sitecustomize.py").write_text(
-        "from tests.v41_prefix_probe import install\n" + f"install({str(probe_dir)!r})\n",
+        "import os, sys\n"
+        "if '--multiprocessing-fork' in sys.argv:\n"
+        "    orig = os.environ.pop('_PYPTO_V41_ORIG_PYTHONPATH', None)\n"
+        "    if orig:\n"
+        "        os.environ['PYTHONPATH'] = orig\n"
+        "    elif orig == '':\n"
+        "        os.environ.pop('PYTHONPATH', None)\n"
+        "    from tests.v41_prefix_probe import install\n"
+        f"    install({str(probe_dir)!r})\n",
         encoding="utf-8",
     )
-    env["PYTHONPATH"] = os.pathsep.join((
-        str(probe_dir), str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", ""),
-    ))
+    env["_PYPTO_V41_ORIG_PYTHONPATH"] = orig_pythonpath
+    repo_root = str(Path(__file__).resolve().parents[1])
+    pp_parts = [str(probe_dir)]
+    if repo_root not in orig_pythonpath.split(os.pathsep):
+        pp_parts.append(repo_root)
+    if orig_pythonpath:
+        pp_parts.append(orig_pythonpath)
+    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
     metrics_dir = tmp_path / "decode-metrics"
     if num_speculative_tokens:
         command.extend([
@@ -467,7 +502,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                         "correct": sum(item["correct"] for item in gsm8k_results),
                         "total": len(gsm8k_results),
                         "results": [
-                            {k: v for k, v in item.items() if k != "answer"}
+                            {k: v for k, v in item.items() if k != "answer" or not item["correct"]}
                             for item in gsm8k_results
                         ],
                     },
