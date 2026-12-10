@@ -1395,12 +1395,15 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
+                    "--max-requests", str(_MAX_REQUESTS_PER_DP),
                     "--moe-tokens", str(decode_topology.local_capacity)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
     finally:
         sys.argv = previous_argv
     if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
         raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
+    if getattr(module, "PREFILL_REQUEST_CAPACITY", _MAX_REQUESTS_PER_DP) != _MAX_REQUESTS_PER_DP:
+        raise ValueError("lib prefill_fwd request capacity disagrees with the serving ABI")
     if module.MOE_TOKENS != decode_topology.local_capacity:
         raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
     entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
@@ -1717,7 +1720,9 @@ def make_production_bindings(
         decode_host = PrefillMetadataResources(topology, **host_kwargs)
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
         final_host = load_final_output_host_resources(model_dir, topology)
-        prefill_host_kwargs = dict(host_kwargs, dspark_hidden_size=None)
+        prefill_host_kwargs = dict(
+            host_kwargs, max_requests=_MAX_REQUESTS_PER_DP, dspark_hidden_size=None,
+        )
         prefill_hosts = tuple(
             PrefillMetadataResources(
                 prefill_topology, **prefill_host_kwargs,

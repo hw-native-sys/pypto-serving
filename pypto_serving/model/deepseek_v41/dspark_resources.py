@@ -28,6 +28,7 @@ from .dspark_runtime import (
     DSparkDecodeDispatch,
     DSparkLoweredInputs,
 )
+from .topology import SAMPLING_EPS
 
 
 DSPARK_MAX_BATCH_PER_DP = 16
@@ -43,7 +44,10 @@ DSPARK_ROPE_HALF = 32
 DSPARK_DRAFT_LAYERS = 3
 DSPARK_SAMPLED_STRIDE = 8
 DSPARK_ENGRAM_HISTORY = 3
-_STATE_PROPOSAL_START = 16
+DSPARK_COMPACT_TOPK = 1024
+DSPARK_COMPACT_POOL_SLOTS = 65
+DSPARK_COMPACT_POOL_ROWS = DSPARK_COMPACT_POOL_SLOTS * DSPARK_SPECULATIVE_TOKENS
+_REJECTION_STATE_META_WIDTH = 16
 
 _STATE_TOKEN_WIDTH = DSPARK_ROWS_PER_REQUEST
 _STATE_VALID = 0
@@ -65,7 +69,6 @@ _DSPARK_PER_STEP_WORKSPACE_KEYS = (
     "attention_num_tokens",
     "moe_num_tokens",
     "sampling_temperatures",
-    "sampling_top_ks",
     "sampling_top_ps",
     "sampling_seeds",
     "sampling_positions",
@@ -141,12 +144,16 @@ class DSparkResourceLayout:
             "generations": (self.dp_size, DSPARK_MAX_BATCH_PER_DP),
             "state_tokens": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, _STATE_TOKEN_WIDTH),
             "state_meta": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.state_meta_width),
+            "mtp_token_ids_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS),
+            "mtp_confidence_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS),
+            "mtp_logprobs_index_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS, DSPARK_COMPACT_TOPK),
+            "mtp_logprobs_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS, DSPARK_COMPACT_TOPK),
         }
 
     @property
     def state_meta_width(self) -> int:
-        """Width of the rejection state, including one probability row per draft step."""
-        return _STATE_PROPOSAL_START + DSPARK_SPECULATIVE_TOKENS * self.vocab_size
+        """Width of the compact rejection state header."""
+        return _REJECTION_STATE_META_WIDTH
 
     @property
     def state_dtypes(self) -> Mapping[str, torch.dtype]:
@@ -155,6 +162,10 @@ class DSparkResourceLayout:
             "generations": torch.int32,
             "state_tokens": torch.int64,
             "state_meta": torch.int32,
+            "mtp_token_ids_pool": torch.int32,
+            "mtp_confidence_pool": torch.float32,
+            "mtp_logprobs_index_pool": torch.int32,
+            "mtp_logprobs_pool": torch.float32,
         }
 
     @property
@@ -175,10 +186,9 @@ class DSparkResourceLayout:
             "state_block_table": (world, batch, 1),
             "attention_num_tokens": (world,),
             "moe_num_tokens": (world,),
-            "sampling_temperatures": (world, DSPARK_TARGET_ROWS),
-            "sampling_top_ks": (world, DSPARK_TARGET_ROWS),
-            "sampling_top_ps": (world, DSPARK_TARGET_ROWS),
-            "sampling_seeds": (world, DSPARK_TARGET_ROWS),
+            "sampling_temperatures": (world, batch),
+            "sampling_top_ps": (world, batch),
+            "sampling_seeds": (world, batch),
             "sampling_positions": (world, DSPARK_TARGET_ROWS),
             "target_hidden_padded": (world, DSPARK_PADDED_ROWS, self.main_hidden_size),
             "target_sampled_ids": (world, DSPARK_TARGET_ROWS, DSPARK_SAMPLED_STRIDE),
@@ -207,11 +217,11 @@ class DSparkResourceLayout:
             "num_sampled", "first_query_positions",
             "draft_ids", "committed", "target_sampled_ids", "state_block_table",
             "attention_num_tokens", "moe_num_tokens",
-            "sampling_top_ks", "sampling_seeds", "sampling_positions",
+            "sampling_positions",
         )}
         result.update({name: torch.int64 for name in (
             "window_slots", "c2a_slots", "c1a_slots", "context_slots",
-            "last_sampled", "anchor_ids",
+            "last_sampled", "anchor_ids", "sampling_seeds",
         )})
         result.update({name: torch.float32 for name in (
             "pre_mix", "context_rope_cos", "context_rope_sin",
@@ -306,6 +316,10 @@ class DSparkHostState:
     generations: torch.Tensor
     tokens: torch.Tensor
     meta: torch.Tensor
+    mtp_token_ids_pool: torch.Tensor
+    mtp_confidence_pool: torch.Tensor
+    mtp_logprobs_index_pool: torch.Tensor
+    mtp_logprobs_pool: torch.Tensor
 
     def __getitem__(self, name: str) -> torch.Tensor:
         name = {"state_tokens": "tokens", "state_meta": "meta"}.get(name, name)
@@ -315,7 +329,11 @@ class DSparkHostState:
             raise KeyError(name) from exc
 
     def values(self):
-        return (self.slot_ids, self.generations, self.tokens, self.meta)
+        return (
+            self.slot_ids, self.generations, self.tokens, self.meta,
+            self.mtp_token_ids_pool, self.mtp_confidence_pool,
+            self.mtp_logprobs_index_pool, self.mtp_logprobs_pool,
+        )
 
     def bind_request(self, rank: int, row: int, *, slot: int, generation: int) -> None:
         """Bind one batch row to its persistent local state slot."""
@@ -410,11 +428,38 @@ def allocate_dspark_host_resources(
     """
     if type(pipeline_slots) is not int or pipeline_slots < 1:
         raise ValueError("DSpark pipeline_slots must be a positive integer")
+    mtp_token_ids_pool = _shared(
+        layout.state_shapes["mtp_token_ids_pool"], layout.state_dtypes["mtp_token_ids_pool"],
+    )
+    mtp_token_ids_pool.fill_(layout.vocab_size - 1)
+    mtp_confidence_pool = _shared(
+        layout.state_shapes["mtp_confidence_pool"], layout.state_dtypes["mtp_confidence_pool"],
+    )
+    mtp_confidence_pool.fill_(1.0)
+    mtp_logprobs_index_pool = _shared(
+        layout.state_shapes["mtp_logprobs_index_pool"],
+        layout.state_dtypes["mtp_logprobs_index_pool"],
+    )
+    mtp_logprobs_index_pool.copy_(
+        torch.arange(DSPARK_COMPACT_TOPK, dtype=torch.int32).view(1, 1, -1).expand_as(
+            mtp_logprobs_index_pool
+        )
+    )
+    mtp_logprobs_index_pool[:, :, 0] = layout.vocab_size - 1
+    mtp_logprobs_pool = _shared(
+        layout.state_shapes["mtp_logprobs_pool"], layout.state_dtypes["mtp_logprobs_pool"],
+    )
+    mtp_logprobs_pool.fill_(float("-inf"))
+    mtp_logprobs_pool[:, :, 0] = 0.0
     state = DSparkHostState(
         slot_ids=_shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"]),
         generations=_shared(layout.state_shapes["generations"], layout.state_dtypes["generations"]),
         tokens=_shared(layout.state_shapes["state_tokens"], layout.state_dtypes["state_tokens"]),
         meta=_shared(layout.state_shapes["state_meta"], layout.state_dtypes["state_meta"]),
+        mtp_token_ids_pool=mtp_token_ids_pool,
+        mtp_confidence_pool=mtp_confidence_pool,
+        mtp_logprobs_index_pool=mtp_logprobs_index_pool,
+        mtp_logprobs_pool=mtp_logprobs_pool,
     )
     state.slot_ids.fill_(-1)
     state.meta.zero_()
@@ -427,6 +472,8 @@ def allocate_dspark_host_resources(
     for name in ("position_ids", "request_ids", "window_slots", "window_indices",
                  "c2a_slots", "c1a_slots", "engram_history"):
         decode[name].fill_(-1)
+    decode["sampling_temperatures"].fill_(SAMPLING_EPS)
+    decode["sampling_top_ps"].fill_(1.0)
     table_pages = (layout.max_seq_len + DSPARK_WINDOW - 1) // DSPARK_WINDOW
 
     def _alloc_cache_tables() -> dict[str, torch.Tensor]:
@@ -464,6 +511,10 @@ def allocate_dspark_host_resources(
                 tensor = _shared(layout.decode_shapes[name], layout.decode_dtypes[name])
                 if name in ("state_block_table", "engram_history"):
                     tensor.fill_(-1)
+                elif name == "sampling_temperatures":
+                    tensor.fill_(SAMPLING_EPS)
+                elif name == "sampling_top_ps":
+                    tensor.fill_(1.0)
                 slot_workspace[name] = tensor
         decode_slots.append(DSparkDecodeSlotBuffers(
             slot_ids=slot_ids,
@@ -497,6 +548,10 @@ def validate_resource_mapping(resources: DSparkHostResources, phase: str = "deco
             "generations": resources.state.generations,
             "state_tokens": resources.state.tokens,
             "state_meta": resources.state.meta,
+            "mtp_token_ids_pool": resources.state.mtp_token_ids_pool,
+            "mtp_confidence_pool": resources.state.mtp_confidence_pool,
+            "mtp_logprobs_index_pool": resources.state.mtp_logprobs_index_pool,
+            "mtp_logprobs_pool": resources.state.mtp_logprobs_pool,
         } if group == "state" else resources.decode_workspace)
         for name, shape in shapes.items():
             value = values.get(name)
@@ -588,6 +643,8 @@ class V41DSparkLoweringProvider:
             set(lowered.workspace)
             | set(lowered.target_model)
             | {"slot_ids", "generations", "state_tokens", "state_meta",
+               "mtp_token_ids_pool", "mtp_confidence_pool",
+               "mtp_logprobs_index_pool", "mtp_logprobs_pool",
                "target_embedding_weight", "target_window_table",
                "target_c2a_table", "target_c1a_table",
                "c2a_index_block_table", "c1a_index_block_table",
@@ -652,6 +709,9 @@ class V41DSparkLoweringProvider:
 
 
 __all__ = [
+    "DSPARK_COMPACT_POOL_ROWS",
+    "DSPARK_COMPACT_POOL_SLOTS",
+    "DSPARK_COMPACT_TOPK",
     "DSPARK_ENGRAM_HISTORY",
     "DSparkHostState",
     "DSparkHostResources",

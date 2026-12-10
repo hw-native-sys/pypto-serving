@@ -129,7 +129,7 @@ def test_dspark_ping_pong_slot_isolation():
     for key in (
         "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
         "state_block_table", "attention_num_tokens", "moe_num_tokens",
-        "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+        "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
     ):
         assert slot0.workspace[key] is not slot1.workspace[key]
 
@@ -326,7 +326,9 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
             "accepted_counts", "accepted_ids", "last_sampled", "active_widths",
             "target_window_table", "target_c2a_table", "target_c1a_table", "draft_table",
             "state_block_table", "attention_num_tokens", "moe_num_tokens",
-            "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+            "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+            "mtp_token_ids_pool", "mtp_confidence_pool",
+            "mtp_logprobs_index_pool", "mtp_logprobs_pool",
         )
     }
     res._dspark_decode_arg_cache = {}
@@ -416,10 +418,14 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
     prep1 = executor.prepare_decode(model, batch1, buffer_slot=0)
     assert isinstance(prep1, V41PreparedDecode)
     assert executor.prepared_decode_requires_token(prep1) is False
-    # Stochastic sampling params staged across all 4 rows of request 0.
+    # Compact sampling params staged per request (shape [world, DECODE_BATCH]).
     slot0_ws = res.dspark_host_resources.decode_slot(0).workspace
-    assert torch.allclose(slot0_ws["sampling_temperatures"][0, :4], torch.full((4,), 0.7))
-    assert slot0_ws["sampling_top_ks"][0, :4].tolist() == [32] * 4
+    assert slot0_ws["sampling_temperatures"].shape == (4, 16)
+    assert slot0_ws["sampling_seeds"].dtype == torch.int64
+    assert torch.isclose(slot0_ws["sampling_temperatures"][0, 0], torch.tensor(0.7))
+    assert torch.isclose(slot0_ws["sampling_temperatures"][0, 1], torch.tensor(1e-5))
+    assert torch.isclose(slot0_ws["sampling_top_ps"][0, 0], torch.tensor(0.9))
+    assert int(slot0_ws["sampling_seeds"][0, 0]) == 7
 
     pending1 = executor.dispatch_prepared_decode(model, batch1, prep1)
     assert isinstance(pending1, V41PendingDecode)

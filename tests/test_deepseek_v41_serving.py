@@ -29,6 +29,147 @@ import pytest
 MODEL_NAME = "deepseek-v41-st"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# Canonical Wei et al. (2022) 8-shot CoT demonstrations for GSM8K.
+GSM8K_8SHOT_EXAMPLES = (
+    (
+        "There are 15 trees in the grove. Grove workers will plant trees in the grove today. "
+        "After they are done, there will be 21 trees. How many trees did the grove workers plant today?",
+        "There are 15 trees originally. Then there were 21 trees after some more were planted. "
+        "So there must have been 21 - 15 = 6. The answer is 6. #### 6",
+    ),
+    (
+        "If there are 3 cars in the parking lot and 2 more cars arrive, "
+        "how many cars are in the parking lot?",
+        "There are originally 3 cars. 2 more cars arrive. 3 + 2 = 5. The answer is 5. #### 5",
+    ),
+    (
+        "Leah had 32 chocolates and her sister had 42. If they ate 35, "
+        "how many pieces do they have left in total?",
+        "Originally, Leah had 32 chocolates. Her sister had 42. So in total they had 32 + 42 = 74. "
+        "After eating 35, they had 74 - 35 = 39. The answer is 39. #### 39",
+    ),
+    (
+        "Jason had 20 lollipops. He gave Denny some lollipops. Now Jason has 12 lollipops. "
+        "How many lollipops did Jason give to Denny?",
+        "Jason started with 20 lollipops. Then he had 12 after giving some to Denny. "
+        "So he gave Denny 20 - 12 = 8. The answer is 8. #### 8",
+    ),
+    (
+        "Shawn has five toys. For Christmas, he got two toys each from his mom and dad. "
+        "How many toys does he have now?",
+        "Shawn started with 5 toys. If he got 2 toys each from his mom and dad, then that is 4 more toys. "
+        "5 + 4 = 9. The answer is 9. #### 9",
+    ),
+    (
+        "There were nine computers in the server room. Five more computers were installed each day, "
+        "from monday to thursday. How many computers are now in the server room?",
+        "There were originally 9 computers. For each of 4 days, 5 more computers were added. "
+        "So 5 * 4 = 20 computers were added. 9 + 20 is 29. The answer is 29. #### 29",
+    ),
+    (
+        "Michael had 58 golf balls. On tuesday, he lost 23 golf balls. On wednesday, he lost 2 more. "
+        "How many golf balls did he have at the end of wednesday?",
+        "Michael started with 58 golf balls. After losing 23 on tuesday, he had 58 - 23 = 35. "
+        "After losing 2 more, he had 35 - 2 = 33 golf balls. The answer is 33. #### 33",
+    ),
+    (
+        "Olivia has $23. She bought five bagels for $3 each. How much money does she have left?",
+        "Olivia had 23 dollars. 5 bagels for 3 dollars each will be 5 x 3 = 15 dollars. "
+        "So she has 23 - 15 dollars left. 23 - 15 is 8. The answer is 8. #### 8",
+    ),
+)
+
+# Official GSM8K test questions spanning multi-step arithmetic, rates, percentages, and fractions.
+GSM8K_EVAL_QUESTIONS = (
+    (
+        "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes "
+        "muffins for her friends every day with four. She sells the remainder at the farmers' market "
+        "daily for $2 per fresh duck egg. How much in dollars does she make every day at the "
+        "farmers' market?",
+        "18",
+    ),
+    (
+        "Josh decides to try flipping a house. He buys a house for $80,000 and then puts in $50,000 "
+        "in repairs. This increased the value of the house by 150%. How much profit did he make?",
+        "70000",
+    ),
+    (
+        "Kylar went to the store to buy glasses for his new apartment. One glass costs $5, but every "
+        "second glass costs only 60% of the price. Kylar wants to buy 16 glasses. How much does he "
+        "need to pay for them?",
+        "64",
+    ),
+    (
+        "John drives for 3 hours at a speed of 60 mph and then turns around because he realizes he "
+        "forgot something very important at home. He tries to get home in 4 hours but spends the "
+        "first 2 hours in standstill traffic. He spends the next half-hour driving at a speed of "
+        "30mph, before being able to drive the remaining time of the 4 hours going at 80 mph. How far "
+        "is he from home at the end of those 4 hours?",
+        "45",
+    ),
+    (
+        "Eliza's rate per hour for the first 40 hours she works each week is $10. She also receives "
+        "an overtime pay of 1.2 times her regular hourly rate. If Eliza worked for 45 hours this "
+        "week, how much are her earnings for this week?",
+        "460",
+    ),
+    (
+        "Jill gets paid $20 per hour to teach and $30 to be a cheerleading coach. If she works "
+        "50 weeks a year, 35 hours a week as a teacher and 15 hours a week as a coach, what's "
+        "her annual salary?",
+        "57500",
+    ),
+    (
+        "Melanie is a door-to-door saleswoman. She sold a third of her vacuum cleaners at the green "
+        "house, 2 more to the red house, and half of what was left at the orange house. If Melanie "
+        "has 5 vacuum cleaners left, how many did she start with?",
+        "18",
+    ),
+    (
+        "I have 10 liters of orange drink that are two-thirds water and I wish to add it to 15 liters "
+        "of pineapple drink that is three-fifths water. But as I pour it, I spill one liter of the "
+        "orange drink. How much water is in the remaining 24 liters?",
+        "15",
+    ),
+)
+
+
+def _gsm8k_8shot_messages(question):
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Solve each math problem step by step and end your final response with "
+                "'#### <number>'."
+            ),
+        }
+    ]
+    for example_question, example_answer in GSM8K_8SHOT_EXAMPLES:
+        messages.append({"role": "user", "content": f"Question: {example_question}"})
+        messages.append({"role": "assistant", "content": example_answer})
+    messages.append({"role": "user", "content": f"Question: {question}"})
+    return messages
+
+
+def _extract_gsm8k_answer(text):
+    patterns = (
+        r"####\s*\$?([-+]?\d[\d,]*(?:\.\d+)?)",
+        r"\\boxed\{\s*\$?([-+]?\d[\d,]*(?:\.\d+)?)\s*\}",
+        r"[Tt]he\s+(?:final\s+)?answer\s+is\s+\$?([-+]?\d[\d,]*(?:\.\d+)?)",
+    )
+    match = None
+    for pattern in patterns:
+        matches = list(re.finditer(pattern, text))
+        if matches:
+            match = matches[-1]
+            break
+    if not match:
+        return None
+    normalized = match.group(1).replace(",", "")
+    if "." in normalized:
+        normalized = normalized.rstrip("0").rstrip(".")
+    return normalized
+
 
 def _prompt(tokenizer, question, max_tokens=1024, *, tag=""):
     from pypto_serving.model.deepseek_v41.encoding import encode_messages
@@ -148,15 +289,32 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
     if ring_task_window:
         command.extend(["--ring-task-window", ring_task_window])
     env = os.environ.copy()
+    orig_pythonpath = env.get("PYTHONPATH", "")
     probe_dir = tmp_path / "prefix-probe"
     probe_dir.mkdir()
+    # Install the prefix/replay probe only in spawned serving workers, then
+    # restore PYTHONPATH before PyPTO probes the isolated PTOAS interpreter
+    # so sitecustomize never invalidates or bypasses the persistent JIT cache.
     (probe_dir / "sitecustomize.py").write_text(
-        "from tests.v41_prefix_probe import install\n" + f"install({str(probe_dir)!r})\n",
+        "import os, sys\n"
+        "if '--multiprocessing-fork' in sys.argv:\n"
+        "    orig = os.environ.pop('_PYPTO_V41_ORIG_PYTHONPATH', None)\n"
+        "    if orig:\n"
+        "        os.environ['PYTHONPATH'] = orig\n"
+        "    elif orig == '':\n"
+        "        os.environ.pop('PYTHONPATH', None)\n"
+        "    from tests.v41_prefix_probe import install\n"
+        f"    install({str(probe_dir)!r})\n",
         encoding="utf-8",
     )
-    env["PYTHONPATH"] = os.pathsep.join((
-        str(probe_dir), str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", ""),
-    ))
+    env["_PYPTO_V41_ORIG_PYTHONPATH"] = orig_pythonpath
+    repo_root = str(Path(__file__).resolve().parents[1])
+    pp_parts = [str(probe_dir)]
+    if repo_root not in orig_pythonpath.split(os.pathsep):
+        pp_parts.append(repo_root)
+    if orig_pythonpath:
+        pp_parts.append(orig_pythonpath)
+    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
     metrics_dir = tmp_path / "decode-metrics"
     if num_speculative_tokens:
         command.extend([
@@ -296,6 +454,69 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     results = list(pool.map(concurrent_answer, range(wave * 8, (wave + 1) * 8)))
                 print("CONCURRENT_WAVE", wave, json.dumps(results, ensure_ascii=False), flush=True)
+
+            def gsm8k_8shot_answer(item):
+                index, (gsm_question, expected) = item
+                body = {
+                    "model": MODEL_NAME,
+                    "messages": _gsm8k_8shot_messages(gsm_question),
+                    "max_tokens": 512,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "stream": False,
+                }
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                req_started = time.monotonic()
+                with OPENER.open(request, timeout=400) as response:
+                    result = json.load(response)
+                elapsed_s = round(time.monotonic() - req_started, 3)
+                choice = result["choices"][0]
+                content = choice["message"]["content"]
+                predicted = _extract_gsm8k_answer(content)
+                return {
+                    "index": index,
+                    "id": result["id"],
+                    "expected": expected,
+                    "predicted": predicted,
+                    "correct": predicted == expected,
+                    "finish_reason": choice["finish_reason"],
+                    "usage": result["usage"],
+                    "elapsed_s": elapsed_s,
+                    "answer": content,
+                }
+
+            gsm8k_started = time.monotonic()
+            with ThreadPoolExecutor(max_workers=len(GSM8K_EVAL_QUESTIONS)) as pool:
+                gsm8k_results = list(pool.map(gsm8k_8shot_answer, enumerate(GSM8K_EVAL_QUESTIONS)))
+            gsm8k_elapsed = round(time.monotonic() - gsm8k_started, 3)
+            print(
+                "GSM8K_8SHOT",
+                json.dumps(
+                    {
+                        "elapsed_s": gsm8k_elapsed,
+                        "correct": sum(item["correct"] for item in gsm8k_results),
+                        "total": len(gsm8k_results),
+                        "results": [
+                            {k: v for k, v in item.items() if k != "answer" or not item["correct"]}
+                            for item in gsm8k_results
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            for item in gsm8k_results:
+                assert item["finish_reason"] == "stop", item
+                assert item["correct"], item
+                assert item["usage"]["completion_tokens"] > 0, item
+                assert item["usage"]["total_tokens"] == (
+                    item["usage"]["prompt_tokens"] + item["usage"]["completion_tokens"]
+                ), item
             records = [json.loads(line) for path in probe_dir.glob("pages.*.jsonl")
                        for line in path.read_text(encoding="utf-8").splitlines()]
             warm_prefills = [record for record in records if record["kind"] == "prefill"]
