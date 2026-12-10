@@ -66,8 +66,6 @@ _SHAPES: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
     "hc_ffn_scale": ((3,), torch.float32),
     "hc_ffn_base": ((1,), torch.float32),
     "ffn_norm.weight": ((4,), torch.bfloat16),
-    "ffn.gate.weight": ((4, 4), torch.bfloat16),
-    "ffn.gate.bias": ((4,), torch.float32),
     # Vocabulary-sized and replicated per rank: the one tensor here that is genuinely
     # large, so the fixture keeps num_hash_layers at 1 by default.
     "ffn.gate.tid2eid": ((129280, 6), torch.int32),
@@ -171,8 +169,12 @@ _KIND_SHAPES: dict[int, dict[str, tuple[tuple[int, ...], torch.dtype]]] = {
 }
 
 
-def _shape_for(suffix: str, compress_ratio: int) -> tuple[tuple[int, ...], torch.dtype]:
+def _shape_for(suffix: str, compress_ratio: int, n_routed_experts: int) -> tuple[tuple[int, ...], torch.dtype]:
     """Look up a suffix, collapsing the expert index so one entry covers every expert."""
+    if suffix == "ffn.gate.weight":
+        return (n_routed_experts, 4), torch.bfloat16
+    if suffix == "ffn.gate.bias":
+        return (n_routed_experts,), torch.float32
     kind = _KIND_SHAPES.get(int(compress_ratio), {})
     if suffix in kind:
         return kind[suffix]
@@ -231,6 +233,46 @@ class DeepSeekCheckpoint:
 
 
 @pytest.fixture
+def dspark_drafter_checkpoint(tmp_path):
+    """Small three-layer DSpark checkpoint with distinct TP slices and expert rows."""
+    from safetensors.torch import save_file
+
+    from pypto_serving.model.deepseek_dspark.weight_spec import dspark_drafter_required_weight_names
+
+    experts, hidden, vocab = 8, 32, 16
+    bf16, fp32 = torch.bfloat16, torch.float32
+    heads = {
+        "main_proj.weight": ((hidden, 3 * hidden), bf16),
+        "main_norm.weight": ((hidden,), bf16),
+        "norm.weight": ((hidden,), bf16),
+        "markov_head.markov_w1.weight": ((vocab, 4), bf16),
+        "markov_head.markov_w2.weight": ((vocab, 4), bf16),
+        "confidence_head.proj.weight": ((1, hidden + 4), bf16),
+    }
+    shapes = {
+        "attn.wq_a.weight": (32, hidden), "attn.wq_b.weight": (128, 32), "attn.wq_b.scale": (128,),
+        "attn.wkv.weight": (32, hidden), "attn.q_norm.weight": (32,), "attn.kv_norm.weight": (32,),
+        "attn.attn_sink": (4,), "attn.wo_b.weight": (hidden, 128), "attn.wo_b.scale": (hidden,),
+        "attn_norm.weight": (hidden,), "ffn_norm.weight": (hidden,), "ffn.gate.weight": (experts, hidden),
+        "ffn.gate.tid2eid": (vocab, 6), "hc_attn_base": (24,), "hc_ffn_base": (24,),
+    }
+    tensors = {}
+    for seed, name in enumerate(dspark_drafter_required_weight_names(experts)):
+        suffix = name.split(".", 2)[2]
+        if suffix in heads:
+            shape, dtype = heads[suffix]
+        else:
+            shape, dtype = _shape_for(suffix, 0, experts)
+            if ".experts." in suffix or ".shared_experts." in suffix:
+                shape = (32, 32) if suffix.endswith(".weight") else (32,)
+            else:
+                shape = shapes.get(suffix, shape)
+        tensors[name] = _filled(shape, dtype, seed)
+    save_file(tensors, str(tmp_path / "drafter.safetensors"))
+    return tmp_path, dict.fromkeys(tensors, "drafter.safetensors")
+
+
+@pytest.fixture
 def deepseek_checkpoint(tmp_path):
     """Write a synthetic DeepSeekV4 checkpoint and return a handle to it.
 
@@ -273,7 +315,7 @@ def deepseek_checkpoint(tmp_path):
             tensors: dict[str, torch.Tensor] = {}
             for index, name in enumerate(names):
                 assert name.startswith(prefix), f"unexpected layer tensor name {name!r}"
-                shape, dtype = _shape_for(name[len(prefix) :], int(ratio))
+                shape, dtype = _shape_for(name[len(prefix) :], int(ratio), n_routed_experts)
                 tensors[name] = _filled(shape, dtype, seed * 1000 + index)
             filename = f"layer-{layer_id:05d}.safetensors"
             save_file(tensors, str(model_dir / filename))
@@ -306,10 +348,10 @@ def deepseek_checkpoint(tmp_path):
                 "norm.weight",
             )
             for index, name in enumerate(layer_names):
-                shape, dtype = _shape_for(name[len("mtp.0.") :], 0)
+                shape, dtype = _shape_for(name[len("mtp.0.") :], 0, n_routed_experts)
                 mtp[name] = _filled(shape, dtype, 90_000 + index)
             for index, suffix in enumerate(extras):
-                shape, dtype = _shape_for(suffix, 0)
+                shape, dtype = _shape_for(suffix, 0, n_routed_experts)
                 mtp[f"mtp.0.{suffix}"] = _filled(shape, dtype, 95_000 + index)
             save_file(mtp, str(model_dir / "mtp.safetensors"))
             weight_map.update({name: "mtp.safetensors" for name in mtp})
