@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
@@ -75,6 +76,40 @@ def test_default_rebalance_covers_all_layers():
     loads[:, :, 0] = 100.0
     plan = plan_rebalance(base, loads, config, expert_bytes=100)
     assert plan is not None and len(plan.layers) == 3
+
+
+def test_layer_cooldown_expires_after_an_all_layer_commit(monkeypatch):
+    from pypto_serving.model.common.eplb import controller as controller_module
+
+    base = Placement.initial(layers=2, logical_experts=8, ranks=4, redundant_experts=4)
+    config = enabled(num_redundant_experts=4, max_migration_bytes=10**12, min_relative_gain=0,
+                     layer_cooldown_rebalances=2)
+    controller = EplbController(base, config, expert_bytes=100)
+    blocked = []
+    original = controller_module.plan_rebalance
+
+    def spy(plan_base, history, plan_config, **kwargs):
+        blocked.append(kwargs["blocked_layers"])
+        return original(plan_base, history, plan_config, **kwargs)
+
+    monkeypatch.setattr(controller_module, "plan_rebalance", spy)
+
+    def opportunity(hot_expert):
+        # Stand in for a filled window; take_ready_plan only reads these two fields.
+        loads = np.full((2, 2, 8), 10.0)
+        loads[:, :, hot_expert] = 100.0
+        controller._ready_history = loads
+        controller._ready_at = monotonic()
+        return controller.take_ready_plan()
+
+    plan = opportunity(0)
+    assert plan is not None and len(plan.layers) == 2
+    controller.committed(plan)
+    # Every layer moved, so no further commit can advance the cooldown by itself.
+    assert opportunity(1) is None and blocked[-1] == frozenset({0, 1})
+    assert opportunity(1) is None and blocked[-1] == frozenset({0, 1})
+    # Two opportunities later the cooldown has aged out and planning resumes.
+    assert opportunity(1) is not None and blocked[-1] == frozenset()
 
 
 def test_balanced_layers_skip_search_when_the_gain_bound_cannot_pass(monkeypatch):

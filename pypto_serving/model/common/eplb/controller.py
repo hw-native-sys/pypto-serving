@@ -45,7 +45,11 @@ class EplbController:
         self._validated_plan: RebalancePlan | None = None
         self._selected_steps = 0
         self._last_dispatch_id = -1
-        self._commit_index = 0
+        # Counts rebalance opportunities rather than successful commits, so a
+        # layer cooldown keeps ageing while every layer is blocked and no
+        # commit can advance it.
+        self._opportunity_index = 0
+        self._validated_opportunity = 0
         self._layer_commit: dict[int, int] = {}
         self._ready_history: np.ndarray | None = None
         self._ready_at = 0.0
@@ -139,13 +143,17 @@ class EplbController:
             sampled_at = self._ready_at
             self._ready_history = None
             base = self._placement
+            if history is None:
+                return None
+            # One rebalance opportunity: the policy runs against a fresh window
+            # whether or not it finds a plan.
+            self._opportunity_index += 1
+            opportunity = self._opportunity_index
             cooldown = self.config.layer_cooldown_rebalances
             blocked = frozenset(
                 layer for layer, index in self._layer_commit.items()
-                if cooldown and self._commit_index - index <= cooldown
+                if cooldown and opportunity - index <= cooldown
             )
-        if history is None:
-            return None
         plan = plan_rebalance(base, history, self.config, expert_bytes=self.expert_bytes,
                               blocked_layers=blocked)
         with self._lock:
@@ -156,6 +164,7 @@ class EplbController:
                 # The planner checked the complete immutable move set against this base.
                 plan = replace(plan, sampled_at=sampled_at)
                 self._validated_plan = plan
+                self._validated_opportunity = opportunity
             return plan
 
     def has_ready_history(self) -> bool:
@@ -191,9 +200,8 @@ class EplbController:
             self._validate_locked(plan)
             self._placement = plan.target
             self._validated_plan = None
-            self._commit_index += 1
             for move in plan.layers:
-                self._layer_commit[move.layer_id] = self._commit_index
+                self._layer_commit[move.layer_id] = self._validated_opportunity
             self._window.clear()
             self._rank_loads.clear()
             self._ready_history = None
