@@ -254,7 +254,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
     if not model_path or not Path(model_path).is_dir():
         pytest.fail("PYPTO_DSV41_MODEL_DIR is not set to a model directory")
     model_dir = Path(model_path)
-    prefill_tokens = int(os.environ.get("PYPTO_DSV41_PREFILL_TOKENS", "1024"))
+    prefill_tokens = int(os.environ.get("PYPTO_DSV41_PREFILL_TOKENS", "4096"))
     assert 128 <= prefill_tokens <= 4096
     max_batched_tokens = int(os.environ.get("PYPTO_DSV41_MAX_BATCHED_TOKENS", str(prefill_tokens)))
     assert prefill_tokens <= max_batched_tokens <= 4096
