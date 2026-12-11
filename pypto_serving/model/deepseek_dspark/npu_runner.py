@@ -1703,6 +1703,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
         logger.info("[init_kv_cache] preparing DSpark worker and resident weights ...")
         self._ensure_l3_shared_buffers(record)
+        if self._compiled.prefill is not None and self._prefill_task_args is not None:
+            from pypto_serving.model.deepseek_dspark.task_args import materialize_prefill_scratch
+
+            with profile_span("DSparkModelRunner.prepare.prefill_scratch", cat="executor"):
+                materialize_prefill_scratch(self, self._prefill_task_args)
         self._cache_group_num_blocks = self._compute_kv_cache_pages(runtime)
         self._initialize_decode_table_rows()
         try:
@@ -2745,11 +2750,12 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         shards = []
         allocation_options = (self.runtime_extension.allocation_options(scope, name)
                               if self.runtime_extension is not None else {})
+        initial_shard = torch.full(full_shape[1:], init_value, dtype=dtype)
         try:
             for worker_id in worker_ids:
                 shards.append(
                     worker.alloc_tensor(
-                        full_shape[1:], dtype, init=torch.full(full_shape[1:], init_value, dtype=dtype),
+                        full_shape[1:], dtype, init=initial_shard,
                         worker_id=worker_id, **allocation_options,
                     )
                 )

@@ -220,6 +220,13 @@ def _prefill_scratch_sources(runner: DSparkModelRunner) -> dict[str, Any]:
     }
 
 
+def materialize_prefill_scratch(runner: DSparkModelRunner, task_args: TaskArgs) -> None:
+    """Reserve device scratch before sizing KV pools and accepting requests."""
+    for name, allocate in _prefill_scratch_sources(runner).items():
+        if name in task_args.names and name not in task_args.tensors:
+            allocate()
+
+
 def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
     """Build the ``TaskArgs`` for the packed ``l3_prefill_fwd`` dispatch."""
     layout = runner._compiled.layout
