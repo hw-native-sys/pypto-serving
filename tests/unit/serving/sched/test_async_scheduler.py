@@ -1106,7 +1106,8 @@ def test_preempted_request_replays_emitted_tokens_before_sampling_again(async_sc
     core._worker_known_req_ids = {request.request_id}
     first = scheduler.schedule()
     first_cmd = core._build_step_command(first, finished_ids=[request.request_id])
-    assert first_cmd.new_requests[0].prompt_token_ids == [1, 2, 7, 8]
+    assert first_cmd.new_requests[0].prompt_token_ids == []
+    assert first_cmd.new_requests[0].prompt_length == 4
     assert first_cmd.new_requests[0].initial_output_tokens == 2
     assert first_cmd.prefill_requests[0].chunk_tokens == [1, 2]
     assert request.num_prompt_tokens == 2
