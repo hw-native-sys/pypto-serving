@@ -1485,6 +1485,7 @@ class KvCacheManager:
         request_id: str,
         valid_from: dict[str, int] | None = None,
         checkpoint_boundary: int | None = None,
+        allocated_tokens: int | None = None,
     ) -> dict[str, int]:
         """Publish confirmed pages using the exact table used by one step.
 
@@ -1518,16 +1519,22 @@ class KvCacheManager:
             if pool.spec.is_checkpoint_state:
                 start = max(start, max(0, checkpoint_boundary - pool.spec.sliding_window)
                             // pool.spec.spec.token_capacity)
-                # A snapshot may already have wrapped beyond the checkpoint.
-                capacity = pool.spec.spec.token_capacity
-                start = max(start, (num_computed_tokens + capacity - 1) // capacity - len(block_ids))
             if valid_from is not None:
                 token_capacity = pool.spec.spec.token_capacity
                 start = max(start, (valid_from.get(name, 0) + token_capacity - 1) // token_capacity)
             if pool.spec.sliding_window is not None:
                 if completed and not block_ids:
                     raise RuntimeError(f"Cache group {name!r} has an empty scheduled table")
-                start = max(start, completed - len(block_ids))
+                # A rolling snapshot may already have wrapped for a partial or
+                # speculative tail block beyond ``completed``.
+                capacity = pool.spec.spec.token_capacity
+                snapshot_tokens = (
+                    int(num_computed_tokens)
+                    if allocated_tokens is None
+                    else max(int(num_computed_tokens), int(allocated_tokens))
+                )
+                allocated = (snapshot_tokens + capacity - 1) // capacity
+                start = max(start, allocated - len(block_ids))
 
             for index in range(start, completed):
                 slot = index if pool.spec.sliding_window is None else index % len(block_ids)
@@ -1712,7 +1719,7 @@ class KvCacheManager:
         table_size = min(target, pool.spec.max_blocks_per_seq)
         missing = max(0, table_size - len(owned))
         missing += sum(block is None for block in owned[:table_size])
-        if not owned:
+        if not owned or not pool.spec.prefix_cacheable:
             return missing
         # A complete ring traversal already covers every possible COW slot.
         ring = pool.spec.max_blocks_per_seq
@@ -1899,10 +1906,12 @@ class KvCacheManager:
                     initialized.add(slot)
 
             previous = pool.request_logical_blocks.get(request_id, 0)
-            if pool.spec.sliding_window is not None:
+            if pool.spec.sliding_window is not None and pool.spec.prefix_cacheable:
                 # A cold external fill needs one final ring mapping, not a
                 # replay of every historical wrap. Fresh/sparse slots already
                 # have empty pages; rotate each existing destination at most once.
+                # Non-cacheable private rolling scratch (e.g. V4.1 window) keeps
+                # its dedicated pages in place across chunks and decode steps.
                 for logical_block in range(max(previous, target - table_size,
                                                pool.spec.max_blocks_per_seq), target):
                     slot = logical_block % pool.spec.max_blocks_per_seq

@@ -1312,6 +1312,9 @@ class Scheduler:
                         request_id=request.request_id,
                         valid_from=request.group_cache_valid_from,
                         checkpoint_boundary=request.group_checkpoint_boundary,
+                        allocated_tokens=(
+                            confirmed_tokens + self._speculative_tokens_for(request, scheduled)
+                        ),
                     )
                 )
                 self.kv_cache_manager.checkpoint_writer.complete(
