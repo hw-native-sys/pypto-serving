@@ -19,6 +19,7 @@ resident bank without ever materialising the other ranks' experts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -303,7 +304,7 @@ class V41DSparkWeightContract:
         }
 
 
-    def _load_layer_for_rank(self, layer: int) -> dict[str, torch.Tensor]:
+    def _load_layer_for_rank(self, layer: int, *, session=None) -> dict[str, torch.Tensor]:
         """Read the non-expert tensors for one draft layer.
 
         ``load_layer`` is kept as the shape-contract/debugging API and reads
@@ -324,9 +325,11 @@ class V41DSparkWeightContract:
         prefix = f"mtp.{layer}."
         names = [prefix + suffix for suffix in DSPARK_LAYER_SOURCE_TO_ABI]
         self.loader.store.require(names)
+        if session is not None and hasattr(session, "load_many"):
+            return session.load_many(names)
         return self.loader.store.load_many(names)
 
-    def _load_expert_for_rank(self, layer: int, expert: int) -> dict[str, torch.Tensor]:
+    def _load_expert_for_rank(self, layer: int, expert: int, *, session=None) -> dict[str, torch.Tensor]:
         """Read one EP-local expert's three projections and scales."""
         ep_size = int(getattr(self.loader, "ep_size", 1))
         ep_rank = int(getattr(self.loader, "ep_rank", 0))
@@ -340,19 +343,16 @@ class V41DSparkWeightContract:
         prefix = f"mtp.{layer}.ffn.experts.{expert}."
         names = [prefix + suffix for suffix in DSPARK_EXPERT_SOURCE_TO_ABI]
         self.loader.store.require(names)
+        if session is not None and hasattr(session, "load_many"):
+            return session.load_many(names)
         return self.loader.store.load_many(names)
 
-    def load_layer_packed(self, layer: int) -> V41DSparkLayerWeights:
-        """Pack one EP-local draft layer for ``l3_dspark_drafter``.
-
-        The returned tensors have no leading EP or draft-layer axis.  The
-        caller is expected to copy them into a resident ``[EP, 3, ...]`` bank.
-        Native FP8 projections retain their E4M3 payload and receive the
-        physical E8M0 scale order required by the lib.  Routed MXFP4 payloads
-        are tile-reordered without float expansion, and their scales are
-        merged into one MX_B_NN matrix across the local experts.
-        """
-        layer_raw = self._load_layer_for_rank(layer)
+    def load_layer_shared_packed(self, layer: int) -> dict[str, torch.Tensor]:
+        """Pack the TP1-replicated non-expert tensors for one draft layer."""
+        store = self.loader.store
+        ctx = store.slice_session() if hasattr(store, "slice_session") else nullcontext()
+        with ctx as session:
+            layer_raw = self._load_layer_for_rank(layer, session=session)
         expected = self._layer_source_shapes()
         prefix = f"mtp.{layer}."
 
@@ -419,45 +419,76 @@ class V41DSparkWeightContract:
         )
         for obsolete in ("wq_a", "wq_a_scale", "q_norm_weight", "wq_b", "wq_b_scale"):
             result.pop(obsolete)
+        del layer_raw
+        return result
 
-        local_count = self.n_routed_experts // int(self.loader.ep_size)
+    def load_layer_routed_packed(self, layer: int) -> dict[str, torch.Tensor]:
+        """Pack this EP rank's local routed experts for one draft layer."""
+        if type(layer) is not int or layer not in range(DSPARK_DRAFT_LAYERS):
+            raise ValueError("DSpark draft layer must be one of 0, 1 or 2")
+        ep_size = getattr(self.loader, "ep_size", 1)
+        ep_rank = getattr(self.loader, "ep_rank", 0)
+        if type(ep_size) is not int or ep_size <= 0 or type(ep_rank) is not int:
+            raise ValueError("DSpark packer requires a rank-aware V41WeightLoader")
+        if ep_rank < 0 or ep_rank >= ep_size or self.n_routed_experts % ep_size:
+            raise ValueError("DSpark routed experts must divide the selected EP world")
+        if getattr(self.loader, "tp_size", 1) != 1:
+            raise ValueError("V4.1 DSpark drafter packing currently requires TP1")
+
+        local_count = self.n_routed_experts // ep_size
+        first = ep_rank * local_count
         routed_values: dict[str, list[torch.Tensor]] = {
             name: [] for name in DSPARK_EXPERT_SOURCE_TO_ABI.values()
         }
-        for expert in range(
-            int(self.loader.ep_rank) * local_count,
-            (int(self.loader.ep_rank) + 1) * local_count,
-        ):
-            expert_raw = self._load_expert_for_rank(layer, expert)
-            for suffix, abi_name in DSPARK_EXPERT_SOURCE_TO_ABI.items():
-                value = expert_raw[f"mtp.{layer}.ffn.experts.{expert}.{suffix}"]
-                if self.loader.native_moe:
-                    if suffix.endswith(".weight"):
-                        scale = expert_raw[f"mtp.{layer}.ffn.experts.{expert}.{suffix.removesuffix('.weight')}.scale"]
-                        packed, packed_scale = pack_native_expert(
-                            value, scale, is_w2=suffix == "w2.weight",
-                        )
+        store = self.loader.store
+        ctx = store.slice_session() if hasattr(store, "slice_session") else nullcontext()
+        with ctx as session:
+            for expert in range(first, first + local_count):
+                expert_raw = self._load_expert_for_rank(layer, expert, session=session)
+                for suffix, abi_name in DSPARK_EXPERT_SOURCE_TO_ABI.items():
+                    value = expert_raw[f"mtp.{layer}.ffn.experts.{expert}.{suffix}"]
+                    if self.loader.native_moe:
+                        if suffix.endswith(".weight"):
+                            scale = expert_raw[
+                                f"mtp.{layer}.ffn.experts.{expert}.{suffix.removesuffix('.weight')}.scale"
+                            ]
+                            packed, packed_scale = pack_native_expert(
+                                value, scale, is_w2=suffix == "w2.weight",
+                            )
+                            routed_values[abi_name].append(packed)
+                            routed_values[abi_name + "_scale"].append(packed_scale)
+                    elif suffix.endswith(".weight"):
+                        packed = pack_fp4_tiles(value)
                         routed_values[abi_name].append(packed)
-                        routed_values[abi_name + "_scale"].append(packed_scale)
-                elif suffix.endswith(".weight"):
-                    packed = pack_fp4_tiles(value)
-                    routed_values[abi_name].append(packed)
-                else:
-                    # The scale source is [N, K/32].  Keep each expert's
-                    # packed scale until merging the flattened K-group axis.
-                    scale = value.view(torch.uint8).T.contiguous()
-                    routed_values[abi_name].append(
-                        _pack_expert_scale(scale, value.dtype)
-                    )
-            del expert_raw
-        del layer_raw
+                    else:
+                        # The scale source is [N, K/32].  Keep each expert's
+                        # packed scale until merging the flattened K-group axis.
+                        scale = value.view(torch.uint8).T.contiguous()
+                        routed_values[abi_name].append(
+                            _pack_expert_scale(scale, value.dtype)
+                        )
+                del expert_raw
+        result: dict[str, torch.Tensor] = {}
         for name, values in routed_values.items():
             # MX_B_NN puts output blocks before expert/K-group, so packed
             # per-expert scales must be reordered when combining experts.
             result[name] = (stack_expert_scales(values, native_moe=self.loader.native_moe)
                             if name.endswith("_scale")
                             else torch.stack(values, dim=0).contiguous())
+        return result
 
+    def load_layer_packed(self, layer: int) -> V41DSparkLayerWeights:
+        """Pack one EP-local draft layer for ``l3_dspark_drafter``.
+
+        The returned tensors have no leading EP or draft-layer axis.  The
+        caller is expected to copy them into a resident ``[EP, 3, ...]`` bank.
+        Native FP8 projections retain their E4M3 payload and receive the
+        physical E8M0 scale order required by the lib.  Routed MXFP4 payloads
+        are tile-reordered without float expansion, and their scales are
+        merged into one MX_B_NN matrix across the local experts.
+        """
+        result = self.load_layer_shared_packed(layer)
+        result.update(self.load_layer_routed_packed(layer))
         return V41DSparkLayerWeights(tensors=result, routed_experts={})
 
 
