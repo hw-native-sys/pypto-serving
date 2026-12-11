@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,7 +22,7 @@ import torch
 from pypto_serving.config.types import EplbConfig
 from pypto_serving.model.common.eplb.controller import EplbController
 from pypto_serving.model.common.eplb.plan import RebalancePlan, layer_move_plan, validate_plan
-from pypto_serving.model.common.eplb.policy import balance_layer, objective, plan_rebalance
+from pypto_serving.model.common.eplb.policy import _retain_rank_slots, balance_layer, objective, plan_rebalance
 from pypto_serving.model.common.eplb.state import LoadSample, Placement
 from pypto_serving.model.common.eplb.transfer import EXPERT_TENSORS, ExpertBankLayout
 from pypto_serving.model.deepseek_dspark.weight_spec import dspark_expert_parallel
@@ -41,6 +42,8 @@ def enabled(**kwargs):
     {"balance_drafter": True}, {"transfer_backend": "host_staged"}, {"policy": "unknown"},
     {"maintenance_workspace_bytes": -1}, {"max_maintenances_per_minute": -1},
     {"first_rebalance_layers": -1},
+    {"max_layers_per_rebalance": 0}, {"max_layers_per_rebalance": False},
+    {"max_layers_per_rebalance": 1.5},
     {"maintenance_workspace_bytes": True}, {"max_maintenances_per_minute": 1.5},
     {"layer_cooldown_rebalances": -1}, {"layer_cooldown_rebalances": True},
     {"layer_cooldown_rebalances": 1.5},
@@ -63,6 +66,50 @@ def test_role_and_topology_contract():
     with pytest.raises(ValueError, match="capacity"):
         enabled(num_redundant_experts=1).validate_topology(
             logical_experts=256, ranks=16, tp_size=4, execution_role="mixed")
+
+
+def test_default_rebalance_covers_all_layers():
+    config = enabled()
+    assert config.max_layers_per_rebalance is None
+    base = Placement.initial(layers=3, logical_experts=8, ranks=4, redundant_experts=4)
+    loads = np.full((2, 3, 8), 10.0)
+    loads[:, :, 0] = 100.0
+    plan = plan_rebalance(base, loads, config, expert_bytes=100)
+    assert plan is not None and len(plan.layers) == 3
+
+
+def test_layer_cooldown_expires_after_an_all_layer_commit(monkeypatch):
+    from pypto_serving.model.common.eplb import controller as controller_module
+
+    base = Placement.initial(layers=2, logical_experts=8, ranks=4, redundant_experts=4)
+    config = enabled(num_redundant_experts=4, max_migration_bytes=10**12, min_relative_gain=0,
+                     layer_cooldown_rebalances=2)
+    controller = EplbController(base, config, expert_bytes=100)
+    blocked = []
+    original = controller_module.plan_rebalance
+
+    def spy(plan_base, history, plan_config, **kwargs):
+        blocked.append(kwargs["blocked_layers"])
+        return original(plan_base, history, plan_config, **kwargs)
+
+    monkeypatch.setattr(controller_module, "plan_rebalance", spy)
+
+    def opportunity(hot_expert):
+        # Stand in for a filled window; take_ready_plan only reads these two fields.
+        loads = np.full((2, 2, 8), 10.0)
+        loads[:, :, hot_expert] = 100.0
+        controller._ready_history = loads
+        controller._ready_at = monotonic()
+        return controller.take_ready_plan()
+
+    plan = opportunity(0)
+    assert plan is not None and len(plan.layers) == 2
+    controller.committed(plan)
+    # Every layer moved, so no further commit can advance the cooldown by itself.
+    assert opportunity(1) is None and blocked[-1] == frozenset({0, 1})
+    assert opportunity(1) is None and blocked[-1] == frozenset({0, 1})
+    # Two opportunities later the cooldown has aged out and planning resumes.
+    assert opportunity(1) is not None and blocked[-1] == frozenset()
 
 
 def test_balanced_layers_skip_search_when_the_gain_bound_cannot_pass(monkeypatch):
@@ -152,7 +199,7 @@ def test_initial_placement_spreads_redundant_copies_across_ranks():
 
 
 @pytest.mark.parametrize("ranks", [2, 8, 16])
-def test_single_replica_load_sample_uses_the_submitted_inverse_after_rebalance(ranks):
+def test_single_replica_load_sample_uses_the_submitted_layout_after_rebalance(ranks):
     mapping = np.stack([np.roll(np.arange(32), shift) for shift in (0, 7, 19)])
     layout = Placement.from_map(mapping, logical_experts=32, ranks=ranks, generation=1)
     logical = np.arange(96).reshape(3, 32)
@@ -182,6 +229,15 @@ def test_cycle_and_replica_plan_preserves_all_six_weight_tensors():
     validate_plan(base, plan, expert_bytes=96, max_layers=1, max_migration_bytes=10000)
     old_ids = base.physical_to_logical[0].reshape(3, 3)
     new_ids = target.physical_to_logical[0].reshape(3, 3)
+    layout = ExpertBankLayout(3, 1, 3, (4,) * 6, (1, 4, 1, 4, 1, 4))
+    routes, installs = layout.controls(move)
+    reconstructed = old_ids.copy()
+    for rank in range(base.ranks):
+        for src, dest, slot in routes[rank, 1:1 + int(routes[rank, 0, 0])].tolist():
+            reconstructed[dest, slot] = old_ids[rank, src]
+        np.testing.assert_array_equal(installs[rank, 1:1 + int(installs[rank, 0])],
+                                      np.flatnonzero(move.changed[rank]))
+    np.testing.assert_array_equal(reconstructed, new_ids)
     for index, name in enumerate(EXPERT_TENSORS):
         dtype = np.float32 if "scale" in name else np.int8
         bank = (old_ids[:, :, None] * 7 + np.arange(4) + index).astype(dtype)
@@ -270,6 +326,47 @@ def test_layer_gain_bound_does_not_hide_a_smaller_plan_that_fits_the_budget():
     assert objective(history[:, 1], plan.target.physical_to_logical[1], 4) == 10
 
 
+def test_actual_rank_balance_sums_layer_peaks_before_aggregating_steps(caplog):
+    placement = Placement.initial(layers=2, logical_experts=4, ranks=2)
+    controller = EplbController(placement, enabled(), expert_bytes=1, execution_role="decode")
+    caplog.set_level("DEBUG", logger="pypto_serving.model.common.eplb.controller")
+    for i, by_rank in enumerate(([[9, 1], [3, 5]], [[2, 8], [4, 4]]), start=1):
+        counts = np.zeros((2, 2, 2), dtype=np.int64)
+        counts[:, :, 0] = by_rank
+        assert controller.record(LoadSample(i, "decode", placement, counts))
+    assert "rank_tokens=10,8 layer_peak_sum=14" in caplog.text
+    assert "rank_tokens=10,8 layer_peak_sum=12" in caplog.text
+    assert "actual_balance=0.6923 rank_tokens=20,16" in caplog.text
+
+
+def test_only_reduce_samples_that_reach_a_planning_window(monkeypatch):
+    layout = Placement.initial(layers=1, logical_experts=4, ranks=2)
+    controller = EplbController(layout, enabled(step_interval=5), expert_bytes=1, execution_role="decode")
+    reduced = []
+    original = LoadSample.logical_counts
+
+    def reduce_sample(sample):
+        reduced.append(sample.dispatch_id)
+        return original(sample)
+
+    histories = []
+
+    def observe_plan(base, history, config, **kwargs):
+        histories.append(history.copy())
+
+    monkeypatch.setattr(LoadSample, "logical_counts", reduce_sample)
+    monkeypatch.setattr("pypto_serving.model.common.eplb.controller.plan_rebalance", observe_plan)
+    for dispatch_id in range(1, 12):
+        phase = "prefill" if dispatch_id == 3 else "decode"
+        counts = np.full((2, 1, 2), dispatch_id)
+        sample = LoadSample(dispatch_id, phase, layout, counts)
+        assert controller.record(sample) == (phase == "decode")
+        assert not controller.record(sample)
+        controller.take_ready_plan()
+    assert reduced == [5, 6, 10, 11]
+    np.testing.assert_array_equal(np.stack(histories)[:, :, 0, 0], [[5, 6], [10, 11]])
+
+
 def test_controller_phase_once_only_and_generation_publication():
     base = Placement.initial(layers=1, logical_experts=8, ranks=4, redundant_experts=4)
     config = enabled(num_redundant_experts=4)
@@ -324,24 +421,71 @@ def test_resident_weight_budget_includes_scales_and_rejects_bad_bank_geometry():
     layout = ExpertBankLayout.inspect(banks, placement)
     assert layout.expert_bytes == 25_198_592
     assert layout.receive_bytes_per_rank == 428_376_064
-    sources, changed = layout.controls(None)
-    assert sources.shape == (16, 16, 17, 2) and sources.dtype == torch.int32
-    assert changed.shape == (16, 16, 17) and not changed.any()
+    routes, installs = layout.controls(None)
+    assert routes.shape == (16, 273, 3) and routes.dtype == torch.int32
+    assert installs.shape == (16, 18) and not installs.any() and not routes.any()
     banks["routed_w2_scale"].full_shape = (16, 43 * 17, 2048)
     with pytest.raises(ValueError, match="geometry"):
         ExpertBankLayout.inspect(banks, placement)
 
 
 def test_policy_prefers_gain_per_migrated_byte():
-    # Layer 0 has the slightly larger gain but moves 600 bytes; layer 1 returns
-    # nearly the same gain for half the payload and must be chosen instead.
+    # Rank relabeling makes the layer 0 payload smaller while retaining its
+    # larger gain, so the actual migration efficiency selects layer 0.
     base = Placement.initial(layers=2, logical_experts=8, ranks=4)
     history = np.array([[[53, 26, 96, 88, 18, 50, 93, 84],
                          [70, 63, 4, 74, 47, 9, 24, 54]]], dtype=float)
     plan = plan_rebalance(base, history, enabled(first_rebalance_layers=1), expert_bytes=100)
     assert plan is not None
+    assert [move.layer_id for move in plan.layers] == [0]
+    assert plan.layers[0].payload_bytes == 400
+
+
+def test_rank_relabeling_preserves_target_objective_and_existing_slots():
+    old = np.array([0, 1, 2, 3, 4, 5])
+    target = np.array([3, 4, 5, 0, 1, 2])
+    retained = _retain_rank_slots(old, target, ranks=2)
+    assert np.array_equal(retained, old)
+    history = np.array([[10, 20, 30, 40, 50, 60]], dtype=float)
+    assert objective(history, retained, 2) == objective(history, target, 2)
+
+
+def test_absolute_gain_bound_does_not_discard_a_more_efficient_swap():
+    base = Placement.initial(layers=2, logical_experts=8, ranks=2)
+    history = np.array([[[17, 16, 4, 4, 11, 8, 1, 4], [15, 5, 7, 11, 4, 13, 5, 4]]])
+    config = enabled(first_rebalance_layers=1, max_migration_bytes=100, min_relative_gain=.05)
+    plan = plan_rebalance(base, history, config, expert_bytes=1)
     assert [move.layer_id for move in plan.layers] == [1]
-    assert plan.layers[0].payload_bytes == 300
+    assert plan.payload_bytes == 2
+
+
+@pytest.mark.parametrize("policy", ["temporal_greedy", "cumulative_greedy"])
+def test_budgeted_selection_matches_independent_per_layer_search(policy):
+    rng = np.random.default_rng(402)
+    for redundant in (0, 2):
+        base = Placement.initial(layers=5, logical_experts=8, ranks=2, redundant_experts=redundant)
+        for _ in range(20):
+            history = rng.integers(0, 24, size=(3, 5, 8))
+            loads = history if policy == "temporal_greedy" else history.sum(axis=0, keepdims=True)
+            config = enabled(policy=policy, max_migration_bytes=int(rng.integers(2, 13)),
+                             max_layers_per_rebalance=2, first_rebalance_layers=0)
+            candidates = []
+            for layer, old in enumerate(base.physical_to_logical):
+                new = balance_layer(loads[:, layer], old, ranks=2)
+                before = objective(loads[:, layer], old, 2)
+                gain = before - objective(loads[:, layer], new, 2)
+                if gain > 0 and gain >= before * config.min_relative_gain:
+                    size = np.count_nonzero(old != new)
+                    candidates.append((-gain / size, -gain, layer, size))
+            expected = []
+            remaining = config.max_migration_bytes
+            for _, _, layer, size in sorted(candidates):
+                if size <= remaining and len(expected) < config.max_layers_per_rebalance:
+                    expected.append(layer)
+                    remaining -= size
+            plan = plan_rebalance(base, history, config, expert_bytes=1)
+            assert ([] if plan is None else [move.layer_id for move in plan.layers]) == expected
+            assert (0 if plan is None else plan.payload_bytes) == config.max_migration_bytes - remaining
 
 
 def test_plan_reports_the_target_rank_balance():

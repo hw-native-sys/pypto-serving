@@ -92,9 +92,9 @@ across EP ranks. Redundant slots consume additional device memory. Set
 the example permits up to 16 GiB and is not a recommended memory sizing value.
 
 By default, EPLB collects decode loads over a 128-step window and considers
-rebalancing every 1024 collected steps, with at most one layer per rebalance
-(the first rebalance may cover more, see below) and a minimum relative gain of
-0.05. `--eplb-config` accepts these operator fields: `num_redundant_experts`,
+rebalancing every 1024 collected steps, allowing every candidate layer that fits
+the gain and migration-byte budgets in one rebalance, with a minimum relative
+gain of 0.05. `--eplb-config` accepts these operator fields: `num_redundant_experts`,
 `window_size`, `step_interval`, `max_migration_bytes`, `load_collection_phase`
 (`prefill` or `decode`), `min_relative_gain`, and `policy` (`temporal_greedy`
 or `cumulative_greedy`). Sampling stride, layer budgets, cooldowns and safety
@@ -132,9 +132,10 @@ A migrated layer is skipped for a few subsequent rebalance opportunities (two
 by default) so sampling noise cannot re-migrate the same layer every window.
 
 The initial placement keeps one base copy of every expert and spreads the
-redundant copies across ranks. The first rebalance covers up to 16 layers
-instead of the usual one, so cold start converges sooner; it still respects
-`max_migration_bytes`, so raise the byte budget if 16 layers do not fit.
+redundant copies across ranks. The default first rebalance uses the same
+all-layer policy as later rebalances and still respects `max_migration_bytes`.
+Set the internal `max_layers_per_rebalance` or `first_rebalance_layers` tuning
+fields when a deployment needs a smaller maintenance unit.
 Prefill dispatches are far rarer than
 decode dispatches, so a prefill executor with a long `step_interval` may
 collect only one plan during a short run; use a shorter interval for prefill or
@@ -143,6 +144,17 @@ enable EPLB only on decode.
 Serving and pypto-lib must both include the matching EPLB ABI. Maintenance drains
 in-flight outputs before migrating expert weights and scales, then publishes the
 new placement. A failed installation stops subsequent compute on that executor.
+
+In a two-node EP16 W8A8 benchmark with TP4/DP4, K7 and 64 concurrent requests,
+Decode moved 238.43 GB across 43 layers under a 275 GiB migration budget.
+Planning took 3.235 s in the background. The maintenance pause lasted 2.923 s,
+including 2.633 s for weight transfer and 0.096 s to drain outputs.
+Each run replayed two batches of 512 requests with 128 input and 128 output
+tokens per request. The full-layer run delivered 333.23 and 320.92 output
+tokens/s, with one migration in the second batch. The fixed-layout EPLB
+control delivered 349.76 and 336.62 output tokens/s. Each configuration ran
+once. The throughput difference before migration limits what these measurements
+can establish about the effect of the new layout.
 
 ## Verify
 

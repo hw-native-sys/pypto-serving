@@ -1,6 +1,6 @@
 # EPLB with prefill/decode disaggregation
 
-The fixed EP16 P TP4 / D TP1 check with EPLB on both nodes passed all 24 requests against
+The EP16 P TP4 / D TP1 stress check with EPLB on both nodes passed all 24 requests against
 the disabled reference, with 11 Prefill and 57 Decode commits during the check.
 Eight repeats of each of three prompts produced identical text. Streaming
 cancellation retired the source pin and destination reservation, subsequent
@@ -196,6 +196,28 @@ execution and can overestimate recoverable savings. It is a scheduling heuristic
 not evidence of net benefit. The first migration has no measured pause history.
 Production tuning requires separate measurements on P and D.
 
+After selecting the target expert set for a layer, the CPU planner solves a
+rank assignment that maximizes retained expert slots. It then places retained
+experts in their previous slots. Rank relabeling leaves the predicted load
+objective unchanged and reduces the payload accounted by `layer_move_plan`.
+
+Each source rank walks its own list of changed slots. Up to eight workers
+share the outgoing copies. The rank signals its peers after all six tensors
+for every outgoing slot have reached their receive windows. Once every rank
+has finished reading, workers install the local slots in parallel. A second
+per-rank signal follows the last install. Ranks with empty lists take part in
+both barriers. The worker publishes the generation after all ranks have
+completed the transfer and received their mapping updates.
+
+On A2/A3 EP16, a one-layer W8A8 swap of all 272 slots (256 remote) took
+102.30 ms with one copy worker per rank and 25.50 ms with the parallel
+implementation. For two remote slots the times were 14.87 ms and 14.84 ms.
+The input used 256 logical experts, 16 redundant experts and deterministic
+weights with the checkpoint's 4,096 hidden and 2,048 intermediate units.
+Each time is the median of 12 warm blocking worker calls. Control upload
+and readback checks ran outside the timer. The cold call also allocates
+persistent communication windows.
+
 ## Verification and remaining gates
 
 Host tests cover role configuration, selected-phase collection, TP1/TP4 kernel
@@ -242,18 +264,55 @@ interfaces documented in the deployment guide.
 
 ## Deferred optimizations
 
-The current port was measured on the skew dataset (4 loads x 512 requests, 16
+The original port was measured on the skew dataset (4 loads x 512 requests, 16
 redundant experts, one-shot rebalance). The enabled configuration pays a 2.28%
 token-weighted static cost with no migration, and the rebalance recovers 2.74%
 in steady state, so the net steady-state gain is approximately zero; the first
-measured load additionally carries the 9 s maintenance pause. The following
-work is deferred and should be evaluated with the same A/B harness.
+measured load additionally carries the 9 s maintenance pause.
 
-1. **Static-cost reduction** (target: at most 1% token-weighted). The per-step
-   cost is the median TPOT increase of 0.43-1.38 ms. Components: metadata slots
-   padded from 17 to 32, a load-export task submitted every dispatch, a two-pass
-   route mapping, and the 3 GiB decode reserve. Each is independently
-   measurable through the enabled/static/disabled comparison.
+The current DSpark kernel selects replicas in dispatch and publishes sampled
+counts in the task that finalizes the receive counts. The runtime binds a
+resident output on steps that skip collection. With per-step diagnostics off,
+it requests counters only for dispatches that can contribute to the next
+planning window. At the default 128-sample window and 1,024-step interval,
+two intervals of successful sequential dispatches require 256 counter
+readbacks. The CPU planner prepares the changed-slot routes and table updates
+before the worker enters maintenance.
+
+DeepInfer distributes layer histories and solves each layer on its EP owner.
+Serving has a single CPU planner per executor. In the four-load A2/A3 replay
+below, all ten candidates committed. Planning took 0.92 to 1.51 s and the
+oldest candidate at readiness was 1.77 s into a 60 s age budget. The A2/A3
+implementation therefore concentrates on fused routing, selective counter
+readback and compact transfers within the exclusive maintenance period.
+[DeepInfer EPLB implementation](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/model_executor/eplb)
+
+An EP16 P TP4 / D TP1 replay on the 43-layer W8A8 checkpoint ran the same
+512 distinct prompts four times per configuration, generating 32,768 output
+tokens in each configuration. Both fixed configurations kept a positive migration budget,
+used a step interval larger than the entire replay and logged zero commits.
+The disabled run took 1,275.86 s, fixed placement with 16 redundant experts
+took 1,283.60 s, and fixed placement with zero redundant experts took 1,297.47 s.
+Weighting each load's relative cost per output token by its token count gives
++0.59% and +1.67%, respectively. The four loads shared one server start per
+configuration. Independent, interleaved restarts measure run-to-run variation.
+
+With the parallel transfer and default 128/1,024 window and interval, a
+both-enabled replay generated the same 32,768 tokens in 1,264.56 s. A separate
+disabled control on the same build took 1,299.52 s. Throughput increased from
+25.22 to 25.91 output tokens/s (+2.76%) in this single paired run. All 2,048
+responses matched the disabled reference text, token usage and finish reason.
+Prefill committed once and Decode committed nine times. Their first pauses
+were 532 ms and 804 ms, respectively. The following eight Decode pauses took
+99 to 155 ms. An additional 512-request hot-set shift also matched. A 24-request
+check on the Prefill host observed a submitted transfer still pinned after
+disconnect and verified that both nodes subsequently released its resources.
+
+1. **Static-cost reduction.** The target is at most 1% token-weighted overhead.
+   The historical increase in median TPOT was 0.43-1.38 ms. Compare enabled
+   fixed placement with disabled serving at zero and 16 redundant experts.
+   Record the physical slot count, aligned metadata width, actual KV page
+   capacity and maintenance workspace reserve in each run.
 2. **Frozen placement before serving.** Calibrate with a representative
    workload in a separate short-lived process, dump the committed mapping, and
    start the serving engines with that mapping as the initial placement. Do not
@@ -270,9 +329,9 @@ work is deferred and should be evaluated with the same A/B harness.
    spreads them across ranks (pre-migration peak 2.84x the mean). A placement
    experiment that concentrates the hot experts on one rank measures the
    single-rank blocked case and the recovery available from replication.
-5. **Kernel-side EPLB path.** Skip inactive local slots in the dispatch and
-   expert loops, fold the logical-to-physical mapping into the dispatch route
-   scan, and vectorize the per-expert load export.
+5. **Kernel-side EPLB path.** Measure dispatch and expert computation at the
+   active token counts of the serving graph, including the extra local slot
+   in the target and the fixed layout of the drafter.
 6. **Measurement protocol.** Freeze the layout before the timed loads and
    report the first load separately from the steady state. Verify that the
    measured loads' KV metrics (`kv_cache_usage`, `prefix_cache_hits`,
