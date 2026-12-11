@@ -2,9 +2,12 @@
 
 DeepSeek V4 DSpark can retain immutable prefix-cache pages and their matching
 compression state in host DDR in ordinary serving and PD. DeepSeek V4.1 Flash on
-A5 supports DDR offload in ordinary serving for complete C1A and C2A history
-pages, including KV, index and scale. The existing 128-token replay rebuilds
-its sliding-window cache and compressor state. Offload is disabled by default.
+A5 supports DDR offload in both modes for complete C1A and C2A history pages,
+including KV, index and scale. Prefill replays from up to 128 tokens before the
+hit boundary to rebuild the sliding-window cache and compressor state. In PD,
+Decode restores reusable history from its own DDR pool and receives
+request-local state over Fabric.
+Offload is disabled by default.
 The DDR pool lasts for the lifetime of the model process.
 
 Add these options when starting each model process:
@@ -35,6 +38,27 @@ configuration. Registration and physical allocation happen during startup.
 A C++17 compiler (`CXX`, default `g++`) and CANN headers under `ASCEND_HOME_PATH`
 are required when offload is enabled. A small temporary copy helper is built
 before owners start and removed after they retire; disabled offload does not build it.
+
+## Local SSD tier for A5 V4.1
+
+Ordinary V4.1 Flash serving on A5 with TP1 can extend its prefix cache to local
+SSD. Add both options alongside a positive DDR budget and prefix caching.
+
+```bash
+--kv-ssd-bytes 100000000000 --kv-ssd-path /path/to/local/ssd
+```
+
+The existing directory must support direct vectored I/O and hole punching.
+Serving checks both at startup and creates a private file per instance. The
+budget includes alignment padding. Files are removed on normal shutdown and
+the cached data is scoped to that instance.
+
+SSD stores the same complete C1A and C2A pages as DDR. It uses its own LRU and
+protects pages in use by a file read. Two restore windows are carved out of the
+DDR budget, each up to 16 MiB for V4.1. Only the remaining DDR bytes can hold
+cached pages. Serving looks up HBM, DDR, then SSD, and uses the existing
+128-token replay after a restore. File I/O runs independently of the copy
+queue. A known SSD read failure falls back to the available HBM prefix.
 
 ## Sizing a retention target
 

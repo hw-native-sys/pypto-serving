@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+from functools import partial
 import logging
 import threading
 import time
@@ -62,6 +63,7 @@ class NativeCopy:
             function = getattr(self.acl, name)
             function.argtypes, function.restype = args, ctypes.c_int
         self.regions = {}
+        self.fabric = None
         self.commands = (Span * BATCH_SPANS)()
         self.pool = None
         self.host_registered = False
@@ -79,22 +81,53 @@ class NativeCopy:
         if self.thread != threading.get_ident() or self.closed or self.poisoned:
             raise RuntimeError("cache copy owner unavailable")
 
-    def register(self, name, exported):
-        from simpler.buffer_export import BufferExport, BufferImportError, BufferMapping
+    def fabric_pid(self):
+        from pypto_serving.pd.a5_fabric import device_pid
 
+        self._check()
+        return device_pid(self.acl)
+
+    def register(self, name, exported, fabric_extent=None):
         self._check()
         if name in self.regions:
             raise ValueError("duplicate cache allocation")
+        if fabric_extent is not None:
+            return self._register_fabric(name, exported, fabric_extent)
+
+        from simpler.buffer_export import BufferExport, BufferImportError, BufferMapping
+
         exported = BufferExport(**exported)
         if exported.device_id != self.device_id:
             raise ValueError("cache export belongs to a different device")
         try:
             mapping = BufferMapping(exported)
         except BufferImportError as error:
-            self.regions[name] = (error.mapping, 0, 0, len(self.regions))
+            self.regions[name] = (error.mapping.close, 0, 0, len(self.regions))
             raise
-        self.regions[name] = (mapping, 0, 0, len(self.regions))
-        self.regions[name] = (mapping, mapping.base, mapping.descriptor.nbytes, self.regions[name][3])
+        region = len(self.regions)
+        self.regions[name] = (mapping.close, 0, 0, region)
+        self.regions[name] = (mapping.close, mapping.base, mapping.descriptor.nbytes, region)
+
+    def _register_fabric(self, name, exported, extent):
+        from pypto_serving.pd.a5_fabric import NativeFabric
+        from pypto_serving.pd.transfer import TransferError
+
+        offset = exported["offset"]
+        if type(offset) is not int or offset < 0 or type(extent) is not int or extent <= 0:
+            raise ValueError("invalid Fabric cache region")
+        if self.fabric is None:
+            self.fabric = NativeFabric()
+        try:
+            address, mapped_bytes, mapping = self.fabric.import_region(exported["fabric"])
+        except TransferError as error:
+            self.poisoned = error.uncertain
+            raise
+        region = len(self.regions)
+        close = partial(self.fabric.close_mapping, mapping)
+        self.regions[name] = (close, 0, 0, region)
+        if not address or offset + extent > mapped_bytes:
+            raise ValueError("cache region exceeds its Fabric mapping")
+        self.regions[name] = (close, address + offset, extent, region)
 
     def initialize_pool(self, wire):
         from simpler.buffer import ImportContext, ImportRegistry
@@ -181,8 +214,8 @@ class NativeCopy:
         if self.pool is not None:
             self.registry.unregister(self.pool.identity)
             self.pool = None
-        for name, (mapping, _, _, _) in tuple(self.regions.items()):
-            mapping.close()
+        for name, (close, _, _, _) in tuple(self.regions.items()):
+            close()
             del self.regions[name]
         self._call("aclrtDestroyStream", self.stream)
         self.closed = True
@@ -194,6 +227,7 @@ class CopyService:
     def __init__(self, device_id, channel, pool, retired):
         self.channel, self.pool = channel, pool
         self.device_id, self.retired = device_id, retired
+        self.file_lane = None
         try:
             self.context = DeviceContext(device_id)
         except BaseException:
@@ -219,6 +253,10 @@ class CopyService:
             provider = NativeCopy(self.device_id)
             self.provider = provider
             provider.initialize_pool(self.pool)
+            if "ssd" in self.pool:
+                from .ssd import FileLane
+
+                self.file_lane = FileLane(provider.pool, *self.pool["ssd"])
             initialized = True
             self.started.set()
             expected = 0
@@ -239,6 +277,8 @@ class CopyService:
                 try:
                     if operation == "ready":
                         result = None
+                    elif operation == "fabric_pid":
+                        result = provider.fabric_pid()
                     elif operation == "register":
                         result = provider.register(*payload)
                     elif operation == "copy_batch":
@@ -264,6 +304,8 @@ class CopyService:
             self.channel.close()
 
     def _retire(self, provider):
+        if self.file_lane is not None:
+            self.file_lane.close()
         if provider is not None:
             provider.close()  # Rejects uncertain DMA; never unmaps a registered pool on error.
         self.context.close()

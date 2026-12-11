@@ -77,7 +77,7 @@ class Endpoint:
             if not success:
                 # A confirmed non-poisoned failure can leave partial imports
                 # to retire. Keep data commands gated while allowing cleanup.
-                confirmed_cleanup = operation in ("register", "stop") and poisoned is False
+                confirmed_cleanup = operation in ("fabric_pid", "register", "stop") and poisoned is False
                 self.failed.value = _STOP_ONLY if confirmed_cleanup else _UNKNOWN
                 raise RuntimeError(f"cache owner failed: {message}")
             if operation == "stop":
@@ -113,6 +113,12 @@ class Storage:
     uncertain: bool = False
 
 
+@dataclass(frozen=True, eq=False)
+class RestoreWindow:
+    offset: int
+    size: int
+
+
 @dataclass
 class Job:
     future: Future
@@ -123,17 +129,30 @@ class Job:
     storage: Storage
     enqueued: int
     request: str | None
+    work: bool = False
 
 
 class SimplerBackend:
-    def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None):
+    def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None, restore_windows=False):
         self.owners, self.geometry = owners, geometry
         self.tp = geometry["tp"]
         self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
-        minimum = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
-        if capacity < minimum:
-            raise ValueError(f"DDR pool capacity {capacity} is smaller than the largest page footprint {minimum}")
+        self.largest_page = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
+        if capacity < self.largest_page:
+            raise ValueError(f"DDR pool capacity {capacity} is smaller than the largest page footprint "
+                             f"{self.largest_page}")
         self.extents = Extents(capacity)
+        self.capacity = capacity
+        self.restore_windows = ()
+        if restore_windows:
+            if self.tp != 1:
+                raise ValueError("file restore requires a single DDR range per page")
+            size = max(self.largest_page, min(self.batch_bytes["load"], capacity // 4) // PAGESIZE * PAGESIZE)
+            self.capacity -= 2 * size
+            if self.capacity < self.largest_page:
+                raise ValueError("DDR budget cannot hold two restore windows and a cache page")
+            ranges = self.extents.reserve(object(), 2, size)
+            self.restore_windows = tuple(RestoreWindow(*region) for region in ranges)
         self.queue = SimpleQueue()
         self.completed = {operation: SimpleQueue() for operation in ("store", "load")}
         self.notify = None
@@ -141,6 +160,7 @@ class SimplerBackend:
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.closing = False
+        self.work_unknown = False
         self.close_error = None
         self.trace = trace
         self.batch_ids = count(1)
@@ -221,6 +241,34 @@ class SimplerBackend:
     def load(self, copies, *, request=None):
         return self._submit("load", copies, request=request)
 
+    def host_extent(self, handle):
+        """Return the single DDR extent of a confirmed page held by the caller."""
+        with self.lock:
+            storage = self.records[handle]
+            if not storage.complete or storage.uncertain or len(storage.extents) != 1:
+                raise RuntimeError("cache page has no confirmed single DDR extent")
+            return storage.extents[0]
+
+    def load_window(self, window, copies):
+        """Queue H2D from confirmed file reads in caller-owned DDR windows."""
+        with self.lock:
+            if self.closing or self.work_unknown:
+                raise RuntimeError("cache work ranges are closing or quarantined")
+            if window not in self.restore_windows:
+                raise ValueError("unknown DDR restore window")
+            jobs, offset, queued = [], window.offset, time.monotonic_ns()
+            for handle, destination, request in copies:
+                ranks, spans, size = self.plan(destination)
+                length = self.footprint(destination)
+                if offset + length > window.offset + window.size:
+                    raise ValueError("restore exceeds the DDR work window")
+                storage = Storage(destination[0], size, ((offset, length),), active=1, complete=True)
+                jobs.append(Job(Future(), ranks, "load", handle, spans, storage, queued, request, work=True))
+                offset += length
+            self.queue.put_nowait(jobs)
+            self.wake.set()
+        return tuple(job.future for job in jobs)
+
     def release(self, handle):
         future = Future()
         with self.lock:
@@ -255,6 +303,7 @@ class SimplerBackend:
                          (time.monotonic_ns() - dispatched) / 1e6)
         except BaseException as error:
             # An uncertain batch retains all ranges and the caller's HBM pins.
+            self.work_unknown |= any(job.work for job in jobs)
             for job in jobs:
                 job.storage.uncertain = True
                 if not job.future.done():
@@ -268,7 +317,9 @@ class SimplerBackend:
             # One notification per batch, after every TP owner has returned.
             if jobs[0].operation == "load":
                 destination = jobs[0].ranks[0] // self.tp
-                self.completed["load"].put(tuple((job.handle, destination) for job in jobs))
+                completed = tuple((job.handle, destination) for job in jobs if not job.work)
+                if completed:
+                    self.completed["load"].put(completed)
             else:
                 self.completed["store"].put(tuple(job.handle for job in jobs))
             notify = self.notify
@@ -280,6 +331,7 @@ class SimplerBackend:
                 groups = Counter(job.storage.group for job in jobs)
                 common = dict(batch_id=batch_id, direction=jobs[0].operation, pages=len(jobs),
                     bytes=sum(job.storage.size for job in jobs), groups=groups,
+                    ssd_pages=sum(job.work for job in jobs),
                     requests=sorted({job.request for job in jobs if job.request is not None}),
                     queue_ns=sum(dispatched-job.enqueued for job in jobs),
                     queue_max_ns=max(dispatched-job.enqueued for job in jobs),
@@ -349,7 +401,9 @@ class SimplerBackend:
                     previous_direction[partition] = direction
                 if self.closing and not active and self.queue.empty() and all(not any(q.values()) for q in pending):
                     try:
-                        if any(storage.active or storage.uncertain for storage in self.records.values()):
+                        if self.work_unknown or any(
+                            storage.active or storage.uncertain for storage in self.records.values()
+                        ):
                             raise RuntimeError("cache owner work is still uncertain")
                         calls = [executor.submit(owner.stop) for owner in self.owners]
                         for call in calls:

@@ -26,8 +26,12 @@ from pypto_serving.config.types import DecodeResult, PrefillResult
 from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
 
 from .dspark_resources import (
+    DSPARK_DRAFT_LAYERS,
+    DSPARK_DRAFT_PAGES_PER_SLOT,
+    DSPARK_DRAFT_WINDOW,
     DSPARK_MAIN_HIDDEN_SIZE,
     DSPARK_MAX_BATCH_PER_DP,
+    DSPARK_WINDOW,
 )
 from .dspark_runtime import (
     DECODE_STAGE_ORDER,
@@ -63,7 +67,7 @@ from .topology import (
 )
 
 
-def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
+def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None, **worker_options):
     """Retain both programs' communication windows as in the V4 runner.
 
     Attention waits for (epoch - 1) * 2 before publishing the next phase.
@@ -81,7 +85,7 @@ def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, wind
     return SegmentWorker(
         [program.compiled for program in programs], config=run_config,
         persistent=True, reset_persistent_windows=False,
-        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources,
+        inherited_host_tensors=inherited_host_tensors, window_sources=window_sources, **worker_options,
     )
 
 
@@ -735,15 +739,30 @@ class ResidentDSparkEmbedding:
 class ResidentDSparkCache:
     """Private sliding-window KV pools for the three draft layers."""
 
-    def __init__(self, worker, world, max_seq_len):
-        from .dspark_resources import DSPARK_DRAFT_LAYERS, DSPARK_WINDOW
+    @staticmethod
+    def slot_shape():
         from models.deepseek_v4_1_flash.config import WINDOW_CACHE_BYTES
 
+        return DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_WINDOW, 1, WINDOW_CACHE_BYTES
+
+    def __init__(self, worker, world, *, exportable=False):
         self.worker = worker
-        blocks = DSPARK_MAX_BATCH_PER_DP * 3
+        pages, *row_shape = self.slot_shape()
+        blocks = DSPARK_MAX_BATCH_PER_DP * pages
         self.window_cache = alloc_device_buffer(
-            worker, (world, DSPARK_DRAFT_LAYERS, blocks, DSPARK_WINDOW, 1, WINDOW_CACHE_BYTES),
-            torch.uint8, stacked=True)
+            worker, (world, DSPARK_DRAFT_LAYERS, blocks, *row_shape),
+            torch.uint8, stacked=True, exportable=exportable)
+
+    def clear_slot(self, rank, slot, zero):
+        """Keep unwritten rows clean when PD transfers the whole private slot."""
+        slot_bytes = zero.numel() * zero.element_size()
+        shard = self.window_cache.shards[rank]
+        for layer in range(DSPARK_DRAFT_LAYERS):
+            self.worker.copy_to(
+                shard.data_ptr, zero.data_ptr(), slot_bytes,
+                dst_offset=(layer * DSPARK_MAX_BATCH_PER_DP + slot) * slot_bytes,
+                worker_id=self.window_cache.worker_ids[rank],
+            )
 
     def close(self):
         for name in ("window_cache",):
@@ -898,7 +917,7 @@ class V41ResidentResources:
                  prefill_hosts=None, model_dir=None,
                  dspark_programs=None, dspark_param_names=None, max_seq_len=None,
                  dspark_weight_contract=None, dspark_lowering_provider=None,
-                 dspark_host_resources=None, exportable_cache_fields=frozenset()):
+                 dspark_host_resources=None, exportable_cache_fields=frozenset(), chip_service_factories=None):
         if decode_host is not None and (decode_input_host is None or
                 decode_host.topology != decode_input_host.topology):
             raise ValueError("decode metadata and input must share one TP-local topology")
@@ -916,6 +935,11 @@ class V41ResidentResources:
                      + (() if dspark_host_resources is None
                         else dspark_host_resources.inherited_host_tensors())
                      + (state_reset, *page_resets.values()))
+        export_draft = DSPARK_DRAFT_WINDOW in exportable_cache_fields
+        self._draft_slot_reset = None
+        if export_draft:
+            self._draft_slot_reset = torch.zeros(ResidentDSparkCache.slot_shape(), dtype=torch.uint8).share_memory_()
+            inherited += (self._draft_slot_reset,)
         if any(not tensor.is_shared() for tensor in inherited):
             raise ValueError("all inherited V4.1 host buffers must be shared before worker creation")
         if weight_bank is not None:
@@ -932,6 +956,8 @@ class V41ResidentResources:
         worker_started = time.perf_counter()
         with ExitStack() as sources:
             worker_kwargs = {}
+            if chip_service_factories is not None:
+                worker_kwargs["chip_service_factories"] = chip_service_factories
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
@@ -1044,7 +1070,7 @@ class V41ResidentResources:
                                             topology.world)
                 )
                 self.dspark_cache = self._own(
-                    ResidentDSparkCache(self.worker, topology.world, max_seq_len)
+                    ResidentDSparkCache(self.worker, topology.world, exportable=export_draft)
                 )
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
@@ -1399,6 +1425,10 @@ class V41ResidentResources:
                     self.cache.reset_padding(partition)
             host = self.prefill_host_slot(prefill_slot) if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
+                if self._draft_slot_reset is not None:
+                    for request in step.requests:
+                        if request.starts_prefill:
+                            self.dspark_cache.clear_slot(request.partition, request.state_slot, self._draft_slot_reset)
                 if pre_staged:
                     if self.engram_host is not None:
                         self.engram_host.stage_ids(

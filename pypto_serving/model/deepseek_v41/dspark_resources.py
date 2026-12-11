@@ -42,6 +42,8 @@ DSPARK_WINDOW = 128
 # compressed-attention RoPE width used by the target backbone.
 DSPARK_ROPE_HALF = 32
 DSPARK_DRAFT_LAYERS = 3
+DSPARK_DRAFT_PAGES_PER_SLOT = 3
+DSPARK_DRAFT_WINDOW = "draft_window_cache"
 DSPARK_SAMPLED_STRIDE = 8
 DSPARK_ENGRAM_HISTORY = 3
 DSPARK_COMPACT_TOPK = 1024
@@ -485,7 +487,7 @@ def allocate_dspark_host_resources(
             "target_c1a": _shared(
                 (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
             "draft": _shared(
-                (layout.dp_size, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH_PER_DP, 3),
+                (layout.dp_size, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH_PER_DP, DSPARK_DRAFT_PAGES_PER_SLOT),
                 torch.int32),
         }
         for value in tables.values():

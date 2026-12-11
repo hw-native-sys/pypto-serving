@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 from pypto_serving.tools.observe import record, span
 from pypto_serving.tools.profile import profile_span
-from .planner import Geometry, rank_mapping
+from .planner import Geometry
 from .protocol import Component, Contract, Prefix, digest
 from .worker import WorkerRuntime
 
@@ -44,12 +44,13 @@ class _PreparedBootstrapRow:
 
 
 class ModelAdapter(Protocol):
+    commit_received_state: bool
+    def deployment(self, engine_config, config, role): ...
     def prefix_spec(self, tokens, cache) -> Prefix: ...
     def state_ranges(self, groups, end): ...
     def contract(self, model, geometry) -> Contract: ...
-    def drafter_capacity(self, geometry) -> int: ...
+    def state_slot_capacity(self, geometry) -> int: ...
     def worker_factory(self, **kwargs): ...
-    def mapping(self, source_topology, destination_topology, source_partition, destination_partition): ...
 
 
 CACHE_COMPONENTS = (
@@ -65,9 +66,32 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
     "hca_compress_state", "csa_compress_state", "csa_inner_compress_state")))
 
 
+def cache_prefix(tokens, cache):
+    groups = tuple(g.name for g in cache.group_specs if g.sliding_window is None)
+    hashes = (cache.compute_group_block_hashes(list(tokens), group_names=groups)
+              if cache.enable_prefix_cache else {})
+    return Prefix(len(tokens), cache.group_prefix_cache_alignment,
+                  {k: tuple(h.hex() for h in values) for k, values in hashes.items()})
+
+
 class DeepSeekDSpark:
+    commit_received_state = False
+
     @staticmethod
-    def drafter_capacity(geometry):
+    def deployment(engine_config, config, role):
+        tokens = engine_config.runtime_config.num_speculative_tokens
+        if tokens <= 0:
+            raise ValueError("PD deployment requires speculative decoding")
+        if role == "decode" and tokens not in (5, 7):
+            raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{tokens}")
+        if config.provider != "mooncake":
+            raise ValueError("DeepSeek V4 PD requires the Mooncake transfer provider")
+        prefill = role == "prefill"
+        tokens = 0 if prefill else tokens
+        return tokens, dict(execution_role=role, num_speculative_tokens=tokens, capture_prefill_tail=prefill)
+
+    @staticmethod
+    def state_slot_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "bootstrap_hidden")
 
     @staticmethod
@@ -84,18 +108,6 @@ class DeepSeekDSpark:
                          (end + g.spec.token_capacity - 1) // g.spec.token_capacity)
                 for g in groups if g.name in names}
 
-    @staticmethod
-    def mapping(source_topology, destination_topology, source_partition, destination_partition):
-        return rank_mapping(source_topology, destination_topology, source_partition, destination_partition)
-
-    @staticmethod
-    def validate_mapping(source_topology, destination_topology, placement, mapping):
-        if not mapping:
-            raise ValueError("missing rank mapping")
-        if mapping != rank_mapping(source_topology, destination_topology,
-                                   source_topology.partition(mapping[0][0]), placement.partition):
-            raise ValueError("invalid DSpark partition/TP slot mapping")
-
     def contract(self, model, geometry):
         if {g.name for g in geometry} != {c.name for c in COMPONENTS}:
             raise ValueError("DSpark requires target cache, final state and bootstrap hidden")
@@ -107,12 +119,7 @@ class DeepSeekDSpark:
         layout = digest(("history-prefix-state-tail", tuple(geometry[c.name].layout for c in COMPONENTS)))
         return Contract("deepseek-v4-dspark", model, layout, COMPONENTS)
 
-    def prefix_spec(self, tokens, cache):
-        groups = tuple(g.name for g in cache.group_specs if g.sliding_window is None)
-        hashes = (cache.compute_group_block_hashes(list(tokens), group_names=groups)
-                  if cache.enable_prefix_cache else {})
-        return Prefix(len(tokens), cache.group_prefix_cache_alignment,
-                      {k: tuple(h.hex() for h in values) for k, values in hashes.items()})
+    prefix_spec = staticmethod(cache_prefix)
 
     @staticmethod
     def validate(config):
@@ -124,14 +131,14 @@ class DeepSeekDSpark:
         return DSparkExtension(**kwargs)
 
 
-ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark}
-
-
 def select_adapter(executor):
-    try:
-        return ADAPTERS[executor]()
-    except KeyError:
-        raise ValueError(f"no PD model adapter for {executor}") from None
+    if executor == "PyptoDeepSeekV4DSparkExecutor":
+        return DeepSeekDSpark()
+    if executor == "PyptoDeepSeekV41Executor":
+        from pypto_serving.model.deepseek_v41.pd import V41Adapter
+
+        return V41Adapter()
+    raise ValueError(f"no PD model adapter for {executor}")
 
 
 @dataclass(frozen=True)

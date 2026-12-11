@@ -124,6 +124,14 @@ class RequestSlice:
     def end(self):
         return self.start + len(self.token_ids)
 
+    @property
+    def starts_prefill(self):
+        return self.start == prefill_replay_start(self.shared_prefix_tokens)
+
+
+def prefill_replay_start(prefix_hit):
+    return max(0, prefix_hit - 128)
+
 
 @dataclass(frozen=True)
 class ForwardStep:
@@ -248,6 +256,7 @@ class RequestProgress:
     shared_prefix_tokens: int = 0
     generation: int = 1
     anchor_token: int | None = None
+    awaiting_import: bool = False
 
 
 class RequestLedger:
@@ -271,6 +280,41 @@ class RequestLedger:
     @property
     def in_flight(self) -> tuple[ForwardStep, ...]:
         return tuple(self._in_flight)
+
+    def reserve_import(self, request, partition, prompt_length):
+        """Reserve a private compressor slot before granting a remote write."""
+        if self.poisoned or self.pending is not None:
+            raise RuntimeError("cannot reserve state on an unavailable V4.1 ledger")
+        if (not isinstance(request, str) or not request or request in self.owners
+                or type(partition) is not int or not 0 <= partition < len(self.free)
+                or type(prompt_length) is not int or not 0 < prompt_length <= self.max_seq_len):
+            raise ValueError("invalid V4.1 state reservation")
+        if not self.free[partition]:
+            raise ValueError("compressor state slot capacity exhausted")
+        slot = self.free[partition].pop()
+        owner = RequestProgress(partition, slot, prompt_length,
+                                generation=self._generations[partition][slot] + 1, awaiting_import=True)
+        self.owners[request] = owner
+        return owner
+
+    def commit_import(self, request, tokens, pages, prefix_hit):
+        """Adopt confirmed pages and state without local Prefill or a slot reset."""
+        owner = self.owners[request]
+        if self.poisoned or self.pending is not None:
+            raise RuntimeError("cannot commit state on an unavailable V4.1 ledger")
+        if (not owner.awaiting_import or len(tokens) != owner.prompt_length
+                or type(prefix_hit) is not int or not 0 <= prefix_hit <= owner.prompt_length or prefix_hit % 128
+                or not self.sliding_groups <= pages.keys()
+                or any(not ids or any(type(page) is not int or page < 0 for page in ids)
+                       for ids in pages.values())):
+            raise ValueError("invalid imported V4.1 request state")
+        pages = MappingProxyType({name: tuple(ids) for name, ids in pages.items()})
+        span = RequestSlice(request, owner.partition, owner.slot, owner.prompt_length, (), owner.prompt_length, pages)
+        self._validate_page_ownership((span,))
+        owner.pages = pages
+        owner.shared_prefix_tokens = prefix_hit
+        owner.length = owner.prompt_length
+        owner.awaiting_import = False
 
     def _in_flight_request_ids(self) -> set[str]:
         return {request.request_id for step in self._in_flight for request in step.requests}
@@ -387,11 +431,13 @@ class RequestLedger:
             if not tokens or not 0 <= start < start + len(tokens) <= prompt_length <= self.max_seq_len:
                 raise ValueError("invalid prefill extent")
             owner = self.owners.get(key)
+            if owner is not None and owner.awaiting_import:
+                raise ValueError("cannot run Prefill on a pending imported request")
             shared = prefix_cache_hits.get(key, 0 if owner is None else owner.shared_prefix_tokens)
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
             if owner is None:
-                if start != max(0, shared - 128):
+                if start != prefill_replay_start(shared):
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
                 if not available[partition]:
                     raise ValueError("compressor state slot capacity exhausted")

@@ -240,24 +240,17 @@ class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
-        draft_tokens = engine_config.runtime_config.num_speculative_tokens
-        if draft_tokens <= 0:
-            raise ValueError("PD deployment requires speculative decoding")
-        if role == "decode" and draft_tokens not in (5, 7):
-            raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}")
+        tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
         self.config = config
         parent, channel = socket.socketpair()
         progress = Progress(parent, config.handoff_timeout, config.capacity)
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
-                                  config.handoff_timeout)
-        tokens = 0 if role == "prefill" else draft_tokens
+                                  config.handoff_timeout, role=role)
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
-            executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,
-                "execution_role": role,
-                "capture_prefill_tail": role == "prefill",
+            executor_kwargs={**engine_config.executor_kwargs, **deployment_kwargs,
                 "runner_extension_factory": partial(self.adapter.worker_factory,
                                                       settings=settings, progress_channel=channel)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(
@@ -324,9 +317,16 @@ class Application:
         self.logs = log_context(self.config, self.service.role, self.service.endpoint.node_id)
         self.logs.__enter__()
         await self.engine.start()
-        if self.channel is not None:
-            self.channel.close()
-        await self.service.start(self.boot, self.core.config.model_id)
+        try:
+            if self.channel is not None:
+                self.channel.close()
+            await self.service.start(self.boot, self.core.config.model_id)
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logging.getLogger(__name__).exception("failed to retire PD resources after startup failure")
+            raise
 
     async def stop(self):
         # Unsafe retirement raises before registered allocations can be freed.
@@ -347,10 +347,11 @@ def run(args, engine_config, generate):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if not hasattr(os, "pidfd_open"):
-        raise ValueError("PD model nodes require Linux Python with os.pidfd_open")
-    from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-    check_buffer_exports()
+    if config.provider == "mooncake":
+        from pypto_serving.serving.utils.native_buffers import check_buffer_exports
+        if not hasattr(os, "pidfd_open"):
+            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
+        check_buffer_exports()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()

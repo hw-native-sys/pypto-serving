@@ -87,8 +87,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
-        self.owners = tuple(TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
-                            for i in range(self.model.ranks))
+        self.owners = self.owners or tuple(
+            TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
+            for i in range(self.model.ranks))
         try:
             devices = self.model.worker().dc.device_ids
             for owner, device in zip(self.owners, devices, strict=True):
@@ -103,17 +104,44 @@ class WorkerRuntime:
             raise
 
     def prepare(self):
-        if self.registry is None:
+        if self.registry is not None:
+            return self.registry
+        self._check_accepting()
+        try:
             geometry = self.model.geometry()
+            tensors = self.model.regions()
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
-                            for name, tensor in self.model.regions().items())
-            self.registry = dict(geometry=geometry, regions=regions,
-                                 topology=Topology.for_tp(self.model.ranks, self.model.tp))
-            self.registry_digest = digest(self.registry)
-            # Region geometry is fixed for this boot; request page IDs are not cached here.
-            self.local_regions = {(r.rank, r.name): r for r in regions}
+                            for name, tensor in tensors.items())
+            if self.settings.provider == "fabric_v2":
+                for owner in self.owners:
+                    owner.call("prepare")
+            registry = dict(geometry=geometry, regions=regions,
+                            topology=Topology.for_tp(self.model.ranks, self.model.tp))
+            self.registry_digest = digest(registry)
+        except BaseException:
+            if self.settings.provider == "fabric_v2":
+                self._rollback_fabric_registry()
+            raise
+        # Region geometry is fixed for this boot; request page IDs are not cached here.
+        self.local_regions = {(r.rank, r.name): r for r in regions}
+        self.registry = registry
         return self.registry
+
+    def _rollback_fabric_registry(self):
+        self.accepting = False
+        for owner in self.owners:
+            try:
+                owner.release()
+            except Exception:
+                self.uncertain = True
+                logger.exception("failed to release Fabric rank %s during registry rollback", owner.rank)
+                continue
+            try:
+                owner.close()
+            except Exception:
+                # The normal close path can retry retirement after a confirmed release.
+                logger.exception("failed to retire Fabric rank %s during registry rollback", owner.rank)
 
     def install(self, value):
         with self.lock:
@@ -316,6 +344,7 @@ class WorkerSettings:
     capacity: int
     peer_capacity: int
     handoff_timeout: float = 300.0
+    role: str = ""
 
 
 class Services:
@@ -355,7 +384,7 @@ class Services:
 
     def is_host_only_command(self, operation):
         # Allocate in Worker order with lease release, without draining old output.
-        return operation == "reserve_state"
+        return operation == "reserve_state" and not getattr(self.extension, "reserve_state_requires_drain", False)
 
     def set_profile_active(self, active):
         # Owner transfer spans use the same on-demand profile lifecycle.
