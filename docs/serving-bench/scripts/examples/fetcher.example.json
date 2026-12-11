@@ -1,6 +1,9 @@
 {
   "cluster": "pypto-bench",
   "listen_port": 19300,
+  "proxy_source": {
+    "enabled": false
+  },
   "instances": [
     {"name": "p-0", "role": "prefill", "url": "http://127.0.0.1:17101"},
     {"name": "d-0", "role": "decode", "url": "http://127.0.0.1:17102"},
