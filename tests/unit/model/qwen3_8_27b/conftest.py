@@ -53,17 +53,21 @@ def qwen38_tiny_tensor():
 
     def _tiny_tensor(name: str, layer: int) -> torch.Tensor:
         suffix = name.split(f"layers.{layer}.", 1)[-1]
-        value = float(layer + 1)
+        value = layer + 1
+        if suffix in ("self_attn.k_proj.weight", "self_attn.k_proj.weight_scale"):
+            value += 16
+        if suffix in ("self_attn.v_proj.weight", "self_attn.v_proj.weight_scale", "linear_attn.in_proj_b.weight"):
+            value += 32
         if suffix.endswith("conv1d.weight"):
             return torch.full((2, 1, 3), value, dtype=torch.bfloat16)
         if suffix.endswith("in_proj_a.weight") or suffix.endswith("in_proj_b.weight"):
             return torch.full((1, 2), value, dtype=torch.bfloat16)
         if suffix.endswith("weight_scale"):
-            return torch.full((2, 1), value)
+            return torch.full((2, 1), float(value))
         if suffix.endswith("layernorm.weight") or suffix.endswith("norm.weight"):
             return torch.full((2,), value, dtype=torch.bfloat16)
         if suffix.endswith("A_log") or suffix.endswith("dt_bias"):
             return torch.full((2,), value, dtype=torch.bfloat16)
-        return torch.full((2, 2), int(layer + 1), dtype=torch.int8)
+        return torch.full((2, 2), value, dtype=torch.int8)
 
     return _tiny_tensor

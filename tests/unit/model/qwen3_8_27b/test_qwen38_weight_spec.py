@@ -14,6 +14,7 @@ import torch
 from pypto_serving.model.qwen3_8_27b.weight_spec import (
     QWEN38_COMMON_RULES,
     pack_qwen38_layer,
+    qwen38_layer_prefix,
     qwen38_layer_weight_names,
     stage_qwen38_weights,
 )
@@ -27,10 +28,16 @@ def test_type_local_stacks_and_decode_projection_fusion(workers, qwen38_tiny_ten
                     for name in names}
 
     store = TinyStore()
-    packed = pack_qwen38_layer(3, store.load_many(qwen38_layer_weight_names(3)))
+    attention = store.load_many(qwen38_layer_weight_names(3))
+    packed = pack_qwen38_layer(3, attention)
     assert packed["decode_w_qkv"].shape == (6, 2)
     assert packed["decode_w_qkv_scale"].shape == (1, 6)
     assert torch.equal(packed["decode_w_qkv"][:2], packed["w_q"])
+    for index, projection in enumerate(("q", "k", "v")):
+        source = f"{qwen38_layer_prefix(3)}.self_attn.{projection}_proj"
+        rows = slice(2 * index, 2 * index + 2)
+        assert torch.equal(packed["decode_w_qkv"][rows], attention[f"{source}.weight"]), source
+        assert torch.equal(packed["decode_w_qkv_scale"][:, rows], attention[f"{source}.weight_scale"].T), source
 
     slabs = stage_qwen38_weights(store, workers=workers)
     assert slabs["w_qkv"].shape == (48 * 2, 2)
@@ -38,6 +45,10 @@ def test_type_local_stacks_and_decode_projection_fusion(workers, qwen38_tiny_ten
     assert slabs["w_gate"].shape == (64 * 2, 2)
     assert slabs["conv_w"].shape == (48 * 3, 2)
     assert slabs["w_ab"].shape == (48 * 2, 2)
+    linear_attention = store.load_many(qwen38_layer_weight_names(0))
+    for index, projection in enumerate(("a", "b")):
+        source = f"{qwen38_layer_prefix(0)}.linear_attn.in_proj_{projection}.weight"
+        assert torch.equal(slabs["w_ab"][index:index + 1], linear_attention[source]), source
     assert slabs["w_qkv"][0, 0].item() == 1
     assert slabs["w_qkv"][-1, 0].item() == 63
     assert slabs["w_q"][0, 0].item() == 4
