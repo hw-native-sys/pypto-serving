@@ -276,6 +276,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         self._layout = compiled.layout
         self._device_id = device_id
         self._cache: _HybridCache | None = None
+        self._cache_pending_free: dict[str, DeviceTensor] = {}
         self._device: dict[str, DeviceTensor] = {}
         self._decode_weight_views: dict[str, Any] = {}
         self._scratch: dict[str, DeviceTensor] = {}
@@ -810,16 +811,26 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         if worker is None:
             return
         cache = self._cache
-        self._cache = None
         if cache is not None:
-            for tensor in (cache.k_pages, cache.v_pages, cache.conv_state, cache.final_state):
-                worker.free_tensor(tensor)
-        for tensor in self._scratch.values():
-            worker.free_tensor(tensor)
-        self._scratch.clear()
-        for tensor in self._device.values():
-            worker.free_tensor(tensor)
-        self._device.clear()
-        self._reset_l3_dispatch()
-        worker.close()
-        self._l3_worker = None
+            self._cache_pending_free.update(
+                k_pages=cache.k_pages, v_pages=cache.v_pages,
+                conv_state=cache.conv_state, final_state=cache.final_state,
+            )
+            self._cache = None
+        try:
+            for tensors in (self._cache_pending_free, self._scratch, self._device):
+                for name, tensor in list(tensors.items()):
+                    try:
+                        worker.free_tensor(tensor)
+                    except Exception:
+                        logger.exception("Failed to free Qwen3.8 device tensor %s", name)
+                    else:
+                        del tensors[name]
+        finally:
+            # Worker shutdown also reclaims allocations whose explicit free failed.
+            worker.close()
+            self._cache_pending_free.clear()
+            self._scratch.clear()
+            self._device.clear()
+            self._reset_l3_dispatch()
+            self._l3_worker = None

@@ -200,6 +200,7 @@ def test_decode_weight_views_release_before_their_device_storage():
     runner._decode_weight_views = {"norm_in_w": object()}
     runner._device = {"norm_in_w": object()}
     runner._cache = None
+    runner._cache_pending_free = {}
     runner._scratch = {}
     runner._reset_l3_dispatch = lambda: None
     freed = []
@@ -212,6 +213,51 @@ def test_decode_weight_views_release_before_their_device_storage():
     runner.close()
     assert len(freed) == 1 and not runner._device
     runner.close()
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_close_continues_after_tensor_free_failures(close_fails):
+    runner = object.__new__(Qwen38ModelRunner)
+    runner._init_l3_dispatch(stacked=False)
+    runner._cache = SimpleNamespace(k_pages="K", v_pages="V", conv_state="C", final_state="S")
+    runner._cache_pending_free = {}
+    runner._scratch = {"first": "scratch1", "second": "scratch2"}
+    runner._device = {"first": "upload1", "second": "upload2"}
+    runner._decode_weight_views = {}
+    failures = {"K", "scratch1", "upload1"}
+    calls = []
+
+    def free(tensor):
+        calls.append(tensor)
+        if tensor in failures:
+            failures.remove(tensor)
+            raise RuntimeError(f"free failed for {tensor}")
+
+    def close_worker():
+        calls.append("close")
+        if close_fails and calls.count("close") == 1:
+            raise RuntimeError("worker close failed")
+
+    worker = SimpleNamespace(free_tensor=free, close=close_worker)
+    runner._l3_worker = worker
+    first_pass = ["K", "V", "C", "S", "scratch1", "scratch2", "upload1", "upload2", "close"]
+    if close_fails:
+        with pytest.raises(RuntimeError, match="worker close failed"):
+            runner.close()
+        assert calls == first_pass
+        assert runner._l3_worker is worker
+        runner.close()
+        assert calls == first_pass + ["K", "scratch1", "upload1", "close"]
+    else:
+        runner.close()
+        assert calls == first_pass
+
+    assert runner._l3_worker is None
+    assert runner._cache is None
+    assert not runner._cache_pending_free and not runner._scratch and not runner._device
+    calls.clear()
+    runner.close()
+    assert not calls
 
 
 @pytest.mark.parametrize("emit_logits", [True, False])
