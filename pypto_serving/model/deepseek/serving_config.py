@@ -56,6 +56,19 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError(
             f"--long-prefill-token-threshold must be one of ({choices}) for DeepSeek V4, got {chunk}"
         )
+    runtime = options.runtime
+    tokens = runtime.num_speculative_tokens
+    expert_slots = options.moe_offload_expert_slots
+    cache_bytes = options.moe_offload_cache_bytes
+    if type(expert_slots) is not int or type(cache_bytes) is not int:
+        raise ValueError("MoE offload slots and bytes must be nonnegative integers")
+    offload = bool(expert_slots or cache_bytes)
+    if offload and tokens > 0:
+        raise ValueError("DeepSeekV4 MoE offload supports AR only and cannot be combined with MTP")
+    if offload and (
+        options.tp_size != 1 or options.dp_size != options.ep_size or options.ep_size not in (2, 4, 8)
+    ):
+        raise ValueError("DeepSeekV4 MoE offload requires --tp 1 and matching --dp and --ep of 2, 4, or 8")
     parallel = options.parallel_config("overlapped")
     quantization = options.checkpoint.get("quantization_config") or {}
     if not isinstance(quantization, dict) or quantization.get("quant_method") != "compressed-tensors":
@@ -63,7 +76,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             "DeepSeekV4 serving requires the quantized W8A8 compressed-tensors checkpoint "
             "such as /data/models/dsv4-flash-w8a8; the original checkpoint is too large for 8 NPUs."
         )
-    if (options.dp_size, options.ep_size, options.tp_size) != (8, 8, 1):
+    if not offload and (options.dp_size, options.ep_size, options.tp_size) != (8, 8, 1):
         raise ValueError("DeepSeekV4 serving requires --dp 8 --ep 8 with --tp 1 (the default)")
 
     from pypto_serving.model.deepseek.npu_executor import load_deepseek_v4_serving_contract
@@ -71,9 +84,18 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         build_deepseek_v4_cache_group_specs, deepseek_v4_decode_layout,
     )
 
-    runtime = options.runtime
-    tokens = runtime.num_speculative_tokens
-    layout = deepseek_v4_decode_layout(tokens)
+    layout = replace(deepseek_v4_decode_layout(tokens), ranks=options.ep_size)
+    layers, ratios = cache_layer_config(options.checkpoint)
+    executor_kwargs = {"compile_kernels": True, "num_speculative_tokens": tokens}
+    if offload:
+        from pypto_serving.model.deepseek.offload.config import ExpertOffloadPlan
+
+        slots = ExpertOffloadPlan.resolve(
+            ranks=options.ep_size, num_hidden_layers=layers,
+            n_routed_experts=int(options.checkpoint.get("n_routed_experts", 256)),
+            expert_slots=expert_slots, expert_cache_bytes=cache_bytes,
+        ).slots
+        executor_kwargs["moe_offload_expert_slots"] = slots
     per_dp_tokens = runtime.max_num_batched_tokens
     scaled_runtime = replace(
         runtime,
@@ -83,21 +105,25 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     )
     layout.validate_serving_limits(scaled_runtime)
     contract = load_deepseek_v4_serving_contract()
-    layers, ratios = cache_layer_config(options.checkpoint)
+    max_prefill_tokens = int(contract.max_prefill_tokens_per_request)
+    if offload:
+        # pypto-lib's prefill_fwd.CP_LOCAL_ROWS fixes each participating rank's slab at 1024 tokens.
+        max_prefill_tokens = min(max_prefill_tokens, 1024 * layout.ranks)
     groups = build_deepseek_v4_cache_group_specs(
         layers, ratios, decode_batch=layout.decode_batch, enable_mtp=tokens == 1,
         max_seq_len=scaled_runtime.max_seq_len,
         max_requests_per_partition=runtime.max_batch_size,
+        ranks=options.ep_size,
     )
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV4Executor",
         parallel=parallel,
         runtime=replace(
             scaled_runtime, kv_cache_groups=groups, prefill_chunk_size_choices=PREFILL_CHUNK_SIZE_CHOICES,
-            max_prefill_tokens_per_request=int(contract.max_prefill_tokens_per_request),
+            max_prefill_tokens_per_request=max_prefill_tokens,
             requires_homogeneous_prefill_decode=bool(contract.requires_homogeneous_prefill_decode),
         ),
-        executor_kwargs={"compile_kernels": True, "num_speculative_tokens": tokens},
+        executor_kwargs=executor_kwargs,
         # Arbitrary-depth MTP has no grouped prefix-cache contract.
         supports_prefix_cache=tokens <= 1,
     )

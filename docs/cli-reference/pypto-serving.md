@@ -51,7 +51,7 @@ PYPTO_CACHE=1 PYPTO_CACHE_DIR=/path/to/shared-jit-cache pypto-serving \
   --model /path/to/Qwen3-14B --platform a2a3
 ```
 
-Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build output and bypasses the cache. See [JIT Cache](../developer-guide/jit-cache.md) for precedence, startup behavior, and inspection commands. Use `--show-startup-logs` to see compilation progress.
+Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build output and bypasses the cache. DeepSeek V4 AR MoE expert offload (`--moe-offload-expert-slots` / `--moe-offload-cache-bytes`) also bypasses the persistent JIT cache for rewritten IR and recompiles prefill and decode at each startup. See [JIT Cache](../developer-guide/jit-cache.md) for precedence, startup behavior, and inspection commands. Use `--show-startup-logs` to see compilation progress.
 
 ## Parallelism Arguments
 
