@@ -100,7 +100,8 @@ def test_serving_config_enables_async_and_8192_prefill_and_256_c2a(pd_role):
     )
     assert cfg.executor_cls == "PyptoDeepSeekV41A3Executor"
     assert cfg.supports_async_scheduling is True
-    assert cfg.runtime.max_num_batched_tokens == 8192
+    assert cfg.runtime.max_num_batched_tokens == 8192 * 4
+    assert cfg.runtime.max_num_batched_tokens_per_partition == 8192
     assert cfg.runtime.max_prefill_tokens_per_request == 8192
 
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
@@ -275,3 +276,377 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
 
     assert [n for n in prefill_params if n not in p_have] == []
     assert [n for n in decode_params if n not in d_have] == []
+
+
+def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
+    from pypto_serving.model.deepseek_v41_a3.dspark import DSPARK_SPEC_TOKENS
+    from pypto_serving.model.deepseek_v41_a3.serving_config import resolve_draft_tokens
+    from pypto_serving.serving.sampling.capabilities import sampling_capabilities
+
+    assert resolve_draft_tokens(None, None) == 0
+    assert resolve_draft_tokens({"method": "dspark"}, None) == DSPARK_SPEC_TOKENS
+    assert resolve_draft_tokens({"method": "dspark", "num_speculative_tokens": 5}, None) == 5
+    with pytest.raises(ValueError, match="method='dspark'"):
+        resolve_draft_tokens({"method": "mtp", "num_speculative_tokens": 5}, None)
+    with pytest.raises(ValueError, match="num_speculative_tokens=5"):
+        resolve_draft_tokens({"method": "dspark", "num_speculative_tokens": 0}, None)
+    with pytest.raises(ValueError, match="num_speculative_tokens in \\(0, 5\\)"):
+        bad_opts = _options()
+        bad_opts = ServingOptions(
+            **{
+                **bad_opts.__dict__,
+                "runtime": RuntimeConfig(page_size=128, max_batch_size=16, max_seq_len=4096, num_speculative_tokens=3),
+            }
+        )
+        configure(bad_opts)
+    with pytest.raises(ValueError, match="method='dspark'"):
+        resolve_draft_tokens(None, 5)
+
+    selected = select_model("deepseek_v41", {"method": "dspark", "num_speculative_tokens": 5}, None, platform="a2a3")
+    assert selected.num_speculative_tokens == 5
+
+    caps = sampling_capabilities("PyptoDeepSeekV41A3Executor", 5)
+    assert caps.supports_stochastic_speculation is True
+    assert caps.honor_min_tokens is False
+
+    # Mixed and Decode DSpark disable async decode; Prefill stays async and enables prefix alignment.
+    for pd_role, expected_async in [(None, False), ("decode", False), ("prefill", True)]:
+        opts = _options(
+            pd_role=pd_role,
+            tp=1 if pd_role == "decode" else 4,
+            dp=16 if pd_role == "decode" else 4,
+            max_seq_len=16384,
+            max_num_batched_tokens=8192,
+            long_prefill_token_threshold=8192,
+            enable_prefix_caching=True,
+        )
+        opts = ServingOptions(
+            **{
+                **opts.__dict__,
+                "runtime": RuntimeConfig(
+                    page_size=128,
+                    max_batch_size=16,
+                    max_seq_len=16384,
+                    max_num_batched_tokens=8192,
+                    num_speculative_tokens=5,
+                ),
+            }
+        )
+        cfg = configure(opts)
+        assert cfg.runtime.num_speculative_tokens == 5
+        assert cfg.supports_async_scheduling is expected_async
+        assert cfg.supports_prefix_cache is True
+        assert cfg.runtime.prefill_chunk_alignment == 256
+        assert cfg.runtime.speculative_prefix_cache_replay_tokens == 256
+        assert cfg.runtime.prefix_cache_replay_before_hit is True
+
+
+def test_dspark_k5_l3_param_contracts_and_draft_cache_layout(monkeypatch):
+    import inspect
+    from pypto_serving.model.deepseek_v41_a3.dspark import (
+        DSPARK_CACHE_ROWS,
+        DSPARK_DRAFT_LAYERS,
+        dspark_context_weight_layouts,
+        dspark_drafter_weight_layouts,
+        dspark_markov_weight_layouts,
+        build_l3_context_tp,
+        build_l3_markov_ep16,
+    )
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import load_w8a8_modules
+
+    monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
+    mods = load_w8a8_modules(
+        attention_format=AttentionFormat(),
+        tp_size=4,
+        dp_size=4,
+        ep_size=16,
+        request_slots=4,
+        decode_capacity=16,
+        include_dspark_context=True,
+        include_dspark_drafter=True,
+    )
+    drafter_params = [
+        name
+        for name, param in inspect.signature(mods["dspark_drafter"].l3_drafter._func).parameters.items()
+        if param.default is inspect._empty
+    ]
+    drafter_have = (
+        set(dspark_drafter_weight_layouts(tp_size=4).keys())
+        | {
+            "x_hc", "pre_mix", "token_rope_cos", "token_rope_sin",
+            "window_slots", "window_indices", "moe_num_tokens", "attention_num_tokens",
+            "draft_cache", "logit_row_indices", "logits", "sampled_ids", "draft_hidden",
+        }
+    )
+    assert [n for n in drafter_params if n not in drafter_have] == []
+
+    ctx_fn = build_l3_context_tp(mods["dspark_context"], tp_size=1)
+    ctx_params = [
+        name
+        for name, param in inspect.signature(ctx_fn._func).parameters.items()
+        if param.default is inspect._empty
+    ]
+    ctx_have = set(dspark_context_weight_layouts().keys()) | {
+        "taps", "rope_cos", "rope_sin", "slots", "count", "cache"
+    }
+    assert [n for n in ctx_params if n not in ctx_have] == []
+
+    markov_fn = build_l3_markov_ep16(mods["dspark_markov"])
+    markov_params = [
+        name
+        for name, param in inspect.signature(markov_fn._func).parameters.items()
+        if param.default is inspect._empty
+    ]
+    markov_have = set(dspark_markov_weight_layouts().keys()) | {
+        "hidden", "base_logits", "anchor", "draft_ids", "confidence"
+    }
+    assert [n for n in markov_params if n not in markov_have] == []
+
+    # Cache layout with include_draft_cache adds 12th PD geometry entry "draft_kv".
+    cfg = configure(_options(max_seq_len=4096))
+    groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
+    layout = A3CacheLayout.from_groups(groups, request_slots=4, include_draft_cache=True)
+    geom = {g.name: g for g in layout.pd_geometry()}
+    assert "draft_kv" in geom
+    assert geom["draft_kv"].layers == (0,)
+    assert geom["draft_kv"].blocks == 4
+    assert geom["draft_kv"].rows == DSPARK_DRAFT_LAYERS * DSPARK_CACHE_ROWS == 1152
+    assert geom["draft_kv"].row_bytes == 512 * 2
+
+
+def test_accept_verified_tokens_greedy_and_stochastic_and_engram_non_polluting():
+    from types import SimpleNamespace
+    from pypto_serving.model.deepseek_v41_a3.dspark import accept_verified_tokens
+
+    # Greedy: 0 matches, partial 2 matches, full 5 matches.
+    r0 = accept_verified_tokens([10, 20, 30, 40, 50], [99, 20, 30, 40, 50, 60])
+    assert (r0.matched_drafts, r0.emitted_ids, r0.committed_rows) == (0, (99,), 1)
+    r2 = accept_verified_tokens([10, 20, 30, 40, 50], [10, 20, 77, 40, 50, 60])
+    assert (r2.matched_drafts, r2.emitted_ids, r2.committed_rows) == (2, (10, 20, 77), 3)
+    r5 = accept_verified_tokens([10, 20, 30, 40, 50], [10, 20, 30, 40, 50, 60])
+    assert (r5.matched_drafts, r5.emitted_ids, r5.committed_rows) == (5, (10, 20, 30, 40, 50, 60), 6)
+
+    # Stochastic rejection sampling: peaked logits on drafts[0], zero mass on drafts[1] forces rejection at idx 1.
+    logits = torch.full((6, 8), -100.0)
+    logits[0, 3] = 20.0  # accepts draft 3 with prob ~1.0
+    logits[1, 6] = 20.0  # rejects draft 4 (prob ~0.0), emits bonus 6
+    sp = SimpleNamespace(temperature=1.0, top_k=None, top_p=1.0, seed=42)
+    rs = accept_verified_tokens([3, 4, 5, 6, 7], [3, 6, 0, 0, 0, 0], logits, sampling_params=sp, anchor_pos=12)
+    assert rs.matched_drafts == 1
+    assert rs.emitted_ids == (3, 6)
+    assert rs.committed_rows == 2
+
+    # Stop mask suppresses greedy token 3 and forces fallback token 5.
+    stop = SimpleNamespace(forbidden_ids={3})
+    logits_mask = torch.tensor([[0.0, 0.0, 0.0, 10.0, 0.0, 9.0, 0.0, 0.0]])
+    rm = accept_verified_tokens([], [3], logits_mask, sampling_params=SimpleNamespace(temperature=0.0), stop_mask=stop)
+    assert rm.emitted_ids == (5,)
+
+    # Non-polluting HostEngram.lookup(commit=False) leaves request history untouched.
+    engram = object.__new__(HostEngram)
+    engram.config = V41_A3_DEFAULTS
+    engram._engram_ops = None
+    engram.token_map = torch.arange(32, dtype=torch.int64)
+    engram.pad_id = 0
+    engram.history = {}
+    engram.primes = torch.full((2, 24), 17, dtype=torch.int64)
+    engram.offsets = engram.primes.cumsum(-1) - engram.primes
+    engram.multipliers = torch.ones((2, 4), dtype=torch.int64)
+    engram.read_dequantized_rows = lambda layer, rows: torch.zeros((rows.numel(), 256), dtype=torch.bfloat16)
+
+    engram.hash_ids([1, 2, 3], start_pos=0, request_id="req1")
+    assert engram.history["req1"].tolist() == [1, 2, 3]
+    engram.lookup([4, 5, 6, 7, 8, 9], 6, start_pos=3, request_id="req1", commit=False)
+    assert engram.history["req1"].tolist() == [1, 2, 3]
+    engram.hash_ids([4, 5], start_pos=3, request_id="req1")
+    assert engram.history["req1"].tolist() == [1, 2, 3, 4, 5]
+
+
+def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from pypto_serving.config.types import DecodeBatch, PrefillBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
+
+    # 1) Verify speculative decode with 3 requests on DP 0 splits into 2 verify subwaves (2+1) and updates Engram/draft_cache.
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 4
+    runner.tp_size = 4
+    runner.ep_size = 16
+    runner.request_slots = 4
+    runner.context_capacity = 2048
+    runner.decode_capacity = 80
+    runner.prefill_capacity = 8192
+    runner.c2a_table_pages = 8
+    runner.c1a_table_pages = 16
+    runner.vocab_size = 16
+    runner.speculative = True
+    runner.has_draft_cache = True
+    runner._prefill_tap_rows = 4 * 128
+    runner._decode_tap_slots = 4
+    runner._decode_tap_rows = 4 * 8
+    runner._lock = threading.RLock()
+    runner._requests = {
+        "r0": RequestState("r0", dp=0, state_slot=0, prompt_len=64, committed=64),
+        "r1": RequestState("r1", dp=0, state_slot=1, prompt_len=64, committed=64),
+        "r2": RequestState("r2", dp=0, state_slot=2, prompt_len=64, committed=64),
+    }
+    runner._free_slots = [[3], [0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner.extension = None
+    runner.run_config = None
+    runner.programs = {"decode": SimpleNamespace(compiled="decode_prog"), "prefill": SimpleNamespace(compiled="prefill_prog")}
+    runner._decode_host_slots = [runner._alloc_decode_host_slot()]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot(), runner._alloc_prefill_host_slot()]
+    runner._decode_bound_args = [(0,)]
+    runner._prefill_bound_args = [(0,), (1,)]
+    runner._decode_target_hidden_shards = ["dec_tap"] * 16
+    runner._prefill_target_hidden_shards = ["pre_tap"] * 16
+    runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
+
+    engram_commits = []
+    runner.engram = SimpleNamespace(
+        lookup=lambda toks, cap, start_pos=0, request_id=0, commit=True: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+        hash_ids=lambda toks, start_pos=0, request_id=0: (engram_commits.append((request_id, start_pos, list(toks))), torch.zeros((2, len(toks), 24), dtype=torch.int64))[1],
+        prepare_wave=lambda hashes, cap: {"engram_inverse": torch.ones(1, dtype=torch.int32)},
+        release=Mock(),
+    )
+
+    published_ctx = []
+    propose_waves = []
+
+    def fake_propose(wave_map):
+        propose_waves.append(dict(wave_map))
+        return {rid: [1, 2, 3, 4, 5] for _dp, (rid, _s, _a, _p) in wave_map.items()}
+
+    def fake_publish_wave(wave_map, shards, window_rows=128):
+        for dp, (slot, offset, positions) in wave_map.items():
+            published_ctx.append((dp, slot, offset, list(positions), window_rows))
+
+    runner.dspark = SimpleNamespace(
+        propose_wave=fake_propose,
+        publish_context=lambda dp, slot, shards, offset, positions, window_rows=128: published_ctx.append(
+            (dp, slot, offset, list(positions), window_rows)
+        ),
+        publish_context_wave=fake_publish_wave,
+    )
+
+    verify_calls = []
+
+    class FakeHandle:
+        def result(self):
+            return None
+
+    def fake_submit(prog, slot_id, *, config):
+        if prog == "decode_prog":
+            verify_calls.append(int(runner._decode_host_slots[0]["attention_num_tokens"][0].item()))
+            # Subwave 0 (12 rows: r0 matches 2 drafts -> [1,2,9], r1 matches 0 -> [8]); Subwave 1 (6 rows: r2 matches all 5 -> [1,2,3,4,5,7]).
+            if len(verify_calls) == 1:
+                runner._decode_host_slots[0]["sampled_ids"][0, 0:6, 0] = torch.tensor([1, 2, 9, 4, 5, 6], dtype=torch.int32)
+                runner._decode_host_slots[0]["sampled_ids"][0, 6:12, 0] = torch.tensor([8, 2, 3, 4, 5, 6], dtype=torch.int32)
+            else:
+                runner._decode_host_slots[0]["sampled_ids"][0, 0:6, 0] = torch.tensor([1, 2, 3, 4, 5, 7], dtype=torch.int32)
+        return FakeHandle()
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    tables = {"window": (0, 1, 2), "c2a": (0, 1), "c1a": (0, 1, 2)}
+    batch = DecodeBatch(
+        request_ids=["r0", "r1", "r2"],
+        token_ids=torch.tensor([[10], [11], [12]]),
+        hidden_states=None,
+        seq_lens=torch.tensor([65, 65, 65]),
+        block_ids_by_group=[tables, tables, tables],
+        cache_partitions=[0, 0, 0],
+    )
+    res = runner.run_speculative_decode(batch)
+    assert len(propose_waves) == 3
+    assert verify_calls == [12, 6]
+    assert res.accepted_token_ids == [[1, 2, 9], [8], [1, 2, 3, 4, 5, 7]]
+    assert res.num_draft_tokens == [5, 5, 5]
+    assert runner._requests["r0"].committed == 67
+    assert runner._requests["r1"].committed == 65
+    assert runner._requests["r2"].committed == 70
+    assert engram_commits == [
+        ("r0", 64, [10, 1, 2]),
+        ("r1", 64, [11]),
+        ("r2", 64, [12, 1, 2, 3, 4, 5]),
+    ]
+    assert published_ctx == [
+        (0, 0, 0, [64, 65, 66], 8),
+        (0, 1, 8, [64], 8),
+        (0, 2, 0, [64, 65, 66, 67, 68, 69], 8),
+    ]
+
+    # 2) Verify >8192 multi-chunk prefill (e.g. 9000 tokens across 2 chunks) and tail tap publication.
+    published_ctx.clear()
+    runner.c1a_table_pages = 80
+    runner.c2a_table_pages = 40
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot(), runner._alloc_prefill_host_slot()]
+    long_tables = {
+        "window": tuple(range(66)),
+        "c2a": tuple(range(40)),
+        "c1a": tuple(range(80)),
+    }
+    chunk1 = PrefillBatch(
+        request_ids=["long_req"],
+        token_ids=torch.ones(8192, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[8192],
+        chunk_starts=[0],
+        chunk_lens=[8192],
+        chunk_offsets=[0],
+        prompt_lens=[9000],
+        block_ids=[],
+        block_ids_by_group=[long_tables],
+        cache_partitions=[1],
+    )
+    chunk2 = PrefillBatch(
+        request_ids=["long_req"],
+        token_ids=torch.ones(808, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[9000],
+        chunk_starts=[8192],
+        chunk_lens=[808],
+        chunk_offsets=[0],
+        prompt_lens=[9000],
+        block_ids=[],
+        block_ids_by_group=[long_tables],
+        cache_partitions=[1],
+        allow_device_greedy_sampling=True,
+    )
+    r_c1 = runner.run_prefill_in_slot(chunk1, buffer_slot=0)
+    assert r_c1.sampled_token_ids is None
+    assert runner._requests["long_req"].committed == 8192
+    r_c2 = runner.run_prefill_in_slot(chunk2, buffer_slot=1)
+    assert r_c2.sampled_token_ids.tolist() == [0]
+    assert runner._requests["long_req"].committed == 9000
+    # Chunk 1 published tail [8064..8191] (128 rows); chunk 2 published tail [8872..8999] (128 rows).
+    assert published_ctx[0] == (1, 0, 0, list(range(8064, 8192)), 128)
+    assert published_ctx[1] == (1, 0, 0, list(range(8872, 9000)), 128)
+
+    # 3) Verify standalone prefix hit replay (>8192 prefix = 8448 tokens) reconstructs draft_cache & commits suffix.
+    published_ctx.clear()
+    suffix_batch = PrefillBatch(
+        request_ids=["prefix_req"],
+        token_ids=torch.ones(100, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[8548],
+        chunk_starts=[8448],
+        chunk_lens=[100],
+        chunk_offsets=[0],
+        prompt_lens=[8548],
+        block_ids=[],
+        block_ids_by_group=[long_tables],
+        cache_partitions=[2],
+        prefix_token_ids={"prefix_req": [5] * 8448},
+        allow_device_greedy_sampling=True,
+    )
+    r_pref = runner.run_prefill_in_slot(suffix_batch, buffer_slot=0)
+    assert r_pref.sampled_token_ids.tolist() == [0]
+    assert runner._requests["prefix_req"].committed == 8548
+    # Two replayed prefix chunks (0..8191, 8192..8447) + suffix chunk (8448..8547) all published tail taps.
+    assert [entry[3][0] for entry in published_ctx] == [8064, 8320, 8448]
+    assert [len(entry[3]) for entry in published_ctx] == [128, 128, 100]
+

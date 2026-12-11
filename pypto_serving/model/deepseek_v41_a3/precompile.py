@@ -28,23 +28,31 @@ def precompile_v41_a3_programs(
     request_slots: int = 12,
     decode_capacity: int = 16,
     phases: tuple[str, ...] = ("prefill", "decode"),
+    dspark: bool = False,
+    capture_prefill_tail: bool = False,
     lib_root: str | Path | None = None,
     pypto_build_dir: str | None = None,
 ) -> dict[str, object]:
-    """Compile A3 prefill/decode L3 programs on CPU into PyPTO's JIT cache."""
+    """Compile A3 prefill/decode and optional DSpark L3 programs on CPU into PyPTO's JIT cache."""
     attention_format = (
         AttentionFormat.read(checkpoint)
         if checkpoint is not None
         else AttentionFormat(input_dtype=input_dtype, rms_norm_eps=rms_norm_eps)
     )
+    include_context = bool(dspark or capture_prefill_tail)
+    include_drafter = bool(dspark and "decode" in phases)
+    effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
     modules = load_w8a8_modules(
         attention_format=attention_format,
         tp_size=tp_size,
         dp_size=dp_size,
         ep_size=ep_size,
         request_slots=request_slots,
-        decode_capacity=decode_capacity,
+        decode_capacity=effective_decode_cap,
+        capture_decode_taps=include_drafter,
         phases=phases,
+        include_dspark_context=include_context,
+        include_dspark_drafter=include_drafter,
         lib_root=lib_root,
     )
     run_config = build_a3_run_config(
@@ -55,6 +63,9 @@ def precompile_v41_a3_programs(
         modules,
         run_config=run_config,
         phases=phases,
+        tp_size=tp_size,
+        include_dspark_context=include_context,
+        include_dspark_drafter=include_drafter,
         canonicalize_devices=True,
     )
 
@@ -70,6 +81,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--request-slots", type=int, default=12)
     parser.add_argument("--decode-capacity", type=int, choices=[16, 32, 80], default=16)
     parser.add_argument("--phase", choices=["all", "prefill", "decode"], default="all")
+    parser.add_argument("--dspark", action="store_true", help="Compile DSpark K=5 speculative programs")
+    parser.add_argument(
+        "--capture-prefill-tail",
+        action="store_true",
+        help="Compile DSpark context stage for PD Prefill tail capture",
+    )
     parser.add_argument("--lib-root", type=Path, default=None)
     parser.add_argument("--build-dir", type=str, default=None)
     args = parser.parse_args(argv)
@@ -84,6 +101,8 @@ def main(argv: list[str] | None = None) -> None:
         request_slots=args.request_slots,
         decode_capacity=args.decode_capacity,
         phases=phases,
+        dspark=args.dspark,
+        capture_prefill_tail=args.capture_prefill_tail,
         lib_root=args.lib_root,
         pypto_build_dir=args.build_dir,
     )

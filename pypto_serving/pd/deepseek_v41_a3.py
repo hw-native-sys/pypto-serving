@@ -42,6 +42,15 @@ COMPONENTS = tuple(
     Component(name, group, group, final=group == "state")
     for name, (group, _) in POOLS.items()
 )
+DSPARK_POOLS = {
+    **POOLS,
+    "draft_kv": ("draft_kv", "draft_cache"),
+}
+DSPARK_COMPONENTS = (
+    *COMPONENTS,
+    Component("draft_kv", "draft_kv", "draft_kv", final=True),
+)
+DSPARK_DRAFT_KV_ROWS = 3 * 384
 
 
 class DeepSeekV41A3:
@@ -51,11 +60,17 @@ class DeepSeekV41A3:
 
     def contract(self, model, geometry):
         by_name = {g.name: g for g in geometry}
-        if len(geometry) != len(POOLS) or by_name.keys() != POOLS.keys():
+        if len(geometry) == len(POOLS) and by_name.keys() == POOLS.keys():
+            pools, components = POOLS, COMPONENTS
+            contract_name, contract_tag = "deepseek-v41-a3-target", "a3-ep16-v2"
+        elif len(geometry) == len(DSPARK_POOLS) and by_name.keys() == DSPARK_POOLS.keys():
+            pools, components = DSPARK_POOLS, DSPARK_COMPONENTS
+            contract_name, contract_tag = "deepseek-v41-a3-dspark-k5", "a3-ep16-dspark-k5-v1"
+        else:
             raise ValueError("incomplete A3 cache and state geometry")
         owners = {}
         tensor_layouts = {}
-        for name, (group, tensor) in POOLS.items():
+        for name, (group, tensor) in pools.items():
             g = by_name[name]
             if not g.layers or min(g.blocks, g.rows, g.row_bytes) < 1:
                 raise ValueError("empty A3 region")
@@ -67,17 +82,22 @@ class DeepSeekV41A3:
             native_row = g.dtype, g.row_bytes
             if tensor_layouts.setdefault(tensor, native_row) != native_row:
                 raise ValueError("A3 components from one native tensor have incompatible rows")
-            if group != "state" and g.rows != 128:
+            if group == "draft_kv":
+                if g.layers != (0,) or g.rows != DSPARK_DRAFT_KV_ROWS:
+                    raise ValueError("invalid A3 DSpark draft_kv geometry")
+            elif group != "state" and g.rows != 128:
                 raise ValueError("invalid A3 physical page stride")
         state = by_name["state"]
         if state.layers != by_name["c2a_payload"].layers:
             raise ValueError("A3 recurrent state must follow C2A layer order")
-        layout = tuple(by_name[name].layout for name in POOLS)
+        if "draft_kv" in by_name and by_name["draft_kv"].blocks != state.blocks:
+            raise ValueError("A3 DSpark draft_kv must match state slot capacity")
+        layout = tuple(by_name[name].layout for name in pools)
         return Contract(
-            "deepseek-v41-a3-target",
+            contract_name,
             model,
-            digest(("a3-ep16-v2", layout)),
-            COMPONENTS,
+            digest((contract_tag, layout)),
+            components,
         )
 
     @staticmethod
@@ -163,11 +183,14 @@ class A3Extension:
         if saving:
             images = {}
         pools = self.runner.cache_pools
-        for tensor_name, block in (
+        entries = [
             ("window_cache", window_block),
             ("window_scales", window_block),
             ("state_cache", state_slot),
-        ):
+        ]
+        if getattr(self.runner, "has_draft_cache", False):
+            entries.append(("draft_cache", state_slot))
+        for tensor_name, block in entries:
             shape, dtype = pools.layout.prefill_specs()[tensor_name]
             layers, blocks = shape[0], shape[1]
             page_bytes = pools.reset_templates[tensor_name].nbytes
@@ -241,15 +264,18 @@ class A3Extension:
 
     def source_state(self, rid: str) -> dict[str, int]:
         with self._state_lock:
-            return {"state": self.ready_states[rid]}
+            slot = self.ready_states[rid]
+        if getattr(self.runner, "has_draft_cache", False):
+            return {"state": slot, "draft_kv": slot}
+        return {"state": slot}
 
     def reset_partial_pages(self, partition: int, length: int, blocks: dict[str, int]) -> None:
         """Initialize only the unused trailing rows of partial pages directly in native caches."""
         pools = self.runner.cache_pools
         regions = self.regions()
         for g in self.geometry():
-            group, tensor_name = POOLS[g.name]
-            if group == "state":
+            group, tensor_name = DSPARK_POOLS[g.name]
+            if group in ("state", "draft_kv"):
                 continue
             token_capacity = 256 if group == "c2a" else 128
             tail = length % token_capacity
@@ -298,6 +324,8 @@ class A3Extension:
             self.runner.release((rid,))
             raise
         self.pending[rid] = tokens
+        if getattr(self.runner, "has_draft_cache", False):
+            return {"state": state.state_slot, "draft_kv": state.state_slot}
         return {"state": state.state_slot}
 
     def restore(self, batch) -> None:

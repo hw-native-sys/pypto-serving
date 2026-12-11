@@ -23,6 +23,7 @@ from pypto_serving.model.common.executor.utils import build_pypto_run_config
 from .weights import AttentionFormat
 
 DEFAULT_A3_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 2 * 1024**3, 1024**3)
+DEFAULT_A3_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 2 * 1024**3)
 DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
 
@@ -53,6 +54,8 @@ def load_w8a8_modules(
     decode_capacity: int = 16,
     capture_decode_taps: bool = False,
     phases: tuple[str, ...] = ("prefill", "decode"),
+    include_dspark_context: bool = False,
+    include_dspark_drafter: bool = False,
     lib_root: str | Path | None = None,
 ) -> dict[str, ModuleType]:
     """Configure w8a8/config.py before importing the flat kernel modules."""
@@ -82,6 +85,11 @@ def load_w8a8_modules(
         loaded["prefill_fwd"] = importlib.import_module("prefill_fwd")
     if "decode" in phases:
         loaded["decode_fwd"] = importlib.import_module("decode_fwd")
+    if include_dspark_context or include_dspark_drafter:
+        loaded["dspark_context"] = importlib.import_module("dspark_context")
+    if include_dspark_drafter:
+        loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
+        loaded["dspark_markov"] = importlib.import_module("dspark_markov")
     return loaded
 
 
@@ -92,6 +100,7 @@ def build_a3_run_config(
     ring_heap: int | tuple[int, ...] | None = None,
     ring_dep_pool: int | tuple[int, ...] | None = None,
     ring_task_window: int | tuple[int, ...] | None = None,
+    include_prefill: bool = False,
     aicpu_thread_num: int = 4,
     num_sub_workers: int = 0,
 ):
@@ -104,8 +113,9 @@ def build_a3_run_config(
         num_sub_workers=num_sub_workers,
         runtime="tensormap_and_ringbuffer",
     )
+    default_heap = DEFAULT_A3_PREFILL_RING_HEAP if include_prefill else DEFAULT_A3_RING_HEAP
     overrides: dict[str, object] = {
-        "ring_heap": DEFAULT_A3_RING_HEAP if ring_heap is None else ring_heap,
+        "ring_heap": default_heap if ring_heap is None else ring_heap,
         "ring_dep_pool": DEFAULT_A3_RING_DEP_POOL if ring_dep_pool is None else ring_dep_pool,
     }
     if ring_task_window is not None:
@@ -118,13 +128,29 @@ def compile_a3_programs(
     *,
     run_config,
     phases: tuple[str, ...],
+    tp_size: int = 4,
+    include_dspark_context: bool = False,
+    include_dspark_drafter: bool = False,
     canonicalize_devices: bool = True,
 ) -> dict[str, object]:
-    """Compile the requested A3 phase L3 entries through PyPTO's JIT cache."""
+    """Compile the requested A3 phase and DSpark L3 entries through PyPTO's JIT cache."""
     compiler = KernelCompiler(run_config=run_config, canonicalize_devices=canonicalize_devices)
     compiled: dict[str, object] = {}
     if "prefill" in phases:
         compiled["prefill"] = compiler.compile("v41_a3_prefill_fwd", modules["prefill_fwd"].l3_prefill_fwd)
     if "decode" in phases:
         compiled["decode"] = compiler.compile("v41_a3_decode_fwd", modules["decode_fwd"].l3_decode_fwd)
+    if include_dspark_context or include_dspark_drafter:
+        from .dspark import build_l3_context_tp
+
+        ctx_fn = build_l3_context_tp(modules["dspark_context"], tp_size)
+        compiled["dspark_context"] = compiler.compile(f"v41_a3_dspark_context_tp{tp_size}", ctx_fn)
+    if include_dspark_drafter:
+        from .dspark import build_l3_markov_ep16
+
+        compiled["dspark_drafter"] = compiler.compile(
+            f"v41_a3_dspark_drafter_tp{tp_size}", modules["dspark_drafter"].l3_drafter
+        )
+        markov_fn = build_l3_markov_ep16(modules["dspark_markov"])
+        compiled["dspark_markov"] = compiler.compile("v41_a3_dspark_markov_ep16", markov_fn)
     return compiled

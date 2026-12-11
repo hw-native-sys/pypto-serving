@@ -1293,7 +1293,12 @@ class WorkerProcess:
         if getattr(self.executor, "requires_prefill_prefix_tokens", False):
             batch.prefix_token_ids = {
                 pr.request_id: tuple(self._req_cache[pr.request_id].prompt_token_ids[:pr.num_computed_tokens])
-                for pr in scheduled if pr.num_computed_tokens and pr.num_computed_tokens == pr.prefix_cache_hit_tokens
+                for pr in scheduled
+                if (
+                    pr.num_computed_tokens
+                    and pr.prefix_cache_hit_tokens
+                    and pr.num_computed_tokens <= pr.prefix_cache_hit_tokens
+                )
             }
         return batch
 

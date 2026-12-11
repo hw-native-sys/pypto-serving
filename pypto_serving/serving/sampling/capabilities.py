@@ -36,9 +36,7 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
         return SamplingCapabilities(
             honor_min_tokens=num_speculative_tokens == 0,
             top_p_on_device=executor_cls == "PyptoDeepSeekV41Executor",
-            supports_stochastic_speculation=(
-                executor_cls == "PyptoDeepSeekV41Executor" and num_speculative_tokens > 0
-            ),
+            supports_stochastic_speculation=num_speculative_tokens > 0,
         )
     if executor_cls in ("PyptoQwen14BExecutor", "PyptoGlm53Executor"):
         return SamplingCapabilities()

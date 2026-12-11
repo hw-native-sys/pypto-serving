@@ -459,3 +459,127 @@ def test_async_decode_two_slot_ping_pong_and_release_drain():
     runner.engram.release.assert_called_once_with("r")
     runner.cache_pools.reset_state_slot.assert_called_once_with(3, 1, tp_size=4)
     executor.close()
+
+
+def test_a3_dspark_12_component_pd_contract_and_draft_kv_handoff():
+    from pypto_serving.pd.deepseek_v41_a3 import DSPARK_COMPONENTS, DSPARK_DRAFT_KV_ROWS
+
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    groups = (
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
+        KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
+    )
+    rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8, "draft_kv": DSPARK_DRAFT_KV_ROWS}
+    dtypes = {c.name: ("torch.bfloat16" if c.group == "draft_kv" else "torch.uint8") for c in DSPARK_COMPONENTS}
+    row_bytes = {c.name: (1024 if c.group == "draft_kv" else 4) for c in DSPARK_COMPONENTS}
+    p_geom = tuple(
+        Geometry(c.name, (0,), 4 if c.group in ("state", "draft_kv") else 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    d_geom = tuple(
+        Geometry(c.name, (0,), 16 if c.group in ("state", "draft_kv") else 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    p_contract = adapter.contract("1017", p_geom)
+    d_contract = adapter.contract("1017", d_geom)
+    assert p_contract.adapter == "deepseek-v41-a3-dspark-k5"
+    assert p_contract == d_contract
+    # Target-only contract must not match DSpark contract.
+    target_geom = tuple(g for g in p_geom if g.name != "draft_kv")
+    assert adapter.contract("1017", target_geom) != p_contract
+
+    # Plan a final chunk across asymmetric TP4->TP1 topology and verify draft_kv RDMA copy bytes.
+    p_topo = Topology.for_tp(16, 4)
+    d_topo = Topology.for_tp(16, 1)
+    p_node = Node("p", "prefill", "p", p_contract, "prefill", p_topo)
+    d_node = Node("d", "decode", "d", d_contract, "decode", d_topo)
+    binding = Binding.create(p_node, d_node, {})
+    rid = binding.request
+    dst = {"window": (1, 2), "c2a": (1,), "c1a": (1, 2)}
+    src = {"window": (3, 4), "c2a": (3,), "c1a": (3, 4)}
+    placement = Placement(rid, 0, 5, dst, {"state": 7, "draft_kv": 7})
+    continuation = Continuation(tuple(range(200)), {}, None, None)
+    entry = Request(
+        binding,
+        continuation=continuation,
+        normalized_digest=digest(continuation),
+        state_slots=placement.state_slots,
+        reservation=SimpleNamespace(
+            partition=5,
+            block_ids_by_group=dst,
+            writable_block_ids_by_group=dst,
+            prefix_hit_tokens=0,
+        ),
+    )
+    service = object.__new__(Service)
+    service.node, service.geometry, service.adapter = d_node, d_geom, adapter
+    service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
+    mapping = adapter.mapping(p_topo, d_topo, 2, 5)
+    chunk = Chunk(rid, 0, 0, 200, True, 42, src, 2, {"state": 3, "draft_kv": 3})
+    plan = plan_chunk(
+        binding, chunk, placement, p_contract, groups, p_geom, d_geom, 0, mapping,
+        entry.normalized_digest, {}, partial_pages=True,
+    )
+    service.validate_plan(entry, plan, d_geom, 0, p_topo)
+    draft_copies = [c for c in plan.copies if c.component == "draft_kv"]
+    assert len(draft_copies) == 1
+    assert draft_copies[0].length == DSPARK_DRAFT_KV_ROWS * 1024
+    assert draft_copies[0].source_offset == 3 * DSPARK_DRAFT_KV_ROWS * 1024
+    assert draft_copies[0].destination_offset == 7 * DSPARK_DRAFT_KV_ROWS * 1024
+
+
+def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
+    ext = object.__new__(A3Extension)
+    ext.tp = 2
+    ext.ranks = 16
+    ext.cache_prefix = True
+    ext.checkpoints = OrderedDict()
+    ext._state_lock = threading.Lock()
+    ext.ready_states = {"req": 1}
+    ext.pending = {}
+
+    copied = []
+
+    class FakeWorker:
+        def copy_from(self, dst_ptr, src_ptr, nbytes, *, worker_id, src_offset=0):
+            copied.append(("from", worker_id, src_ptr, src_offset, nbytes))
+
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            copied.append(("to", worker_id, dst_ptr, dst_offset, nbytes))
+
+    fake_worker = FakeWorker()
+    ext.worker = lambda: fake_worker
+    specs = {
+        "window_cache": ((2, 4, 128, 1, 512), torch.uint8),
+        "window_scales": ((2, 4, 128, 1, 16), torch.bfloat16),
+        "state_cache": ((3, 4, 8, 1024), torch.float32),
+        "draft_cache": ((1, 4, 1152, 512), torch.bfloat16),
+    }
+    templates = {k: torch.zeros(shape[2:], dtype=dtype) for k, (shape, dtype) in specs.items()}
+    shards = {
+        k: [SimpleNamespace(data_ptr=1000 * (idx + 1) + r) for r in range(16)]
+        for idx, k in enumerate(specs)
+    }
+    ext.runner = SimpleNamespace(
+        has_draft_cache=True,
+        prefix_alignment=256,
+        request_slots=4,
+        engram=SimpleNamespace(hash_ids=Mock()),
+        cache_pools=SimpleNamespace(
+            layout=SimpleNamespace(prefill_specs=lambda: specs),
+            reset_templates=templates,
+            prefill_shards=shards,
+        ),
+    )
+
+    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
+    tables = {"window": (0, 1, 2), "c2a": (0,), "c1a": (0, 1)}
+    ext._publish_checkpoint(dp_rank=1, state_slot=2, tables=tables, start=0, end=256)
+    saved_keys = set(ext.checkpoints[(1, 1)].keys())
+    assert (2, "draft_cache") in saved_keys and (3, "draft_cache") in saved_keys
+
+    copied.clear()
+    assert ext.restore_prefix("req2", dp_rank=1, state_slot=3, tokens=tuple(range(256)), tables=tables) is True
+    assert any(op == "to" and nbytes == templates["draft_cache"].nbytes for op, _w, _p, _o, nbytes in copied)
+

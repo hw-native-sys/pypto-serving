@@ -30,6 +30,7 @@ from pypto_serving.model.model_family import is_deepseek_v41_config, read_model_
 from pypto_serving.model.model_loader import SafetensorsDirectoryLoader, _build_layer_specs
 from pypto_serving.model.tokenizer import load_tokenizer
 
+from .dspark import DSPARK_SPEC_TOKENS
 from .npu_runner import A3ModelRunner, PREFILL_CAPACITY
 
 
@@ -118,6 +119,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         execution_role: str = "mixed",
         runner_extension_factory=None,
         num_speculative_tokens: int = 0,
+        capture_prefill_tail: bool = False,
         prefill_prefix_cache: bool = False,
         tp_size: int = 4,
         dp_size: int = 4,
@@ -126,11 +128,20 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         super().__init__(kv_cache_manager)
         if platform not in ("a3", "a2a3"):
             raise ValueError("DeepSeek V4.1 A3 requires --platform a3 or a2a3")
-        if execution_role not in ("prefill", "decode", "mixed") or num_speculative_tokens:
-            raise ValueError("A3 requires a target-only execution role")
+        if execution_role not in ("prefill", "decode", "mixed"):
+            raise ValueError("A3 requires execution_role in ('prefill', 'decode', 'mixed')")
+        if num_speculative_tokens not in (0, DSPARK_SPEC_TOKENS):
+            raise ValueError(
+                f"A3 supports num_speculative_tokens in (0, {DSPARK_SPEC_TOKENS}), "
+                f"got {num_speculative_tokens}"
+            )
+        if execution_role == "prefill" and num_speculative_tokens:
+            raise ValueError("A3 Prefill role must use capture_prefill_tail=True with num_speculative_tokens=0")
         self.platform = platform
         self.execution_role = execution_role
-        self.requires_prefill_prefix_tokens = execution_role == "prefill" and prefill_prefix_cache
+        self.num_speculative_tokens = num_speculative_tokens
+        self.capture_prefill_tail = bool(capture_prefill_tail)
+        self.requires_prefill_prefix_tokens = execution_role in ("prefill", "mixed") and prefill_prefix_cache
         self._extension_factory = runner_extension_factory
         self.device_ids = tuple(device_ids)
         self.pypto_build_dir = pypto_build_dir
@@ -149,6 +160,8 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             runtime=runtime,
             vocab_size=record.config.vocab_size,
             execution_role=self.execution_role,
+            num_speculative_tokens=self.num_speculative_tokens,
+            capture_prefill_tail=self.capture_prefill_tail,
             tp_size=self.tp_size,
             dp_size=self.dp_size,
             ep_size=self.ep_size,
@@ -205,7 +218,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
 
     @property
     def supports_async_decode_prepare(self) -> bool:
-        return self.execution_role in ("decode", "mixed")
+        return self.execution_role in ("decode", "mixed") and self.num_speculative_tokens == 0
 
     @property
     def supports_async_decode_reclaim(self) -> bool:
@@ -251,7 +264,10 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
     def run_decode(self, model, batch: DecodeBatch) -> DecodeResult:
         if self.execution_role == "prefill":
             raise RuntimeError("Prefill node received a Decode batch")
-        return self._runners[model.config.model_id].run_prepared_decode(batch, buffer_slot=0)
+        runner = self._runners[model.config.model_id]
+        if self.num_speculative_tokens > 0:
+            return runner.run_speculative_decode(batch)
+        return runner.run_prepared_decode(batch, buffer_slot=0)
 
     def release_finished_requests(self, request_ids) -> None:
         for runner in self._runners.values():

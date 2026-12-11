@@ -144,11 +144,19 @@ class HostEngram:
         groups = rows.unflatten(-1, (-1, 32))
         return (groups * scales.unsqueeze(-1)).bfloat16().flatten(1)
 
-    def lookup(self, token_ids, capacity: int, start_pos: int = 0, *, request_id: object = 0) -> torch.Tensor:
+    def lookup(
+        self,
+        token_ids,
+        capacity: int,
+        start_pos: int = 0,
+        *,
+        request_id: object = 0,
+        commit: bool = True,
+    ) -> torch.Tensor:
         """Read dense [2, capacity, 6144] BF16 Engram rows for Decode."""
         if len(token_ids) > capacity or capacity <= 0:
             raise ValueError("Engram rows must fit the current-token capacity")
-        hashes = self.hash_ids(token_ids, start_pos, request_id=request_id)
+        hashes = self._compute_hashes(token_ids, start_pos, request_id=request_id, commit=commit)
         layers = len(self.config.engram_layer_ids)
         width = self.primes.shape[1] * self.config.engram_head_dim
         result = torch.zeros((layers, capacity, width), dtype=torch.bfloat16)

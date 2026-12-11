@@ -83,12 +83,9 @@ def select_model(
     """Resolve the variant and its draft width once, before building the runtime."""
     if family == "deepseek_v41":
         if platform in ("a2a3", "a3"):
-            from pypto_serving.model.deepseek_v41_a3.serving_config import configure
+            from pypto_serving.model.deepseek_v41_a3.serving_config import configure, resolve_draft_tokens
 
-            tokens = legacy_tokens or (
-                speculative_config.get("num_speculative_tokens", 1)
-                if speculative_config is not None else 0
-            )
+            tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
             return SelectedModel(configure, tokens, default_token_budget=4096, default_max_requests=16)
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
