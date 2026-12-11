@@ -148,7 +148,9 @@ class A5Owner:
         return region
 
     def release(self):
-        if self.data is not None:
+        if self.channel.connection.closed:
+            return
+        if self.data is not None and not self.data.stop_acknowledged:
             self.data.channel.call("release")
         # Confirm the allocator channel before dropping its buffer references.
         self.channel.call("probe")

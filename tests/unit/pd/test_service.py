@@ -265,6 +265,33 @@ def test_probe_failure_retires_all_unregistered_owners(monkeypatch):
     runtime.close()
 
 
+@pytest.mark.parametrize("uncertain", (False, True))
+def test_fabric_registry_failure_retires_each_safe_rank(uncertain):
+    owners = tuple(Mock(rank=rank, retained={rank: "lease"}) for rank in range(2))
+    for owner in owners:
+        owner.release.side_effect = owner.retained.clear
+    owners[1].call.side_effect = TransferError("could not import rank 1", uncertain=uncertain)
+    if uncertain:
+        owners[1].release.side_effect = TransferError("rank 1 release unknown", uncertain=True)
+    model = Mock(ranks=2, tp=1)
+    model.regions.return_value = {"kv": SimpleNamespace(shards=(object(), object()))}
+    runtime = WorkerRuntime(WorkerSettings("boot", "host", "fabric_v2", 2, 2), model)
+    runtime.owners = owners
+
+    with pytest.raises(TransferError, match="could not import rank 1"):
+        runtime.prepare()
+
+    assert runtime.registry is None and runtime.uncertain == uncertain
+    for owner in owners:
+        owner.call.assert_called_once_with("prepare")
+        owner.release.assert_called_once()
+    owners[0].close.assert_called_once()
+    assert not owners[0].retained
+    assert owners[1].close.call_count == int(not uncertain)
+    assert bool(owners[1].retained) == uncertain
+    runtime.pool.shutdown()
+
+
 def service():
     config = Config((Endpoint("p", 8111, "p"),), (Endpoint("d", 8112, "d"),), log_enabled=False)
     contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
@@ -277,6 +304,27 @@ def service():
     result.node = d
     result.state_slot_capacity = 64
     return result, p, d
+
+
+@pytest.mark.parametrize("uncertain", (False, True))
+def test_start_failure_stops_engine_only_after_worker_release(uncertain):
+    decoder, _, _ = service()
+    failed = RuntimeError("registry failed")
+    release = TransferError("release unknown", uncertain=True) if uncertain else None
+    decoder.worker = AsyncMock(side_effect=[failed, release])
+    app = Application.__new__(Application)
+    app.config, app.service, app.boot = decoder.config, decoder, "boot"
+    app.channel = app.progress = None
+    app.core = SimpleNamespace(config=SimpleNamespace(model_id="model"))
+    app.engine = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    app.server = SimpleNamespace(close_inputs=AsyncMock())
+
+    with pytest.raises(RuntimeError, match="registry failed") as raised:
+        asyncio.run(app.start())
+
+    assert raised.value is failed
+    assert [args.args for args in decoder.worker.await_args_list] == [("registry",), ("release",)]
+    assert app.engine.stop.await_count == int(not uncertain)
 
 
 @pytest.mark.parametrize("cancelled", [False, True])

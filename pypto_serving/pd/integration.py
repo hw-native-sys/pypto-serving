@@ -317,9 +317,16 @@ class Application:
         self.logs = log_context(self.config, self.service.role, self.service.endpoint.node_id)
         self.logs.__enter__()
         await self.engine.start()
-        if self.channel is not None:
-            self.channel.close()
-        await self.service.start(self.boot, self.core.config.model_id)
+        try:
+            if self.channel is not None:
+                self.channel.close()
+            await self.service.start(self.boot, self.core.config.model_id)
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logging.getLogger(__name__).exception("failed to retire PD resources after startup failure")
+            raise
 
     async def stop(self):
         # Unsafe retirement raises before registered allocations can be freed.

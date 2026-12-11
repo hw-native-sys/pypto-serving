@@ -340,6 +340,24 @@ def test_fabric_owner_shutdown_is_idempotent():
     owner.channel.call.assert_called_once_with("stop")
 
 
+def test_fabric_data_retirement_retries_only_the_join():
+    parent, peer = Pipe()
+    with parent, peer:
+        sender = a5_fabric.FabricDataProcess.__new__(a5_fabric.FabricDataProcess)
+        sender.channel = FabricChannel(parent, 1, "Fabric data process")
+        sender.stop_acknowledged = False
+        process = sender.process = Mock(pid=1, exitcode=0)
+        process.is_alive.side_effect = [True, False]
+        peer.send((None, None, False))
+        with pytest.raises(TransferError, match="did not retire"):
+            sender.close()
+        assert peer.recv() == ("stop", {}) and parent.closed
+        sender.close()
+        sender.close()
+        assert process.join.call_args_list == [call(10), call(10)]
+        process.close.assert_called_once()
+
+
 @pytest.mark.parametrize("status", [0, 17])
 def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(status):
     store = FabricStore.__new__(FabricStore)
