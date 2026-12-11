@@ -8,7 +8,7 @@ The adapter supports DeepSeek V4 Flash DSpark K5/K7, greedy sampling, identical 
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. No owner-service SDK patch is required. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
-Control protocol version 4 adds source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
+Control protocol version 6 supports resending probe-stop confirmations across control reconnects. Router, P, and D must use the same protocol version. The protocol supports source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. Every destination cache replica selects a complete source replica from the request's Prefill partition. The replica mapping requires compatible page and ring formats.
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
@@ -221,9 +221,13 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
   -d '{"model":"dsv4","messages":[{"role":"user","content":"Tell me about the Forbidden City."}],"temperature":0,"max_tokens":128,"stream":true}'
 ```
 
-Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
+Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. The Router publishes SSE headers after Prefill confirms the handoff. Later Decode failures emit an explicit stream error; clients must inspect events even after HTTP 200.
 
-HTTP, control (HTTP port + 10000 by default), and Mooncake's dynamic RPC/RoCE endpoints must be reachable. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (currently `mooncake`), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP, control (HTTP port + 10000 by default), and Mooncake's dynamic RPC/RoCE endpoints must be reachable. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (currently `mooncake`), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`.
+
+The Router verifies compatible P/D pairs in the background before routing to them. Prefill uses its existing transfer owners to write to dedicated probe buffers on the rank paths used by handoffs. A configured node can start later or return with a new boot; the new pair identities must pass verification. A probe with unknown completion keeps its destination buffer leased even if the control session closes.
+
+After a confirmed stop, the original Prefill boot can resend the matching probe digest over a new control connection. Decode releases that probe's write permit after the worker acknowledges the release. A draining Decode node still accepts these stop confirmations.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
 chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
@@ -242,20 +246,19 @@ Decode reservation wait queue and defaults to 5. Each temporary Decode
 reservation failure moves that request one position closer to the front.
 At position 1 it keeps priority until reservation, cancellation or timeout.
 Set the position to 1 for immediate priority. The queue holds at most
-`pd.capacity` requests and uses one `request_timeout` for admission and retries.
-After that deadline, already-dispatched JSON requests still use their existing
-execution timeout when Decode reservation status could not be confirmed.
+`pd.capacity` requests and shares one `request_timeout` deadline across
+admission, response-header waits, and retries.
 
-`handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. Non-streaming JSON response headers also wait under `request_timeout`, because they follow generation; streaming setup headers retain `handoff_timeout`. Expiry still follows the normal abort and lease-retirement rules.
+`handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. The upstream Decode streaming setup retains `handoff_timeout`, and the Router waits for Prefill confirmation within the request deadline before publishing the response. Expiry still follows the normal abort and lease-retirement rules.
 
 An SSE response whose body iterator has not started within `handoff_timeout` is
 retired through the same abort and cleanup path. The guard is cancelled when
 iteration begins; it does not limit the duration of an active stream.
 
 The Router preserves its configured HTTP connect and write/pool timeouts. PD
-generation reads use `pd.request_timeout` as a read-idle timeout, with a separate
-response-header wait as described above. These are not an end-to-end generation
-deadline. HTTP abort probes cap each HTTP phase at five seconds.
+generation reads use the remaining request budget at dispatch as their read-idle
+timeout. The response-header wait uses the shared deadline, while streaming body
+reads retain the read-idle timeout. HTTP abort probes cap each HTTP phase at five seconds.
 
 When no compatible healthy pair is available, requests can wait up to 15 seconds
 for node recovery. The health poller and waiting requests share one probe round
@@ -343,11 +346,9 @@ Nested spans overlap and must not be added as independent latency components.
 Detailed spans add no default log records or per-request timing history.
 
 Region indexes and registry fingerprints are reused only within their node boot;
-accepted plan digests live only with the active request. Peer registrations are
-bounded, but old peer boots currently remain installed until the local node
-retires. Repeated peer restarts can exhaust that capacity even after their control
-sessions close; coordinate node retirement rather than evicting a registry that
-may still be referenced by native work. Log and trace files are not automatically
+accepted plan digests live only with the active request. Installing a new peer
+boot replaces obsolete local registry metadata once its predecessor has no
+active or uncertain transfer. Log and trace files are not automatically
 rotated. Use bounded profiling windows and manage file retention externally.
 
 ### Internal request status
@@ -405,4 +406,10 @@ P also captures the last 128 prompt tokens' target hidden states, without loadin
 
 Terminal output waits for request retirement, including the local state-release acknowledgement, before the Router can admit a replacement. Normal Decode completion reuses Serving's FIFO worker-release ACK without an extra control barrier. Initial-token termination and cancellation without that ACK still explicitly discard reserved state. HTTP cancellation does not cancel the owned retirement task. A confirmed abort for a request that was never admitted consumes no capacity and authorizes no writes.
 
-To shut down normally, stop admitting requests at the Router, let active requests finish, then stop P before D. Confirm sender registrations and pins have retired before freeing receiver memory. Each consumer drains native work, unregisters and disconnects Mooncake, unmaps its VMM imports, and only then releases source export leases. An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.
+If the control connection drops, D stops accepting new Plans on that session. It retires incomplete requests with no pending authorized write and leaves committed handoffs running. An unconfirmed write keeps that request's pages and state slot quarantined. Other leases can continue when the affected destination lease is known and isolated. P retains its source pins and gates admission if its own native writes are still uncertain. Router re-verifies compatible pairs when it discovers a new boot or registry, before routing new traffic to them.
+
+On D, receipt of a validated late completion or confirmed stop retires the quarantined request. The writable KV metadata is cleared and the pages go to the tail of their free queues. After 600 seconds of quarantine, D uses the same page and state reclamation as a temporary fallback and logs the missing native stop confirmation. A write that lands after reuse can still corrupt a later request. The receive permit still fences EPLB maintenance and registered-memory shutdown. Replace the timeout fallback with confirmed batch drain when the provider can report it.
+
+To shut down normally, stop admitting requests at the Router, let active requests finish, then stop P before D. Each consumer drains native work, disconnects Mooncake, unmaps its VMM imports, and then releases source export leases. Idle TCP sessions do not hold receiver pages once D has stopped authorizing Plans. A shutdown rejected while committed Decode requests remain keeps their engine and control channels running so a later stop can complete. After Decode work has retired, an uncertain PD shutdown can still drain and close the independent DDR copy owners and pool. It retains model and PD resources whose native use is unconfirmed, and reports incomplete shutdown so orchestration can verify retirement before reuse.
+
+Prefill can resubmit the same Plan once after a confirmed pre-dispatch rejection. Before the Router returns a response, it can retry the full request once under the original deadline. After a confirmed drain, it waits for the old resources to retire. An uncertain write gates that Prefill instance. After both sides accept cancellation, the Router can retry through a healthy Prefill with a fresh Decode reservation. A live quarantine still owns its pages and state slot. The retried request joins the head of the selected Prefill queue.

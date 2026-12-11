@@ -10,7 +10,7 @@
 
 import asyncio
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 import logging
 
@@ -24,19 +24,28 @@ from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
-from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
-                       decode, digest, receive, send)
+from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation, Copy, Node,
+                       Placement, Plan, Topology, decode, digest, receive, send)
 from .session import PeerPool, Session
-from .transfer import TransferError
+from .transfer import LINK_PROBE_REGION, LINK_PROBE_WIDTH, SubmitRejected, TransferError
 
 logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+QUARANTINE_RECLAIM_SECONDS = 600
 
 
 class NodeUnavailable(RuntimeError):
     """This node cannot admit new work; existing retirement remains allowed."""
+
+
+class PrefillReplay(TransferError):
+    def __init__(self, request_id, *, uncertain=False):
+        message = ("Prefill transfer completion is unknown" if uncertain
+                   else "Prefill transfer failed after a confirmed native drain")
+        super().__init__(message, uncertain=uncertain)
+        self.request_id = request_id
 
 
 class ExecutionError(RuntimeError):
@@ -69,12 +78,16 @@ class Request:
     response_closed: bool = False
     mapping: tuple = ()
     normalized_digest: str = ""
+    control_closed: asyncio.Event | None = None
     state_task: object = None
+    state_discard: asyncio.Task | None = None
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
     transfer_permit: str | None = None
+    quarantine_task: asyncio.Task | None = None
+    quarantine_expired: bool = False
 
 
 class Service:
@@ -91,22 +104,27 @@ class Service:
         self.registry = None
         self.gated = False
         self.closing = False
+        self.unconfirmed_reclaim = False
         self.listener = None
         self.connections = set()
+        self.link_lock = asyncio.Lock()
+        self.link_probe = None
+        self.probe_stops = {}
         self.preflight = None
 
     async def worker(self, operation, value=None):
+        independent = operation in ("install", "submit", "source_state", "reserve_write", "release_write")
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
                   encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("submit", "source_state", "reserve_write", "release_write")
             response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
-        if independent:
-            if isinstance(result, dict) and "error" in result:
-                raise TransferError(result["error"], uncertain=result["uncertain"])
+        if independent and isinstance(result, dict) and "error" in result:
+            if operation == "submit" and result.get("rejected") is True and not result["uncertain"]:
+                raise SubmitRejected(result["error"])
+            raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
             return result["job"]
         return result
@@ -131,6 +149,12 @@ class Service:
     def is_ready(self):
         return (self.node is not None and not self.gated and not self.closing
                 and self.core.is_ready())
+
+    def has_decode_work(self):
+        return self.role == "decode" and self.core.is_ready() and any(
+            entry.admitted or (entry.source_done.is_set() and not entry.cancelled
+                               and not entry.response_closed and entry.error is None)
+            for entry in self.requests.values())
 
     def status(self, request):
         """Copy current facts without advancing execution or querying a native owner."""
@@ -295,14 +319,14 @@ class Service:
             excluded.add(reservation.partition)
         raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
-    async def connect(self, node):
+    async def connect(self, node, *, link_only=False, install=True):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
 
         async def exchange():
             nonlocal writer
             reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port)
-            await send(writer, dict(node=self.node, registry=self.registry))
+            await send(writer, dict(node=self.node, registry=self.registry, link_only=link_only))
             return reader, await receive(reader)
 
         try:
@@ -312,20 +336,121 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
-            await self.worker("install", hello["registry"])
+            if install:
+                await self.worker("install", dict(node_id=peer.node_id, registry=hello["registry"],
+                                                  replace_previous=link_only))
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
-        except BaseException:
+        except BaseException as exc:
             if writer is not None:
                 writer.transport.abort()  # Setup has not authorized any writes.
+            if isinstance(exc, TransferError) and exc.uncertain:
+                self.gated = True
             raise
+
+    async def verify_link(self, expected, peer):
+        if self.role != "prefill":
+            raise ValueError("only Prefill initiates link verification")
+        async with self.link_lock:
+            if not self.is_ready() or self.node.key != expected or not self.node.compatible(peer):
+                raise NodeUnavailable("PD identities changed before link verification")
+            pending = self.probe_stops.get(peer.node_id)
+            if pending is not None:
+                identity, plan_digest = pending
+                if identity == peer.key:
+                    cleanup = await self.connect(peer, link_only=True, install=False)
+                    try:
+                        await self._send_probe_stop(peer, cleanup, plan_digest)
+                    finally:
+                        await cleanup.close()
+                else:
+                    self.probe_stops.pop(peer.node_id)
+            mapping = tuple(sorted({rank_pair
+                for source in range(len(self.node.topology.groups))
+                for destination in range(len(peer.topology.groups))
+                for rank_pair in self.adapter.mapping(self.node.topology, peer.topology, source, destination)}))
+            # Multiple source partitions may write to one destination rank.
+            # Their probe writes are disjoint within the dedicated scratch allocation.
+            copies = tuple(Copy(LINK_PROBE_REGION, src, dst, 0, src * LINK_PROBE_WIDTH, LINK_PROBE_WIDTH)
+                           for src, dst in mapping)
+            plan = Plan(Binding.create(self.node, peer, {}), "", 0, 0, 0, False, mapping, copies, ())
+            # Use the production owners, without holding a request session open on Decode.
+            session = await self.connect(peer, link_only=True)
+            plan_digest = digest(plan)
+            key = "out:" + plan_digest
+            stopped = True
+            begin_sent = False
+            try:
+                if not (await self.worker("reserve_write", dict(key=key)))["admitted"]:
+                    raise NodeUnavailable("Prefill transfer lane is busy")
+                begin_sent = True
+                await asyncio.wait_for(session.call("link_begin", dict(plan_digest=plan_digest)),
+                                       self.config.handoff_timeout)
+                stopped = False
+                job = await self.worker("submit", plan)
+                completion = await self.progress.wait(job)
+                completion.check(plan_digest, ())
+                stopped = True
+            except TransferError as exc:
+                stopped = stopped or not exc.uncertain
+                raise
+            finally:
+                try:
+                    if stopped:
+                        try:
+                            if begin_sent:
+                                self.probe_stops[peer.node_id] = (peer.key, plan_digest)
+                                await self._send_probe_stop(peer, session, plan_digest)
+                        finally:
+                            await self.worker("release_write", dict(key=key))
+                    else:
+                        # Retain both permits while the native stop is unknown.
+                        self.gated = True
+                finally:
+                    await session.close()
+
+    async def _send_probe_stop(self, peer, session, plan_digest):
+        await asyncio.wait_for(session.call("link_end", dict(plan_digest=plan_digest)),
+                               self.config.handoff_timeout)
+        self.probe_stops.pop(peer.node_id)
+
+    async def _control_link_probe(self, peer, operation, payload, closed):
+        if operation not in ("link_begin", "link_end"):
+            raise ValueError("unknown link probe operation")
+        plan_digest = payload["plan_digest"]
+        owner = peer.key, plan_digest
+        permit = dict(key="in:" + plan_digest)
+        async with self.link_lock:
+            if operation == "link_end":
+                if self.link_probe == owner:
+                    await self.worker("release_write", permit)
+                    self.link_probe = None
+                return
+            if closed.is_set() or not self.is_ready() or self.link_probe is not None:
+                raise NodeUnavailable("Decode link probe buffer is unavailable")
+            # Remember the identity before reserve_write can yield or lose its reply.
+            self.link_probe = owner
+            try:
+                admitted = (await self.worker("reserve_write", permit))["admitted"]
+            except TransferError as exc:
+                if not exc.uncertain:
+                    self.link_probe = None
+                raise
+            if not admitted:
+                self.link_probe = None
+                raise NodeUnavailable("Decode transfer lane is busy")
+            if closed.is_set() or not self.is_ready():
+                await self.worker("release_write", permit)
+                self.link_probe = None
+                raise NodeUnavailable("Decode link probe buffer is unavailable")
 
     async def _accept(self, reader, writer):
         self.connections.add(writer)
         tasks = set()
+        closed = asyncio.Event()
         write_lock = asyncio.Lock()
-        slots = asyncio.Semaphore(self.config.capacity * 2)
+        link_only = False
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
@@ -336,11 +461,20 @@ class Service:
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
+            link_only = hello.get("link_only") is True
+            if self.closing and not link_only:
+                return
             await send(writer, dict(node=self.node, registry=self.registry))
+            slots = asyncio.Semaphore(1 if link_only else self.config.capacity * 2)
+
             async def dispatch(message):
                 try:
                     async with slots:
-                        value = await self.control(peer, geometry, message["op"], message["payload"])
+                        op = message["op"]
+                        if not link_only:
+                            value = await self.control(peer, geometry, op, message["payload"], closed=closed)
+                        else:
+                            value = await self._control_link_probe(peer, op, message["payload"], closed)
                     reply = dict(id=message["id"], result=value)
                 except Exception as exc:
                     reply = dict(id=message["id"], error=str(exc))
@@ -349,7 +483,9 @@ class Service:
                         if exc.stage is not None:
                             reply["stage"] = exc.stage
                 async with write_lock:
-                    await send(writer, reply)
+                    if not closed.is_set():
+                        with suppress(ConnectionError):
+                            await send(writer, reply)
             while True:
                 message = await receive(reader)
                 if len(tasks) >= self.config.capacity * 2:
@@ -362,19 +498,46 @@ class Service:
         except Exception:
             logger.exception("PD control connection failed")
         finally:
-            await asyncio.gather(*tasks, return_exceptions=True)
-            # A connection close cannot prove that a remote native write stopped.
-            for entry in tuple(self.requests.values()):
-                if 'peer' in locals() and entry.binding.prefill == peer.key and not entry.source_done.is_set():
-                    self.fail(entry, TransferError("peer control lost", uncertain=True))
-            writer.close()
-            await writer.wait_closed()
-            self.connections.discard(writer)
+            closed.set()  # Fence begin/plan before deciding which writes can remain.
+            try:
+                writer.transport.abort()  # Wake any control replies blocked in drain().
+                if not link_only:
+                    for entry in self.requests.values():
+                        if entry.control_closed is closed and not entry.prepared.is_set():
+                            entry.cancelled = True
+                            if self.cache.tiering is not None:
+                                self.cache.tiering.cancel(entry.binding.request)
+                # Consume any complete/abort already read from the socket.
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if link_only:
+                    if self.link_probe is not None and self.link_probe[0] == peer.key:
+                        logger.warning("link probe permit retained after control disconnect")
+                else:
+                    await self._retire_disconnected(closed)
+            finally:
+                try:
+                    writer.close()
+                    with suppress(ConnectionError):
+                        await writer.wait_closed()
+                finally:
+                    self.connections.discard(writer)
 
-    async def control(self, peer, geometry, operation, payload):
+    async def _retire_disconnected(self, closed):
+        lost = [entry for entry in self.requests.values()
+                if entry.control_closed is closed and not (entry.source_done.is_set() or entry.quarantine_expired)]
+        for entry in lost:
+            self.fail(entry, TransferError("peer control lost", uncertain=self._write_pending(entry)))
+        results = await asyncio.gather(*(self.abort(entry) for entry in lost), return_exceptions=True)
+        for entry, result in zip(lost, results):
+            if isinstance(result, BaseException):
+                logger.error("could not retire disconnected PD request=%s", entry.binding.request, exc_info=result)
+
+    async def control(self, peer, geometry, operation, payload, *, closed=None):
         binding = decode(payload["binding"], Binding)
         if binding.prefill != peer.key:
             raise ValueError("control sender differs from binding")
+        if operation in ("begin", "plan") and closed is not None and closed.is_set():
+            raise ConnectionError("peer control session closed")
         if operation == "abort" and payload.get("stopped") is True:
             binding.check(self.node, self.role)
             if binding.request not in self.requests:
@@ -384,22 +547,26 @@ class Service:
                 return {}
         entry = self.entry(binding, create=operation == "begin")
         request = binding.request
+        if operation in ("plan", "complete") and entry.control_closed is not closed:
+            raise ValueError("control session differs from handoff")
         if operation == "begin":
-            if entry.continuation is not None or entry.cancelled:
+            if entry.control_closed is not None or entry.continuation is not None or entry.cancelled:
                 raise ValueError("handoff already begun")
-            http = asyncio.create_task(entry.http.wait())
-            stopped = asyncio.create_task(entry.source_done.wait())
-            try:
-                done, _ = await asyncio.wait((http, stopped), timeout=self.config.handoff_timeout,
-                                             return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    raise TimeoutError("generation POST did not arrive")
-                if entry.cancelled or not entry.http.is_set():
-                    raise ValueError("request cancelled before generation POST")
-            finally:
-                for task in (http, stopped):
-                    task.cancel()
-                await asyncio.gather(http, stopped, return_exceptions=True)
+            entry.control_closed = closed
+            if not entry.http.is_set():
+                events = (entry.http, entry.source_done) if closed is None else (entry.http, entry.source_done, closed)
+                waits = tuple(asyncio.create_task(event.wait()) for event in events)
+                try:
+                    done, _ = await asyncio.wait(waits, timeout=self.config.handoff_timeout,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        raise TimeoutError("generation POST did not arrive")
+                    if not entry.http.is_set():
+                        raise ValueError("request cancelled before generation POST")
+                finally:
+                    for task in waits:
+                        task.cancel()
+                    await asyncio.gather(*waits, return_exceptions=True)
             if entry.cancelled:
                 raise ValueError("request cancelled before resource reservation")
             continuation = decode(payload["continuation"], Continuation)
@@ -442,7 +609,8 @@ class Service:
                 decision = await self.worker("reserve_write", dict(key=key))
                 if not decision["admitted"]:
                     return dict(retry=True)
-                if (entry.cancelled or not self.is_ready() or entry.pending is not None
+                if (entry.cancelled or (closed is not None and closed.is_set())
+                        or not self.is_ready() or entry.pending is not None
                         or entry.transfer_permit is not None):
                     await self.worker("release_write", dict(key=key))
                     raise NodeUnavailable("PD request stopped before write authorization")
@@ -467,19 +635,18 @@ class Service:
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
+            entry.pending = entry.pending_digest = None  # Record native completion before the worker RPC yields.
             await self.release_transfer_permit(entry)
-            entry.pending = None
-            entry.pending_digest = None
             entry.chunk += 1
             entry.end = plan.end
             entry.completion_source = "sender_completion" if plan.copies else "empty_plan"
             self.observe("completion", entry, plan_digest=completion.plan_digest, end=entry.end)
+            if (plan.final or entry.quarantine_task is not None) and (entry.cancelled or entry.error is not None):
+                # A late completion drains the only authorized chunk. Abort
+                # prevents subsequent chunks and skips publishing the old KV.
+                await self.abort(entry, stopped=True)
+                return {}
             if plan.final:
-                if entry.cancelled or entry.error is not None:
-                    # The validated final completion is now proof that deferred
-                    # cancellation can retire the reservation and state.
-                    await self.abort(entry, stopped=True)
-                    return {}
                 self.cache.commit_group_cache(request, valid_from=plan.valid_from)
                 # Final coverage and definitive native completion close this
                 # binding's write sequence; P-local retirement is independent.
@@ -499,9 +666,17 @@ class Service:
             return {}
         if operation == "abort":
             stopped = payload["stopped"]
-            if not stopped:
+            if type(stopped) is not bool:
+                raise ValueError("invalid native stop confirmation")
+            replay = stopped and payload.get("retry_prefill") is True
+            if not stopped and self._write_pending(entry):
                 self.fail(entry, TransferError("sender cannot prove native stop", uncertain=True))
+            elif replay:
+                entry.error = PrefillReplay(request)
             await self.abort(entry, stopped=stopped)
+            if replay:
+                return dict(retired=(entry.state_task is None and not entry.admitted
+                                     and self.cache.group_cache_reservation(request) is None))
             return {}
         raise ValueError("unknown handoff operation")
 
@@ -597,20 +772,47 @@ class Service:
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
 
+    def _write_pending(self, entry):
+        if entry.pending is None:
+            return False
+        reservation = self.cache.group_cache_reservation(entry.binding.request)
+        return reservation is None or reservation.write_authorized
+
     def fail(self, entry, error):
         entry.error = error
         entry.prepared.set()
         entry.transferred.set()
         if isinstance(error, TransferError) and error.uncertain:
-            self.gated = True
-            if self.cache.tiering is not None:
-                self.cache.tiering.wake()
-            if entry.reservation is not None:
+            if (self.role == "decode" and entry.pending is not None
+                    and self.cache.group_cache_reservation(entry.binding.request) is not None):
+                # The source can only write this Plan's fenced lease. Other
+                # Decode requests can use disjoint pages and state slots.
                 self.cache.quarantine_group_cache(entry.binding.request)
+                entry.error = PrefillReplay(entry.binding.request, uncertain=True)
+                if entry.quarantine_task is None:
+                    entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
+            else:
+                self.gated = True
+                if self.cache.tiering is not None:
+                    self.cache.tiering.wake()
         self.observe("request.error", entry, error=type(error).__name__,
                      uncertain=isinstance(error, TransferError) and error.uncertain)
 
-    async def abort(self, entry, stopped=False):
+    async def _expire_quarantine(self, entry):
+        try:
+            await asyncio.wait_for(entry.source_done.wait(), QUARANTINE_RECLAIM_SECONDS)
+        except asyncio.TimeoutError:
+            if entry.source_done.is_set() or not self._write_pending(entry):
+                return
+            request = entry.binding.request
+            logger.warning("reclaiming PD quarantine after %ss without native stop proof request=%s",
+                           QUARANTINE_RECLAIM_SECONDS, request)
+            try:
+                await self.abort(entry, quarantine_expired=True)
+            except Exception:
+                logger.exception("PD quarantine expiry failed request=%s", request)
+
+    async def abort(self, entry, stopped=False, *, quarantine_expired=False):
         entry.cancelled = True
         if self.cache.tiering is not None:
             self.cache.tiering.cancel(entry.binding.request)
@@ -621,42 +823,50 @@ class Service:
             if queue is not None and queue.empty():
                 queue.put_nowait(None)  # Wake the sender; this is not native stop proof.
             return
-        if stopped:
-            entry.source_done.set()
         entry.prepared.set()
         entry.transferred.set()
-        reservation = self.cache.group_cache_reservation(entry.binding.request)
-        if reservation is None or not reservation.write_authorized:
-            stopped = True
+        if not (stopped or quarantine_expired) and self._write_pending(entry):
+            # HTTP cancellation is not proof for an authorized, pending Plan.
+            return
+        entry.quarantine_expired |= quarantine_expired
+        self.unconfirmed_reclaim |= quarantine_expired
+        if stopped or not entry.quarantine_expired:
             entry.source_done.set()
-        if stopped:
+        entry.pending = entry.pending_digest = None
+        if stopped or not entry.quarantine_expired:
+            # Expiry reclaims the request lease while maintenance remains fenced.
             await self.release_transfer_permit(entry)
+        reservation = self.cache.group_cache_reservation(entry.binding.request)
         if reservation is not None:
-            if (reservation.write_authorized and not stopped
-                    and (entry.pending is not None or entry.end < reservation.prompt_token_count)):
-                # Wait for the sender's definitive completion/stop, not an HTTP disconnect.
-                return
             if entry.binding.request in self.core.scheduler.requests:
                 await self.core.abort_request(entry.binding.request)
             else:
-                self.cache.release_group_cache(entry.binding.request, confirmed_stopped=stopped)
+                self.cache.release_group_cache(entry.binding.request, confirmed_stopped=entry.source_done.is_set(),
+                                               quarantine_expired=entry.quarantine_expired)
                 self.cache.retire_group_cache_reservation(entry.binding.request)
         if not entry.admitted:
             await self.discard_state(entry)
-        if (entry.response_closed or not entry.http.is_set()) and entry.source_done.is_set():
+        if entry.quarantine_expired or entry.response_closed or not entry.http.is_set():
             self.finish(entry)
 
     async def discard_state(self, entry):
-        if entry.state_task is not None:
-            # Even a failed/lost reserve reply may have allocated a local slot.
-            # Drain it before the idempotent discard; cancellation must not race reuse.
-            await asyncio.shield(asyncio.gather(entry.state_task, return_exceptions=True))
-            # Normal Decode already released the lease in its FIFO StepCommand.
-            # Early first-token termination/cancellation still needs a barrier.
-            if not entry.worker_release_ack.is_set():
-                await self.worker("discard_state", entry.binding.request)
-                entry.worker_release_ack.set()
+        if entry.state_task is None:
+            return
+        if entry.worker_release_ack.is_set():
             entry.state_task = None
+            return
+        if entry.state_discard is None or entry.state_discard.done():
+            entry.state_discard = asyncio.create_task(self._discard_state(entry))
+        await asyncio.shield(entry.state_discard)
+
+    async def _discard_state(self, entry):
+        # A lost reserve reply may still have allocated a slot. Drain it before
+        # the discard shared by the HTTP and peer-control retirement paths.
+        await asyncio.gather(entry.state_task, return_exceptions=True)
+        if not entry.worker_release_ack.is_set():
+            await self.worker("discard_state", entry.binding.request)
+            entry.worker_release_ack.set()
+        entry.state_task = None
 
     async def authorize_plan(self, entry, call, plan, p_hit, plan_digest):
         """Reserve P before asking D; return both permits on a busy receiver."""
@@ -685,9 +895,11 @@ class Service:
         self.adapter.validate(config)
         queue = self.chunks[request] = asyncio.Queue(maxsize=PREFILL_CHUNK_QUEUE_CAPACITY)
         async def consume():
-            if entry.cancelled:
+            if entry.cancelled or entry.error is not None:
                 return
             async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
+                                                  on_queued=(lambda: self.core.scheduler.prioritize_new(request))
+                                                  if entry.binding.retry_prefill else None,
                                                   constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
                                                                    if continuation.constraint else None)):
                 pass
@@ -695,6 +907,8 @@ class Service:
         inflight = None
         submitted = False
         source_permit = None
+        failed_write = None
+        write_failed = asyncio.get_running_loop().create_future()
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             entry.continuation = continuation
 
@@ -710,16 +924,24 @@ class Service:
                 p_hit = None
                 while True:
                     chunk_task = asyncio.create_task(queue.get())
-                    done, _ = await asyncio.wait((chunk_task, drain), timeout=self.config.handoff_timeout,
-                                                 return_when=asyncio.FIRST_COMPLETED)
-                    if chunk_task not in done:
-                        chunk_task.cancel()
-                        await asyncio.gather(chunk_task, return_exceptions=True)
-                        if drain not in done:
-                            raise TimeoutError("Prefill produced no confirmed chunk within handoff_timeout")
-                        await drain
-                        raise RuntimeError("Prefill ended before its next confirmed chunk")
-                    chunk = chunk_task.result()
+                    try:
+                        done, _ = await asyncio.wait((chunk_task, drain, write_failed, session.task),
+                                                     timeout=self.config.handoff_timeout,
+                                                     return_when=asyncio.FIRST_COMPLETED)
+                        if write_failed in done:
+                            await inflight
+                        if session.task in done:
+                            raise ConnectionError("peer control session closed")
+                        if chunk_task not in done:
+                            if drain not in done:
+                                raise TimeoutError("Prefill produced no confirmed chunk within handoff_timeout")
+                            await drain
+                            raise RuntimeError("Prefill ended before its next confirmed chunk")
+                        chunk = chunk_task.result()
+                    finally:
+                        if not chunk_task.done():
+                            chunk_task.cancel()
+                            await asyncio.gather(chunk_task, return_exceptions=True)
                     if chunk is None:
                         raise ValueError("request cancelled")
                     if p_hit is None:
@@ -754,15 +976,23 @@ class Service:
                     job = None
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.
-                        job = await self.worker("submit", plan)
+                        try:
+                            job = await self.worker("submit", plan)
+                        except SubmitRejected:
+                            if entry.cancelled:
+                                raise
+                            job = await self.worker("submit", plan)
                     async def settle(plan=plan, job=job, plan_digest=plan_digest, plan_timing=plan_timing):
-                        nonlocal submitted
+                        nonlocal submitted, failed_write
                         try:
                             completion = (await self.progress.wait(job) if job is not None
                                           else Completion(plan_digest, plan.units))
                         except TransferError as exc:
                             if not exc.uncertain:
+                                submitted = False
                                 self.pins.release(request, plan.chunk)
+                                failed_write = exc
+                            write_failed.set_result(None)
                             raise
                         completion.check(plan_digest, plan.units)
                         submitted = False
@@ -805,8 +1035,9 @@ class Service:
                         pass
                 uncertain = (request in self.pins.active and submitted
                              and not (isinstance(exc, TransferError) and not exc.uncertain))
+                replay = False
                 if uncertain:
-                    self.fail(entry, TransferError("source completion unknown", uncertain=True))
+                    self.fail(entry, PrefillReplay(request, uncertain=True))
                 else:
                     self.fail(entry, exc if isinstance(exc, Exception) else ValueError("request cancelled"))
                     if request in self.pins.active:
@@ -817,14 +1048,20 @@ class Service:
                     if drain is not None:
                         # The task may already carry the Prefill error we are
                         # handling. Drain it before notifying Decode of stop.
-                        await asyncio.gather(drain, return_exceptions=True)
+                        result, = await asyncio.gather(drain, return_exceptions=True)
+                        replay = (exc is failed_write and result is None and not entry.cancelled
+                                  and self.is_ready())
                 try:
-                    await call("abort", stopped=not uncertain)
+                    ack = await call("abort", stopped=not uncertain, retry_prefill=replay)
                 except Exception:
-                    logger.exception("sender stop confirmation failed request=%s", request)
-                    self.gated = True
-                    if self.cache.tiering is not None:
-                        self.cache.tiering.wake()
+                    logger.warning("sender stop confirmation failed request=%s", request, exc_info=True)
+                    if uncertain:
+                        await self.peers.retire(peer.key)  # Let Decode quarantine any unacknowledged Plan.
+                else:
+                    if replay and ack.get("retired") is True and not entry.cancelled:
+                        raise PrefillReplay(request) from exc
+                if uncertain:
+                    raise entry.error from exc
                 raise
             finally:
                 if request not in self.pins.active:
@@ -884,37 +1121,39 @@ class Service:
     async def retire_output(self, entry, terminal):
         entry.admitted = False
         entry.response_closed = True
-        if not entry.source_done.is_set():
-            await self.abort(entry)
-            # Keep the request and lease until the sender proves native stop.
-        elif entry.error is None or not isinstance(entry.error, TransferError) or not entry.error.uncertain:
-            if not terminal:
-                await self.abort(entry, stopped=True)
-            reservation = self.cache.group_cache_reservation(entry.binding.request)
-            if reservation is not None:
-                self.cache.retire_group_cache_reservation(entry.binding.request)
-            await self.discard_state(entry)
-            self.finish(entry)
+        if not entry.source_done.is_set() or not terminal:
+            await self.abort(entry, stopped=entry.source_done.is_set())
+            return
+        reservation = self.cache.group_cache_reservation(entry.binding.request)
+        if reservation is not None:
+            self.cache.retire_group_cache_reservation(entry.binding.request)
+        await self.discard_state(entry)
+        self.finish(entry)
 
     async def close(self):
         self.closing = True
         if self.cache.tiering is not None:
             self.cache.tiering.wake()
         if self.role == "prefill":
+            async with self.link_lock:
+                pass  # Let a background verification reach native completion or isolation.
             retiring = [entry.task for entry in self.requests.values()
                         if entry.transferred.is_set() and entry.task is not None]
             if retiring:
                 await asyncio.wait_for(asyncio.shield(asyncio.gather(*retiring, return_exceptions=True)),
                                        self.config.handoff_timeout)
-        if self.requests or self.pins.active or self.gated:
+        if self.requests or self.pins.active or self.gated or self.link_probe is not None or self.unconfirmed_reclaim:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.role == "prefill":
             await self.worker("release")
             # Session close tells D that every sender owner is unregistered.
             await self.peers.close()
         else:
-            if self.connections:
-                raise RuntimeError("stop Prefill senders before Decode receivers")
+            # Closing blocks authorization. Idle control sockets hold no Plan.
+            if self.listener is not None:
+                self.listener.close()
+            for writer in tuple(self.connections):
+                writer.transport.abort()
+            if self.listener is not None:
+                await self.listener.wait_closed()
             await self.worker("release")
-            self.listener.close()
-            await self.listener.wait_closed()

@@ -255,9 +255,9 @@ def test_external_decode_capacity_waits_for_snapshot_then_fails_without_local_pr
     assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
 
 
-@pytest.mark.parametrize("uncertain", [False, True], ids=["cancel", "unknown"])
+@pytest.mark.parametrize("retirement", ["cancel", "confirmed", "expired"])
 @pytest.mark.parametrize("compact_state", [False, True])
-def test_paged_receive_failure_keeps_healthy_shared_prefix(uncertain, compact_state):
+def test_paged_receive_failure_keeps_healthy_shared_prefix(retirement, compact_state):
     cache = paged_manager(16, compact_state=compact_state)
     tokens = list(range(8205))
     def receive(request, prompt):
@@ -271,14 +271,24 @@ def test_paged_receive_failure_keeps_healthy_shared_prefix(uncertain, compact_st
     assert lease.prefix_hit_tokens == 8192
     for name in TARGET:
         assert set(lease.writable_block_ids_by_group[name]).isdisjoint(lease.shared_block_ids_by_group[name])
-    if uncertain:
+    if retirement != "cancel":
         cache.authorize_group_cache_write("failed")
+        with pytest.raises(ValueError, match="quarantine has not been established"):
+            cache.release_group_cache("failed", quarantine_expired=True)
         quarantined = cache.quarantine_group_cache("failed")
         assert quarantined.quarantined_block_ids_by_group == lease.writable_block_ids_by_group
         with pytest.raises(RuntimeError, match="native writer"):
             cache.release_group_cache("failed")
     assert query(cache, tokens, TARGET) == 8192
-    cache.release_group_cache("failed", confirmed_stopped=uncertain)
+    cache.release_group_cache("failed", confirmed_stopped=retirement == "confirmed",
+                              quarantine_expired=retirement == "expired")
+    if retirement == "expired":
+        for name, ids in lease.writable_block_ids_by_group.items():
+            pool = cache._group_pools[name]
+            block = pool.free_queues[lease.partition].tail
+            for block_id in reversed(ids):
+                assert block is pool.block_from_local_id(lease.partition, block_id) and block.block_hash is None
+                block = block.prev_free
     assert query(cache, tokens, TARGET) == 8192
     assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
 

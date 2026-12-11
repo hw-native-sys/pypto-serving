@@ -294,17 +294,18 @@ class GroupedCacheReservations:
         reservation_id: str,
         *,
         confirmed_stopped: bool = False,
+        quarantine_expired: bool = False,
     ) -> GroupCacheReservation:
-        """Release through the normal group pools only when no writer can remain.
+        """Release through the normal group pools after confirmation or quarantine expiry.
 
-        Before authorization, abort is always deterministic. After authorization,
-        CONSTRUCTING/QUARANTINED pages require an external stop/death proof.
-        READY and IN_USE have a completed transfer fact and use normal lifecycle
-        release.
+        Timeout reuse is limited to an already quarantined lease. Expiry carries
+        no guarantee that a submitted native write has stopped.
         """
         current = self._require_group_reservation(reservation_id)
         if current.state is GroupReservationState.RELEASED:
             return current
+        if quarantine_expired and current.state is not GroupReservationState.QUARANTINED:
+            raise ValueError("quarantine has not been established for this reservation")
         uncertain = (
             current.state
             in (
@@ -313,11 +314,13 @@ class GroupedCacheReservations:
             )
             and current.write_authorized
         )
-        if uncertain and not confirmed_stopped:
+        if uncertain and not (confirmed_stopped or quarantine_expired):
             raise RuntimeError("reservation may still have a native writer; keep it quarantined")
         self.manager.release_all_group_requests(current.request_id)
         if current.shared_prefix_snapshot is not None:
             self.manager.release_group_block_snapshot(current.shared_prefix_snapshot)
+        if current.state is GroupReservationState.QUARANTINED:
+            self.manager.reset_free_group_blocks(current.partition, current.quarantined_block_ids_by_group)
         current = replace(current, state=GroupReservationState.RELEASED, shared_prefix_snapshot=None)
         self._group_reservations[reservation_id] = current
         return current

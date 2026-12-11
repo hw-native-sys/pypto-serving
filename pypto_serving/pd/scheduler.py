@@ -34,6 +34,12 @@ class PrefillScheduler(Scheduler):
     def num_waiting_reqs(self):
         return len(self.waiting) + len(self._prepared)
 
+    def prioritize_new(self, request_id):
+        # Called synchronously by on_queued immediately after add_request.
+        if self.waiting[-1].request_id != request_id:
+            raise RuntimeError("Prefill retry was not at the tail of waiting")
+        self.waiting.rotate(1)
+
     def _schedule(self, output, *, allow_reject_stalled):
         cache = self.kv_cache_manager
         tokens = self.config.max_prefill_tokens_per_request or self.config.max_num_scheduled_tokens

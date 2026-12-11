@@ -9,7 +9,7 @@
 """Peer-indexed sessions with correlated, bounded concurrent control calls."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 
 from .protocol import CapacityExhausted, receive, send
@@ -84,7 +84,8 @@ class Session:
         self.writer.close()
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
-        await self.writer.wait_closed()
+        with suppress(ConnectionError):
+            await self.writer.wait_closed()
 
 
 @dataclass
