@@ -87,8 +87,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
-        self.owners = tuple(TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
-                            for i in range(self.model.ranks))
+        self.owners = self.owners or tuple(
+            TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
+            for i in range(self.model.ranks))
         try:
             devices = self.model.worker().dc.device_ids
             for owner, device in zip(self.owners, devices, strict=True):
@@ -105,9 +106,13 @@ class WorkerRuntime:
     def prepare(self):
         if self.registry is None:
             geometry = self.model.geometry()
+            tensors = self.model.regions()
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
-                            for name, tensor in self.model.regions().items())
+                            for name, tensor in tensors.items())
+            if self.settings.provider == "fabric_v2":
+                for owner in self.owners:
+                    owner.call("prepare")
             self.registry = dict(geometry=geometry, regions=regions,
                                  topology=Topology.for_tp(self.model.ranks, self.model.tp))
             self.registry_digest = digest(self.registry)
@@ -316,6 +321,7 @@ class WorkerSettings:
     capacity: int
     peer_capacity: int
     handoff_timeout: float = 300.0
+    role: str = ""
 
 
 class Services:
@@ -355,7 +361,7 @@ class Services:
 
     def is_host_only_command(self, operation):
         # Allocate in Worker order with lease release, without draining old output.
-        return operation == "reserve_state"
+        return operation == "reserve_state" and not getattr(self.extension, "reserve_state_requires_drain", False)
 
     def set_profile_active(self, active):
         # Owner transfer spans use the same on-demand profile lifecycle.

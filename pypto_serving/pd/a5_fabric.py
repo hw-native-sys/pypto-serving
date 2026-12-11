@@ -1,0 +1,317 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Export rank-owned cache pools and run Fabric stores in the Prefill data process."""
+
+import ctypes as ct
+from inspect import signature
+import multiprocessing
+import os
+from pathlib import Path
+from threading import Lock
+from time import perf_counter
+
+from .transfer import TransferError
+
+def acl_function(lib, name, *argtypes):
+    function = getattr(lib, name)
+    function.argtypes = argtypes
+    function.restype = ct.c_int
+    return function
+
+
+def check_acl(status, operation, *, uncertain=False):
+    if status:
+        raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
+
+
+def device_pid(acl):
+    pid = ct.c_int32()
+    bare_pid = acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))
+    check_acl(bare_pid(ct.byref(pid)), "get Fabric data PID")
+    return pid.value
+
+
+def _build_dir():
+    return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"])
+
+
+class CopyRange(ct.Structure):
+    _fields_ = [("source", ct.c_size_t), ("destination", ct.c_size_t), ("length", ct.c_size_t)]
+
+
+class NativeFabric:
+    def __init__(self):
+        library = ct.CDLL(str(_build_dir() / "libpd-fabric.so"))
+        ptr, size = ct.c_void_p, ct.c_size_t
+        self.descriptor_size = acl_function(library, "pd_fabric_descriptor_size")()
+        self.allocate = acl_function(library, "pd_fabric_allocate", size, ptr, ct.POINTER(ptr), ct.POINTER(ptr))
+        self.authorize = acl_function(library, "pd_fabric_authorize", ptr, ct.POINTER(ct.c_int32), size)
+        self.map = acl_function(library, "pd_fabric_map", ptr, ct.POINTER(ptr), ct.POINTER(size), ct.POINTER(ptr))
+        self.unmap = acl_function(library, "pd_fabric_unmap", ptr)
+        self.copy = acl_function(library, "pd_fabric_memcpy", ct.POINTER(CopyRange), size)
+        self.failed_mapping = None
+
+    def require_clean_rollback(self):
+        if self.failed_mapping is not None:
+            raise TransferError("Fabric mapping rollback is unconfirmed", uncertain=True)
+
+    def check_mapping(self, status, operation, mapping):
+        if status and mapping.value:
+            self.failed_mapping = mapping
+            check_acl(status, f"{operation} rollback", uncertain=True)
+        check_acl(status, operation)
+
+    def import_region(self, descriptor):
+        self.require_clean_rollback()
+        if not isinstance(descriptor, bytes) or len(descriptor) != self.descriptor_size:
+            raise ValueError("invalid Fabric descriptor")
+        address, extent, mapping = ct.c_void_p(), ct.c_size_t(), ct.c_void_p()
+        status = self.map(descriptor, ct.byref(address), ct.byref(extent), ct.byref(mapping))
+        self.check_mapping(status, "map Fabric V2", mapping)
+        return address.value, extent.value, mapping
+
+    def close(self, maps):
+        for descriptor in tuple(maps):
+            self.close_mapping(maps[descriptor][2])
+            del maps[descriptor]
+
+    def close_mapping(self, mapping):
+        check_acl(self.unmap(mapping), "unmap Fabric V2", uncertain=True)
+
+
+class FabricOwner:
+    """Allocator hooks and access grants in the compute rank's ACL context."""
+
+    authorize_receiver = True
+
+    @staticmethod
+    def check_available():
+        from pypto.language import tpush_to_aiv
+        from pypto.runtime import DistributedWorker
+        from simpler import worker as simpler_worker
+
+        if "aiv_subblockid" not in signature(tpush_to_aiv).parameters:
+            raise RuntimeError("A5 Fabric with the pinned Lib requires PyPTO #3611")
+        context = getattr(simpler_worker, "_ChipServiceContext", None)
+        if ("chip_service_factories" not in signature(DistributedWorker).parameters
+                or context is None or not hasattr(context(bytes(16), 0), "allocate_exportable")):
+            raise RuntimeError("prepare the A5 Fabric SDK overlay before serving")
+        NativeFabric()
+
+    def __init__(self):
+        self.native = NativeFabric()
+        self.allocations = {}
+        self.pids = set()
+
+    def allocate(self, extent):
+        self.native.require_clean_rollback()
+        descriptor = ct.create_string_buffer(self.native.descriptor_size)
+        address, mapping = ct.c_void_p(), ct.c_void_p()
+        status = self.native.allocate(extent, descriptor, ct.byref(address), ct.byref(mapping))
+        self.native.check_mapping(status, "allocate Fabric V2 cache", mapping)
+        self.allocations[address.value] = (extent, descriptor.raw, mapping)
+        return address.value
+
+    def free(self, address):
+        _, _, mapping = self.allocations[address]
+        check_acl(self.native.unmap(mapping), "release Fabric V2 cache", uncertain=True)
+        del self.allocations[address]
+
+    def register(self, base, capacity, offset, extent):
+        size, descriptor, _ = self.allocations[base]
+        if size != capacity or not 0 <= offset < offset + extent <= size:
+            raise ValueError("Fabric registration exceeds the tracked cache allocation")
+        return dict(fabric=descriptor, offset=offset)
+
+    def authorize(self, pids):
+        if not pids or any(type(pid) is not int or not 0 < pid < 1 << 31 for pid in pids):
+            raise ValueError("invalid Fabric data process identity")
+        allowed = self.pids.union(pids)
+        if allowed != self.pids:
+            values = (ct.c_int32 * len(allowed))(*sorted(allowed))
+            for _, descriptor, _ in self.allocations.values():
+                check_acl(self.native.authorize(descriptor, values, len(values)), "authorize Fabric V2 import")
+            self.pids = allowed
+
+
+def _range(region, offset, length):
+    base = region.handle["offset"]
+    if (type(base) is not int or min(base, offset) < 0 or length <= 0
+            or offset + length > region.extent or (base | offset | length) % 32):
+        raise ValueError("Fabric copy outside aligned registered range")
+    return region.handle["fabric"], base + offset, length
+
+
+class FabricStore:
+    def __init__(self, rank, device):
+        self.rank, self.device = rank, device
+        self.native = NativeFabric()
+        self.local = {}
+        self.remote = {}
+        self.target_maps = {}
+        # Imports and synchronous copies use the same ACL context in the data process.
+        acl = ct.CDLL("libascendcl.so")
+        self.finalize = acl_function(acl, "aclFinalize")
+        check_acl(acl_function(acl, "aclInit", ct.c_char_p)(None), "initialize Fabric ACL")
+        try:
+            check_acl(acl_function(acl, "aclrtSetDevice", ct.c_int32)(device), "set Fabric device")
+            self.pid = device_pid(acl)
+        except Exception:
+            check_acl(self.finalize(), "finalize Fabric ACL")
+            raise
+
+    def prepare(self, regions):
+        # Hold local imports for the lifetime of the sender. The compute owner holds the allocation.
+        self.regions = {r.name: r for r in regions}
+        for region in regions:
+            self._address(self.local, region.handle["fabric"], region.handle["offset"], region.extent)
+
+    def install(self, regions):
+        self.remote.update((r.key, r) for r in regions)
+
+    def _address(self, maps, descriptor, offset, length):
+        if descriptor not in maps:
+            maps[descriptor] = self.native.import_region(descriptor)
+        address, extent, _ = maps[descriptor]
+        if offset + length > extent:
+            raise ValueError("Fabric copy exceeds mapped allocation")
+        return address + offset
+
+    def write(self, peer, copies):
+        segments = []
+        targets = self.target_maps
+        started = perf_counter()
+        try:
+            for copy in copies:
+                if copy.source_rank != self.rank:
+                    raise ValueError("Fabric source rank differs from data process")
+                src = _range(self.regions[copy.component], copy.source_offset, copy.length)
+                dst = _range(self.remote[peer, copy.destination_rank, copy.component],
+                             copy.destination_offset, copy.length)
+                segments.append(CopyRange(self._address(self.local, *src), self._address(targets, *dst),
+                                          copy.length))
+            ranges = (CopyRange * len(segments))(*segments)
+        except Exception:
+            self.native.close(targets)
+            raise
+        mapped = perf_counter()
+
+        # A failed call can follow earlier writes. Keep the imports live on either error path.
+        try:
+            status = self.native.copy(ranges, len(ranges))
+        except Exception as exc:
+            raise TransferError(f"Fabric copy completion unknown: {exc}", uncertain=True) from exc
+        check_acl(status, "copy Fabric V2", uncertain=True)
+        completed = perf_counter()
+        self.native.close(targets)
+        return dict(native_ms=(completed - mapped) * 1000, map_ms=(mapped - started) * 1000,
+                    unmap_ms=(perf_counter() - completed) * 1000, ranges=len(segments),
+                    executor_pid=os.getpid(), executor_device=self.device)
+
+    def release(self):
+        self.native.require_clean_rollback()
+        if self.target_maps:
+            raise TransferError("Fabric still holds target mappings", uncertain=True)
+        self.native.close(self.local)
+        self.remote.clear()
+
+    def stop(self):
+        self.release()
+        check_acl(self.finalize(), "finalize Fabric ACL", uncertain=True)
+
+
+def _serve_data(channel, rank, device):
+    with channel:
+        try:
+            store = FabricStore(rank, device)
+            channel.send((store.pid, None, False))
+        except Exception as exc:
+            channel.send((None, str(exc), False))
+            return
+        gated = False
+        while True:
+            try:
+                operation, payload = channel.recv()
+            except EOFError:
+                if not gated:
+                    store.stop()
+                return
+            try:
+                if gated:
+                    raise TransferError("Fabric data process is gated", uncertain=True)
+                result = getattr(store, operation)(**payload)
+            except Exception as exc:
+                gated = not isinstance(exc, (TransferError, ValueError, KeyError)) or (
+                    isinstance(exc, TransferError) and exc.uncertain)
+                channel.send((None, str(exc), gated))
+            else:
+                channel.send((result, None, False))
+                if operation == "stop":
+                    return
+
+
+class FabricChannel:
+    """Serialize calls and gate the channel after an unknown reply."""
+
+    def __init__(self, connection, timeout, label):
+        self.connection, self.timeout, self.label = connection, timeout, label
+        self.lock = Lock()
+        self.uncertain = False
+
+    def receive(self, operation):
+        if not self.connection.poll(self.timeout):
+            raise TimeoutError(f"{self.label} timed out during {operation}")
+        result, error, uncertain = self.connection.recv()
+        if error is not None:
+            raise TransferError(error, uncertain=uncertain)
+        return result
+
+    def call(self, operation, **payload):
+        with self.lock:
+            if self.uncertain:
+                raise TransferError(f"{self.label} is gated", uncertain=True)
+            try:
+                self.connection.send((operation, payload))
+                return self.receive(operation)
+            except TransferError as exc:
+                self.uncertain = exc.uncertain
+                raise
+            except Exception as exc:
+                self.uncertain = True
+                message = f"{self.label} reply unknown during {operation}: {exc}"
+                raise TransferError(message, uncertain=True) from exc
+
+
+class FabricDataProcess:
+    def __init__(self, rank, device, timeout):
+        context = multiprocessing.get_context("spawn")
+        parent, child = context.Pipe()
+        self.channel = FabricChannel(parent, timeout, "Fabric data process")
+        self.process = context.Process(target=_serve_data, args=(child, rank, device), name=f"pd-fabric-data-{rank}")
+        try:
+            with child:
+                self.process.start()
+            self.pid = self.channel.receive("startup")
+        except Exception:
+            self.close(startup_failed=True)
+            raise
+
+    def close(self, *, startup_failed=False):
+        if not startup_failed:
+            self.channel.call("stop")
+        self.channel.connection.close()
+        if self.process.pid is None:
+            return
+        self.process.join(10)
+        if startup_failed and self.process.is_alive():
+            self.process.terminate()
+            self.process.join(5)
+        if self.process.is_alive() or (not startup_failed and self.process.exitcode != 0):
+            raise TransferError("Fabric data process did not retire", uncertain=True)
+        self.process.close()

@@ -114,6 +114,63 @@ def test_v41_packed_history_and_owner_layout(ranks):
         backend.close()
 
 
+def test_v41_fabric_ddr_lease_survives_unconfirmed_owner_retirement():
+    from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
+
+    endpoint, owner = Mock(), Mock()
+    offload = V41CacheOffload(None, (endpoint,), Mock(), None, fabric_owners=(owner,))
+    worker = offload.worker = Mock()
+    worker._w.retain_service_buffer.return_value = ("ddr", object())
+    shard = SimpleNamespace(buffer=object(), nbytes=16384)
+    offload._register_shard("kv", 0, endpoint, shard)
+    worker.export_buffer.assert_not_called()
+    worker._w.retain_service_buffer.assert_called_once_with(shard.buffer)
+    endpoint.call.assert_called_once_with("register", ("kv", owner.describe.return_value, shard.nbytes))
+    endpoint.stopped.value = False
+    endpoint.stop.side_effect = RuntimeError("completion unknown")
+    process = Mock(exitcode=None)
+    offload.processes.append(process)
+    with pytest.raises(RuntimeError, match="completion unknown"):
+        offload.close()
+    worker._w.release_service_buffer.assert_not_called()
+    endpoint.stopped.value = True
+    process.exitcode = 0
+    offload.close()
+    worker._w.release_service_buffer.assert_called_once_with("ddr")
+
+
+@pytest.mark.parametrize("failure", (None, "short", "unknown"))
+def test_cache_copy_registers_and_retires_fabric_mapping(monkeypatch, failure):
+    from pypto_serving.pd import a5_fabric
+    from pypto_serving.pd.transfer import TransferError
+    from pypto_serving.serving.memory.tiering.simpler import NativeCopy
+
+    fabric = Mock()
+    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: fabric)
+    fabric.import_region.return_value = (4096, 32 if failure == "short" else 8192, "mapping")
+    copy = NativeCopy.__new__(NativeCopy)
+    copy.__dict__.update(thread=threading.get_ident(), fabric=None, regions={}, closed=False, poisoned=False,
+                         host_registered=False, pool=None, _call=Mock(), stream=Mock())
+    handle = dict(fabric=b"handle", offset=32)
+    if failure == "unknown":
+        fabric.import_region.side_effect = TransferError("map rollback unknown", uncertain=True)
+        with pytest.raises(TransferError, match="unknown"):
+            copy.register("kv", handle, 64)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            copy.close()
+        fabric.close_mapping.assert_not_called()
+        return
+    if failure == "short":
+        with pytest.raises(ValueError, match="exceeds"):
+            copy.register("kv", handle, 64)
+        assert copy.regions["kv"][1:3] == (0, 0)
+    else:
+        copy.register("kv", handle, 64)
+        assert copy.regions["kv"][1:3] == (4128, 64)
+    copy.close()
+    fabric.close_mapping.assert_called_once_with("mapping")
+
+
 @pytest.mark.parametrize("platform,windows,batch_copy",
                          [("a5", (None,), True), ("a5", (None, 128), False), ("a2a3", (None,), False)])
 def test_native_copy_defaults(monkeypatch, platform, windows, batch_copy):

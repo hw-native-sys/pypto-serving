@@ -80,8 +80,6 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> RuntimeConfig:
-    if args.kv_ssd_bytes and args.pd_role:
-        raise ValueError("SSD offload requires ordinary serving")
     max_requests = args.max_num_seqs
     if max_requests is None:
         max_requests = selected.default_max_requests

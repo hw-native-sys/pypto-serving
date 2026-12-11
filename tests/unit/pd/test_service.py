@@ -46,7 +46,7 @@ def test_pd_decode_validates_draft_tokens_before_startup(monkeypatch, draft_toke
     error = RuntimeError if accepted else ValueError
     message = "socket setup reached" if accepted else f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}"
     with pytest.raises(error, match=message):
-        Application(engine_config, None, "decode", None, None, None)
+        Application(engine_config, SimpleNamespace(provider="mooncake"), "decode", None, None, None)
     assert socketpair.called is accepted
 
 
@@ -275,7 +275,7 @@ def service():
     core = SimpleNamespace(kv_cache_manager=cache, scheduler=SimpleNamespace(requests={}), is_ready=lambda: True)
     result = Service(config, config.endpoint("decode"), "decode", None, core, None)
     result.node = d
-    result.drafter_capacity = 64
+    result.state_slot_capacity = 64
     return result, p, d
 
 
@@ -307,6 +307,46 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
+def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+    async def run():
+        s, p, d = service()
+        s.node, s.role, s.adapter = p, "prefill", Mock()
+        s.config = replace(s.config, handoff_timeout=.02)
+        entry = s.register_http(Binding.create(p, d, {}), {})
+        stopped = asyncio.Event()
+        operations = []
+
+        async def rpc(operation, payload):
+            operations.append(operation)
+            if operation == "begin":
+                if stage == "decode_begin":
+                    await asyncio.Event().wait()
+                return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
+            assert operation == "abort" and payload["stopped"]
+            return {}
+
+        @asynccontextmanager
+        async def use(*args):
+            yield SimpleNamespace(call=rpc, geometry=())
+
+        async def restore(*args, **kwargs):
+            await stopped.wait()
+            yield None
+
+        monkeypatch.setattr(s.peers, "use", use)
+        s.core.add_request = Mock(side_effect=restore)
+        s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
+        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        assert operations == ["begin", "abort"]
+        assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
+        assert stopped.is_set() and not s.pins.active and not s.requests
+
+    asyncio.run(run())
+
+
 def test_active_handoff_capacity_uses_the_retryable_error():
     s, p, d = service()
     s.config = replace(s.config, capacity=1)
@@ -324,7 +364,7 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         tokens = tuple(range(1025))
         node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
         node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
-        node.adapter, node.drafter_capacity = DeepSeekDSpark(), 1
+        node.adapter, node.state_slot_capacity = DeepSeekDSpark(), 1
         for partition, hit in enumerate((896, 384)):
             warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
 
@@ -396,6 +436,76 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
             s.cache.release_group_cache(binding.request)
         await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ("ready", "cancelled", "failed"))
+def test_imported_model_state_precedes_decode_cache_commit(outcome):
+    async def run():
+        case = handoff(128, enabled=False)
+        service, entry, plan = case.destination, case.entry, case.plans[-1]
+        service.core.scheduler = SimpleNamespace(requests={})
+        service.adapter.commit_received_state = True
+        request = entry.binding.request
+        entry.pending, entry.pending_digest = plan, digest(plan)
+        permit = "in:" + entry.pending_digest
+        entry.transfer_permit = permit
+        service.cache.authorize_group_cache_write(request)
+        in_worker, finish = asyncio.Event(), asyncio.Event()
+        operations = []
+
+        async def worker(operation, value):
+            operations.append(operation)
+            if operation == "release_write":
+                assert value == {"key": permit}
+                return
+            if operation == "discard_state":
+                assert value == request
+                assert entry.source_done.is_set()
+                return
+            assert operation == "commit_state"
+            assert entry.transfer_permit is None
+            assert value["pages"] == entry.reservation.block_ids_by_group
+            assert value["tokens"] == case.tokens
+            assert value["first_token"] == plan.first_token
+            in_worker.set()
+            await finish.wait()
+            if outcome == "failed":
+                raise RuntimeError("draft slot initialization failed")
+
+        service.worker = worker
+        completion = Completion(entry.pending_digest, plan.units)
+        payload = dict(binding=msgspec.to_builtins(entry.binding),
+                       completion=msgspec.to_builtins(completion))
+        task = asyncio.create_task(service.control(case.nodes[0], (), "complete", payload))
+        try:
+            await asyncio.wait_for(in_worker.wait(), 2)
+            assert not entry.transferred.is_set()
+            assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+            with pytest.raises(ValueError, match="no authorized chunk"):
+                await asyncio.wait_for(service.control(case.nodes[0], (), "complete", payload), 2)
+            if outcome == "cancelled":
+                await service.abort(entry)
+                assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+                assert not entry.worker_release_ack.is_set()
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            finish.set()
+            completed, _ = await asyncio.wait((task,), timeout=2)
+        assert task in completed, "final completion did not retire"
+        result = task.result()
+        assert result == ({"error": "draft slot initialization failed"} if outcome == "failed" else {})
+        if outcome == "ready":
+            assert entry.transferred.is_set() and entry.first_token == plan.first_token
+            assert service.cache.group_cache_reservation(request).state.value == "READY"
+            assert operations == ["release_write", "commit_state"]
+        else:
+            assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
+            assert service.cache.group_cache_reservation(request) is None
+            assert operations == ["release_write", "commit_state", "discard_state"]
+
     asyncio.run(run())
 
 

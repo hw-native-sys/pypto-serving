@@ -2,7 +2,7 @@
 
 DeepSeek V4 DSpark can retain immutable prefix-cache pages and their matching
 compression state in host DDR in ordinary serving and PD. DeepSeek V4.1 Flash on
-A5 supports DDR offload in ordinary serving for complete C1A and C2A history
+A5 supports DDR offload in ordinary serving and PD for complete C1A and C2A history
 pages, including KV, index and scale. The existing 128-token replay rebuilds
 its sliding-window cache and compressor state. Offload is disabled by default.
 The DDR pool lasts for the lifetime of the model process.
@@ -38,8 +38,9 @@ before owners start and removed after they retire; disabled offload does not bui
 
 ## Local SSD tier for A5 V4.1
 
-Ordinary V4.1 Flash serving on A5 with TP1 can extend its prefix cache to local
-SSD. Add both options alongside a positive DDR budget and prefix caching.
+V4.1 Flash serving on A5 with TP1 can extend its prefix cache to local SSD in
+ordinary and PD deployments. Add both options alongside a positive DDR budget
+and prefix caching.
 
 ```bash
 --kv-ssd-bytes 100000000000 --kv-ssd-path /path/to/local/ssd
@@ -53,9 +54,15 @@ the cached data is scoped to that instance.
 SSD stores the same complete C1A and C2A pages as DDR. It uses its own LRU and
 protects pages in use by a file read. Two restore windows are carved out of the
 DDR budget, each up to 16 MiB for V4.1. Only the remaining DDR bytes can hold
-cached pages. Serving looks up HBM, DDR, then SSD, and uses the existing
-128-token replay after a restore. File I/O runs independently of the copy
-queue. A known SSD read failure falls back to the available HBM prefix.
+cached pages. Serving looks up HBM, DDR, then SSD. Ordinary Serving and PD
+Prefill use the existing 128-token replay after a restore. File I/O runs
+independently of the copy queue. A known SSD read failure falls back to the
+available HBM prefix.
+
+In PD, configure each endpoint independently and give each instance its own
+local budget. Decode confirms any local restore and reserves its HBM prefix
+before Prefill starts. Prefill can then restore its own prefix. Fabric writes
+the missing history into Decode's HBM and hands off the final request state.
 
 ## Sizing a retention target
 

@@ -53,7 +53,7 @@ class PendingPrefix:
     started_ns: int = 0
     remaining: int = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
-    on_ready: Callable[[str], None] | None = None
+    on_complete: Callable[[str, bool], None] | None = None
     failed: bool = False
 
 
@@ -179,7 +179,7 @@ class TieredCache:
                 pending.remaining -= 1
                 if pending.remaining == 0:
                     pending.changed.set()
-                    if pending.on_ready is not None:
+                    if pending.on_complete is not None:
                         ready.append((request, pending))
             if not load.waiters:
                 self._finish_load(key)
@@ -300,10 +300,14 @@ class TieredCache:
                 hashes[name][boundary // sizes[name] - 1] == value for name, value in identity)
         }
 
+    @property
+    def has_offloaded_pages(self) -> bool:
+        return bool(self.tier.pages or (self.archive is not None and self.archive.entries))
+
     def match_prefix(self, hashes, maximum, *, groups=None, partition=None, score=True,
                      partitions=None, token_count=None, checkpoint_boundaries=None):
         """Read a candidate, reusing DDR boundaries only within the same selection pass."""
-        if maximum <= 0 or not (self.tier.pages or (self.archive is not None and self.archive.entries)):
+        if maximum <= 0 or not self.has_offloaded_pages:
             return {}, 0, None
         boundaries = (self.matching_checkpoint_boundaries(hashes, maximum)
                       if checkpoint_boundaries is None else checkpoint_boundaries)
@@ -340,7 +344,7 @@ class TieredCache:
         )
 
     def start_restore(self, request, hashes, tokens, match, *, reserve_step=None, started_ns=0, headroom=1,
-                      on_ready=None):
+                      on_complete=None):
         """Take destination/step pages before making a LOAD visible to the backend."""
         tables, boundary, selected = match
         if not boundary:
@@ -401,7 +405,7 @@ class TieredCache:
                 self.loads[key].waiters.add(request)
             pending = self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
                 tuple(missing), started_ns=started_ns,
-                remaining=sum(not self.loads[key].ready for key in missing), on_ready=on_ready,
+                remaining=sum(not self.loads[key].ready for key in missing), on_complete=on_complete,
                 failed=any(self.loads[key].failed for key in missing))
             if self.trace is not None:
                 counts = {}
@@ -415,7 +419,7 @@ class TieredCache:
                     shared_with=sorted(shared_with), prepare_ns=time.monotonic_ns()-started_ns)
             logger.info("kv_offload_restore request_id=%s prefix_tokens=%d partition=%d pages=%d",
                         request, boundary, selected, len(missing))
-            if pending.on_ready is not None and not pending.remaining:
+            if pending.on_complete is not None and not pending.remaining:
                 self._complete_restore(request, pending)
             return True
         except BaseException as error:
@@ -456,8 +460,8 @@ class TieredCache:
             self.cache._protect_group_checkpoint(None, pending.hashes, pending.tokens,
                                                  pending.partition, {}, pending.boundary)
         self.cancel(request, completed=not pending.failed)
-        if pending.on_ready is not None:
-            pending.on_ready(request)
+        if pending.on_complete is not None:
+            pending.on_complete(request, not pending.failed)
 
     def cancel(self, request, *, completed=False):
         pending = self.pending.pop(request, None)
