@@ -363,3 +363,125 @@ def test_pipelined_worker_skips_registration_barrier_for_brand_new_request_id():
         worker.input_queue.put(encode_command(ShutdownCommand()))
         thread.join(5)
         assert not thread.is_alive()
+
+
+def test_pipelined_worker_defers_finished_release_during_split_decode():
+    import queue
+    import threading
+    from types import SimpleNamespace
+    import torch
+
+    from pypto_serving.config.types import DecodeResult
+    from pypto_serving.serving.server.ipc import (
+        DecodeRequest,
+        NewRequestData,
+        ReleaseResult,
+        ShutdownCommand,
+        StepCommand,
+        StepResult,
+        decode_result,
+        encode_command,
+    )
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    reclaim1_entered = threading.Event()
+    release_reclaim1 = threading.Event()
+    step2_dispatched = threading.Event()
+    released_calls: list[list[str]] = []
+    dispatches: list[tuple[str, ...]] = []
+
+    class _Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = True
+        supports_async_release_during_decode = True
+        supports_device_decode_embedding = True
+        supports_device_sampling = False
+        device_topk_sampling_k = 0
+        supports_async_prefill_reclaim = False
+
+        def prepare_decode(self, _model, batch, *, buffer_slot=0):
+            return SimpleNamespace(req_ids=tuple(batch.request_ids), slot=buffer_slot)
+
+        def prepared_decode_requires_token(self, _prepared):
+            return False
+
+        def dispatch_prepared_decode(self, _model, batch, _prepared):
+            req_ids = tuple(batch.request_ids)
+            dispatches.append(req_ids)
+            if req_ids == ("req",):
+                step2_dispatched.set()
+            return SimpleNamespace(req_ids=req_ids)
+
+        def reclaim_prepared_decode(self, pending):
+            if pending.req_ids == ("req", "old"):
+                reclaim1_entered.set()
+                assert release_reclaim1.wait(5)
+                return DecodeResult(hidden_states=None, logits=torch.ones(2, 4))
+            return DecodeResult(hidden_states=None, logits=torch.ones(1, 4))
+
+        def release_finished_requests(self, request_ids):
+            released_calls.append(list(request_ids))
+
+    model = SimpleNamespace(runtime=SimpleNamespace(device="cpu"))
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = queue.Queue(), queue.Queue()
+    worker.profile_output_queue = None
+    worker.executor = _Executor()
+    worker.model_record = SimpleNamespace(runtime_model=model)
+    worker.sampler = SimpleNamespace(
+        sample=lambda *_args: 11,
+        release_requests=lambda _ids: None,
+    )
+    worker._req_cache = {
+        "req": NewRequestData("req", [1], 0.0, 1.0, None),
+        "old": NewRequestData("old", [2], 0.0, 1.0, None),
+    }
+    worker._last_tokens = {"req": [10], "old": [12]}
+    thread = threading.Thread(target=worker.busy_loop)
+    thread.start()
+    try:
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    [],
+                    [],
+                    [DecodeRequest("req", 10, 2, []), DecodeRequest("old", 12, 2, [])],
+                    [],
+                    1,
+                )
+            )
+        )
+        assert reclaim1_entered.wait(5)
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    [],
+                    [],
+                    [DecodeRequest("req", 11, 3, [])],
+                    ["old"],
+                    2,
+                )
+            )
+        )
+        # Step 2 must dispatch immediately without waiting for step 1's reclaim of "old".
+        assert step2_dispatched.wait(2.0), "step 2 decode stalled on deferred release of old"
+        assert released_calls == []
+        release_reclaim1.set()
+
+        out1 = decode_result(worker.output_queue.get(timeout=5))
+        out2 = decode_result(worker.output_queue.get(timeout=5))
+        out3 = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(out1, StepResult) and out1.step_id == 1 and out1.error is None
+        assert isinstance(out2, ReleaseResult) and out2.request_ids == ["old"] and out2.step_id == 2
+        assert isinstance(out3, StepResult) and out3.step_id == 2 and out3.error is None
+        assert released_calls == [["old"]]
+        assert "old" not in worker._req_cache
+        assert "req" in worker._req_cache
+    finally:
+        release_reclaim1.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(5)
+        assert not thread.is_alive()
