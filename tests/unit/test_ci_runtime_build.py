@@ -257,3 +257,90 @@ def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
     assert all(step.get("name") != "Checkout validated DSpark kernels" for step in steps)
     guard = next(step for step in steps if step["name"] == guard_name)
     assert "dspark-lib" not in guard["run"]
+
+
+def test_sync_pypto_source_cleans_stale_git_locks(tmp_path):
+    """Cached pypto sync recovers from stale .git/*.lock files left by cancelled jobs."""
+    sync_step = next(
+        step for step in ACTION["runs"]["steps"]
+        if step.get("name") == "Resolve toolchain + sync pypto source"
+    )
+    real_git = shutil.which("git")
+    assert real_git is not None
+
+    # Create a minimal local upstream repo matching the files setup-ci-job reads.
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    arch = platform.machine()
+    (upstream / "toolchain").mkdir()
+    (upstream / "toolchain" / "versions.env").write_text(
+        f"PTOAS_VERSION=v0.80\nPTOAS_SHA256_{arch.upper()}=deadbeef\n"
+    )
+    (upstream / "runtime").mkdir()
+    (upstream / "runtime" / "pto_isa.pin").write_text("0123456789abcdef\n")
+    git_env = {
+        "PATH": os.defpath,
+        "HOME": str(tmp_path / "home"),
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    (tmp_path / "home").mkdir()
+    subprocess.run([real_git, "init", "-q", str(upstream)], check=True, env=git_env)
+    subprocess.run([real_git, "-C", str(upstream), "add", "."], check=True, env=git_env)
+    subprocess.run([real_git, "-C", str(upstream), "commit", "-q", "-m", "init"], check=True, env=git_env)
+    commit_sha = subprocess.check_output(
+        [real_git, "-C", str(upstream), "rev-parse", "HEAD"], text=True, env=git_env,
+    ).strip()
+
+    # Pre-seed a cached PYPTO_SRC repo with stale lock files (the exact failure mode
+    # when a previous runner job was cancelled mid-fetch).
+    pypto_src = tmp_path / "pypto-cache"
+    subprocess.run([real_git, "init", "-q", str(pypto_src)], check=True, env=git_env)
+    subprocess.run(
+        [real_git, "-C", str(pypto_src), "remote", "add", "origin", f"file://{upstream}"],
+        check=True, env=git_env,
+    )
+    (pypto_src / ".git" / "shallow.lock").write_text("")
+    (pypto_src / ".git" / "index.lock").write_text("")
+    (pypto_src / ".git" / "modules" / "runtime").mkdir(parents=True)
+    (pypto_src / ".git" / "modules" / "runtime" / "shallow.lock").write_text("")
+
+    # Wrapper rewrites the GitHub URL to our local upstream while invoking the real git binary.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    git_wrapper = tools / "git"
+    git_wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = [f'file://{os.environ[\"LOCAL_UPSTREAM\"]}' if a == 'https://github.com/test/pypto.git' else a "
+        "for a in sys.argv[1:]]\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *args])\n"
+    )
+    git_wrapper.chmod(0o755)
+    sleep_noop = tools / "sleep"
+    sleep_noop.write_text("#!/bin/sh\nexit 0\n")
+    sleep_noop.chmod(0o755)
+
+    gh_env = tmp_path / "github_env"
+    gh_env.write_text("")
+    env = {
+        "PATH": str(tools) + os.pathsep + os.defpath,
+        "HOME": str(tmp_path / "home"),
+        "LOCAL_UPSTREAM": str(upstream),
+        "PYPTO_SRC": str(pypto_src),
+        "PYPTO_REPOSITORY": "test/pypto",
+        "PYPTO_REVISION": commit_sha,
+        "GITHUB_ENV": str(gh_env),
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", sync_step["run"]],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (pypto_src / ".git" / "shallow.lock").exists()
+    assert not (pypto_src / ".git" / "index.lock").exists()
+    assert not (pypto_src / ".git" / "modules" / "runtime" / "shallow.lock").exists()
+    assert "PTOAS_VERSION=v0.80" in gh_env.read_text()
+    assert "PTO_ISA_COMMIT=0123456789abcdef" in gh_env.read_text()
