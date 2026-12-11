@@ -220,6 +220,32 @@ need not agree; the Router does not query or manage physical cache.
 
 The common Serving Router uses `role: "prefill"` and `role: "decode"` in its `replicas` table. Entries without a role remain ordinary complete replicas. PD requires both roles and uses statically launched nodes; mixing complete replicas, PD nodes or launchable `hosts` is rejected. The Router never starts or stops these external P/D processes.
 
+### Load balancing
+
+Prefill gives continuations priority within the global token budget. It
+selects the longest prefix that fits the current partition and KV capacity
+limits. With DPLB, cold placement and equal-length prefix hits use the
+logical request/KV load heuristic, with rotating exact ties. Prefill can defer
+admission if one busy partition has a reusable prefix
+that fits its KV capacity. The current request on that partition must be
+making progress and have at most one chunk left after dispatched work.
+The cache hit must leave at most one chunk of work, and immediate admission
+must need more work than it can finish in the current dispatch and the next
+two, accounting for any immediately usable prefix. While deferring, Prefill
+admits later requests only if they can finish in the current batch and leave
+a request slot available. The scheduler reassesses the decision at each
+admission attempt and does not pin cache pages while waiting.
+
+On Decode, `--enable-dplb` ranks groups by assigned request count for short
+prompts and by assigned KV length for long prompts. Both include reservations
+waiting for Prefill and requests restoring KV before reservation. Ties on the
+primary load use imminent compute pressure. READY and IN_USE reservations
+contribute fully, and CONSTRUCTING reservations contribute their confirmed
+handoff fraction. Every reservation counts fully toward page and slot capacity.
+
+Prefill prefix hits save computation. Decode prefix hits save transfer. The
+D-first reservation and native write completion checks govern both policies.
+
 Start the external Router, then wait for `/health` to report `ok`:
 
 ```bash

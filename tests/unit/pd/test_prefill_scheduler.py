@@ -13,8 +13,10 @@ import pytest
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
-from pypto_serving.serving.sched.scheduler import Request
-from tests.unit.serving.memory.test_cache_offload import evict, fixture, warm
+from pypto_serving.serving.memory.tiering.cache import TieredCache
+from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
+from pypto_serving.serving.sched.scheduler import RequestStatus
+from tests.unit.serving.memory.test_cache_offload import Backend, evict, fixture, warm
 from tests.unit.serving.test_grouped_prefix_cache import _prefill_scheduler, manager, prompt
 
 
@@ -69,6 +71,31 @@ def test_prefill_waiting_uses_budget_remaining_after_running():
     ]
 
 
+def test_wait_for_prefix_keeps_last_slot_for_queue_head(monkeypatch):
+    cache = manager(enabled=True, partitions=1, slots=2)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=2)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, waiting_window=5)
+    running = Request("running", [1] * 128, max_new_tokens=1,
+                      status=RequestStatus.RUNNING, scheduling_held=True, cache_partition=0)
+    sched.requests[running.request_id] = running
+    sched.running.append(running)
+    head = add(sched, "head", [2] * 128)
+    later = add(sched, "later", [3] * 8)
+    calls = []
+
+    def assign(request, token_budget, *, wait_for_prefix=(), finish_only=False):
+        calls.append(request.request_id)
+        if request is head:
+            from pypto_serving.pd.scheduler import _Assignment
+            return _Assignment.WAIT_FOR_PREFIX
+        raise AssertionError("short bypass must preserve the final running slot")
+
+    monkeypatch.setattr(sched, "_try_assign", assign)
+    assert sched.schedule().is_empty
+    assert list(sched.waiting) == [head, later]
+    assert calls == [head.request_id]
+
+
 @pytest.mark.parametrize("window", [1, 5])
 def test_prefill_bypasses_once_per_round_until_head_leaves(monkeypatch, window):
     sched = scheduler(manager(enabled=False), window=window)
@@ -86,6 +113,63 @@ def test_prefill_bypasses_once_per_round_until_head_leaves(monkeypatch, window):
     sched.abort_request(head.request_id)
     blocked.add(sched.waiting[0].request_id)
     assert len(sched.schedule().scheduled_requests) == int(window > 1)
+
+
+def test_prefill_unrelated_busy_partition_does_not_block_restore_bypass():
+    cache, tier, backend = fixture()
+    cache.enable_dplb = True
+    tokens = prompt(1, 512)
+    assert warm(cache, tokens) > 0
+    evict(cache)
+    sched = scheduler(cache)
+    running = add(sched, "running", prompt(2, 256))
+    confirm(sched, sched.schedule())
+    running.scheduling_held = True
+    sched.held_with_inflight_chunk.add(running.request_id)
+    head = add(sched, "head", prompt(3, 384))
+    later = add(sched, "later", tokens)
+    backend.hold = True
+
+    assert sched.schedule().is_empty
+    assert list(sched.waiting) == [head]
+    assert set(tier.pending) == {later.request_id}
+
+
+def test_prefill_restores_shorter_ddr_prefix_with_first_step_capacity():
+    cache = KvCacheManager(enable_dplb=True)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 16, 1), 8, num_blocks=8,
+    ),), max_batch_size=1)
+    backend = Backend()
+    cache.tiering = tier = TieredCache(cache, backend, 200_000)
+    tokens = list(range(65))
+    cache.ensure_group_blocks("seed", 64, partition=0)
+    cache.cache_group_blocks("seed", cache.compute_group_block_hashes(tokens), 64, {})
+    cache.release_all_group_requests("seed")
+    tier.progress()
+    tier.progress()
+    evict(cache)
+    cache.ensure_group_blocks("occupied", 64, partition=0)
+    sched = PrefillScheduler(config=SchedulerConfig(
+        max_num_scheduled_tokens=16, max_seq_len=128,
+    ), kv_cache_manager=cache)
+    incoming = add(sched, "incoming", tokens)
+    backend.hold = True
+
+    assert sched.schedule().is_empty
+    assert tier.pending[incoming.request_id].boundary == 48
+    assert len(tier.loads) == 3
+    assert cache.group_request_partition(incoming.request_id) == 0
+    for load in tier.loads.values():
+        load.future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    output = sched.schedule()
+    step, = output.scheduled_requests
+    assert (step.request, step.num_computed_tokens, step.num_new_tokens) == (incoming, 48, 16)
+    confirm(sched, output)
+    cache.release_all_group_requests("occupied")
+    confirm(sched, sched.schedule())
+    assert not sched.has_work() and not tier.loads and not tier.pending
 
 
 @pytest.mark.parametrize("partitions", [1, 2])

@@ -60,13 +60,16 @@ class PrefillCore(ReplicaEngineCore):
         # The scheduler accounts for pinned pages in the request's cache partition.
         pending = Counter(s.request.request_id for _, output in self._batch_queue
                           for s in output.scheduled_requests)
+        held_with_inflight_chunk = self.scheduler.held_with_inflight_chunk
+        held_with_inflight_chunk.clear()
         for request in self.scheduler.running:
             request_id = request.request_id
             entry = self.service.requests.get(request_id)
             queue = self.service.chunks.get(request_id)
-            request.scheduling_held = not (
-                entry is not None and not entry.cancelled and entry.error is None
-                and queue is not None and queue.qsize() + pending[request_id] < queue.maxsize)
+            active = entry is not None and not entry.cancelled and entry.error is None and queue is not None
+            request.scheduling_held = not active or queue.qsize() + pending[request_id] >= queue.maxsize
+            if active and request.scheduling_held and pending[request_id]:
+                held_with_inflight_chunk.add(request_id)
         return super()._try_dispatch_step()
 
     def _process_step_output(self, output, tokens, drafts=None):
