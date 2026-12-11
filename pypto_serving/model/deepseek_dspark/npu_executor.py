@@ -211,6 +211,67 @@ def _dspark_import_context(
                 sys.modules[module_name] = module
 
 
+def load_dspark_kernel_modules(
+    kernel_dir: Path,
+    layout: DSparkCacheLayout,
+    *,
+    speculative: bool = False,
+    enable_eplb: bool = False,
+    num_redundant_experts: int = 0,
+) -> dict[str, object]:
+    """Import the DSpark pypto-lib modules with the canonical shapes frozen."""
+    pypto_lib_root = kernel_dir.parents[1]
+    with _dspark_import_context(
+        kernel_dir,
+        pypto_lib_root=pypto_lib_root,
+        layout=layout,
+        weight_bank_size=DSPARK_FWD_NUM_LAYERS,
+        enable_eplb=enable_eplb,
+        num_redundant_experts=num_redundant_experts,
+    ):
+        config = importlib.import_module("config")
+        utils = importlib.import_module("utils")
+        decode_fwd = importlib.import_module("decode_fwd")
+        prefill_fwd = importlib.import_module("prefill_fwd")
+        modules: dict[str, object] = {
+            "config": config,
+            "utils": utils,
+            "decode_fwd": decode_fwd,
+            "prefill_fwd": prefill_fwd,
+            "prefill_state": importlib.import_module("prefill_state"),
+            "prefill_bootstrap": importlib.import_module("prefill_bootstrap"),
+            "prefill_bootstrap_metadata": importlib.import_module("prefill_bootstrap_metadata"),
+            "eplb": importlib.import_module("eplb"),
+        }
+        if speculative:
+            modules["prefill_bootstrap_one_l2"] = importlib.import_module("prefill_bootstrap_one_l2")
+            modules["dspark_drafter"] = importlib.import_module("dspark_drafter")
+            modules["dspark_markov"] = importlib.import_module("dspark_markov")
+            modules["decode_fwd_dspark"] = importlib.import_module(
+                "decode_fwd_dspark"
+            )
+        shapes = [
+            ("Decode owner rows", decode_fwd.MOE_TOKENS, layout.moe_tokens),
+            ("LM-head rows", decode_fwd.MAX_LOGIT_ROWS, layout.max_logit_rows),
+            ("LM-head TP", decode_fwd.LM_HEAD_TP_SIZE, layout.lm_head_tp_size),
+        ]
+        if speculative:
+            fused = modules["decode_fwd_dspark"]
+            shapes.extend((
+                ("Decode group batch", fused.DECODE_BATCH, layout.decode_batch),
+                ("Decode local batch", fused.LOCAL_DECODE_BATCH, layout.decode_local_batch),
+                ("drafter rows", modules["dspark_drafter"].T, layout.moe_tokens),
+                ("drafter batch", modules["dspark_drafter"].DSPARK_MAX_BATCH, layout.decode_local_batch),
+                ("Markov rows", modules["dspark_markov"].DSPARK_MOE_TOKENS, layout.moe_tokens),
+                ("bootstrap batch", modules["prefill_bootstrap_one_l2"].DRAFTER_DSPARK_MAX_BATCH,
+                 layout.decode_local_batch),
+            ))
+        for name, actual, expected in shapes:
+            if actual != expected:
+                raise ValueError(f"DSpark Lib {name}={actual} does not match Serving capacity={expected}")
+    return modules
+
+
 class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
     """PyPTO executor boundary for DSpark target-model serving."""
 
@@ -268,6 +329,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
                 device_ids=self._device_ids,
                 pypto_build_dir=self._pypto_build_dir,
             ),
+            canonicalize_devices=True,
         )
 
     @property
@@ -632,56 +694,13 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
         self, layout: DSparkCacheLayout, *, speculative: bool = False
     ) -> dict[str, object]:
         """Import the DSpark pypto-lib modules with the canonical shapes frozen."""
-        pypto_lib_root = self._kernel_dir.parents[1]
-        with _dspark_import_context(
+        return load_dspark_kernel_modules(
             self._kernel_dir,
-            pypto_lib_root=pypto_lib_root,
-            layout=layout,
-            weight_bank_size=DSPARK_FWD_NUM_LAYERS,
+            layout,
+            speculative=speculative,
             enable_eplb=self._eplb_config.enabled,
             num_redundant_experts=self._eplb_config.num_redundant_experts,
-        ):
-            config = importlib.import_module("config")
-            utils = importlib.import_module("utils")
-            decode_fwd = importlib.import_module("decode_fwd")
-            prefill_fwd = importlib.import_module("prefill_fwd")
-            modules: dict[str, object] = {
-                "config": config,
-                "utils": utils,
-                "decode_fwd": decode_fwd,
-                "prefill_fwd": prefill_fwd,
-                "prefill_state": importlib.import_module("prefill_state"),
-                "prefill_bootstrap": importlib.import_module("prefill_bootstrap"),
-                "prefill_bootstrap_metadata": importlib.import_module("prefill_bootstrap_metadata"),
-                "eplb": importlib.import_module("eplb"),
-            }
-            if speculative:
-                modules["prefill_bootstrap_one_l2"] = importlib.import_module("prefill_bootstrap_one_l2")
-                modules["dspark_drafter"] = importlib.import_module("dspark_drafter")
-                modules["dspark_markov"] = importlib.import_module("dspark_markov")
-                modules["decode_fwd_dspark"] = importlib.import_module(
-                    "decode_fwd_dspark"
-                )
-            shapes = [
-                ("Decode owner rows", decode_fwd.MOE_TOKENS, layout.moe_tokens),
-                ("LM-head rows", decode_fwd.MAX_LOGIT_ROWS, layout.max_logit_rows),
-                ("LM-head TP", decode_fwd.LM_HEAD_TP_SIZE, layout.lm_head_tp_size),
-            ]
-            if speculative:
-                fused = modules["decode_fwd_dspark"]
-                shapes.extend((
-                    ("Decode group batch", fused.DECODE_BATCH, layout.decode_batch),
-                    ("Decode local batch", fused.LOCAL_DECODE_BATCH, layout.decode_local_batch),
-                    ("drafter rows", modules["dspark_drafter"].T, layout.moe_tokens),
-                    ("drafter batch", modules["dspark_drafter"].DSPARK_MAX_BATCH, layout.decode_local_batch),
-                    ("Markov rows", modules["dspark_markov"].DSPARK_MOE_TOKENS, layout.moe_tokens),
-                    ("bootstrap batch", modules["prefill_bootstrap_one_l2"].DRAFTER_DSPARK_MAX_BATCH,
-                     layout.decode_local_batch),
-                ))
-            for name, actual, expected in shapes:
-                if actual != expected:
-                    raise ValueError(f"DSpark Lib {name}={actual} does not match Serving capacity={expected}")
-        return modules
+        )
 
     def _compile_l3_callable(self, name: str, jit_fn: object):
         """Compile one fully annotated DSpark HOST wrapper."""
