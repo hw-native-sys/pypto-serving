@@ -194,6 +194,7 @@ class CopyService:
     def __init__(self, device_id, channel, pool, retired):
         self.channel, self.pool = channel, pool
         self.device_id, self.retired = device_id, retired
+        self.file_lane = None
         try:
             self.context = DeviceContext(device_id)
         except BaseException:
@@ -219,6 +220,10 @@ class CopyService:
             provider = NativeCopy(self.device_id)
             self.provider = provider
             provider.initialize_pool(self.pool)
+            if "ssd" in self.pool:
+                from .ssd import FileLane
+
+                self.file_lane = FileLane(provider.pool, *self.pool["ssd"])
             initialized = True
             self.started.set()
             expected = 0
@@ -264,6 +269,8 @@ class CopyService:
             self.channel.close()
 
     def _retire(self, provider):
+        if self.file_lane is not None:
+            self.file_lane.close()
         if provider is not None:
             provider.close()  # Rejects uncertain DMA; never unmaps a registered pool on error.
         self.context.close()

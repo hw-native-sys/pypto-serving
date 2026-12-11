@@ -1,0 +1,227 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""V4.1 grouped-cache ABI and request continuation for PD."""
+
+from dataclasses import dataclass
+from functools import cached_property
+from math import prod
+from threading import Lock
+
+from pypto_serving.pd.a5_owner import A5Owner
+from pypto_serving.pd.adapter import cache_prefix
+from pypto_serving.pd.planner import Geometry
+from pypto_serving.pd.protocol import Component, Contract, digest
+from pypto_serving.pd.worker import WorkerRuntime
+
+from .cache_pools import HISTORY_BACKINGS, packed_source_span
+from .dspark_resources import DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_DRAFT_WINDOW
+from .dspark_runtime import DSPARK_SPECULATIVE_TOKENS
+
+
+STATE = "compressor"
+HISTORY_FIELDS = {
+    "kv": "compressed_cache_pool",
+    "index": "index_cache_pool",
+    "scale": "index_cache_scale_pool",
+}
+
+
+@dataclass(frozen=True)
+class CacheRegion:
+    pool: str
+    offset: int
+    shape: tuple[int, ...]
+    geometry: Geometry
+
+
+def cache_regions(plan, groups):
+    """Split packed backing at producer boundaries without moving any bytes."""
+    specs = {spec.name: spec for spec in plan.buffers}
+    layers = {group.name: tuple(group.layer_indices) for group in groups}
+    regions = {}
+
+    def add(name, pool, producers, indices):
+        spec = specs[pool]
+        if len(indices) != len(producers):
+            raise ValueError("PD cache geometry requires one span per producer")
+        offset, (pages, rows, *tail), item_bytes = packed_source_span(plan, spec, indices)
+        geometry = Geometry(name, producers, pages, rows, prod(tail) * item_bytes, str(spec.dtype))
+        regions[name] = CacheRegion(pool, offset, (len(producers) * pages, rows, *tail), geometry)
+
+    family = plan.family_groups
+    add("window", "window_cache_pool", layers[family.window], plan.group_sources[family.window]["window"])
+    for group, short in ((family.c2a, "c2a"), (family.c1a, "c1a")):
+        for name, pool in HISTORY_FIELDS.items():
+            add(f"{short}_{name}", pool, layers[group], plan.group_sources[group][HISTORY_BACKINGS[pool]])
+    add(STATE, "state_cache_pool", layers[family.c2a], tuple(range(len(layers[family.c2a]))))
+    return regions
+
+
+COMPONENTS = (Component("window", "window", "window"), *(
+    Component(f"{group}_{field}", group, group)
+    for group in ("c2a", "c1a") for field in HISTORY_FIELDS
+), Component(STATE, STATE, STATE, True))
+DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, True)
+
+
+class V41Adapter:
+    commit_received_state = True
+    prefix_spec = staticmethod(cache_prefix)
+
+    @staticmethod
+    def state_slot_capacity(geometry):
+        # The last physical slot is reserved for padding in the compute pool.
+        return next(region.blocks - 1 for region in geometry if region.name == STATE)
+
+    @staticmethod
+    def state_ranges(groups, end):
+        # The compressor state uses a private request slot instead of scheduler pages.
+        return {}
+
+    @staticmethod
+    def validate(config):
+        if config.temperature != 0.0 or config.top_p != 1.0 or config.top_k is not None:
+            raise ValueError("V4.1 PD currently requires greedy sampling")
+
+    @staticmethod
+    def deployment(engine, config, role):
+        if engine.platform != "a5" or len(engine.worker_device_ids()) not in (4, 8):
+            raise ValueError("V4.1 PD requires four or eight A5 devices per node")
+        runtime = engine.runtime_config
+        if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
+            raise ValueError("V4.1 PD requires K0 or DSpark K3")
+        if engine.enable_prefix_cache or runtime.kv_offload_bytes:
+            raise ValueError("V4.1 PD requires Prefix Cache and DDR offload disabled")
+        if config.provider != "fabric_v2":
+            raise ValueError("V4.1 PD requires the fabric_v2 provider")
+        return runtime.num_speculative_tokens, {}
+
+    @staticmethod
+    def contract(model, geometry):
+        by_name = {item.name: item for item in geometry}
+        draft = by_name.get(DSPARK_DRAFT_WINDOW)
+        components = COMPONENTS if draft is None else (*COMPONENTS, DRAFT_COMPONENT)
+        if by_name.keys() != {component.name for component in components} or len(by_name) != len(geometry):
+            raise ValueError("V4.1 transfer geometry must cover all cache fields")
+        if draft is not None and draft.blocks < V41Adapter.state_slot_capacity(geometry):
+            raise ValueError("V4.1 draft window must cover all request state slots")
+        layout = digest(("v41-packed-pending-pair-v1", tuple(by_name[c.name].layout for c in components)))
+        return Contract("deepseek-v4.1-flash", model, layout, components)
+
+    @staticmethod
+    def worker_factory(**kwargs):
+        return V41Extension(**kwargs)
+
+
+class V41Extension:
+    exportable_cache_fields = frozenset((*HISTORY_BACKINGS, "window_cache_pool", "state_cache_pool"))
+
+    def __init__(self, *, settings, runner, progress_channel=None):
+        self.runner = runner
+        self.ranks, self.tp = runner.plan.placement.dp_size, 1
+        self.use_dspark = runner.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+        self.reserve_state_requires_drain = self.use_dspark
+        if self.use_dspark:
+            self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
+        self.transfer = WorkerRuntime(settings, self, progress_channel)
+        self._source_slots = {}
+        self._source_lock = Lock()
+        self._regions = None
+
+    def worker(self):
+        return self.runner.resources.worker
+
+    def chip_service_factories(self):
+        self.transfer.owners = tuple(A5Owner(self.transfer.settings, rank, device)
+                                     for rank, device in enumerate(self.runner.device_ids))
+        return {owner.rank: owner.factory for owner in self.transfer.owners}
+
+    @cached_property
+    def region_specs(self):
+        return cache_regions(self.runner.resources.cache.plan, self.runner.bindings.cache_groups)
+
+    def geometry(self):
+        geometry = tuple(region.geometry for region in self.region_specs.values())
+        if not self.use_dspark:
+            return geometry
+        tensor = self.runner.resources.dspark_cache.window_cache
+        _, layers, pages, rows, *tail = tensor.shape
+        slots, remainder = divmod(pages, DSPARK_DRAFT_PAGES_PER_SLOT)
+        if remainder:
+            raise ValueError("V4.1 draft window must contain whole request slots")
+        return (*geometry, Geometry(DSPARK_DRAFT_WINDOW, tuple(range(layers)), slots,
+                                    rows * DSPARK_DRAFT_PAGES_PER_SLOT, prod(tail), str(tensor.shards[0].dtype)))
+
+    def regions(self):
+        if self._regions is None:
+            from pypto.runtime import StackedDeviceTensor
+
+            worker = self.worker()
+            regions = {}
+            for name, region in self.region_specs.items():
+                base = self.runner.resources.cache.full(region.pool)
+                shards = tuple(worker.view_tensor(shard, region.shape, byte_offset=region.offset, worker_id=rank)
+                               for rank, shard in enumerate(base.shards))
+                regions[name] = StackedDeviceTensor(shards, (self.ranks, *region.shape), base.worker_ids)
+            if self.use_dspark:
+                regions[DSPARK_DRAFT_WINDOW] = self.runner.resources.dspark_cache.window_cache
+            self._regions = regions
+        return self._regions
+
+    def prefill_complete(self, request_ids):
+        if self.transfer.settings.role == "prefill":
+            ledger = self.runner.ledger
+            with self._source_lock:
+                for request in request_ids:
+                    owner = ledger.owners[request]
+                    if owner.length == owner.prompt_length:
+                        self._source_slots[request] = owner.slot
+
+    def source_state(self, request):
+        with self._source_lock:
+            if request not in self._source_slots:
+                raise ValueError("confirmed terminal V4.1 state is not available")
+            return {STATE: self._source_slots[request]}
+
+    def retire(self, request_ids):
+        with self._source_lock:
+            for request in request_ids:
+                self._source_slots.pop(request, None)
+
+    def handle(self, operation, value):
+        runner = self.runner
+        with runner._lock:
+            ledger = runner._request_ledger()
+            if operation == "reserve_state":
+                request = value["request"]
+                owner = ledger.reserve_import(request, value["partition"], value["prompt_len"])
+                try:
+                    runner._reset_request(request, owner)
+                except Exception:
+                    ledger.poisoned = True
+                    raise
+                return {STATE: owner.slot}
+            if operation == "commit_state":
+                request, tokens = value["request"], value["tokens"]
+                if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
+                    raise ValueError("imported V4.1 pages must match all cache groups")
+                if runner.resources.engram_host is not None:
+                    runner.resources.engram_host.host.seed_continuation(request, tokens)
+                ledger.commit_import(request, tokens, value["pages"], value["hit"])
+                if self.use_dspark:
+                    runner.finalize_prefill((request,), (value["first_token"],))
+                return None
+            if operation == "discard_state":
+                runner.release_finished_requests((value,))
+                return None
+        raise ValueError("unknown V4.1 model operation")
+
+    def set_profile_active(self, active):
+        # Fabric transfer timings are reported with native completion.
+        pass

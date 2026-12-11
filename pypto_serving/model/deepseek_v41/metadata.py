@@ -31,6 +31,7 @@ from .task_args import (
 from .engram import EngramWindowSources, HostEngram
 from .dspark_resources import (
     DSPARK_DRAFT_LAYERS,
+    DSPARK_DRAFT_PAGES_PER_SLOT,
     DSPARK_MAX_BATCH_PER_DP,
     DSPARK_WINDOW,
 )
@@ -1266,7 +1267,8 @@ class PrefillMetadataResources:
                     if draft_rows is not None:
                         row_slice, positions = draft_rows
                         draft_slots = (
-                            (state_slot * 3 + (positions // DSPARK_WINDOW) % 3) * DSPARK_WINDOW
+                            (state_slot * DSPARK_DRAFT_PAGES_PER_SLOT
+                             + (positions // DSPARK_WINDOW) % DSPARK_DRAFT_PAGES_PER_SLOT) * DSPARK_WINDOW
                             + (positions % DSPARK_WINDOW)
                         )
                         f["draft_context_slots"][rank, :, row_slice] = draft_slots.unsqueeze(0)
