@@ -15,6 +15,7 @@ into. Neither half allocates a device.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -39,6 +40,28 @@ from pypto_serving.model.qwen3_8_27b.weight_spec import (
     QWEN38_COMMON_RULES,
     QWEN38_GDN_RULES,
 )
+
+
+@pytest.mark.parametrize("override, expected", [
+    (None, [2**28, 2**32, 2**32, 2**32]),
+    (0, 0),
+    ([0, 0, 0, 0], [0, 0, 0, 0]),
+])
+def test_init_kv_cache_passes_ring_heap_to_run_config(monkeypatch, override, expected):
+    from pypto import runtime as pypto_runtime
+
+    runner = object.__new__(Qwen38ModelRunner)
+    runner.model_id = "qwen38"
+    runner._cache = None
+    runner._compiled = SimpleNamespace(prefill_ring_heap=(2**28, 2**32, 2**32, 2**32))
+    runtime = SimpleNamespace(total_kv_pages=None, ring_heap=override, ring_task_window=None, ring_dep_pool=None)
+    run_config = Mock(side_effect=RuntimeError("stop before device setup"))
+    monkeypatch.setattr(pypto_runtime, "RunConfig", run_config)
+
+    with pytest.raises(RuntimeError, match="stop before device setup"):
+        runner.init_kv_cache("qwen38", SimpleNamespace(num_hidden_layers=64), runtime)
+
+    run_config.assert_called_once_with(ring_heap=expected, ring_task_window=None, ring_dep_pool=None)
 
 
 def test_insufficient_device_memory_fails_before_weight_upload(monkeypatch):

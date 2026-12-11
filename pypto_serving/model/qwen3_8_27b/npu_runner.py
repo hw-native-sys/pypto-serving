@@ -385,7 +385,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         from pypto.runtime import RunConfig  # noqa: PLC0415
 
         self._run_config = RunConfig(
-            ring_heap=runtime.ring_heap or list(self._compiled.prefill_ring_heap),
+            ring_heap=list(self._compiled.prefill_ring_heap) if runtime.ring_heap is None else runtime.ring_heap,
             ring_task_window=runtime.ring_task_window,
             ring_dep_pool=runtime.ring_dep_pool,
         )
