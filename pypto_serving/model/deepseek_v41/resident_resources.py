@@ -2315,22 +2315,6 @@ class V41ResidentResources:
                     self.dspark_buffers.reset_slot(rank, slot, generation)
                 else:
                     self.dspark_host_resources.state.reset_slot(rank, slot, generation=generation)
-                host = self.dspark_host_resources
-                released = host.state.slot_ids[rank] == slot
-                host.state.slot_ids[rank, released] = -1
-                host.state.generations[rank, released] = 0
-                host.cache_tables["draft"][rank, :, released] = -1
-                cache = getattr(self, "_dspark_table_stage_cache", None)
-                if cache is not None:
-                    entry = cache.get(id(host.cache_tables))
-                    if entry is not None:
-                        draft_state_rank = entry["draft_state"][rank]
-                        np_draft = entry["np_draft"]
-                        for row_idx, was_released in enumerate(released.tolist()):
-                            if was_released or draft_state_rank[row_idx] == slot:
-                                if not was_released:
-                                    np_draft[rank, :, row_idx] = -1
-                                draft_state_rank[row_idx] = -1
                 # Slot-owned pages can be reused after this synchronous reset:
                 # prefill overwrites the visible draft window before decode
                 # activates the new generation, so stale KV rows stay unreachable.
