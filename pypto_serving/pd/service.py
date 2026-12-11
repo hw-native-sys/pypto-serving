@@ -935,5 +935,6 @@ class Service:
             if self.connections:
                 raise RuntimeError("stop Prefill senders before Decode receivers")
             await self.worker("release")
-            self.listener.close()
-            await self.listener.wait_closed()
+            if self.listener is not None:
+                self.listener.close()
+                await self.listener.wait_closed()

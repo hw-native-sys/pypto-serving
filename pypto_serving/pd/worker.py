@@ -104,7 +104,10 @@ class WorkerRuntime:
             raise
 
     def prepare(self):
-        if self.registry is None:
+        if self.registry is not None:
+            return self.registry
+        self._check_accepting()
+        try:
             geometry = self.model.geometry()
             tensors = self.model.regions()
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
@@ -113,12 +116,32 @@ class WorkerRuntime:
             if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
                     owner.call("prepare")
-            self.registry = dict(geometry=geometry, regions=regions,
-                                 topology=Topology.for_tp(self.model.ranks, self.model.tp))
-            self.registry_digest = digest(self.registry)
-            # Region geometry is fixed for this boot; request page IDs are not cached here.
-            self.local_regions = {(r.rank, r.name): r for r in regions}
+            registry = dict(geometry=geometry, regions=regions,
+                            topology=Topology.for_tp(self.model.ranks, self.model.tp))
+            self.registry_digest = digest(registry)
+        except BaseException:
+            if self.settings.provider == "fabric_v2":
+                self._rollback_fabric_registry()
+            raise
+        # Region geometry is fixed for this boot; request page IDs are not cached here.
+        self.local_regions = {(r.rank, r.name): r for r in regions}
+        self.registry = registry
         return self.registry
+
+    def _rollback_fabric_registry(self):
+        self.accepting = False
+        for owner in self.owners:
+            try:
+                owner.release()
+            except Exception:
+                self.uncertain = True
+                logger.exception("failed to release Fabric rank %s during registry rollback", owner.rank)
+                continue
+            try:
+                owner.close()
+            except Exception:
+                # The normal close path can retry retirement after a confirmed release.
+                logger.exception("failed to retire Fabric rank %s during registry rollback", owner.rank)
 
     def install(self, value):
         with self.lock:

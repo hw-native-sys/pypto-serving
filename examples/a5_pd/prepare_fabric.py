@@ -21,7 +21,7 @@ def prepare(output):
     subprocess.run([
         os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
         "-I", str(cann / "include"), str(source / "fabric_map.cpp"), "-L", str(cann / "lib64"), "-lascendcl",
-        "-o", str(output / "libpd-fabric.so"),
+        "-Wl,--no-undefined", "-o", str(output / "libpd-fabric.so"),
     ], check=True)
 
 

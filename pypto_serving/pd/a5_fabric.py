@@ -31,7 +31,7 @@ def check_acl(status, operation, *, uncertain=False):
 
 
 def _build_dir():
-    return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"])
+    return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"]).resolve()
 
 
 class CopyRange(ct.Structure):
@@ -287,6 +287,7 @@ class FabricDataProcess:
         parent, child = context.Pipe()
         self.channel = FabricChannel(parent, timeout, "Fabric data process")
         self.process = context.Process(target=_serve_data, args=(child, rank, device), name=f"pd-fabric-data-{rank}")
+        self.stop_acknowledged = False
         try:
             with child:
                 self.process.start()
@@ -296,15 +297,18 @@ class FabricDataProcess:
             raise
 
     def close(self, *, startup_failed=False):
-        if not startup_failed:
-            self.channel.call("stop")
-        self.channel.connection.close()
-        if self.process.pid is None:
+        if self.process is None:
             return
-        self.process.join(10)
-        if startup_failed and self.process.is_alive():
-            self.process.terminate()
-            self.process.join(5)
-        if self.process.is_alive() or (not startup_failed and self.process.exitcode != 0):
-            raise TransferError("Fabric data process did not retire", uncertain=True)
+        if not startup_failed and not self.stop_acknowledged:
+            self.channel.call("stop")
+            self.stop_acknowledged = True
+        self.channel.connection.close()
+        if self.process.pid is not None:
+            self.process.join(10)
+            if startup_failed and self.process.is_alive():
+                self.process.terminate()
+                self.process.join(5)
+            if self.process.is_alive() or (not startup_failed and self.process.exitcode != 0):
+                raise TransferError("Fabric data process did not retire", uncertain=True)
         self.process.close()
+        self.process = None
