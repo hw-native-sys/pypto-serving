@@ -973,6 +973,9 @@ class V41ModelRunner:
             output = self.bindings.output(state, step, self.resources)
             if isinstance(output, DecodeResult):
                 return output
+            if (isinstance(output, PrefillResult) and output.logits is None
+                    and output.sampled_token_ids is not None):
+                return output
             logits = output.logits if isinstance(output, PrefillResult) else output
             shape = (len(step.requests), self.plan.weights.config.vocab_size)
             if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
@@ -1763,6 +1766,7 @@ def make_production_bindings(
             engram_k=getattr(abi, "ENGRAM_K", 6144),
             dspark_hidden_size=getattr(abi, "DSPARK_MAIN_IN", None),
             bounded_decoder_replay=runtime.bounded_decoder_replay,
+            allocate_rope_tables=False,
         )
         decode_host = PrefillMetadataResources(topology, **host_kwargs)
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
@@ -1809,9 +1813,9 @@ def make_production_bindings(
             # uses the same contiguous [cos | sin] table as the target.
             dspark_host.rope_tables["draft_rope_table"].copy_(
                 torch.cat(
-                    (decode_host.fields["full_freqs_cos"][:, 0], decode_host.fields["full_freqs_sin"][:, 0]),
+                    (swa_tables[0][:max_seq_len], swa_tables[1][:max_seq_len]),
                     dim=-1,
-                ),
+                ).unsqueeze(0),
             )
         programs_by_id = {}
         for program in (prefill, decode, decode_head, *dspark_programs.values()):
