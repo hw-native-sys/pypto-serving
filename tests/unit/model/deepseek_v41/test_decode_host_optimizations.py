@@ -1,0 +1,737 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Dynamic-serving correctness tests for V4.1 decode Host path optimizations."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.model.deepseek_v41.npu_runner import validate_page_tables
+from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
+from pypto_serving.model.deepseek_v41.task_args import RequestLedger, V41CacheGroups
+from pypto_serving.serving.memory.kv_cache import KvCacheManager
+
+
+def _make_v41_groups(*, dp_size: int = 2, max_reqs: int = 4, blocks: int = 32):
+    return (
+        KVCacheGroupSpec(
+            "window", tuple(range(40)), KVCacheSpec(128, 16, 1), 3,
+            num_blocks=blocks, num_partitions=dp_size,
+            max_requests_per_partition=max_reqs, sliding_window=128, prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            "c2a", (2, 8, 14), KVCacheSpec(128, 16, 2), min(blocks, 64),
+            num_blocks=blocks, num_partitions=dp_size,
+            max_requests_per_partition=max_reqs, prefix_cacheable=True,
+        ),
+        KVCacheGroupSpec(
+            "c1a", (20, 26, 32), KVCacheSpec(128, 16, 1), min(blocks, 64),
+            num_blocks=blocks, num_partitions=dp_size,
+            max_requests_per_partition=max_reqs, prefix_cacheable=True,
+        ),
+    )
+
+
+def test_ledger_dynamic_arrival_exit_growth_and_conflict_detection():
+    ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
+
+    # Prefill request A (length 126: page 0 is still mutable since 126 < 128).
+    s1 = ledger.begin_prefill([
+        ("a", 0, 0, [1] * 126, 126, {"window": [0], "c2a": [10], "c1a": [20]}),
+    ])
+    ledger.commit(s1)
+
+    # Request B cannot share mutable page 10 from A even if B claims shared_prefix_tokens=128.
+    with pytest.raises(ValueError, match="cache page belongs to another live request"):
+        ledger.begin_prefill([
+            ("b", 0, 0, [1] * 256, 256, {"window": [1, 2], "c2a": [10, 11], "c1a": [21, 22]}),
+        ], prefix_cache_hits={"b": 128})
+
+    # Advance A across 128-token boundary (126 -> 130): page 0 flips immutable, page 1 added.
+    d1 = ledger.begin_decode(
+        [("a", 0, 126, 2, {"window": [0, 1], "c2a": [10, 12], "c1a": [20, 22]})],
+        drafts={"a": (0, 0, 0)},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    # While d1 is in flight, B cannot steal newly added in-flight page 12.
+    ledger.commit(d1, accepted_counts=[4])  # A is now at length 130 -> page 0 immutable!
+
+    # Now B CAN share immutable page 10 at index 0, and cannot alias page 12 (mutable index 1).
+    with pytest.raises(ValueError, match="cache page belongs to another live request"):
+        ledger.begin_prefill([
+            ("b", 0, 0, [1] * 256, 256, {"window": [2, 3], "c2a": [10, 12], "c1a": [20, 23]}),
+        ], prefix_cache_hits={"b": 128})
+
+    s2 = ledger.begin_prefill([
+        ("b", 0, 0, [1] * 256, 256, {"window": [2, 3], "c2a": [10, 13], "c1a": [20, 23]}),
+    ], prefix_cache_hits={"b": 128})
+    ledger.commit(s2)
+
+    # Self-aliasing on newly appended page must still be rejected.
+    with pytest.raises(ValueError, match="must not alias its own cache pages"):
+        ledger.begin_decode([
+            ("a", 0, 130, 3, {"window": [0, 1], "c2a": [10, 12, 10], "c1a": [20, 22, 24]}),
+        ])
+
+    # Mutation of committed prefix must be rejected.
+    with pytest.raises(ValueError, match="continuation must preserve committed full-history pages"):
+        ledger.begin_decode([
+            ("a", 0, 130, 3, {"window": [0, 1], "c2a": [99, 12], "c1a": [20, 22]}),
+        ])
+
+    # Releasing A frees page 12 for a new request C, while B still holds immutable page 10.
+    ledger.release(["a"], lambda *_: None)
+    s3 = ledger.begin_prefill([
+        ("c", 0, 0, [1] * 128, 128, {"window": [0], "c2a": [12], "c1a": [22]}),
+    ])
+    ledger.commit(s3)
+    assert "a" not in ledger.owners
+    assert "b" in ledger.owners and "c" in ledger.owners
+
+
+def test_ledger_optimistic_in_flight_and_abort():
+    ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=1, sliding_groups=("window",))
+    s0 = ledger.begin_prefill([
+        ("a", 0, 0, [1] * 128, 128, {"window": [0], "c2a": [1], "c1a": [2]}),
+        ("b", 0, 0, [1] * 128, 128, {"window": [3], "c2a": [4], "c1a": [5]}),
+    ])
+    ledger.commit(s0)
+
+    d1 = ledger.begin_decode(
+        [
+            ("a", 0, 128, 2, {"window": [0, 6], "c2a": [1, 7], "c1a": [2, 8]}),
+            ("b", 0, 128, 2, {"window": [3, 9], "c2a": [4, 10], "c1a": [5, 11]}),
+        ],
+        drafts={"a": (0, 0, 0), "b": (0, 0, 0)},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    assert ledger._in_flight_max_advance("a") == 4
+    assert ledger._in_flight_min_advance("a") == 1
+
+    # Optimistic d2 only includes A (B exited/paused); B's in-flight page 10 cannot be taken by A.
+    with pytest.raises(ValueError, match="cache page belongs to another live request"):
+        ledger.begin_decode(
+            [("a", 0, 132, 3, {"window": [0, 6], "c2a": [1, 7, 10], "c1a": [2, 8, 12]})],
+            drafts={"a": (0, 0, 0)},
+            max_in_flight=2,
+            optimistic=True,
+        )
+
+    d2 = ledger.begin_decode(
+        [("a", 0, 132, 3, {"window": [0, 6], "c2a": [1, 7], "c1a": [2, 8]})],
+        drafts={"a": (0, 0, 0)},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    assert ledger._in_flight_max_advance("a") == 8
+    assert ledger._in_flight_min_advance("a") == 2
+
+    # Abort d1: B is no longer in flight -> released; A is still in d2 -> deferred & poisoned.
+    released = []
+    ledger.abort(d1, lambda key, _: released.append(key))
+    assert released == ["b"]
+    assert ledger.poisoned is True
+    assert ledger._in_flight_max_advance("a") == 4
+    assert ledger._in_flight_max_advance("b") == 0
+
+
+def test_kv_cache_request_pin_deferred_free_and_readmission():
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=16)
+    mgr = KvCacheManager(block_size=128, enable_prefix_cache=True)
+    mgr.init_groups(groups, max_batch_size=2)
+
+    initial_c2a_free = mgr.group_num_free_blocks("c2a", 0)
+    ids_a = mgr.ensure_group_blocks("req_a", 512, partition=0)
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free - 4
+
+    # Acquire two overlapping in-flight request snapshots (async pipeline depth 2).
+    snap1 = mgr.retain_request_group_block_snapshot("req_a", ids_a, 0, token_count=512, record_span=False)
+    snap2 = mgr.retain_request_group_block_snapshot("req_a", ids_a, 0, token_count=512, record_span=False)
+
+    # Simulate dynamic abort/preemption while BOTH snapshots are still in flight.
+    mgr.release_all_group_requests("req_a")
+    # Request slot is reopened, but full-history blocks MUST remain pinned (not free!).
+    assert mgr.group_request_partition("req_a") is None
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free - 4
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_c2a_free - 4
+
+    # Re-admitting a brand-new request with the EXACT SAME request_id gets isolated pins.
+    ids_a_new = mgr.ensure_group_blocks("req_a", 256, partition=0)
+    assert set(ids_a_new["c2a"]).isdisjoint(ids_a["c2a"])
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free - 6
+
+    # Releasing snap1 keeps old blocks pinned until snap2 also releases.
+    mgr.release_group_block_snapshot(snap1, record_span=False)
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free - 6
+
+    # Releasing snap2 frees the old 4 blocks cleanly without touching the new req_a!
+    mgr.release_group_block_snapshot(snap2, record_span=False)
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free - 2
+
+    mgr.release_all_group_requests("req_a")
+    assert mgr.group_num_free_blocks("c2a", 0) == initial_c2a_free
+    assert all(b.ref_cnt == 0 for p in mgr._group_pools.values() for b in p.blocks)
+
+
+def test_validate_page_tables_incremental_matches_full_checks():
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=16)
+    prev = ({"window": (0, 1), "c2a": (2, 3), "c1a": (4, 5)},)
+
+    # Unchanged prefix returns exact tuple.
+    out = validate_page_tables(
+        [{"window": [0, 1], "c2a": [2, 3], "c1a": [4, 5]}],
+        [0], [256], groups, defer_ownership=True, previous_pages=prev,
+    )
+    assert out[0]["c2a"] == (2, 3)
+
+    # Appended duplicate in tail must still be rejected.
+    with pytest.raises(ValueError, match="must not alias its own cache pages"):
+        validate_page_tables(
+            [{"window": [0, 1, 7], "c2a": [2, 3, 2], "c1a": [4, 5, 6]}],
+            [0], [384], groups, defer_ownership=True, previous_pages=prev,
+        )
+
+    # Appended out-of-bounds block in tail must still be rejected.
+    with pytest.raises(ValueError, match="exceeds the configured cache pool"):
+        validate_page_tables(
+            [{"window": [0, 1, 7], "c2a": [2, 3, 99], "c1a": [4, 5, 6]}],
+            [0], [384], groups, defer_ownership=True, previous_pages=prev,
+        )
+
+    # Mutated prefix element must fall back and reject invalid value.
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        validate_page_tables(
+            [{"window": [0, 1], "c2a": [-1, 3], "c1a": [4, 5]}],
+            [0], [256], groups, defer_ownership=True, previous_pages=prev,
+        )
+
+
+def test_stage_dspark_tables_incremental_dynamic_rows_and_ping_pong():
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.cache = SimpleNamespace(plan=SimpleNamespace(family_groups=V41CacheGroups("window", "c2a", "c1a")))
+    res.ledger = SimpleNamespace(owners={
+        "r0": SimpleNamespace(slot=0, generation=1),
+        "r1": SimpleNamespace(slot=2, generation=1),
+        "r2": SimpleNamespace(slot=5, generation=1),
+    })
+
+    def make_slot():
+        return SimpleNamespace(cache_tables={
+            "target_window": torch.full((2, 8, 3), -1, dtype=torch.int32),
+            "target_c1a": torch.full((2, 8, 16), -1, dtype=torch.int32),
+            "target_c2a": torch.full((2, 8, 16), -1, dtype=torch.int32),
+            "draft": torch.full((2, 4, 8, 2), -1, dtype=torch.int32),
+        })
+
+    slot0, slot1 = make_slot(), make_slot()
+    resources = SimpleNamespace(layout=SimpleNamespace(dp_size=2))
+
+    # Step 1 on slot0: r0 (rank 0 row 0, 3 pages) and r1 (rank 0 row 1, 2 pages).
+    b1 = SimpleNamespace(
+        request_ids=("r0", "r1"),
+        block_ids_by_group=(
+            {"window": [1, 2], "c1a": [10, 11, 12], "c2a": [20, 21, 22]},
+            {"window": [3], "c1a": [13, 14], "c2a": [23, 24]},
+        ),
+    )
+    res._stage_dspark_tables(resources, b1, (0, 0), (0, 1), slot_buffers=slot0)
+    assert slot0.cache_tables["target_c1a"][0, 0, :4].tolist() == [10, 11, 12, -1]
+    assert slot0.cache_tables["target_c1a"][0, 1, :3].tolist() == [13, 14, -1]
+    assert slot0.cache_tables["draft"][0, 0, 1].tolist() == [4, 5]  # slot=2, pages_per_slot=2
+
+    # Step 2 on slot1 (independent ping-pong buffer): r0 grows by 1 page, r1 unchanged.
+    b2 = SimpleNamespace(
+        request_ids=("r0", "r1"),
+        block_ids_by_group=(
+            {"window": [1, 2, 4], "c1a": [10, 11, 12, 15], "c2a": [20, 21, 22, 25]},
+            {"window": [3], "c1a": [13, 14], "c2a": [23, 24]},
+        ),
+    )
+    res._stage_dspark_tables(resources, b2, (0, 0), (0, 1), slot_buffers=slot1)
+    assert slot1.cache_tables["target_c1a"][0, 0, :5].tolist() == [10, 11, 12, 15, -1]
+    # slot0 must remain untouched!
+    assert slot0.cache_tables["target_c1a"][0, 0, :4].tolist() == [10, 11, 12, -1]
+
+    # Step 3 on slot0: r0 exits! r1 shifts from row 1 -> row 0 (shorter than old r0!),
+    # and row 1 is vacated. Tail of row 0 and all of row 1 MUST be cleared to -1!
+    b3 = SimpleNamespace(
+        request_ids=("r1",),
+        block_ids_by_group=(
+            {"window": [5], "c1a": [13, 14], "c2a": [23, 24]},
+        ),
+    )
+    res._stage_dspark_tables(resources, b3, (0,), (0,), slot_buffers=slot0)
+    assert slot0.cache_tables["target_window"][0, 0].tolist() == [5, -1, -1]
+    assert slot0.cache_tables["target_c1a"][0, 0, :4].tolist() == [13, 14, -1, -1]
+    assert slot0.cache_tables["target_c2a"][0, 0, :4].tolist() == [23, 24, -1, -1]
+    assert slot0.cache_tables["draft"][0, 0, 0].tolist() == [4, 5]
+    # Vacated row 1 fully cleared to -1!
+    assert (slot0.cache_tables["target_window"][0, 1] == -1).all()
+    assert (slot0.cache_tables["target_c1a"][0, 1] == -1).all()
+    assert (slot0.cache_tables["target_c2a"][0, 1] == -1).all()
+    assert (slot0.cache_tables["draft"][0, :, 1] == -1).all()
+
+    # Step 4: partial write onto a previously inactive rank followed by a failure on the
+    # next row must invalidate the shadow cache so the retry clears that partial write.
+    bad = SimpleNamespace(
+        request_ids=("r2", "r1"),
+        block_ids_by_group=(
+            {"window": [7], "c1a": [30], "c2a": [31]},
+            {"window": [], "c1a": [13], "c2a": [23]},
+        ),
+    )
+    with pytest.raises(Exception, match="missing window pages"):
+        res._stage_dspark_tables(resources, bad, (1, 0), (0, 0), slot_buffers=slot0)
+    # Row (rank=1, row=0) was partially written before row 1 raised.
+    assert slot0.cache_tables["target_c1a"][1, 0, 0].item() == 30
+    # Retry with only rank 0: cache invalidation must clear the stale rank 1 write to -1.
+    b4 = SimpleNamespace(
+        request_ids=("r1",),
+        block_ids_by_group=({"window": [6], "c1a": [13, 14], "c2a": [23, 24]},),
+    )
+    res._stage_dspark_tables(resources, b4, (0,), (0,), slot_buffers=slot0)
+    assert slot0.cache_tables["target_c1a"][0, 0, :3].tolist() == [13, 14, -1]
+    assert slot0.cache_tables["draft"][0, 0, 0].tolist() == [4, 5]
+    assert (slot0.cache_tables["target_window"][1] == -1).all()
+    assert (slot0.cache_tables["target_c1a"][1] == -1).all()
+    assert (slot0.cache_tables["target_c2a"][1] == -1).all()
+    assert (slot0.cache_tables["draft"][1] == -1).all()
+
+
+def test_deferred_slot_reset_on_active_decode_exit():
+    """Releasing a finished request while unrelated decodes are in flight must not stall the pipeline."""
+    from threading import Condition, RLock
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_decode_slots = set()
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._committed_upper_bounds = {"r0": 12, "r1": 12}
+    runner._deferred_resets = []
+
+    wait_calls = []
+    device_resets = []
+    engram_releases = []
+    runner.bindings = SimpleNamespace(
+        wait=lambda res: wait_calls.append("wait"),
+        reset_request=lambda res, key, owner: device_resets.append((key, owner.partition, owner.slot, owner.generation)),
+    )
+    runner.resources = SimpleNamespace(
+        failed=False,
+        release_request=lambda key: engram_releases.append(key),
+    )
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    runner.ledger = ledger
+
+    # Prefill r0 and r1 on partition 0 (consuming both slots: 1 and 0).
+    p_r0 = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+    p_r1 = {"window": (1,), "c2a": (1,), "c1a": (1,)}
+    s0 = ledger.begin_prefill([("r0", 0, 0, [1, 2], 2, p_r0), ("r1", 0, 0, [3, 4], 2, p_r1)])
+    ledger.commit(s0)
+    r0_slot = ledger.owners["r0"].slot
+    r0_gen = ledger.owners["r0"].generation
+    assert ledger.free[0] == []
+
+    # Step 1: r1 enters an in-flight decode (r0 is NOT in flight).
+    d1 = ledger.begin_decode([("r1", 0, 2, 5, p_r1)], max_in_flight=2, optimistic=True)
+    runner._in_flight_decodes = 1
+
+    # Release r0 while r1 is in flight: must NOT wait/drain or touch device buffers!
+    runner.release_finished_requests(["r0"])
+    assert wait_calls == []
+    assert device_resets == []
+    assert engram_releases == ["r0"]
+    assert "r0" not in ledger.owners
+    assert "r0" not in runner._committed_upper_bounds
+    # Slot remains quarantined (not in free) until synchronous reset runs.
+    assert ledger.free[0] == []
+    assert len(runner._deferred_resets) == 1
+
+    # Step 2: r1 immediately reuses r0's freed KV pages (block 0) on the very next decode step!
+    p_r1_reused = {"window": (1, 0), "c2a": (1, 0), "c1a": (1, 0)}
+    d2 = ledger.begin_decode([("r1", 0, 3, 6, p_r1_reused)], max_in_flight=2, optimistic=True)
+    runner._in_flight_decodes = 2
+    ledger.commit(d1, accepted_counts=[1])
+    ledger.commit(d2, accepted_counts=[1])
+    runner._in_flight_decodes = 0
+
+    # Flushing deferred resets (e.g. before prefill or on idle release) executes device reset once
+    # and returns r0_slot with bumped generation without re-releasing Engram host state.
+    with runner._lock:
+        runner._flush_deferred_resets_locked()
+    assert wait_calls == ["wait"]
+    assert device_resets == [("r0", 0, r0_slot, r0_gen)]
+    assert engram_releases == ["r0"]  # NOT called a second time
+    assert ledger.free[0] == [r0_slot]
+    assert runner._deferred_resets == []
+
+    # Re-admitting same request ID "r0" allocates the reset slot with generation bumped
+    # (finish_deferred_reset bumps +1 on release and begin_prefill bumps +1 on allocate).
+    s_new = ledger.begin_prefill([("r0", 0, 0, [7, 8], 2, {"window": (2,), "c2a": (2,), "c1a": (2,)})])
+    ledger.commit(s_new)
+    assert ledger.owners["r0"].slot == r0_slot
+    assert ledger.owners["r0"].generation == r0_gen + 2
+
+
+def test_deferred_slot_reset_failure_poisons_and_keeps_slot_quarantined():
+    """If device reset fails during deferred flush, ledger is poisoned and slot is not freed."""
+    from threading import Condition, RLock
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = set()
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+
+    def boom(*_args):
+        raise RuntimeError("device copy_to failed")
+
+    runner.bindings = SimpleNamespace(wait=lambda _res: None, reset_request=boom)
+    runner.resources = SimpleNamespace(failed=False, release_request=lambda _k: None)
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    runner.ledger = ledger
+    s0 = ledger.begin_prefill([
+        ("r0", 0, 0, [1], 1, {"window": (0,), "c2a": (0,), "c1a": (0,)}),
+        ("r1", 0, 0, [2], 1, {"window": (1,), "c2a": (1,), "c1a": (1,)}),
+    ])
+    ledger.commit(s0)
+    d1 = ledger.begin_decode([("r1", 0, 1, 3, {"window": (1,), "c2a": (1,), "c1a": (1,)})])
+
+    runner.release_finished_requests(["r0"])
+    assert ledger.free[0] == []
+    ledger.commit(d1, accepted_counts=[1])
+    runner._in_flight_decodes = 0
+
+    from pypto_serving.config.types import ExecutorFatalError
+
+    with pytest.raises(ExecutorFatalError, match="device copy_to failed"):
+        with runner._lock:
+            runner._flush_deferred_resets_locked()
+    assert runner.failed is True
+    assert runner.resources.failed is True
+    assert ledger.poisoned is True
+    assert ledger.free[0] == []
+    assert len(runner._deferred_resets) == 1
+
+
+def test_reset_request_invalidates_aliased_slot0_draft_stage_cache():
+    """reset_request clears host.cache_tables['draft'] (aliased by slot 0); cache must invalidate it."""
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
+
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res._step = None
+    res._group_counts = None
+    res._output_rows = None
+    res.cache = SimpleNamespace(
+        plan=SimpleNamespace(family_groups=SimpleNamespace(window="window", c1a="c1a", c2a="c2a")),
+        reset_request=lambda owner: None,
+    )
+    res.dspark_programs = {"decode": object()}
+    res.dspark_buffers = None
+
+    tables = {
+        "target_window": torch.full((2, 8, 3), -1, dtype=torch.int32),
+        "target_c1a": torch.full((2, 8, 16), -1, dtype=torch.int32),
+        "target_c2a": torch.full((2, 8, 16), -1, dtype=torch.int32),
+        "draft": torch.full((2, 4, 8, 2), -1, dtype=torch.int32),
+    }
+    state = SimpleNamespace(
+        slot_ids=torch.full((2, 8), -1, dtype=torch.int32),
+        generations=torch.zeros((2, 8), dtype=torch.int32),
+        reset_slot=lambda rank, slot, generation: None,
+    )
+    host = SimpleNamespace(
+        layout=SimpleNamespace(dp_size=2),
+        state=state,
+        cache_tables=tables,
+    )
+    res.dspark_host_resources = host
+    slot0 = SimpleNamespace(cache_tables=tables)  # Aliases host.cache_tables, as in decode_slots[0].
+
+    # Step 1: r0 owns (rank=0, slot=3) staged at row 0 on slot0.
+    res.ledger = SimpleNamespace(owners={"r0": SimpleNamespace(slot=3, generation=1)})
+    state.slot_ids[0, 0] = 3
+    b1 = SimpleNamespace(
+        request_ids=("r0",),
+        block_ids_by_group=({"window": [1], "c1a": [10], "c2a": [20]},),
+    )
+    res._stage_dspark_tables(host, b1, (0,), (0,), slot_buffers=slot0)
+    assert tables["draft"][0, 0, 0].tolist() == [6, 7]
+
+    # Step 2: r0 finishes; reset_request zeroes host.cache_tables['draft'][0, :, 0] to -1.
+    res.reset_request("r0", SimpleNamespace(partition=0, slot=3, generation=1))
+    assert (tables["draft"][0, :, 0] == -1).all()
+
+    # Step 3: new request r1 reuses the exact same (rank=0, slot=3) at row 0 on slot0!
+    res.ledger = SimpleNamespace(owners={"r1": SimpleNamespace(slot=3, generation=2)})
+    b2 = SimpleNamespace(
+        request_ids=("r1",),
+        block_ids_by_group=({"window": [2], "c1a": [11], "c2a": [21]},),
+    )
+    res._stage_dspark_tables(host, b2, (0,), (0,), slot_buffers=slot0)
+    assert tables["draft"][0, 0, 0].tolist() == [6, 7]
+
+    # Step 4: even if slot_ids was already cleared (empty released mask after a failed stage),
+    # reset_request must still clear the physical draft row matching the shadow entry.
+    state.slot_ids.fill_(-1)
+    res.reset_request("r1", SimpleNamespace(partition=0, slot=3, generation=2))
+    assert (tables["draft"][0, :, 0] == -1).all()
+
+
+def test_validate_page_tables_rejects_bool_and_float_on_prefix_match():
+    """Fast prefix comparison must never accept bool or float IDs equal to validated ints."""
+    groups = _make_v41_groups(blocks=16, dp_size=1)
+    prev = validate_page_tables(
+        [{"window": [0, 1], "c2a": [0, 1], "c1a": [0, 1]}],
+        [0],
+        [200],
+        groups,
+        defer_ownership=True,
+    )
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        validate_page_tables(
+            [{"window": [False, True], "c2a": [0, 1], "c1a": [0, 1]}],
+            [0],
+            [200],
+            groups,
+            defer_ownership=True,
+            previous_pages=prev,
+        )
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        validate_page_tables(
+            [{"window": [0, 1, 2], "c2a": [0.0, 1.0, 2], "c1a": [0, 1, 2]}],
+            [0],
+            [300],
+            groups,
+            defer_ownership=True,
+            previous_pages=prev,
+        )
+
+
+def test_deferred_flush_wait_failure_poisons_and_idle_release_waits_once():
+    """bindings.wait failure poisons ledger; idle release with deferred resets waits once."""
+    from threading import Condition, RLock
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = set()
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+
+    wait_calls = []
+    runner.bindings = SimpleNamespace(
+        wait=lambda _res: wait_calls.append("wait"),
+        reset_request=lambda _res, _k, _o: None,
+    )
+    runner.resources = SimpleNamespace(failed=False, release_request=lambda _k: None)
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    runner.ledger = ledger
+    s0 = ledger.begin_prefill([
+        ("r0", 0, 0, [1], 1, {"window": (0,), "c2a": (0,), "c1a": (0,)}),
+        ("r1", 0, 0, [2], 1, {"window": (1,), "c2a": (1,), "c1a": (1,)}),
+    ])
+    ledger.commit(s0)
+    d1 = ledger.begin_decode([("r1", 0, 1, 3, {"window": (1,), "c2a": (1,), "c1a": (1,)})])
+
+    # Detach r0 while r1 is in flight, then finish r1 and release r1 while idle.
+    runner.release_finished_requests(["r0"])
+    ledger.commit(d1, accepted_counts=[1])
+    runner._in_flight_decodes = 0
+    runner.release_finished_requests(["r1"])
+    assert wait_calls == ["wait"]  # Only ONE wait for both deferred flush and synchronous release.
+
+    # Now verify wait() exception poisons runner and ledger.
+    s1 = ledger.begin_prefill([
+        ("r2", 0, 0, [1], 1, {"window": (0,), "c2a": (0,), "c1a": (0,)}),
+        ("r3", 0, 0, [2], 1, {"window": (1,), "c2a": (1,), "c1a": (1,)}),
+    ])
+    ledger.commit(s1)
+    d2 = ledger.begin_decode([("r3", 0, 1, 3, {"window": (1,), "c2a": (1,), "c1a": (1,)})])
+    runner._in_flight_decodes = 1
+    runner.release_finished_requests(["r2"])
+    ledger.commit(d2, accepted_counts=[1])
+    runner._in_flight_decodes = 0
+    runner.bindings = SimpleNamespace(
+        wait=lambda _res: (_ for _ in ()).throw(RuntimeError("wait failed")),
+        reset_request=lambda _res, _k, _o: None,
+    )
+    from pypto_serving.config.types import ExecutorFatalError
+
+    with pytest.raises(ExecutorFatalError, match="wait failed"):
+        with runner._lock:
+            runner._flush_deferred_resets_locked()
+    assert runner.failed is True
+    assert runner.resources.failed is True
+    assert ledger.poisoned is True
+
+
+def test_retain_request_snapshot_detects_middle_block_tampering():
+    """Tampering with a middle full-history block must fall back to full validation."""
+    groups = _make_v41_groups(blocks=16, dp_size=1)
+    mgr = KvCacheManager(block_size=128, enable_prefix_cache=True)
+    mgr.init_groups(groups, max_batch_size=2)
+    allocated = mgr.ensure_group_blocks("req-0", 384, partition=0)
+    assert len(allocated["c1a"]) == 3
+    tampered = {
+        "window": list(allocated["window"]),
+        "c1a": [allocated["c1a"][0], 15, allocated["c1a"][2]],  # 15 is unowned!
+        "c2a": list(allocated["c2a"]),
+    }
+    with pytest.raises(RuntimeError, match="unowned grouped KV block"):
+        mgr.retain_request_group_block_snapshot("req-0", tampered, 0, token_count=384)
+
+
+def test_ledger_begin_decode_copies_mapping_proxy_backing_dict():
+    """Mutating a caller's dict behind a MappingProxyType must not mutate retained ledger pages."""
+    from types import MappingProxyType
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    s0 = ledger.begin_prefill([("a", 0, 0, [1], 1, {"window": (0,), "c2a": (0,), "c1a": (1,)})])
+    ledger.commit(s0)
+
+    backing = {"window": (0,), "c2a": (0,), "c1a": (1,)}
+    proxy = MappingProxyType(backing)
+    d1 = ledger.begin_decode([("a", 0, 1, 2, proxy)])
+    ledger.commit(d1, accepted_counts=[1])
+
+    # Mutate caller's backing dict after commit; ledger ownership and index must remain intact.
+    backing["c1a"] = (9,)
+    assert ledger.owners["a"].pages["c1a"] == (1,)
+    with pytest.raises(ValueError, match="cache page belongs to another live request"):
+        ledger.begin_prefill([("b", 0, 0, [3], 1, {"window": (2,), "c2a": (2,), "c1a": (1,)})])
+
+
+def test_kv_cache_request_pin_releases_post_snapshot_tail_immediately_and_readmits():
+    """Tail full-history pages appended after a snapshot must free immediately on request release."""
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=16)
+    mgr = KvCacheManager(block_size=128, enable_prefix_cache=True)
+    mgr.init_groups(groups, max_batch_size=2)
+
+    initial_free = mgr.group_num_free_blocks("c1a", 0)
+    # 1. Allocate 3 pages (384 tokens) and capture snap1 covering [0..2].
+    ids_3 = mgr.ensure_group_blocks("req_a", 384, partition=0)
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 3
+    snap1 = mgr.retain_request_group_block_snapshot("req_a", ids_3, 0, token_count=384)
+
+    # 2. Expand req_a to 5 pages (640 tokens) after snap1; capture snap2 covering [0..4],
+    #    then expand once more to 6 pages (768 tokens) with no snapshot covering page 5.
+    ids_5 = mgr.ensure_group_blocks("req_a", 640, partition=0)
+    snap2 = mgr.retain_request_group_block_snapshot("req_a", ids_5, 0, token_count=640)
+    mgr.ensure_group_blocks("req_a", 768, partition=0)
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 6
+
+    # 3. Release req_a (e.g. preemption/exit): page 5 (uncovered by any live snapshot) MUST
+    #    return immediately, while pages [0..4] remain fenced by snap2.
+    mgr.release_all_group_requests("req_a")
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 5
+
+    # 4. Re-admit req_a immediately using the freed capacity while snap1/snap2 are still live!
+    mgr.ensure_group_blocks("req_a", 128, partition=0)
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 6
+
+    # 5. Releasing snap2 (out of order before snap1) shrinks coverage from 5 -> 3 and
+    #    immediately returns pages [3, 4], keeping only [0..2] fenced by snap1.
+    mgr.release_group_block_snapshot(snap2)
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 4  # 3 (snap1) + 1 (new req_a)
+
+    # 6. Releasing snap1 frees [0..2]; releasing new req_a restores full pool capacity.
+    mgr.release_group_block_snapshot(snap1)
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free - 1
+    mgr.release_all_group_requests("req_a")
+    assert mgr.group_num_free_blocks("c1a", 0) == initial_free
+
+
+def test_scheduler_normal_async_completion_emits_batch_release_profile_span(monkeypatch):
+    """Normal async completion must emit one batch-level cache.snapshot.release profiling span."""
+    from pypto_serving.serving.sched.scheduler import (
+        Request,
+        RequestStatus,
+        Scheduler,
+        SchedulerConfig,
+    )
+
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=16)
+    mgr = KvCacheManager(block_size=128, enable_prefix_cache=True)
+    mgr.init_groups(groups, max_batch_size=2)
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=2,
+            max_num_scheduled_tokens=256,
+            async_scheduling=True,
+        ),
+        mgr,
+    )
+    req0 = Request(request_id="r0", prompt_token_ids=[1, 2, 3, 4], max_new_tokens=4)
+    req1 = Request(request_id="r1", prompt_token_ids=[5, 6, 7, 8], max_new_tokens=4)
+    sched.add_request(req0)
+    sched.add_request(req1)
+
+    spans: list[str] = []
+    from contextlib import contextmanager
+
+    import pypto_serving.serving.sched.scheduler as sched_mod
+
+    @contextmanager
+    def _record_span(name, *args, **kwargs):
+        spans.append(name)
+        yield
+
+    monkeypatch.setattr(sched_mod, "profile_span", _record_span)
+
+    out = sched.schedule()
+    assert len(out.scheduled_requests) == 2
+    sched.advance_after_schedule(out)
+    assert spans == ["cache.snapshot.retain"]
+
+    spans.clear()
+    sched.update_from_output(out, {"r0": [9], "r1": [10]})
+    assert spans == ["cache.snapshot.release"]
+    assert req0.status is RequestStatus.RUNNING
+    assert req1.status is RequestStatus.RUNNING
