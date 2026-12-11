@@ -18,6 +18,35 @@ eight-column stride. Independent LM-head TP shards the vocabulary and does
 not divide the owner capacity again.
 Target-only execution uses the eight-position target ABI.
 
+## Optional Prepacked Target Weights
+
+Build a DSpark sidecar once on the host for each checkpoint and EP/TP layout.
+Use a dedicated output directory with room for the target hidden-layer weights
+and run the tool on a host with enough memory to stage those weights.
+
+```bash
+pypto-prepack-deepseek-dspark /path/to/dsv4-flash-w8a8 \
+  --ranks 16 --tp 4 --output /path/to/packed/dspark-ep16-tp4.safetensors
+export PYPTO_DSPARK_PREPACKED_WEIGHTS=/path/to/packed/dspark-ep16-tp4.safetensors
+```
+
+Match `--ranks` and `--tp` to the Serving `--ep` and `--tp` values. The example
+matches the 16-device server below. The file includes the stacked target
+weights and the prefill-specific layouts. The embedding, LM head and drafter
+are still loaded from the checkpoint. Serving validates the sidecar and maps it
+read-only with shared pages for device upload. A missing or incompatible
+sidecar falls back to loading from the checkpoint. With EPLB enabled, Serving
+packs online using its configured expert placement. An unset
+`PYPTO_DSPARK_PREPACKED_WEIGHTS` uses the checkpoint directly. Keep the sidecar
+immutable while it is mapped by a serving process.
+
+The startup log reports sampled file-page residency. A valid cold file can be
+used, with file I/O occurring as its pages are read during upload. Kernel
+compilation follows the usual startup configuration.
+
+To use shared host allocations for the three routed expert weight matrices
+when packing online, set `PYPTO_DSPARK_SHARED_EXPERT_WEIGHTS=1` independently.
+
 ## Start the Server
 
 ```bash
@@ -71,9 +100,9 @@ across EP ranks. Redundant slots consume additional device memory. Set
 the example permits up to 16 GiB and is not a recommended memory sizing value.
 
 By default, EPLB collects decode loads over a 128-step window and considers
-rebalancing every 1024 collected steps, with at most one layer per rebalance
-(the first rebalance may cover more, see below) and a minimum relative gain of
-0.05. `--eplb-config` accepts these operator fields: `num_redundant_experts`,
+rebalancing every 1024 collected steps, allowing every candidate layer that fits
+the gain and migration-byte budgets in one rebalance, with a minimum relative
+gain of 0.05. `--eplb-config` accepts these operator fields: `num_redundant_experts`,
 `window_size`, `step_interval`, `max_migration_bytes`, `load_collection_phase`
 (`prefill` or `decode`), `min_relative_gain`, and `policy` (`temporal_greedy`
 or `cumulative_greedy`). Sampling stride, layer budgets, cooldowns and safety
@@ -111,9 +140,10 @@ A migrated layer is skipped for a few subsequent rebalance opportunities (two
 by default) so sampling noise cannot re-migrate the same layer every window.
 
 The initial placement keeps one base copy of every expert and spreads the
-redundant copies across ranks. The first rebalance covers up to 16 layers
-instead of the usual one, so cold start converges sooner; it still respects
-`max_migration_bytes`, so raise the byte budget if 16 layers do not fit.
+redundant copies across ranks. The default first rebalance uses the same
+all-layer policy as later rebalances and still respects `max_migration_bytes`.
+Set the internal `max_layers_per_rebalance` or `first_rebalance_layers` tuning
+fields when a deployment needs a smaller maintenance unit.
 Prefill dispatches are far rarer than
 decode dispatches, so a prefill executor with a long `step_interval` may
 collect only one plan during a short run; use a shorter interval for prefill or
@@ -122,6 +152,17 @@ enable EPLB only on decode.
 Serving and pypto-lib must both include the matching EPLB ABI. Maintenance drains
 in-flight outputs before migrating expert weights and scales, then publishes the
 new placement. A failed installation stops subsequent compute on that executor.
+
+In a two-node EP16 W8A8 benchmark with TP4/DP4, K7 and 64 concurrent requests,
+Decode moved 238.43 GB across 43 layers under a 275 GiB migration budget.
+Planning took 3.235 s in the background. The maintenance pause lasted 2.923 s,
+including 2.633 s for weight transfer and 0.096 s to drain outputs.
+Each run replayed two batches of 512 requests with 128 input and 128 output
+tokens per request. The full-layer run delivered 333.23 and 320.92 output
+tokens/s, with one migration in the second batch. The fixed-layout EPLB
+control delivered 349.76 and 336.62 output tokens/s. Each configuration ran
+once. The throughput difference before migration limits what these measurements
+can establish about the effect of the new layout.
 
 ## Verify
 

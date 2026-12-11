@@ -36,12 +36,12 @@ class EplbConfig:
     load_collection_phase: str | None = None
     policy: str = "temporal_greedy"
     min_relative_gain: float = 0.05
-    max_layers_per_rebalance: int = 1
-    # Layer budget for the first rebalance only (generation 0). The initial
-    # layout is a naive identity plus redundant copies, so covering more layers
-    # once at cold start removes several follow-up maintenance pauses. Zero
-    # keeps the regular max_layers_per_rebalance budget.
-    first_rebalance_layers: int = 16
+    # None lets each plan cover every layer that passes the gain and byte
+    # budgets. An integer limits the number of complete layers in one plan.
+    max_layers_per_rebalance: int | None = None
+    # Layer budget for the first rebalance only (generation 0). Zero leaves
+    # the regular layer budget in effect.
+    first_rebalance_layers: int = 0
     # Skip a layer for this many subsequent rebalance opportunities after it
     # moved. Sampling noise can otherwise report a fresh gain every window and
     # re-migrate the same layers indefinitely; zero disables the cooldown.
@@ -73,7 +73,7 @@ class EplbConfig:
         for name, minimum in (
             ("num_redundant_experts", 0), ("window_size", 1), ("step_interval", 1),
             ("sample_stride", 1),
-            ("max_layers_per_rebalance", 1), ("first_rebalance_layers", 0), ("max_migration_bytes", 0),
+            ("first_rebalance_layers", 0), ("max_migration_bytes", 0),
             ("layer_cooldown_rebalances", 0),
             ("amortization_steps", 1),
             ("max_rebalances", 0),
@@ -82,6 +82,11 @@ class EplbConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValueError(f"EPLB {name} must be an integer >= {minimum}")
+        if (self.max_layers_per_rebalance is not None
+                and (isinstance(self.max_layers_per_rebalance, bool)
+                     or not isinstance(self.max_layers_per_rebalance, int)
+                     or self.max_layers_per_rebalance < 1)):
+            raise ValueError("EPLB max_layers_per_rebalance must be None or an integer >= 1")
         if self.step_interval < self.window_size:
             raise ValueError("EPLB step_interval must be >= window_size")
         for name, minimum in (("maintenance_timeout_seconds", 0), ("cooldown_seconds", 0),
@@ -319,6 +324,8 @@ class RuntimeConfig:
     npu_memory_utilization: float = 0.90
     kv_offload_bytes: int = 0
     kv_offload_backend: str = "simpler"
+    kv_ssd_bytes: int = 0
+    kv_ssd_path: str | None = None
     # Max tokens processed per scheduling step (chunked-prefill granularity).
     max_num_batched_tokens: int = 4096
     # Optional per-DP-partition token cap per scheduling step. Used by

@@ -18,15 +18,18 @@ drafter: the checkpoint's ``mtp.0/1/2`` modules, three replicated heads, and
 the hash layers' ``tid2eid`` tables, flattened into the exact bank shapes
 ``l3_dspark_drafter`` / ``l3_distributed_markov_sample`` declare.
 
-There is deliberately no prepacked-sidecar path here: the DSpark slabs are
-packed from the shards on every start through the standard lazy store.
+The target slabs can also be mapped from an explicitly selected DSpark
+sidecar. The standard lazy store packs them when no usable sidecar is supplied.
 """
 
 from __future__ import annotations
 
 import logging
+import mmap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from math import prod
+from pathlib import Path
 
 import torch
 
@@ -37,6 +40,14 @@ from pypto_serving.model.deepseek.weight_loader import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PREFILL_HC_NAMES = ("hc_attn_fn", "hc_ffn_fn")
+_PREFILL_LAYOUTS = {
+    "prefill_wo_a": "wo_a",
+    "prefill_wo_b": "wo_b",
+    "prefill_csa_weights_proj": "csa_weights_proj",
+}
+_ROUTED_EXPERT_MATRICES = ("routed_w1", "routed_w3", "routed_w2")
 
 __all__ = [
     "DSparkDrafterWeights",
@@ -142,6 +153,15 @@ _DRAFTER_NZ_BANK_NAMES = (
 )
 
 
+def _anonymous_shared_slab(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    count = prod(shape)
+    size = count * torch.empty((), dtype=dtype).element_size()
+    # The child pins these pages for H2D. Allocate them shared before packing
+    # so the parent never needs a second expert bank or a /dev/shm file.
+    mapping = mmap.mmap(-1, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    return torch.frombuffer(mapping, dtype=dtype, count=count).view(shape)
+
+
 class DSparkWeightStore(DeepSeekV4WeightStore):
     """Lazy W8A8 store that packs layers into the DSpark kernel layouts."""
 
@@ -245,6 +265,8 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         expert_placement=None,
         include_routed_weights: bool = True,
         local_rank: int | None = None,
+        prepacked_path: Path | str | None = None,
+        shared_expert_weights: bool = False,
     ) -> DSparkStackedLayerWeights:
         """Load every hidden layer once and stack the DSpark weight banks.
 
@@ -267,10 +289,6 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             dspark_stack_groups,
         )
 
-        if use_prepacked:
-            # No prepack sidecar exists for the DSpark layout by design; the
-            # keyword stays so the inherited call sites read unchanged.
-            use_prepacked = False
         num_hidden_layers = len(compress_ratios)
         if num_hidden_layers <= 0:
             raise ValueError("compress_ratios must include at least one entry per hidden layer")
@@ -283,6 +301,38 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         def layer_placement(layer_id):
             return None if expert_placement is None else expert_placement.physical_to_logical[layer_id]
 
+        if use_prepacked and prepacked_path is not None and local_rank is None and include_routed_weights:
+            if expert_placement is not None:
+                logger.info("Skipping DSpark prepacked weights because EPLB requires online expert placement")
+            else:
+                from .prepacked import load_prepacked_weights  # noqa: PLC0415
+
+                try:
+                    source_fingerprint = self.packed_stacked_layer_weights_fingerprint(
+                        ranks=ranks,
+                        n_routed_experts=n_routed_experts,
+                        compress_ratios=compress_ratios,
+                        num_hash_layers=num_hash_layers,
+                    )
+                except OSError as exc:
+                    logger.warning("Cannot fingerprint checkpoint for DSpark prepacked weights: %s", exc)
+                else:
+                    prepacked = load_prepacked_weights(
+                        Path(prepacked_path),
+                        store=self,
+                        source_fingerprint=source_fingerprint,
+                        ranks=ranks,
+                        tp_size=tp_size,
+                        n_routed_experts=n_routed_experts,
+                        compress_ratios=compress_ratios,
+                    )
+                    if prepacked is not None:
+                        return prepacked
+
+        logger.info(
+            "Packing DSpark hidden-layer weights from checkpoint (shared experts=%s)", shared_expert_weights
+        )
+        allocators = dict.fromkeys(_ROUTED_EXPERT_MATRICES, _anonymous_shared_slab) if shared_expert_weights else None
         first = self.load_packed_layer_weights(
             0,
             ranks=ranks,
@@ -323,6 +373,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             template_layer_id=0,
             on_layer_done=log_progress,
             policy=DSPARK_STAGING_POLICY,
+            allocators=allocators,
             new_axis_members=DSPARK_NEW_AXIS_STACKED_WEIGHT_NAMES,
             rank_error=DSPARK_RANK_ERROR,
             mismatch_error=DSPARK_STACK_MISMATCH_ERROR,
@@ -335,7 +386,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
                 mix_hc_rows=DSPARK_MIX_HC,
                 storage_rows=DSPARK_HC_FN_STORAGE_ROWS,
             )
-            for name in ("hc_attn_fn", "hc_ffn_fn")
+            for name in _PREFILL_HC_NAMES
         }
         # Pop, not copy: the runner uploads ``tensors`` and ``prefill_tensors``
         # independently, so a prefill-only slab left in ``stacked`` would be
@@ -343,11 +394,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         # re-key to the kernel arg names the prefill dispatch binds them by.
         prefill_tensors.update(
             (kernel_name, stacked.pop(rule_name))
-            for kernel_name, rule_name in (
-                ("wo_a", "prefill_wo_a"),
-                ("wo_b", "prefill_wo_b"),
-                ("csa_weights_proj", "prefill_csa_weights_proj"),
-            )
+            for rule_name, kernel_name in _PREFILL_LAYOUTS.items()
             if rule_name in stacked
         )
         return DSparkStackedLayerWeights(tensors=stacked, prefill_tensors=prefill_tensors)

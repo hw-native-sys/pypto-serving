@@ -875,7 +875,7 @@ def test_eplb_kernel_signatures_append_controls():
             *(arg.arg for arg in base_args[first_writable:]),
             "eplb_load",
         )
-        assert "pl.Out" in ast.unparse(enabled.args.args[-1].annotation)
+        assert "pl.InOut" in ast.unparse(enabled.args.args[-1].annotation)
 
 
 def test_eplb_fused_binding_keeps_controls_after_state_prepare_and_drafter(monkeypatch):

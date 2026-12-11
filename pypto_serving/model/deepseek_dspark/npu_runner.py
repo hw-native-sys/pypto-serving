@@ -1782,7 +1782,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         if reserve_bytes and min(budgets) <= 0:
             raise RuntimeError(
                 f"EPLB maintenance reserve {reserve_bytes} bytes leaves no KV budget on rank "
-                f"{budgets.index(min(budgets))}; lower npu_memory_utilization or maintenance_workspace_bytes")
+                f"{budgets.index(min(budgets))} at npu_memory_utilization={utilization} "
+                f"(remaining={min(budgets)} bytes)")
         step = layout.decode_seq
         if self._compiled.prefill is not None:
             step = max(
@@ -1930,6 +1931,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             compress_ratios=compress_ratios,
             num_hash_layers=self._compiled.num_hash_layers,
             expert_placement=self._compiled.eplb_placement,
+            prepacked_path=os.environ.get("PYPTO_DSPARK_PREPACKED_WEIGHTS", "").strip() or None,
+            shared_expert_weights=os.environ.get("PYPTO_DSPARK_SHARED_EXPERT_WEIGHTS") == "1",
         )
 
     @property
@@ -2959,11 +2962,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 record = not bool(getattr(run_config, "enable_chip_swimlane", 0))
                 param_names = callable_param_names(callable_spec)
                 if param_names:
-                    eplb_load = args[param_names.index("eplb_load")]
-                    eplb_control = args[param_names.index("eplb_control")]
+                    load_index = param_names.index("eplb_load")
+                    control_index = param_names.index("eplb_control")
                 else:
-                    eplb_load, eplb_control = args[-2], args[-1]
-                context = self._eplb.begin(phase, eplb_load, eplb_control, record=record)
+                    load_index, control_index = len(args) - 2, len(args) - 1
+                context = self._eplb.begin(phase, args[load_index], args[control_index], record=record)
+                if not context.record_enabled:
+                    args = (*args[:load_index], self._eplb.unrecorded_output, *args[load_index + 1:])
         try:
             dispatch = super()._submit_l3(callable_spec, *args, config=config)
         except BaseException:

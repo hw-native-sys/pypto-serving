@@ -83,6 +83,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> RuntimeConfig:
+    if args.kv_ssd_bytes and args.pd_role:
+        raise ValueError("SSD offload requires ordinary serving")
     max_requests = args.max_num_seqs
     if max_requests is None:
         max_requests = selected.default_max_requests
@@ -100,6 +102,8 @@ def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> 
         npu_memory_utilization=args.npu_memory_utilization,
         kv_offload_bytes=args.kv_offload_bytes,
         kv_offload_backend=args.kv_offload_backend,
+        kv_ssd_bytes=args.kv_ssd_bytes,
+        kv_ssd_path=args.kv_ssd_path,
         max_num_batched_tokens=selected.default_token_budget if token_budget is None else token_budget,
         chip_runtime=getattr(args, "chip_runtime", None) or "tensormap_and_ringbuffer",
         bounded_decoder_replay=args.bounded_decoder_replay,

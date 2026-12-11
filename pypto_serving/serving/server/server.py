@@ -15,6 +15,7 @@ import dataclasses
 import importlib.util
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Literal
@@ -481,6 +482,7 @@ class ServingServer:
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
+            chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
             async for output in self.engine.add_request(request_id, prompt, config):
                 delta = output.text[len(prev_text):] if output.text else ""
                 prev_text = output.text or prev_text
@@ -492,9 +494,13 @@ class ServingServer:
                     model=model,
                     choices=[CompletionChoice(text=delta, finish_reason=finish_reason)],
                 )
+                if chunk_times is not None and delta:
+                    chunk_times.append(time.perf_counter_ns())
                 yield f"data: {json.dumps(chunk.model_dump())}\n\n"
 
                 if output.finished:
+                    if chunk_times is not None:
+                        logger.info("[decode-stream] request_id=%s chunk_times_ns=%s", request_id, chunk_times)
                     # Terminal usage chunk (OpenAI stream_options.include_usage
                     # shape): empty choices, authoritative counts from the engine.
                     usage_chunk = CompletionResponse(

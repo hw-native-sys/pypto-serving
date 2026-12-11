@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
+import numpy as np
 import torch
 
 from .plan import LayerMovePlan
@@ -113,14 +114,26 @@ class ExpertBankLayout:
         return tuple(result)
 
     def controls(self, move: LayerMovePlan | None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build control data to copy into pre-fork shared buffers; None requests a write-free warmup."""
+        """Pack outgoing (source slot, peer, destination slot) and local install lists.
+
+        Each rank's first row or element carries its valid length. The static
+        capacity admits a single source supplying every changed destination.
+        """
+        routes = torch.zeros((self.ranks, 1 + self.ranks * self.local_slots, 3), dtype=torch.int32)
+        installs = torch.zeros((self.ranks, 1 + self.local_slots), dtype=torch.int32)
         if move is None:
-            sources = torch.zeros((self.ranks, self.local_slots, 2), dtype=torch.int32)
-            changed = torch.zeros((self.ranks, self.local_slots), dtype=torch.int32)
-        else:
-            if move.changed.shape != (self.ranks, self.local_slots):
-                raise ValueError("EPLB migration control geometry mismatch")
-            sources = torch.from_numpy(move.sources.astype("int32"))
-            changed = torch.from_numpy(move.changed.astype("int32"))
-        return (sources.unsqueeze(0).repeat(self.ranks, 1, 1, 1),
-                changed.unsqueeze(0).repeat(self.ranks, 1, 1))
+            return routes, installs
+        if move.changed.shape != (self.ranks, self.local_slots):
+            raise ValueError("EPLB migration control geometry mismatch")
+        dest_ranks, dest_slots = move.changed.nonzero()
+        sources = move.sources[dest_ranks, dest_slots]
+        for rank in range(self.ranks):
+            outgoing = sources[:, 0] == rank
+            n = int(outgoing.sum())
+            routes[rank, 0, 0] = n
+            records = np.stack((sources[outgoing, 1], dest_ranks[outgoing], dest_slots[outgoing]), axis=1)
+            routes[rank, 1:n + 1] = torch.from_numpy(records.astype(np.int32))
+            incoming = dest_slots[dest_ranks == rank]
+            installs[rank, 0] = len(incoming)
+            installs[rank, 1:1 + len(incoming)] = torch.from_numpy(incoming.astype(np.int32))
+        return routes, installs

@@ -18,15 +18,206 @@ than coinciding with an unpacked slab.
 
 from __future__ import annotations
 
+import json
+import os
+import stat
+from pathlib import Path
+
 import pytest
 import torch
 
 from pypto_serving.model.common.eplb.state import Placement
 from pypto_serving.model.common.weights.nz import unpack_nz
 from pypto_serving.model.deepseek.weight_loader import deepseek_v4_local_expert_ids
+from pypto_serving.model.deepseek_dspark.prepacked import PREFILL_PREFIX
 from pypto_serving.model.deepseek_dspark.weight_loader import DSparkWeightStore
+from pypto_serving.tools.prepack_deepseek_dspark import _write_sidecar, build_sidecar
 
 _RANKS = 4
+
+
+def _assert_same_banks(actual, expected):
+    for field in ("tensors", "prefill_tensors"):
+        left, right = getattr(actual, field), getattr(expected, field)
+        assert tuple(left) == tuple(right)
+        for name, tensor in left.items():
+            assert tensor.shape == right[name].shape, name
+            assert tensor.dtype == right[name].dtype, name
+            assert torch.equal(tensor.view(torch.uint8), right[name].view(torch.uint8)), name
+
+
+def _mapping_permissions(tensor):
+    address = tensor.data_ptr()
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        span, permissions, *_ = line.split()
+        start, end = (int(value, 16) for value in span.split("-"))
+        if start <= address < end:
+            return permissions
+    pytest.fail("tensor address is not mapped")
+
+
+def test_dspark_prepacked_weights_match_online_layout(deepseek_checkpoint, tmp_path, monkeypatch, caplog):
+    checkpoint = deepseek_checkpoint(compress_ratios=(0, 4, 128), ranks=4)
+    model_dir = checkpoint.model_dir
+    config = {
+        "num_hidden_layers": len(checkpoint.compress_ratios),
+        "compress_ratios": (*checkpoint.compress_ratios, 0),
+        "n_routed_experts": checkpoint.n_routed_experts,
+        "num_hash_layers": checkpoint.num_hash_layers,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    (model_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": checkpoint.weight_map}))
+    for filename in set(checkpoint.weight_map.values()):
+        os.chmod(model_dir / filename, 0o640)
+    path = tmp_path / "sidecar.safetensors"
+    build_sidecar(model_dir, ranks=4, tp_size=4, output=path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    with pytest.raises(FileExistsError):
+        build_sidecar(model_dir, ranks=4, tp_size=4, output=path)
+
+    store = DSparkWeightStore(model_dir=model_dir, weight_map=checkpoint.weight_map)
+    layout = dict(
+        ranks=4, tp_size=4, n_routed_experts=checkpoint.n_routed_experts,
+        compress_ratios=checkpoint.compress_ratios, num_hash_layers=checkpoint.num_hash_layers,
+    )
+    online = store.load_stacked_layer_weights(**layout)
+    with monkeypatch.context() as scoped:
+        def fail_online(*args, **kwargs):
+            pytest.fail("valid DSpark sidecar should skip all per-layer packing")
+
+        scoped.setattr(store, "load_packed_layer_weights", fail_online)
+        mapped = store.load_stacked_layer_weights(**layout, prepacked_path=path)
+        _assert_same_banks(mapped, online)
+        assert _mapping_permissions(mapped.tensors["routed_w1"]) == "r--s"
+        assert _mapping_permissions(mapped.prefill_tensors["wo_a"]) == "r--s"
+
+    # An otherwise valid sidecar for a different attention TP must miss.
+    different_tp = {**layout, "tp_size": 2}
+    fallback = store.load_stacked_layer_weights(**different_tp, prepacked_path=path)
+    assert "parallel layout mismatch" in caplog.text
+    assert fallback.tensors["wo_a"].shape[1] == 2 * online.tensors["wo_a"].shape[1]
+
+    corrupt = tmp_path / "corrupt.safetensors"
+    corrupt.write_bytes(b"truncated")
+    _assert_same_banks(store.load_stacked_layer_weights(**layout, prepacked_path=corrupt), online)
+
+    # A valid header checksum does not make a wrong kernel dtype compatible.
+    wrong_dtype = tmp_path / "wrong-dtype.safetensors"
+    tensors = {
+        **online.tensors,
+        **{f"{PREFILL_PREFIX}{name}": tensor for name, tensor in online.prefill_tensors.items()},
+        "routed_w1_scale": online.tensors["routed_w1_scale"].view(torch.int32),
+    }
+    source_layout = {key: value for key, value in layout.items() if key != "tp_size"}
+    fingerprint = store.packed_stacked_layer_weights_fingerprint(**source_layout)
+    with wrong_dtype.open("wb") as output:
+        _write_sidecar(output, tensors, source_fingerprint=fingerprint, tp_size=4)
+    _assert_same_banks(store.load_stacked_layer_weights(**layout, prepacked_path=wrong_dtype), online)
+    assert "invalid shape or dtype for routed_w1_scale" in caplog.text
+
+    # Incompatible trailing expert dimensions must also fall back even with a valid layout checksum.
+    wrong_expert_shape = tmp_path / "wrong-expert-shape.safetensors"
+    routed_w1 = online.tensors["routed_w1"]
+    bad_tail = (routed_w1.shape[0], routed_w1.shape[1], routed_w1.shape[2] // 2, routed_w1.shape[3] * 2)
+    bad_expert_tensors = {
+        **online.tensors,
+        **{f"{PREFILL_PREFIX}{name}": tensor for name, tensor in online.prefill_tensors.items()},
+        "routed_w1": routed_w1.reshape(bad_tail).contiguous(),
+    }
+    with wrong_expert_shape.open("wb") as output:
+        _write_sidecar(output, bad_expert_tensors, source_fingerprint=fingerprint, tp_size=4)
+    _assert_same_banks(store.load_stacked_layer_weights(**layout, prepacked_path=wrong_expert_shape), online)
+    assert "invalid shape or dtype for routed_w1" in caplog.text
+
+    # A TP4 sidecar mislabeled as TP2 must fail shape validation and fall back.
+    mislabeled_tp = tmp_path / "mislabeled-tp.safetensors"
+    valid_tensors = {
+        **online.tensors,
+        **{f"{PREFILL_PREFIX}{name}": tensor for name, tensor in online.prefill_tensors.items()},
+    }
+    with mislabeled_tp.open("wb") as output:
+        _write_sidecar(output, valid_tensors, source_fingerprint=fingerprint, tp_size=2)
+    tp2_fallback = store.load_stacked_layer_weights(**different_tp, prepacked_path=mislabeled_tp)
+    assert tp2_fallback.tensors["wo_a"].shape[1] == 2 * online.tensors["wo_a"].shape[1]
+    assert "invalid shape or dtype for wo_a" in caplog.text
+
+    # The fixed sidecar placement cannot supply replicas for an EPLB launch.
+    placement = Placement.initial(layers=3, logical_experts=4, ranks=4, redundant_experts=4)
+    with caplog.at_level("INFO"):
+        balanced = store.load_stacked_layer_weights(**layout, prepacked_path=path, expert_placement=placement)
+    assert "EPLB requires online expert placement" in caplog.text
+    assert balanced.tensors["routed_w1"].numel() == 2 * online.tensors["routed_w1"].numel()
+
+    store_with_missing_shard = DSparkWeightStore(
+        model_dir=model_dir, weight_map={**checkpoint.weight_map, "unused.weight": "missing.safetensors"},
+    )
+    fallback = store_with_missing_shard.load_stacked_layer_weights(**layout, prepacked_path=path)
+    _assert_same_banks(fallback, online)
+    assert "Cannot fingerprint checkpoint for DSpark prepacked weights" in caplog.text
+
+    # Mixed source shard permissions must produce the most restrictive mode.
+    shard_names = sorted(set(checkpoint.weight_map.values()))
+    assert len(shard_names) >= 2
+    os.chmod(model_dir / shard_names[0], 0o644)
+    os.chmod(model_dir / shard_names[1], 0o600)
+    restricted = tmp_path / "restricted.safetensors"
+    build_sidecar(model_dir, ranks=4, tp_size=4, output=restricted)
+    assert stat.S_IMODE(restricted.stat().st_mode) == 0o600
+
+    # A checkpoint update also invalidates the artifact even at the same TP.
+    shard = model_dir / next(iter(checkpoint.weight_map.values()))
+    shard_stat = shard.stat()
+    os.utime(shard, ns=(shard_stat.st_atime_ns, shard_stat.st_mtime_ns - 1_000_000_000))
+    _assert_same_banks(store.load_stacked_layer_weights(**layout, prepacked_path=path), online)
+    assert caplog.text.count("parallel layout mismatch") == 2
+
+
+def test_dspark_prepack_defaults_n_routed_experts_to_256(tmp_path, monkeypatch):
+    model_dir = tmp_path / "checkpoint"
+    model_dir.mkdir()
+    shard = model_dir / "model.safetensors"
+    shard.write_bytes(b"")
+    (model_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 1, "compress_ratios": [0]}))
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layers.0.attn_norm.weight": shard.name}})
+    )
+    seen = []
+
+    def fake_fingerprint(self, **kwargs):
+        seen.append(kwargs["n_routed_experts"])
+        return "fp"
+
+    def fake_load(self, **kwargs):
+        seen.append(kwargs["n_routed_experts"])
+        raise RuntimeError("stop after layout capture")
+
+    monkeypatch.setattr(DSparkWeightStore, "packed_stacked_layer_weights_fingerprint", fake_fingerprint)
+    monkeypatch.setattr(DSparkWeightStore, "load_stacked_layer_weights", fake_load)
+    with pytest.raises(RuntimeError, match="stop after layout capture"):
+        build_sidecar(model_dir, ranks=4, tp_size=4, output=tmp_path / "out.safetensors")
+    assert seen == [256, 256]
+
+
+def test_dspark_missing_sidecar_can_pack_into_shared_expert_slabs(deepseek_checkpoint, tmp_path):
+    checkpoint = deepseek_checkpoint(compress_ratios=(0,), ranks=4)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    layout = dict(ranks=4, tp_size=4, n_routed_experts=4, compress_ratios=(0,), num_hash_layers=1)
+    online = store.load_stacked_layer_weights(**layout)
+    fallback = store.load_stacked_layer_weights(
+        **layout, prepacked_path=tmp_path / "missing.safetensors", shared_expert_weights=True
+    )
+    _assert_same_banks(fallback, online)
+    for name in ("routed_w1", "routed_w3", "routed_w2"):
+        assert _mapping_permissions(fallback.tensors[name]) == "rw-s"
+    assert _mapping_permissions(fallback.tensors["routed_w1_scale"]) == "rw-p"
+
+
+def test_dspark_prepack_rejects_dangling_symlink_before_loading(tmp_path):
+    dangling = tmp_path / "dangling.safetensors"
+    dangling.symlink_to(tmp_path / "missing-target.safetensors")
+    with pytest.raises(FileExistsError):
+        build_sidecar(tmp_path / "missing-checkpoint", ranks=4, tp_size=4, output=dangling)
+    assert dangling.is_symlink()
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -123,7 +121,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          pypto-revision: ${{ inputs.pypto-revision || 'HEAD' }}
+          # Pin PyPTO before #3745 (ef521d9e32), which breaks DSpark's
+          # prefill_attention_csa_cp_core cmp_block_table extent check.
+          pypto-revision: ${{ inputs.pypto-revision || '21a5e46135123657e269b363b98e958eef3de36a' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -214,6 +214,17 @@ jobs:
           PYPTO_DSPARK_DRAFTER_RING_HEAP: '1073741824,1073741824,1073741824,1073741824'
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
+          # Keep kernels from different compiler revisions in separate caches.
+          pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
+          cache_dir_raw="$CI_CACHE_ROOT/jit-pypto-serving-dspark-$RUNNER_NAME/$pypto_commit"
+          printf -v cache_dir '%q' "$cache_dir_raw"
+          # Precompile DSpark K=7 programs on CPU into the shared JIT cache
+          # before acquiring 8 A2A3 cards so cold builds do not hold devices idle.
+          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
+            PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
+            python -m pypto_serving.model.deepseek_dspark.precompile \
+            --platform a2a3 --ep "$PYPTO_DSPARK_EP_SIZE" --tp 4 --num-speculative-tokens 7 \
+            --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
@@ -226,6 +237,7 @@ jobs:
           run_cmd="$run_cmd PYPTO_DSPARK_EP_SIZE=$PYPTO_DSPARK_EP_SIZE"
           run_cmd="$run_cmd PYPTO_DSPARK_RING_HEAP=$PYPTO_DSPARK_RING_HEAP"
           run_cmd="$run_cmd PYPTO_DSPARK_DRAFTER_RING_HEAP=$PYPTO_DSPARK_DRAFTER_RING_HEAP"
+          run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_dir"
           # One 8-card EP8/TP4 server for the whole guard: the cold greedy palace
           # request checks generation correctness, then a different prompt run
           # twice exercises prefix cache on the same boot. Selecting by node
@@ -293,7 +305,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || 'HEAD' }}
+          # Pin PyPTO before #3745 (ef521d9e32), which rejects the dynamic-stride
+          # InCore slice in pypto-lib@850b29f4's dspark_drafter.py:565.
+          pypto-revision: ${{ inputs.pypto-revision || '90b8d557851f860f9aacf2345701e5d78f681aca' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
@@ -314,8 +328,8 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
-            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 3 \
-            --skip-if-uncacheable
+            --platform a5 --dp 4 --max-num-batched-tokens 4096 --num-speculative-tokens 3 \
+            --chip-runtime host_build_graph --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
