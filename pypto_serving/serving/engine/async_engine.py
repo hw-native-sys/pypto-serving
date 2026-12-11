@@ -293,6 +293,13 @@ class ReplicaEngineCore:
         self._cache_tiering = None
         if runtime.kv_offload_bytes < 0:
             raise ValueError("DDR offload capacity must not be negative")
+        if runtime.kv_ssd_bytes < 0 or bool(runtime.kv_ssd_bytes) != bool(runtime.kv_ssd_path):
+            raise ValueError("SSD offload requires a positive capacity and an SSD path together")
+        if runtime.kv_ssd_bytes and (
+            self.config.platform != "a5" or self.config.executor_cls != "PyptoDeepSeekV41Executor"
+            or not self.config.enable_prefix_cache or not runtime.kv_offload_bytes
+        ):
+            raise ValueError("SSD offload requires A5 V4.1 with DDR offload and prefix caching")
         if runtime.kv_offload_bytes:
             from pypto_serving.serving.memory.tiering.integration import Session
             self._cache_tiering = Session(self)
