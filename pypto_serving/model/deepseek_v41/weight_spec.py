@@ -319,3 +319,48 @@ def pack_qkv_proj_weights(
         up_scale = torch.cat((up_scale, _scale_bytes(index_wq_b_scale)), dim=1)
     parts = (down, down_scale, up, up_scale, gamma)
     return torch.cat(tuple(part.flatten() for part in parts))
+
+
+def pack_qkv_proj_weights_raw(
+    wq_a: torch.Tensor,
+    wq_a_scale: torch.Tensor,
+    wq_b: torch.Tensor,
+    wq_b_scale: torch.Tensor,
+    wkv: torch.Tensor,
+    wkv_scale: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    index_wq_b: torch.Tensor | None = None,
+    index_wq_b_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack raw checkpoint [N, K] FP8 QKV weights directly into the fused uint8 buffer."""
+    def _raw_weight_and_scale(
+        payload: torch.Tensor, scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n, k = payload.shape
+        if k % 64 or n % 32:
+            raise ValueError("FP8 native projection requires K divisible by 64 and N by 32")
+        codes = scale.contiguous().view(torch.uint8)
+        if tuple(codes.shape) != (n // 32, k // 32):
+            raise ValueError("FP8 block scales do not match the projection")
+        weight_bytes = payload.contiguous().view(torch.uint8)
+        scale_bytes = (
+            codes.reshape(n // 32, k // 64, 2)
+            .permute(1, 0, 2)
+            .repeat_interleave(32, dim=1)
+        )
+        return weight_bytes, scale_bytes
+
+    wq_a_bytes, wq_a_sc = _raw_weight_and_scale(wq_a, wq_a_scale)
+    wkv_bytes, wkv_sc = _raw_weight_and_scale(wkv, wkv_scale)
+    down = torch.cat((wq_a_bytes, wkv_bytes))
+    down_scale = torch.cat((wq_a_sc, wkv_sc), dim=1)
+    gamma = (q_norm_weight * 0.5).contiguous().view(torch.uint8)
+    up, up_scale = _raw_weight_and_scale(wq_b, wq_b_scale)
+    if index_wq_b is not None:
+        if index_wq_b_scale is None:
+            raise ValueError("indexed QKV packing requires both index_wq_b and index_wq_b_scale")
+        idx_bytes, idx_sc = _raw_weight_and_scale(index_wq_b, index_wq_b_scale)
+        up = torch.cat((up, idx_bytes))
+        up_scale = torch.cat((up_scale, idx_sc), dim=1)
+    parts = (down, down_scale, up, up_scale, gamma)
+    return torch.cat(tuple(part.flatten() for part in parts))

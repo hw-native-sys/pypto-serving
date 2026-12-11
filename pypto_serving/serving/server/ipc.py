@@ -65,6 +65,15 @@ class NewRequestData(msgspec.Struct):
     initial_output_token_ids: tuple[int, ...] = ()
     # A successor may use the device result only when Host cannot replace it.
     allow_token_feedback: bool = False
+    # Authoritative prefill length (prompt + replayed committed tokens). When set,
+    # prompt_token_ids can stay empty so registration stays O(1) over IPC.
+    num_prompt_tokens: int | None = None
+
+    @property
+    def prompt_length(self) -> int:
+        if self.num_prompt_tokens is not None:
+            return self.num_prompt_tokens
+        return len(self.prompt_token_ids)
 
 
 class PrefillRequest(msgspec.Struct):

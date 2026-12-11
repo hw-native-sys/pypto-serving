@@ -143,6 +143,15 @@ class _RegistrationBarrier:
     completed: threading.Event
 
 
+@dataclass(frozen=True)
+class _DeferredRelease:
+    """Release finished request state on the FIFO output lane after prior reclaim."""
+
+    request_ids: list[str]
+    step_id: int
+    expected_cache_entries: dict[str, object]
+
+
 @dataclass
 class _EplbDrainBarrier:
     """Acknowledge prior output consumption without moving work to the output lane."""
@@ -378,6 +387,7 @@ class WorkerProcess:
         self._pending_decode_condition = threading.Condition()
         self._pending_decode_request_counts: dict[str, int] = {}
         self._pending_prefill_request_counts: dict[str, int] = {}
+        self._pending_deferred_release_counts: dict[str, int] = {}
         output_thread = threading.Thread(
             target=self._output_reclaim_loop,
             args=(output_work_queue, slot_ownership),
@@ -414,9 +424,23 @@ class WorkerProcess:
                 release_cache_entries: dict[str, object] = {}
                 if isinstance(cmd, StepCommand):
                     if cmd.new_requests:
-                        barrier = _RegistrationBarrier(completed=threading.Event())
-                        work_queue.put((barrier, None, {}))
-                        barrier.completed.wait()
+                        # Only drain in-flight device/output lanes when a
+                        # registration reuses an ID that is currently cached or
+                        # still in flight; brand-new IDs cannot race with prior
+                        # consumers.
+                        with self._pending_decode_condition:
+                            deferred_counts = getattr(self, "_pending_deferred_release_counts", {})
+                            needs_barrier = any(
+                                new_request.request_id in self._req_cache
+                                or new_request.request_id in self._pending_decode_request_counts
+                                or new_request.request_id in self._pending_prefill_request_counts
+                                or new_request.request_id in deferred_counts
+                                for new_request in cmd.new_requests
+                            )
+                        if needs_barrier:
+                            barrier = _RegistrationBarrier(completed=threading.Event())
+                            work_queue.put((barrier, None, {}))
+                            barrier.completed.wait()
                     # Snapshot the entries this command intends to release before
                     # publishing newer registrations. Lifecycle release remains
                     # on the FIFO device lane; the snapshots prevent it from
@@ -503,6 +527,7 @@ class WorkerProcess:
                     logger.error("Worker EPLB maintenance failed; stopping model submissions", exc_info=True)
                     self._executor_fatal_error = f"EPLB maintenance failed: {exc}"
             if getattr(self, "_executor_fatal_error", None) is not None:
+                self._wait_for_pending_deferred_releases()
                 if self._release_after_fatal(cmd, release_cache_entries):
                     output_work_queue.put(_CompletedStepOutput(StepResult(new_tokens={}, step_id=cmd.step_id),
                         buffer_slot=prepared.buffer_slot if prepared is not None else None))
@@ -512,13 +537,27 @@ class WorkerProcess:
                     buffer_slot=prepared.buffer_slot if prepared is not None else None,
                 ))
                 continue
+            split_decode = self._can_split_decode_output(cmd, prepared)
+            defer_release = (
+                split_decode
+                and bool(cmd.finished_request_ids)
+                and bool(getattr(self.executor, "supports_async_release_during_decode", False))
+                and self._can_defer_decode_release(cmd)
+            )
             try:
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
-                        and not self._can_split_decode_output(cmd, prepared)):
+                        and not split_decode):
                     with self._pending_decode_condition:
                         prior = list(self._pending_decode_request_counts)
                     self._wait_for_pending_decode_reclaims(prior)
-                self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                if not split_decode:
+                    self._wait_for_pending_deferred_releases()
+                elif cmd.decode_requests:
+                    self._wait_for_pending_deferred_releases(
+                        [request.request_id for request in cmd.decode_requests]
+                    )
+                if not defer_release:
+                    self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                 accepted_lengths = getattr(self, "_accepted_output_lengths", {})
                 # Both grammar and stop-token masks depend on committed output.
                 self._wait_for_pending_decode_reclaims(
@@ -533,8 +572,9 @@ class WorkerProcess:
                              ))
                     ]
                 )
-                self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                self._apply_command_lifecycle(cmd, release_cache_entries)
+                if not defer_release:
+                    self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                    self._apply_command_lifecycle(cmd, release_cache_entries)
                 split_prefill = self._can_split_prefill_output(cmd, prepared)
                 if cmd.prefill_requests and wait_for_scratch is not None:
                     # The previous ticket knows the last device reader. Its Host
@@ -580,8 +620,18 @@ class WorkerProcess:
                         buffer_slot=prepared.buffer_slot,
                     ))
                 continue
-            if self._can_split_decode_output(cmd, prepared):
+            if split_decode:
                 assert prepared is not None and prepared.batch is not None
+                if defer_release:
+                    deferred_ids = list(cmd.finished_request_ids)
+                    self._track_pending_deferred_releases(deferred_ids)
+                    output_work_queue.put(
+                        _DeferredRelease(
+                            request_ids=deferred_ids,
+                            step_id=cmd.step_id,
+                            expected_cache_entries=release_cache_entries,
+                        )
+                    )
                 try:
                     if self.executor.prepared_decode_requires_token(prepared.prepared):
                         self._wait_for_pending_decode_reclaims(
@@ -646,12 +696,29 @@ class WorkerProcess:
         slot_ownership: list[threading.Semaphore],
     ) -> None:
         """Reclaim completed outputs and publish StepResults in dispatch order."""
+        deferred_error_by_step: dict[int, Exception] = {}
         while True:
             work = output_work_queue.get()
             if isinstance(work, ShutdownCommand):
                 return
             if isinstance(work, _RegistrationBarrier):
                 work.completed.set()
+                continue
+            if isinstance(work, _DeferredRelease):
+                try:
+                    released = self._release_finished_request_state(
+                        work.request_ids,
+                        expected_cache_entries=work.expected_cache_entries,
+                    )
+                    self._publish_release(released, work.step_id)
+                except Exception as exc:
+                    logger.error("Worker deferred release failed: %s", exc, exc_info=True)
+                    if isinstance(exc, ExecutorFatalError):
+                        self._executor_fatal_error = str(exc)
+                    self._eplb_reclaim_error = str(exc)
+                    deferred_error_by_step[work.step_id] = exc
+                finally:
+                    self._finish_pending_deferred_releases(work.request_ids)
                 continue
             if isinstance(work, _EplbDrainBarrier):
                 work.error = getattr(self, "_eplb_reclaim_error", None)
@@ -690,6 +757,9 @@ class WorkerProcess:
                     self._eplb_reclaim_error = result.error
             else:
                 raise TypeError(f"unexpected output work item: {type(work).__name__}")
+            deferred_err = deferred_error_by_step.pop(result.step_id, None)
+            if deferred_err is not None and result.error is None:
+                result = self._step_failure(deferred_err, result.step_id)
             try:
                 self.output_queue.put(encode_result(result))
             finally:
@@ -831,6 +901,55 @@ class WorkerProcess:
                 lambda: not any(request_id in self._pending_prefill_request_counts
                                 for request_id in request_ids)
             )
+
+    def _can_defer_decode_release(self, cmd: StepCommand) -> bool:
+        decode_ids = {request.request_id for request in cmd.decode_requests}
+        finished_ids = cmd.finished_request_ids
+        if any(request_id in decode_ids for request_id in finished_ids):
+            return False
+        with self._pending_decode_condition:
+            if any(
+                request_id in self._pending_prefill_request_counts
+                for request_id in finished_ids
+            ):
+                return False
+        return True
+
+    def _track_pending_deferred_releases(self, request_ids: list[str] | tuple[str, ...]) -> None:
+        with self._pending_decode_condition:
+            counts = getattr(self, "_pending_deferred_release_counts", None)
+            if counts is None:
+                counts = {}
+                self._pending_deferred_release_counts = counts
+            for request_id in dict.fromkeys(request_ids):
+                counts[request_id] = counts.get(request_id, 0) + 1
+
+    def _finish_pending_deferred_releases(self, request_ids: list[str] | tuple[str, ...]) -> None:
+        with self._pending_decode_condition:
+            counts = getattr(self, "_pending_deferred_release_counts", None)
+            if counts is not None:
+                for request_id in dict.fromkeys(request_ids):
+                    count = counts.get(request_id, 0)
+                    if count <= 1:
+                        counts.pop(request_id, None)
+                    else:
+                        counts[request_id] = count - 1
+            self._pending_decode_condition.notify_all()
+
+    def _wait_for_pending_deferred_releases(
+        self, request_ids: list[str] | tuple[str, ...] | None = None
+    ) -> None:
+        counts = getattr(self, "_pending_deferred_release_counts", None)
+        if counts is None:
+            return
+        with self._pending_decode_condition:
+            if request_ids is None:
+                self._pending_decode_condition.wait_for(lambda: not counts)
+            elif request_ids:
+                targets = set(request_ids)
+                self._pending_decode_condition.wait_for(
+                    lambda: not any(request_id in counts for request_id in targets)
+                )
 
     def _can_split_prefill_output(self, cmd: StepCommand, prepared: _PreparedDecodeWork | None) -> bool:
         return bool(
@@ -1253,7 +1372,7 @@ class WorkerProcess:
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
             seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
-            prompt_lens=[len(self._req_cache[pr.request_id].prompt_token_ids) for pr in scheduled],
+            prompt_lens=[self._req_cache[pr.request_id].prompt_length for pr in scheduled],
             prefix_cache_hit_tokens=[pr.prefix_cache_hit_tokens for pr in scheduled],
             chunk_starts=[pr.num_computed_tokens for pr in scheduled],
             device=device, embedding_lookup=embedding_lookup,
@@ -1324,9 +1443,9 @@ class WorkerProcess:
             completed_sampling_params: list[SamplingParams] = []
             for i, pr in enumerate(scheduled):
                 cached = self._req_cache[pr.request_id]
-                # num_prompt_tokens is len(prompt_token_ids), which we have in cache.
+                # prompt_length is the authoritative prefill length cached on registration.
                 will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
-                if will_be_computed >= len(cached.prompt_token_ids):
+                if will_be_computed >= cached.prompt_length:
                     logits = (
                         prefill_result.logits[i]
                         if prefill_result.logits.dim() > 1

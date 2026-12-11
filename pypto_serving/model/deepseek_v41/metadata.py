@@ -352,6 +352,7 @@ class HostEngramResources:
         self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
         self.primes = self.host.primes.reshape(len(layers), -1).to(torch.int32).contiguous().share_memory_()
         self.offsets = self.host.offsets.to(torch.int32).contiguous().share_memory_()
+        self._staged_rows: dict[tuple[int, int, tuple[int, ...]], list[int]] = {}
 
     @property
     def inherited_host_tensors(self):
@@ -366,24 +367,45 @@ class HostEngramResources:
     def stage_ids(self, target, step, topology, *, row_stride=None):
         with profile_span('v41.HostEngramResources.stage_ids', cat='v41.engram', level='verbose'):
             ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
-            ids.fill_(-1)
+            cache_key = (id(target), target.data_ptr(), tuple(target.shape))
+            staged_rows = getattr(self, "_staged_rows", None)
+            if staged_rows is None:
+                staged_rows = {}
+                self._staged_rows = staged_rows
+            prev_rows = staged_rows.get(cache_key)
+            if prev_rows is None or len(prev_rows) != topology.dp:
+                ids.fill_(-1)
+                prev_rows = [0] * topology.dp
             offsets = [0] * topology.dp
-            for request in step.requests:
-                start = offsets[request.partition]
-                if request.shared_prefix_tokens and request.request_id not in self.host.history:
-                    self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
-                count = len(request.token_ids)
-                if start + count > topology.capacity:
-                    raise ValueError("Engram rows must fit the current-token capacity")
-                if row_stride is not None and count > row_stride:
-                    raise ValueError("Engram active rows exceed the request stride")
-                values = self.host.hash_ids(
-                    request.token_ids, request.start, request_id=request.request_id,
-                )
-                for tp_rank in range(topology.tp):
-                    rank = request.partition * topology.tp + tp_rank
-                    ids[rank, :, start:start + count].copy_(values)
-                offsets[request.partition] += count if row_stride is None else row_stride
+            try:
+                for request in step.requests:
+                    start = offsets[request.partition]
+                    if request.shared_prefix_tokens and request.request_id not in self.host.history:
+                        self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
+                    count = len(request.token_ids)
+                    if start + count > topology.capacity:
+                        raise ValueError("Engram rows must fit the current-token capacity")
+                    if row_stride is not None and count > row_stride:
+                        raise ValueError("Engram active rows exceed the request stride")
+                    values = self.host.hash_ids(
+                        request.token_ids, request.start, request_id=request.request_id,
+                    )
+                    for tp_rank in range(topology.tp):
+                        rank = request.partition * topology.tp + tp_rank
+                        ids[rank, :, start:start + count].copy_(values)
+                        if row_stride is not None and count < row_stride:
+                            ids[rank, :, start + count:start + row_stride].fill_(-1)
+                    offsets[request.partition] += count if row_stride is None else row_stride
+                for dp_rank, used in enumerate(offsets):
+                    prev_used = prev_rows[dp_rank]
+                    if used < prev_used:
+                        for tp_rank in range(topology.tp):
+                            rank = dp_rank * topology.tp + tp_rank
+                            ids[rank, :, used:prev_used].fill_(-1)
+                staged_rows[cache_key] = offsets
+            except BaseException:
+                staged_rows.pop(cache_key, None)
+                raise
 
 
 class ResidentEngramWeights:
@@ -490,6 +512,7 @@ def _make_prefill_swa_plan(
     *,
     indices_out: torch.Tensor | None = None,
     history_out: torch.Tensor | None = None,
+    clear_tail: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Translate physical SWA window indices into kv_work indices and packed history slots."""
     if history_out is None:
@@ -535,7 +558,7 @@ def _make_prefill_swa_plan(
         indices[row:row + count] = torch.where(live, logical, -1)
         row += count
         h += retained
-    if in_place and row < len(indices):
+    if clear_tail and in_place and row < len(indices):
         indices[row:] = -1
     return indices, history
 
@@ -547,7 +570,9 @@ def _prefill_store_tail(slots: torch.Tensor, query_lens: Sequence[int], window: 
     return result
 
 
-def _prefill_store_tail_inplace(slots: torch.Tensor, query_lens: Sequence[int], window: int = 128) -> None:
+def _prefill_store_tail_inplace(
+    slots: torch.Tensor, query_lens: Sequence[int], window: int = 128, *, clear_tail: bool = True,
+) -> None:
     """In-place version of _prefill_store_tail."""
     begin = 0
     for count in query_lens:
@@ -555,7 +580,7 @@ def _prefill_store_tail_inplace(slots: torch.Tensor, query_lens: Sequence[int], 
         if drop:
             slots[begin:begin + drop] = -1
         begin += count
-    if begin < len(slots):
+    if clear_tail and begin < len(slots):
         slots[begin:] = -1
 
 
@@ -678,6 +703,8 @@ def prepare_swa_window_metadata(
                 addresses = [(scratch_base * 128 + row + p - start
                               if scratch_base is not None and p >= start else ring_slot(p)) for p in visible]
                 indices[group, row + local, :len(addresses)] = torch.tensor(addresses, dtype=torch.int32)
+        if topology.tp == 1:
+            return SwaWindowMetadata(positions, slots, indices, tuple(counts), restore)
         return SwaWindowMetadata(
             positions.repeat_interleave(topology.tp, dim=0),
             slots.repeat_interleave(topology.tp, dim=0),
@@ -846,7 +873,8 @@ class PrefillMetadataResources:
     def __init__(self, topology, *, max_seq_len, max_requests, window_pages,
                  c2a_pages, c1a_pages, rope_tables, compressed_rope_tables,
                  full_hidden_size=None, dspark_hidden_size=None, engram_k=6144,
-                 dspark_prefill=False, bounded_decoder_replay=False):
+                 dspark_prefill=False, bounded_decoder_replay=False,
+                 allocate_full_embedding=True):
         if any(type(value) is not int or value <= 0 for value in
                (max_seq_len, max_requests, window_pages, c2a_pages, c1a_pages)):
             raise ValueError("prefill metadata capacities must be positive integers")
@@ -876,7 +904,8 @@ class PrefillMetadataResources:
 
         def shared(name, shape, dtype, fill=0):
             value = torch.empty(shape, dtype=dtype).share_memory_()
-            value.fill_(fill)
+            if fill is not None:
+                value.fill_(fill)
             self.fields[name] = value
             return value
 
@@ -925,7 +954,8 @@ class PrefillMetadataResources:
         ))
         shared("decode_window_slots", (world, tokens), torch.int32, -1)
         if full_hidden_size is not None:
-            shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
+            if allocate_full_embedding:
+                shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
             embedding_ids = shared("full_embedding_ids", (world, tokens), torch.int64)
             embedding_ids.copy_(
                 torch.arange(tokens, dtype=torch.int64).expand(world, -1))
@@ -945,15 +975,22 @@ class PrefillMetadataResources:
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
-            shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, -1)
-            shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, -1)
-            shared("full_main_map", (world, 2, 2, map_rows), torch.int32, -1)
+            # Defer faulting multi-GiB dynamic plan backing buffers until stage_full
+            # fills the active per-step slices.
+            shared("full_history_slots_buf", (world * 2 * hist_cap_max,), torch.int32, None)
+            shared("full_main_slots_buf", (world * 2 * 2 * main_cap_max,), torch.int32, None)
+            shared("full_main_map", (world, 2, 2, map_rows), torch.int32, None)
             self._main_map_view = self.fields["full_main_map"].view(-1)[:world * 4].view(world, 2, 2, 1)
+            self._main_map_view.fill_(-1)
             self._history_slots_view = self.fields["full_history_slots_buf"][:world * 2].view(world, 2, 1)
+            self._history_slots_view.fill_(-1)
             self._main_slots_view = self.fields["full_main_slots_buf"][:world * 2 * 2].view(world, 2, 2, 1)
+            self._main_slots_view.fill_(-1)
+            self._stage1_dirty_rows = [0] * world
         else:
             self._history_slots_view = None
             self._main_slots_view = None
+            self._stage1_dirty_rows = []
         if dspark_hidden_size is not None:
             shared("dspark_target_hidden", (world, tokens, dspark_hidden_size), torch.bfloat16)
         if self.dspark_prefill:
@@ -961,6 +998,7 @@ class PrefillMetadataResources:
             shared("draft_context_slots", (world, DSPARK_DRAFT_LAYERS, tokens), torch.int64, -1)
             shared("draft_context_rope_cos", (world, tokens, width), torch.float32, 0)
             shared("draft_context_rope_sin", (world, tokens, width), torch.float32, 0)
+        self._draft_dirty_end = [0] * world
 
     @property
     def inherited_host_tensors(self):
@@ -1013,6 +1051,9 @@ class PrefillMetadataResources:
             if self.full_hidden_size is None:
                 raise ValueError("full prefill staging was not allocated before worker startup")
             if embeddings is not None:
+                fields = getattr(self, "fields", None)
+                if fields is not None and "full_embedding" not in fields:
+                    raise ValueError("full prefill host embedding buffer was not allocated")
                 if (not isinstance(embeddings, torch.Tensor) or embeddings.layout != torch.strided
                         or embeddings.device.type != "cpu" or embeddings.dtype != torch.bfloat16
                         or embeddings.ndim != 2):
@@ -1071,7 +1112,7 @@ class PrefillMetadataResources:
             replay_plan = None
             if self.bounded_decoder_replay:
                 replay_plan = plan_decoder_replay_batch(step.requests, self.topology.dp)
-                _LOG.info(
+                _LOG.debug(
                     "V4.1 bounded prefill replay: encoder=%s decoder=%s rows=%s",
                     replay_plan.encoder_counts, replay_plan.decoder_counts,
                     replay_plan.replay_rows,
@@ -1089,68 +1130,119 @@ class PrefillMetadataResources:
                     raise RuntimeError("decoder replay row count disagrees with stage metadata")
                 if rows:
                     f["full_replay_rows"][rank, :decoder_count] = torch.tensor(rows, dtype=torch.int32)
-            for stage in range(2):
-                f["full_position_ids"][:, stage].copy_(f["c2a_position_ids"])
-                f["full_window_slots"][:, stage].copy_(f["window_slots"])
-                f["full_window_indices"][:, stage].copy_(f["window_indices"])
-                f["full_token_requests"][:, stage].copy_(f["c2a_request_ids"])
-                f["full_query_starts"][:, stage].copy_(f["c2a_query_start_loc"])
-            if replay_plan is not None:
+            world = self.topology.world
+            capacity = self.topology.capacity
+            f["full_position_ids"][:, 0].copy_(f["c2a_position_ids"])
+            f["full_window_slots"][:, 0].copy_(f["window_slots"])
+            f["full_window_indices"][:, 0].copy_(f["window_indices"])
+            f["full_token_requests"][:, 0].copy_(f["c2a_request_ids"])
+            f["full_query_starts"][:, 0].copy_(f["c2a_query_start_loc"])
+            stage1_dirty = getattr(self, "_stage1_dirty_rows", None)
+            if stage1_dirty is None or len(stage1_dirty) != world:
+                stage1_dirty = [capacity] * world
+                self._stage1_dirty_rows = stage1_dirty
+            if replay_plan is None:
+                f["full_position_ids"][:, 1].copy_(f["c2a_position_ids"])
+                f["full_window_slots"][:, 1].copy_(f["window_slots"])
+                f["full_window_indices"][:, 1].copy_(f["window_indices"])
+                f["full_token_requests"][:, 1].copy_(f["c2a_request_ids"])
+                f["full_query_starts"][:, 1].copy_(f["c2a_query_start_loc"])
+                self._stage1_dirty_rows = [capacity] * world
+            else:
                 # Decoder metadata follows replay_rows, rather than the full
                 # current chunk. Keep per-request query boundaries packed in
                 # the same order as the scheduler's request list. The SWA
                 # window is clipped at each request's fixed replay origin.
-                f["full_position_ids"][:, 1].fill_(-1)
-                f["full_window_slots"][:, 1].fill_(-1)
-                f["full_window_indices"][:, 1].fill_(-1)
-                f["full_token_requests"][:, 1].fill_(-1)
                 f["full_query_starts"][:, 1].zero_()
                 encoder_offsets = [0] * self.topology.dp
                 decoder_offsets = [0] * self.topology.dp
-                for request_index, (request, request_plan) in enumerate(zip(
-                        step.requests, replay_plan.request_plans, strict=True)):
-                    dp_rank = request.partition
-                    source_rows = [encoder_offsets[dp_rank] + row
-                                   for row in request_plan.replay_rows]
-                    start = decoder_offsets[dp_rank]
-                    end = start + len(source_rows)
-                    for rank in range(dp_rank * self.topology.tp,
-                                      (dp_rank + 1) * self.topology.tp):
-                        if source_rows:
-                            source = torch.tensor(source_rows, dtype=torch.long)
+                dp_ordinals = [0] * self.topology.dp
+                try:
+                    for request, request_plan in zip(
+                            step.requests, replay_plan.request_plans, strict=True):
+                        dp_rank = request.partition
+                        replay_rows = request_plan.replay_rows
+                        enc_base = encoder_offsets[dp_rank]
+                        num_replay = len(replay_rows)
+                        start = decoder_offsets[dp_rank]
+                        end = start + num_replay
+                        if num_replay:
+                            first_src = enc_base + replay_rows[0]
+                            last_src = enc_base + replay_rows[-1]
+                            is_contiguous = (
+                                last_src - first_src + 1 == num_replay
+                                and (
+                                    num_replay <= 2
+                                    or replay_rows == tuple(range(replay_rows[0], replay_rows[-1] + 1))
+                                )
+                            )
+                            source = (
+                                slice(first_src, last_src + 1)
+                                if is_contiguous
+                                else torch.tensor(
+                                    [enc_base + row for row in replay_rows], dtype=torch.long,
+                                )
+                            )
                             target = slice(start, end)
-                            f["full_position_ids"][rank, 1, target] = f["c2a_position_ids"][rank, source]
-                            f["full_window_slots"][rank, 1, target] = f["window_slots"][rank, source]
-                            f["full_token_requests"][rank, 1, target] = f["c2a_request_ids"][rank, source]
-                            # Copy all replay rows in one vectorized gather; only the leading rows
-                            # whose window starts before replay_start need left-clipping.
-                            src_win = f["window_indices"][rank, source]
-                            f["full_window_indices"][rank, 1, target] = src_win
-                            clip_limit = request_plan.replay_start + 127
-                            pos_slice = f["c2a_position_ids"][rank, source]
-                            need_clip = (pos_slice < clip_limit).nonzero(as_tuple=False).reshape(-1).tolist()
                             min_origin = max(0, request.shared_prefix_tokens - 128)
-                            for rel_idx in need_clip:
-                                position = int(pos_slice[rel_idx])
-                                full_start = max(min_origin, position - 127)
-                                drop = request_plan.replay_start - full_start
-                                if drop > 0:
-                                    window = src_win[rel_idx]
-                                    valid = window[window >= 0]
-                                    bounded = valid[drop:]
-                                    out_row = start + rel_idx
-                                    f["full_window_indices"][rank, 1, out_row].fill_(-1)
-                                    if bounded.numel():
-                                        f["full_window_indices"][rank, 1, out_row, :bounded.numel()] = bounded
-                    decoder_offsets[dp_rank] = end
-                    encoder_offsets[dp_rank] += len(request.token_ids)
-                    for rank in range(dp_rank * self.topology.tp,
-                                      (dp_rank + 1) * self.topology.tp):
-                        # Query starts are local to each DP rank; derive the
-                        # request's ordinal within that rank from prior rows.
-                        ordinal = sum(1 for prior in step.requests[:request_index]
-                                      if prior.partition == dp_rank) + 1
-                        f["full_query_starts"][rank, 1, ordinal] = decoder_offsets[dp_rank]
+                            for rank in range(dp_rank * self.topology.tp,
+                                              (dp_rank + 1) * self.topology.tp):
+                                f["full_position_ids"][rank, 1, target] = f["c2a_position_ids"][rank, source]
+                                f["full_window_slots"][rank, 1, target] = f["window_slots"][rank, source]
+                                f["full_token_requests"][rank, 1, target] = f["c2a_request_ids"][rank, source]
+                                src_win = f["window_indices"][rank, source]
+                                f["full_window_indices"][rank, 1, target] = src_win
+                                if is_contiguous:
+                                    # Downstream _make_prefill_swa_plan reads only row 0 for retained
+                                    # history and clamps subsequent contiguous rows to `retained + t + 1`,
+                                    # so clipping row 0 alone produces bit-identical kv_work indices.
+                                    pos0 = int(f["c2a_position_ids"][rank, first_src])
+                                    full_start = max(min_origin, pos0 - 127)
+                                    drop = request_plan.replay_start - full_start
+                                    if drop > 0:
+                                        window = f["full_window_indices"][rank, 1, start]
+                                        valid = window[window >= 0]
+                                        bounded = valid[drop:]
+                                        window.fill_(-1)
+                                        if bounded.numel():
+                                            window[:bounded.numel()] = bounded
+                                else:
+                                    clip_limit = request_plan.replay_start + 127
+                                    pos_slice = f["c2a_position_ids"][rank, source]
+                                    need_clip = (pos_slice < clip_limit).nonzero(as_tuple=False).reshape(-1).tolist()
+                                    for rel_idx in need_clip:
+                                        position = int(pos_slice[rel_idx])
+                                        full_start = max(min_origin, position - 127)
+                                        drop = request_plan.replay_start - full_start
+                                        if drop > 0:
+                                            window = src_win[rel_idx]
+                                            valid = window[window >= 0]
+                                            bounded = valid[drop:]
+                                            out_row = start + rel_idx
+                                            f["full_window_indices"][rank, 1, out_row].fill_(-1)
+                                            if bounded.numel():
+                                                f["full_window_indices"][rank, 1, out_row, :bounded.numel()] = bounded
+                        decoder_offsets[dp_rank] = end
+                        encoder_offsets[dp_rank] += len(request.token_ids)
+                        dp_ordinals[dp_rank] += 1
+                        ordinal = dp_ordinals[dp_rank]
+                        for rank in range(dp_rank * self.topology.tp,
+                                          (dp_rank + 1) * self.topology.tp):
+                            f["full_query_starts"][rank, 1, ordinal] = decoder_offsets[dp_rank]
+                    for dp_rank, used in enumerate(decoder_offsets):
+                        for rank in range(dp_rank * self.topology.tp,
+                                          (dp_rank + 1) * self.topology.tp):
+                            prev_used = stage1_dirty[rank]
+                            if used < prev_used:
+                                tail = slice(used, prev_used)
+                                f["full_position_ids"][rank, 1, tail].fill_(-1)
+                                f["full_window_slots"][rank, 1, tail].fill_(-1)
+                                f["full_window_indices"][rank, 1, tail].fill_(-1)
+                                f["full_token_requests"][rank, 1, tail].fill_(-1)
+                            stage1_dirty[rank] = used
+                except BaseException:
+                    self._stage1_dirty_rows = [capacity] * world
+                    raise
             # Build #2047 prefill workspace plans (history_slots, main_slots,
             # main_map, tail-only window_slots, and kv_work window_indices) for
             # both stages, aligned across all ranks and both stages.
@@ -1191,7 +1283,6 @@ class PrefillMetadataResources:
                         row_cursor += dec_len
                     stage_specs[(dp_rank, 1)] = (dec_lens, dec_retained, enc_ends)
                     hist_cap = max(hist_cap, sum(dec_retained))
-            world = self.topology.world
             self._history_slots_view = f["full_history_slots_buf"][:world * 2 * hist_cap].view(
                 world, 2, hist_cap,
             )
@@ -1210,18 +1301,22 @@ class PrefillMetadataResources:
                 for stage in (0, 1):
                     q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
                     active_stage = any(q_lens)
+                    clear_tail = stage == 0 or replay_plan is None
                     for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
                         if not active_stage:
-                            f["full_window_slots"][rank, stage].fill_(-1)
-                            f["full_window_indices"][rank, stage].fill_(-1)
+                            if clear_tail:
+                                f["full_window_slots"][rank, stage].fill_(-1)
+                                f["full_window_indices"][rank, stage].fill_(-1)
                             continue
                         _prefill_store_tail_inplace(
                             f["full_window_slots"][rank, stage], q_lens, window=128,
+                            clear_tail=clear_tail,
                         )
                         _make_prefill_swa_plan(
                             f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
                             indices_out=f["full_window_indices"][rank, stage],
                             history_out=self._history_slots_view[rank, stage],
+                            clear_tail=clear_tail,
                         )
                         for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
                             _fill_prefill_main_plan(
@@ -1235,47 +1330,62 @@ class PrefillMetadataResources:
                             )
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
+            draft_dirty_end = getattr(self, "_draft_dirty_end", None)
+            if draft_dirty_end is None or len(draft_dirty_end) != world:
+                draft_dirty_end = [capacity] * world
+                self._draft_dirty_end = draft_dirty_end
             if stage_draft:
                 f["draft_num_tokens"].zero_()
-                f["draft_context_slots"].fill_(-1)
-                f["draft_context_rope_cos"].zero_()
-                f["draft_context_rope_sin"].zero_()
-            per_rank = [0] * self.topology.world
-            rows_per_rank = [0] * self.topology.world
+                for rank in range(world):
+                    prev_end = draft_dirty_end[rank]
+                    if prev_end > 0:
+                        f["draft_context_slots"][rank, :, :prev_end].fill_(-1)
+                        f["draft_context_rope_cos"][rank, :prev_end].zero_()
+                        f["draft_context_rope_sin"][rank, :prev_end].zero_()
+                        draft_dirty_end[rank] = 0
+            per_rank = [0] * world
+            rows_per_rank = [0] * world
             cos_table, sin_table = self.tables[""]
             request_index = 0
-            for request in step.requests:
-                rank = request.partition
-                slot = per_rank[rank]
-                if slot >= 16:
-                    raise ValueError("full prefill supports at most 16 output requests per rank")
-                plan = replay_plan.request_plans[request_index] if replay_plan is not None else None
-                # Decoder rows (and therefore logits and DSpark target taps)
-                # follow replay_rows rather than the full Encoder chunk.
-                row_offset = rows_per_rank[rank]
-                count = plan.decoder_count if plan is not None else len(request.token_ids)
-                if count:
-                    f["full_logit_rows"][rank, slot] = row_offset + count - 1
+            try:
+                for request in step.requests:
+                    rank = request.partition
+                    slot = per_rank[rank]
+                    if slot >= 16:
+                        raise ValueError("full prefill supports at most 16 output requests per rank")
+                    plan = replay_plan.request_plans[request_index] if replay_plan is not None else None
+                    # Decoder rows (and therefore logits and DSpark target taps)
+                    # follow replay_rows rather than the full Encoder chunk.
+                    row_offset = rows_per_rank[rank]
+                    count = plan.decoder_count if plan is not None else len(request.token_ids)
+                    if count:
+                        f["full_logit_rows"][rank, slot] = row_offset + count - 1
+                    if stage_draft:
+                        if self.topology.tp != 1:
+                            raise ValueError("DSpark prefill draft context KV requires TP1")
+                        state_slot = request.state_slot
+                        if not 0 <= state_slot < DSPARK_MAX_BATCH_PER_DP:
+                            raise ValueError("DSpark prefill state slot exceeds draft cache capacity")
+                        draft_rows = dspark_draft_context_rows(request, plan, row_offset)
+                        if draft_rows is not None:
+                            row_slice, positions = draft_rows
+                            draft_slots = (
+                                (state_slot * 3 + (positions // DSPARK_WINDOW) % 3) * DSPARK_WINDOW
+                                + (positions % DSPARK_WINDOW)
+                            )
+                            f["draft_context_slots"][rank, :, row_slice] = draft_slots.unsqueeze(0)
+                            f["draft_context_rope_cos"][rank, row_slice].copy_(cos_table[positions])
+                            f["draft_context_rope_sin"][rank, row_slice].copy_(sin_table[positions])
+                            f["draft_num_tokens"][rank, 0] += positions.numel()
+                            if row_slice.stop > draft_dirty_end[rank]:
+                                draft_dirty_end[rank] = row_slice.stop
+                    rows_per_rank[rank] += count
+                    per_rank[rank] += 1
+                    request_index += 1
+            except BaseException:
                 if stage_draft:
-                    if self.topology.tp != 1:
-                        raise ValueError("DSpark prefill draft context KV requires TP1")
-                    state_slot = request.state_slot
-                    if not 0 <= state_slot < DSPARK_MAX_BATCH_PER_DP:
-                        raise ValueError("DSpark prefill state slot exceeds draft cache capacity")
-                    draft_rows = dspark_draft_context_rows(request, plan, row_offset)
-                    if draft_rows is not None:
-                        row_slice, positions = draft_rows
-                        draft_slots = (
-                            (state_slot * 3 + (positions // DSPARK_WINDOW) % 3) * DSPARK_WINDOW
-                            + (positions % DSPARK_WINDOW)
-                        )
-                        f["draft_context_slots"][rank, :, row_slice] = draft_slots.unsqueeze(0)
-                        f["draft_context_rope_cos"][rank, row_slice].copy_(cos_table[positions])
-                        f["draft_context_rope_sin"][rank, row_slice].copy_(sin_table[positions])
-                        f["draft_num_tokens"][rank, 0] += positions.numel()
-                rows_per_rank[rank] += count
-                per_rank[rank] += 1
-                request_index += 1
+                    self._draft_dirty_end = [capacity] * world
+                raise
             return counts
 
     def full_arguments(self):
@@ -1283,7 +1393,7 @@ class PrefillMetadataResources:
             raise ValueError("full prefill staging was not allocated")
         f = self.fields
         names = {
-            "embedding": "full_embedding", "embedding_ids": "full_embedding_ids",
+            "embedding_ids": "full_embedding_ids",
             "initial_pre": "full_initial_pre", "identity_rows": "full_identity_rows",
             "counts": "full_counts", "replay_rows": "full_replay_rows",
             "logit_rows": "full_logit_rows",
@@ -1296,6 +1406,8 @@ class PrefillMetadataResources:
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
         }
+        if "full_embedding" in f:
+            names["embedding"] = "full_embedding"
         for name in (
             "engram_ids", "dspark_target_hidden", "draft_num_tokens",
             "draft_context_slots", "draft_context_rope_cos", "draft_context_rope_sin",
