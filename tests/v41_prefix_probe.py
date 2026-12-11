@@ -173,7 +173,11 @@ def install(report_dir):
             counter += 1
             torch.save({"requests": [{"id": r.request_id, "start": r.start, "end": r.end,
                                       "hit": r.shared_prefix_tokens} for r in step.requests],
-                        "logits": result.logits.detach().clone()},
+                        "logits": None if result.logits is None else result.logits.detach().clone(),
+                        "sampled_token_ids": (
+                            None if result.sampled_token_ids is None
+                            else result.sampled_token_ids.detach().clone()
+                        )},
                        destination / f"logits.{os.getpid()}.{counter}.pt")
         return result
 
@@ -216,7 +220,11 @@ def install(report_dir):
             counter += 1
             torch.save({"requests": [{"id": r.request_id, "start": r.start, "end": r.end,
                                       "hit": r.shared_prefix_tokens} for r in reqs],
-                        "logits": result.logits.detach().clone()},
+                        "logits": None if result.logits is None else result.logits.detach().clone(),
+                        "sampled_token_ids": (
+                            None if result.sampled_token_ids is None
+                            else result.sampled_token_ids.detach().clone()
+                        )},
                        destination / f"logits.{os.getpid()}.{counter}.pt")
         return result
 

@@ -129,7 +129,7 @@ def test_dspark_ping_pong_slot_isolation():
     for key in (
         "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
         "state_block_table", "attention_num_tokens", "moe_num_tokens",
-        "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+        "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
     ):
         assert slot0.workspace[key] is not slot1.workspace[key]
 
@@ -326,7 +326,9 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
             "accepted_counts", "accepted_ids", "last_sampled", "active_widths",
             "target_window_table", "target_c2a_table", "target_c1a_table", "draft_table",
             "state_block_table", "attention_num_tokens", "moe_num_tokens",
-            "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds",
+            "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
+            "mtp_token_ids_pool", "mtp_confidence_pool",
+            "mtp_logprobs_index_pool", "mtp_logprobs_pool",
         )
     }
     res._dspark_decode_arg_cache = {}
@@ -416,10 +418,14 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
     prep1 = executor.prepare_decode(model, batch1, buffer_slot=0)
     assert isinstance(prep1, V41PreparedDecode)
     assert executor.prepared_decode_requires_token(prep1) is False
-    # Stochastic sampling params staged across all 4 rows of request 0.
+    # Compact sampling params staged per request (shape [world, DECODE_BATCH]).
     slot0_ws = res.dspark_host_resources.decode_slot(0).workspace
-    assert torch.allclose(slot0_ws["sampling_temperatures"][0, :4], torch.full((4,), 0.7))
-    assert slot0_ws["sampling_top_ks"][0, :4].tolist() == [32] * 4
+    assert slot0_ws["sampling_temperatures"].shape == (4, 16)
+    assert slot0_ws["sampling_seeds"].dtype == torch.int64
+    assert torch.isclose(slot0_ws["sampling_temperatures"][0, 0], torch.tensor(0.7))
+    assert torch.isclose(slot0_ws["sampling_temperatures"][0, 1], torch.tensor(1e-5))
+    assert torch.isclose(slot0_ws["sampling_top_ps"][0, 0], torch.tensor(0.9))
+    assert int(slot0_ws["sampling_seeds"][0, 0]) == 7
 
     pending1 = executor.dispatch_prepared_decode(model, batch1, prep1)
     assert isinstance(pending1, V41PendingDecode)
@@ -1402,3 +1408,266 @@ def test_prefill_ring_heap_4096_budgets_rings_0_and_2():
     assert prefill_ring_heap(1024) == (2 * g, 2 * g, 2 * g, 2 * g)
     assert prefill_ring_heap(2048) == (2 * g, 2 * g, 2 * g, 2 * g)
     assert prefill_ring_heap(4096) == (8 * g, 4 * g, 4 * g, 2 * g)
+
+
+def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from pypto_serving.model.deepseek_v41 import resident_resources as rr
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    world, max_seq_len, width = 4, 64, 32
+    base_cos = torch.arange(max_seq_len * width, dtype=torch.float32).reshape(max_seq_len, width)
+    base_sin = base_cos + 1000.0
+    comp_cos = base_cos + 2000.0
+    comp_sin = base_cos + 3000.0
+
+    topo = SegmentTopology(dp=world, tp=1, local_capacity=16)
+    decode_meta = PrefillMetadataResources(
+        topo, max_seq_len=max_seq_len, max_requests=2, window_pages=4, c2a_pages=4, c1a_pages=4,
+        rope_tables=(base_cos, base_sin), compressed_rope_tables=(comp_cos, comp_sin),
+        allocate_rope_tables=False,
+    )
+    prefill_slot0 = PrefillMetadataResources(
+        topo, max_seq_len=max_seq_len, max_requests=2, window_pages=4, c2a_pages=4, c1a_pages=4,
+        rope_tables=(base_cos, base_sin), compressed_rope_tables=(comp_cos, comp_sin),
+        full_hidden_size=8, allocate_rope_tables=False,
+    )
+    # Intentionally allocate host RoPE on slot 1 to verify _build_arguments never overwrites device tensors.
+    prefill_slot1 = PrefillMetadataResources(
+        topo, max_seq_len=max_seq_len, max_requests=2, window_pages=4, c2a_pages=4, c1a_pages=4,
+        rope_tables=(base_cos, base_sin), compressed_rope_tables=(comp_cos, comp_sin),
+        full_hidden_size=8, allocate_rope_tables=True,
+    )
+
+    assert "full_freqs_cos" not in decode_meta.fields
+    assert "full_freqs_sin" not in decode_meta.fields
+    assert "qkv_rope_tables" not in decode_meta.fields
+    assert "full_freqs_cos" not in prefill_slot0.fields
+    assert "qkv_rope_tables" not in prefill_slot0.fields
+    assert "freqs_cos" not in prefill_slot0.full_arguments()
+    assert "freqs_sin" not in prefill_slot0.full_arguments()
+
+    class _FakeStacked:
+        def __init__(self, shape, dtype):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.worker_ids = tuple(range(shape[0]))
+            self._backing = [torch.empty(shape[1:], dtype=dtype) for _ in range(shape[0])]
+            self.shards = tuple(SimpleNamespace(data_ptr=t.data_ptr) for t in self._backing)
+
+    freed = []
+
+    class _FakeWorker:
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, dst_offset=0, worker_id=0):
+            ctypes.memmove(dst_ptr + dst_offset, src_ptr, nbytes)
+
+        def free_stacked_tensor(self, tensor):
+            freed.append(tensor)
+
+    monkeypatch.setattr(
+        rr, "alloc_device_buffer",
+        lambda worker, shape, dtype, stacked=True: _FakeStacked(shape, dtype),
+    )
+    worker = _FakeWorker()
+    rope = rr.ResidentRopeTables(
+        worker, world, max_seq_len, decode_meta.tables[""], decode_meta.compressed_tables,
+    )
+    expected_cos = torch.stack((base_cos, comp_cos), dim=0)
+    expected_sin = torch.stack((base_sin, comp_sin), dim=0)
+    expected_qkv = torch.stack(
+        (torch.cat((base_cos, base_sin), dim=-1), torch.cat((comp_cos, comp_sin), dim=-1)),
+        dim=0,
+    )
+    for rank in range(world):
+        assert torch.equal(rope.freqs_cos._backing[rank], expected_cos)
+        assert torch.equal(rope.freqs_sin._backing[rank], expected_sin)
+        assert torch.equal(rope.qkv_rope_tables._backing[rank], expected_qkv)
+
+    weights = SimpleNamespace(layout_names=(), full=lambda name: None)
+    cache = SimpleNamespace(_full={}, prefill_full_views=lambda: {})
+    decode_param_names = (
+        *rr.DecodeForwardSegment._METADATA.keys(),
+        "window_slots", "window_indices",
+        "c2a_compressed_slots", "c1a_compressed_slots", "moe_num_tokens",
+    )
+    decode_param_names = tuple(
+        name for name in decode_param_names
+        if name in ("qkv_rope_tables", "moe_num_tokens",
+                    "window_slots", "window_indices",
+                    "c2a_compressed_slots", "c1a_compressed_slots")
+        or rr.DecodeForwardSegment._METADATA.get(name) in decode_meta.fields
+    )
+    decode_args = rr.DecodeForwardSegment.bind_arguments(
+        decode_param_names, weights, cache, decode_meta, engram=None, rope=rope,
+    )
+    assert decode_args["qkv_rope_tables"] is rope.qkv_rope_tables
+
+    final = SimpleNamespace(
+        norm_weight=object(),
+        head_weight=object(),
+        host=SimpleNamespace(
+            head_weight=torch.empty((world, 8, 16)),
+            logits=torch.empty((world, 16, 16), dtype=torch.float32),
+            sampled_ids=torch.empty((world, 16, 8), dtype=torch.int32),
+        ),
+    )
+    prefill_params = (
+        *prefill_slot0.full_arguments().keys(),
+        "freqs_cos", "freqs_sin",
+        "final_norm_weight", "lm_head_weight",
+        "x_hc_out", "pre_mix_out", "logits", "sampled_ids",
+    )
+    seg = rr.PrefillForwardSegment(
+        worker, SimpleNamespace(compiled=None), prefill_params, {}, topo,
+        weights, prefill_slot0, cache, final, engram=None, rope=rope,
+    )
+    slot0_args = seg._build_arguments()
+    slot1_args = seg._build_arguments(metadata=prefill_slot1)
+    for args in (slot0_args, slot1_args):
+        assert args["freqs_cos"] is rope.freqs_cos
+        assert args["freqs_sin"] is rope.freqs_sin
+        assert args["initial_pre"] is seg._initial_pre
+        assert args["initial_pre"] is not prefill_slot0.fields["full_initial_pre"]
+        assert args["initial_pre"] is not prefill_slot1.fields["full_initial_pre"]
+    for rank in range(world):
+        assert torch.equal(
+            seg._initial_pre._backing[rank],
+            prefill_slot0.fields["full_initial_pre"][rank],
+        )
+
+    seg.close()
+    rope.close()
+    assert rope.freqs_cos in freed and rope.freqs_sin in freed and rope.qkv_rope_tables in freed
+    assert seg._initial_pre in freed
+
+
+def test_v41_prefill_device_logits_used_for_device_sampling_and_async_chunks():
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillResult, SamplingParams
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        V41ResidentResources,
+        _SAMPLING_INPUTS,
+    )
+
+    device_logits = object()
+    host_logits = torch.full((2, 16, 32), 7.0, dtype=torch.float32)
+    sampled_ids = torch.full((2, 16, 8), -1, dtype=torch.int32)
+    sampled_ids[0, 0, 0] = 19
+
+    recorded = []
+
+    class _FakePrefillSeg:
+        def __init__(self):
+            self.arguments = {name: object() for name in _SAMPLING_INPUTS}
+
+        def run(self, *, metadata=None, sampling_inputs=None, logits=None):
+            recorded.append(("run", logits, sampling_inputs is not None))
+            return object()
+
+        def submit(self, *, metadata=None, sampling_inputs=None, logits=None):
+            recorded.append(("submit", logits, sampling_inputs is not None))
+            return object()
+
+    res = object.__new__(V41ResidentResources)
+    res.closed = False
+    res._prefill_fwd = _FakePrefillSeg()
+    res._first_dispatches = set()
+    res._active_prefill_slot = 0
+    res.prefill_host = object()
+    res.prefill_hosts = (res.prefill_host,)
+    res.final = SimpleNamespace(
+        device_logits=device_logits,
+        host=SimpleNamespace(
+            logits=host_logits,
+            sampled_ids=sampled_ids,
+            sampling_temperatures=torch.zeros((2, 16), dtype=torch.float32),
+            sampling_top_ks=torch.zeros((2, 16), dtype=torch.int32),
+            sampling_top_ps=torch.zeros((2, 16), dtype=torch.float32),
+            sampling_seeds=torch.zeros((2, 16), dtype=torch.int32),
+            sampling_positions=torch.zeros((2, 16), dtype=torch.int32),
+        ),
+    )
+    res._output_rows = SimpleNamespace(locations=((0, 0),))
+
+    # 1. Device-sampled prefill passes device_logits and finish_step returns logits=None.
+    sampled_step = SimpleNamespace(
+        phase="prefill",
+        requests=(SimpleNamespace(request_id="r0", end=4),),
+        sampling_params={"r0": SamplingParams(temperature=0.0, top_p=1.0)},
+        terminal_prefill=(True,),
+    )
+    res._step = sampled_step
+    res.run_prefill_fwd(sampled_step)
+    assert recorded[-1] == ("run", device_logits, True)
+    assert (host_logits == 7.0).all()
+    out = res.finish_step(None, sampled_step)
+    assert isinstance(out, PrefillResult)
+    assert out.logits is None
+    assert out.sampled_token_ids.tolist() == [19]
+
+    # V41ModelRunner._finish_step accepts device-sampled PrefillResult with logits=None.
+    runner = object.__new__(V41ModelRunner)
+    runner.bindings = SimpleNamespace(output=lambda state, step, resources: out)
+    runner.resources = res
+    assert runner._finish_step(None, sampled_step) is out
+
+    # 2. Async non-terminal prefill passes device_logits and skips zeroing host_logits.
+    async_step = SimpleNamespace(
+        phase="prefill",
+        requests=(SimpleNamespace(request_id="r0", end=4),),
+        sampling_params={},
+        terminal_prefill=(False,),
+    )
+    res._step = async_step
+    res.submit_prefill_fwd(async_step, buffer_slot=0)
+    assert recorded[-1] == ("submit", device_logits, False)
+    assert (host_logits == 7.0).all()
+
+    # 3. Host-logits prefill (no sampling_params) binds host.logits and zeroes it before dispatch.
+    res.run_prefill_fwd(async_step)
+    assert recorded[-1] == ("run", None, False)
+    assert (host_logits == 0.0).all()
+
+
+def test_v41_stage_full_stage1_matches_stage0_without_duplicate_main_plan_builds():
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology(dp=4, tp=1, local_capacity=256)
+    rope = (torch.ones(512, 32, dtype=torch.float32), torch.zeros(512, 32, dtype=torch.float32))
+    pages = {"window": (5, 2, 9), "c2a": (5, 2, 9), "c1a": (5, 2, 9)}
+
+    # Unbounded (replay_plan=None): stage 1 copies stage 0 SWA & main plans identically.
+    meta_unbounded = PrefillMetadataResources(
+        topo, max_seq_len=512, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=rope, compressed_rope_tables=rope, full_hidden_size=16,
+        bounded_decoder_replay=False, allocate_rope_tables=False,
+    )
+    ledger = RequestLedger(max_requests=4, max_seq_len=512, partitions=4, sliding_groups=("window",))
+    step = ledger.begin_prefill([("r1", 0, 0, tuple(range(200)), 200, pages)])
+    meta_unbounded.stage_full(step, None)
+    assert torch.equal(
+        meta_unbounded.fields["full_window_slots"][:, 1],
+        meta_unbounded.fields["full_window_slots"][:, 0],
+    )
+    assert torch.equal(
+        meta_unbounded.fields["full_window_indices"][:, 1],
+        meta_unbounded.fields["full_window_indices"][:, 0],
+    )
+    assert torch.equal(meta_unbounded._history_slots_view[:, 1], meta_unbounded._history_slots_view[:, 0])
+    assert torch.equal(meta_unbounded._main_slots_view[:, 1], meta_unbounded._main_slots_view[:, 0])
+    assert torch.equal(meta_unbounded._main_map_view[:, 1], meta_unbounded._main_map_view[:, 0])
+
+    # Bounded replay where decoder is active: stage 1 main plan still matches stage 0.
+    meta_bounded = PrefillMetadataResources(
+        topo, max_seq_len=512, max_requests=4, window_pages=16, c2a_pages=16, c1a_pages=16,
+        rope_tables=rope, compressed_rope_tables=rope, full_hidden_size=16,
+        bounded_decoder_replay=True, allocate_rope_tables=False,
+    )
+    meta_bounded.stage_full(step, None)
+    assert torch.equal(meta_bounded._main_slots_view[:, 1], meta_bounded._main_slots_view[:, 0])
+    assert torch.equal(meta_bounded._main_map_view[:, 1], meta_bounded._main_map_view[:, 0])

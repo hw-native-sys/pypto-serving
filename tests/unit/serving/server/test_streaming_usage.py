@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -169,6 +170,37 @@ def test_stream_completion_terminal_usage_chunk():
     for c in delta_chunks:
         assert c.get("usage") is None, f"Intermediate chunk has usage: {c}"
 
+
+def test_decode_chunk_intervals_use_request_frames_and_each_hosts_clock(monkeypatch, caplog):
+    from examples.pd_eplb_check import decode_chunk_intervals
+
+    monkeypatch.setenv("PYPTO_SERVING_DECODE_METRICS_DIR", "enabled")
+    caplog.set_level(logging.INFO, logger="pypto_serving.serving.server.server")
+    server = _make_server([
+        TokenOutput(text="one", token_id=1, completion_tokens=1),
+        TokenOutput(text="one", token_id=2, completion_tokens=2),
+        TokenOutput(text="one two", token_id=3, completion_tokens=4),
+        TokenOutput(text="one two three", token_id=4, completion_tokens=7,
+                    finished=True, finish_reason="FINISHED_EOS"),
+    ])
+
+    async def consume():
+        return [frame async for frame in server._stream_completion("req-7", "x", GenerateConfig(), "model")]
+
+    asyncio.run(consume())
+    (record,) = [r for r in caplog.records if "[decode-stream]" in r.getMessage()]
+    request_id, times = record.args
+    assert request_id == "req-7" and len(times) == 3
+    pause = f"[eplb] maintenance role=decode start_ns={times[0]} end_ns={times[1]}"
+    # Large cross-host clock offset and independently delayed network delivery.
+    start = 10**18
+    responses = [dict(id="req-7", chunk_times_ns=[start, start + 3_000_000_000, start + 4_000_000_000]),
+                 dict(id="unknown", chunk_times_ns=[start, start + 7])]
+    result = decode_chunk_intervals(responses, f"{pause}\n{record.getMessage()}")
+    assert result["client"]["during_maintenance"]["p99"] == 3
+    assert result["client"]["outside_maintenance"]["p99"] == 1
+    assert result["client"]["unmatched"]["count"] == 1
+    assert result["decode"]["during_maintenance"]["p99"] == (times[1] - times[0]) / 1e9
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("chat", [False, True])

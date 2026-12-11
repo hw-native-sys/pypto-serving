@@ -439,20 +439,15 @@ def _add_eplb_args(ta: TaskArgs, runner: DSparkModelRunner) -> None:
 # staging buffers, the output collapse and device LM head, and the
 # greedy-sampled ids.
 _PREFILL_TENSOR_ORDER = (
-    "x_hc",
     "query_start_loc",
     "state_checkpoint_ends",
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
     "wq_a", "wq_b", "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv",
-    "kv_cache", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
-    "hca_cmp_kv", "csa_cmp_kv",
+    "attn_sink", "wo_a", "wo_b", "wo_b_scale",
     "hca_cmp_wkv", "hca_cmp_wgate", "hca_cmp_ape", "hca_cmp_norm_w",
-    "hca_compress_state",
     "csa_cmp_wkv", "csa_cmp_wgate", "csa_cmp_ape", "csa_cmp_norm_w",
-    "csa_compress_state",
     "csa_hadamard_idx", "csa_idx_wq_b", "csa_idx_wq_b_scale", "csa_weights_proj",
     "csa_inner_wkv", "csa_inner_wgate", "csa_inner_ape", "csa_inner_norm_w",
-    "csa_inner_compress_state", "idx_kv_cache", "idx_kv_scale",
     "hca_compress_state_block_table", "csa_compress_state_block_table",
     "csa_inner_compress_state_block_table",
     "swa_freqs_cos", "swa_freqs_sin",
@@ -470,43 +465,42 @@ _PREFILL_TENSOR_ORDER = (
     "routed_w2", "routed_w2_scale",
     "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale",
     "shared_w2", "shared_w2_scale",
-    "o_proj_wo_a_full", "o_proj_wo_b_full",
-    "attn_stage", "x_mixed", "post_ffn", "comb_ffn", "ffn_out",
     "hc_head_fn", "hc_head_scale", "hc_head_base",
-    "final_norm_w", "lm_head_weight", "logit_row_indices",
-    "dspark_target_hidden", "x_out", "logits", "grammar_mask", "sampled_ids",
+    "final_norm_w", "lm_head_weight", "logit_row_indices", "grammar_mask",
+    "x_hc", "kv_cache", "hca_cmp_kv", "csa_cmp_kv",
+    "hca_compress_state", "csa_compress_state", "csa_inner_compress_state",
+    "idx_kv_cache", "idx_kv_scale",
+    "attn_stage", "o_proj_wo_a_full", "o_proj_wo_b_full",
+    "x_mixed", "post_ffn", "comb_ffn", "ffn_out",
+    "dspark_target_hidden", "x_out", "logits", "sampled_ids",
 )
 
 # Argument order for the packed ``l3_decode_fwd`` kernel (pypto-lib
-# decode_fwd.py): the weight bank and replicated pools, the split
-# local/group-row RoPE and position tables, the three attention families'
-# pre-lowered metadata, the router and experts, the recurrent HC staging
-# buffers, and the greedy-sampled ids.
+# decode_fwd.py): read-only weight banks, RoPE/position tables, and pre-lowered
+# metadata first, followed by writable cache pools, recurrent HC staging
+# buffers, and output tensors.
 _DECODE_TENSOR_ORDER = (
     "embed_weight",
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
     "wq_a", "wq_b", "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv",
-    "raw_kv_pool",
     "freqs_cos", "freqs_sin",
     "compressed_freqs_cos", "compressed_freqs_sin",
     "swa_slot_mapping", "swa_indices", "swa_lens",
     "position_ids_local", "position_ids",
     "csa_cmp_freqs_cos", "csa_cmp_freqs_sin",
     "csa_cmp_wkv", "csa_cmp_wgate", "csa_cmp_ape", "csa_cmp_norm_w",
-    "csa_compress_state", "csa_compress_state_block_table",
+    "csa_compress_state_block_table",
     "csa_idx_wq_b", "csa_idx_wq_b_scale", "csa_weights_proj", "csa_hadamard_idx",
     "csa_inner_wkv", "csa_inner_wgate", "csa_inner_ape", "csa_inner_norm_w",
-    "csa_inner_compress_state", "csa_inner_compress_state_block_table",
-    "csa_cmp_kv", "csa_cmp_block_table",
-    "csa_idx_kv_cache", "csa_idx_kv_scale", "csa_idx_block_table",
+    "csa_inner_compress_state_block_table",
+    "csa_cmp_block_table", "csa_idx_block_table",
     "csa_ori_slot_mapping", "csa_window_swa_indices", "csa_window_swa_lens",
     "csa_cmp_slot_mapping", "csa_idx_slot_mapping",
     "csa_state_slot_mapping", "csa_inner_state_slot_mapping",
     "csa_kv_seq_lens",
     "hca_cmp_freqs_cos", "hca_cmp_freqs_sin",
     "hca_cmp_wkv", "hca_cmp_wgate", "hca_cmp_ape", "hca_cmp_norm_w",
-    "hca_compress_state", "hca_compress_state_block_table",
-    "hca_cmp_kv", "hca_cmp_block_table",
+    "hca_compress_state_block_table", "hca_cmp_block_table",
     "hca_ori_slot_mapping", "hca_window_swa_indices", "hca_window_swa_lens",
     "hca_cmp_slot_mapping", "hca_state_slot_mapping",
     "hca_kv_seq_lens",
@@ -519,23 +513,24 @@ _DECODE_TENSOR_ORDER = (
     "routed_w2", "routed_w2_scale",
     "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale",
     "shared_w2", "shared_w2_scale",
-    "hidden_workspace", "x_ping", "x_pong",
-    "x_attn_active", "x_moe_next",
-    "pre_hc_hidden_out", "dspark_target_hidden", "x_out", "logits",
-    "grammar_mask", "sampled_ids",
+    "grammar_mask",
+    "raw_kv_pool", "csa_compress_state", "csa_inner_compress_state",
+    "csa_cmp_kv", "csa_idx_kv_cache", "csa_idx_kv_scale",
+    "hca_compress_state", "hca_cmp_kv",
+    "x_ping", "x_pong", "x_attn_active", "x_moe_next",
+    "hidden_workspace", "pre_hc_hidden_out", "dspark_target_hidden",
+    "x_out", "logits", "sampled_ids",
 )
 
 _FUSED_DECODE_TENSOR_ORDER = (
-    *_DECODE_TENSOR_ORDER[:-1], "valid_draft_counts", _DECODE_TENSOR_ORDER[-1],
+    *_DECODE_TENSOR_ORDER[:-18], "valid_draft_counts", *_DECODE_TENSOR_ORDER[-18:],
 )
 
 # Argument order for the speculative drafter (pypto-lib dspark_drafter.py,
-# ``l3_dspark_drafter``): the backbone hidden tap and its projection, the
-# per-request state selectors, the group context/query metadata, the six
-# per-use rope row tables, the three-layer weight banks, the drafter-private
-# SWA pools, and the head outputs.
+# ``l3_dspark_drafter``): read-only hidden tap, weights, metadata, and RoPE
+# tables first, followed by writable drafter KV pools and head outputs.
 _DRAFTER_TENSOR_ORDER = (
-    "target_hidden", "initial_hidden", "intermediate_hidden",
+    "target_hidden",
     "main_proj_weight", "main_norm_weight",
     "num_sampled", "last_sampled", "next_prefill_tokens",
     "embedding_weight",
@@ -547,7 +542,7 @@ _DRAFTER_TENSOR_ORDER = (
     "query_group_freqs_cos", "query_group_freqs_sin",
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
     "wq_a", "wq_b", "wq_b_scale", "wkv", "gamma_cq", "gamma_ckv",
-    "kv_caches", "attn_sink", "wo_a", "wo_b", "wo_b_scale",
+    "attn_sink", "wo_a", "wo_b", "wo_b_scale",
     "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn_norm_w",
     "gate_w", "gate_bias", "tid2eid",
     "routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale",
@@ -555,7 +550,7 @@ _DRAFTER_TENSOR_ORDER = (
     "shared_w1", "shared_w1_scale", "shared_w3", "shared_w3_scale",
     "shared_w2", "shared_w2_scale",
     "hc_head_fn", "hc_head_scale", "hc_head_base",
-    "head_hidden",
+    "kv_caches", "initial_hidden", "intermediate_hidden", "head_hidden",
 )
 
 # Per-dispatch dynamic extents: B_DYN over the uniform padded batch and

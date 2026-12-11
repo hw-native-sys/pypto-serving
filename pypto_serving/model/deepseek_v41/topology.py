@@ -141,24 +141,39 @@ class SegmentTopology:
         return attention, local
 
 
+SAMPLING_EPS = 1e-5
+
 _SAMPLING_INPUTS = (
     "sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds", "sampling_positions",
 )
 
 
+def _encode_sampling_seed(request_id: str, seed: int | None) -> int:
+    """Encode an unsigned 64-bit sampling seed into its signed INT64 bit pattern."""
+    raw = zlib.crc32(request_id.encode()) if seed is None else int(seed)
+    u64 = raw & 0xFFFFFFFFFFFFFFFF
+    return u64 - (1 << 64) if u64 >= (1 << 63) else u64
+
+
 def _stage_sampling(inputs, rank, rows, request_id, params, *, position, width, vocab_size,
-                    include_positions: bool = True):
-    """Bind the same policy and position-keyed draws for prefill and decode."""
-    if params.temperature <= 0.0:
-        return
-    seed = zlib.crc32(request_id.encode()) if params.seed is None else params.seed
-    top_k = params.top_k if params.top_k is not None and params.top_k > 0 else vocab_size
-    inputs["sampling_temperatures"][rank, rows].fill_(max(params.temperature, 1e-5))
-    inputs["sampling_top_ks"][rank, rows].fill_(min(top_k, vocab_size))
-    inputs["sampling_top_ps"][rank, rows].fill_(params.top_p)
-    inputs["sampling_seeds"][rank, rows].fill_(int(seed) & 0x3FFFFFFF)
+                    include_positions: bool = True, include_top_k: bool = True):
+    """Bind the same compact sampling policy and position-keyed draws for prefill and decode."""
     if include_positions:
         inputs["sampling_positions"][rank, rows] = torch.arange(position, position + width, dtype=torch.int32)
+    if params.temperature < SAMPLING_EPS:
+        inputs["sampling_temperatures"][rank, rows].fill_(SAMPLING_EPS)
+        if include_top_k:
+            inputs["sampling_top_ks"][rank, rows].fill_(-1)
+        inputs["sampling_top_ps"][rank, rows].fill_(1.0)
+        inputs["sampling_seeds"][rank, rows].zero_()
+        return
+    seed = _encode_sampling_seed(request_id, params.seed)
+    inputs["sampling_temperatures"][rank, rows].fill_(params.temperature)
+    if include_top_k:
+        top_k = params.top_k if params.top_k is not None and params.top_k > 0 else -1
+        inputs["sampling_top_ks"][rank, rows].fill_(min(top_k, vocab_size) if top_k > 0 else -1)
+    inputs["sampling_top_ps"][rank, rows].fill_(params.top_p)
+    inputs["sampling_seeds"][rank, rows].fill_(seed)
 
 
 _LOG = logging.getLogger(__name__)

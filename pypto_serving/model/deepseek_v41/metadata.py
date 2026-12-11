@@ -846,7 +846,8 @@ class PrefillMetadataResources:
     def __init__(self, topology, *, max_seq_len, max_requests, window_pages,
                  c2a_pages, c1a_pages, rope_tables, compressed_rope_tables,
                  full_hidden_size=None, dspark_hidden_size=None, engram_k=6144,
-                 dspark_prefill=False, bounded_decoder_replay=False):
+                 dspark_prefill=False, bounded_decoder_replay=False,
+                 allocate_rope_tables=True):
         if any(type(value) is not int or value <= 0 for value in
                (max_seq_len, max_requests, window_pages, c2a_pages, c1a_pages)):
             raise ValueError("prefill metadata capacities must be positive integers")
@@ -857,6 +858,7 @@ class PrefillMetadataResources:
                     or pair[0].shape != pair[1].shape):
                 raise ValueError("prefill requires lib FP32 RoPE tables covering the model context")
         self.topology = topology
+        self.max_seq_len = max_seq_len
         self.max_requests = max_requests
         self.window_pages = window_pages
         self.window_scratch_base = None
@@ -910,19 +912,21 @@ class PrefillMetadataResources:
                     world, max_requests, 1,
                 )
         self.tables = {"": rope_tables}
-        for suffix, base, compressed in zip(("cos", "sin"), rope_tables,
-                                             compressed_rope_tables):
-            tables = shared("full_freqs_" + suffix,
-                            (world, 2, max_seq_len, width), torch.float32)
-            tables[:, 0].copy_(base[:max_seq_len])
-            tables[:, 1].copy_(compressed[:max_seq_len])
-        qkv_rope = shared("qkv_rope_tables", (world, 2, max_seq_len, 2 * width), torch.float32)
-        qkv_rope[:, 0].copy_(torch.cat(
-            (rope_tables[0][:max_seq_len], rope_tables[1][:max_seq_len]), dim=-1,
-        ))
-        qkv_rope[:, 1].copy_(torch.cat(
-            (compressed_rope_tables[0][:max_seq_len], compressed_rope_tables[1][:max_seq_len]), dim=-1,
-        ))
+        self.compressed_tables = compressed_rope_tables
+        if allocate_rope_tables:
+            for suffix, base, compressed in zip(("cos", "sin"), rope_tables,
+                                                 compressed_rope_tables):
+                tables = shared("full_freqs_" + suffix,
+                                (world, 2, max_seq_len, width), torch.float32)
+                tables[:, 0].copy_(base[:max_seq_len])
+                tables[:, 1].copy_(compressed[:max_seq_len])
+            qkv_rope = shared("qkv_rope_tables", (world, 2, max_seq_len, 2 * width), torch.float32)
+            qkv_rope[:, 0].copy_(torch.cat(
+                (rope_tables[0][:max_seq_len], rope_tables[1][:max_seq_len]), dim=-1,
+            ))
+            qkv_rope[:, 1].copy_(torch.cat(
+                (compressed_rope_tables[0][:max_seq_len], compressed_rope_tables[1][:max_seq_len]), dim=-1,
+            ))
         shared("decode_window_slots", (world, tokens), torch.int32, -1)
         if full_hidden_size is not None:
             shared("full_embedding", (world, tokens, full_hidden_size), torch.bfloat16)
@@ -1089,7 +1093,8 @@ class PrefillMetadataResources:
                     raise RuntimeError("decoder replay row count disagrees with stage metadata")
                 if rows:
                     f["full_replay_rows"][rank, :decoder_count] = torch.tensor(rows, dtype=torch.int32)
-            for stage in range(2):
+            stages_to_copy = (0,) if replay_plan is not None else (0, 1)
+            for stage in stages_to_copy:
                 f["full_position_ids"][:, stage].copy_(f["c2a_position_ids"])
                 f["full_window_slots"][:, stage].copy_(f["window_slots"])
                 f["full_window_indices"][:, stage].copy_(f["window_indices"])
@@ -1207,32 +1212,48 @@ class PrefillMetadataResources:
             self._main_map_view = storage.view(-1)[:world * 2 * 2 * rows].view(world, 2, 2, rows)
             self._main_map_view.fill_(-1)
             for dp_rank in range(self.topology.dp):
+                enc_active_mask = tuple(bool(c) for c in stage_specs[(dp_rank, 0)][0])
                 for stage in (0, 1):
                     q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
                     active_stage = any(q_lens)
+                    same_as_stage0 = stage == 1 and replay_plan is None
+                    same_main_as_stage0 = (
+                        stage == 1
+                        and active_stage
+                        and tuple(bool(c) for c in q_lens) == enc_active_mask
+                    )
                     for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
                         if not active_stage:
                             f["full_window_slots"][rank, stage].fill_(-1)
                             f["full_window_indices"][rank, stage].fill_(-1)
                             continue
-                        _prefill_store_tail_inplace(
-                            f["full_window_slots"][rank, stage], q_lens, window=128,
-                        )
-                        _make_prefill_swa_plan(
-                            f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
-                            indices_out=f["full_window_indices"][rank, stage],
-                            history_out=self._history_slots_view[rank, stage],
-                        )
-                        for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
-                            _fill_prefill_main_plan(
-                                self._main_slots_view[rank, stage, family_idx],
-                                self._main_map_view[rank, stage, family_idx],
-                                query_lens=q_lens,
-                                end_positions=end_positions,
-                                block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
-                                ratio=ratio,
-                                pre_filled=True,
+                        if same_as_stage0:
+                            f["full_window_slots"][rank, 1].copy_(f["full_window_slots"][rank, 0])
+                            f["full_window_indices"][rank, 1].copy_(f["full_window_indices"][rank, 0])
+                            self._history_slots_view[rank, 1].copy_(self._history_slots_view[rank, 0])
+                        else:
+                            _prefill_store_tail_inplace(
+                                f["full_window_slots"][rank, stage], q_lens, window=128,
                             )
+                            _make_prefill_swa_plan(
+                                f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
+                                indices_out=f["full_window_indices"][rank, stage],
+                                history_out=self._history_slots_view[rank, stage],
+                            )
+                        if same_main_as_stage0:
+                            self._main_slots_view[rank, 1].copy_(self._main_slots_view[rank, 0])
+                            self._main_map_view[rank, 1].copy_(self._main_map_view[rank, 0])
+                        else:
+                            for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
+                                _fill_prefill_main_plan(
+                                    self._main_slots_view[rank, stage, family_idx],
+                                    self._main_map_view[rank, stage, family_idx],
+                                    query_lens=q_lens,
+                                    end_positions=end_positions,
+                                    block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
+                                    ratio=ratio,
+                                    pre_filled=True,
+                                )
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
             if stage_draft:
@@ -1287,8 +1308,7 @@ class PrefillMetadataResources:
             "initial_pre": "full_initial_pre", "identity_rows": "full_identity_rows",
             "counts": "full_counts", "replay_rows": "full_replay_rows",
             "logit_rows": "full_logit_rows",
-            "position_ids": "full_position_ids", "freqs_cos": "full_freqs_cos",
-            "freqs_sin": "full_freqs_sin", "window_slots": "full_window_slots",
+            "position_ids": "full_position_ids", "window_slots": "full_window_slots",
             "window_indices": "full_window_indices",
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
@@ -1296,6 +1316,9 @@ class PrefillMetadataResources:
             "c1a_compressed_slots": "c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
         }
+        if "full_freqs_cos" in f and "full_freqs_sin" in f:
+            names["freqs_cos"] = "full_freqs_cos"
+            names["freqs_sin"] = "full_freqs_sin"
         for name in (
             "engram_ids", "dspark_target_hidden", "draft_num_tokens",
             "draft_context_slots", "draft_context_rope_cos", "draft_context_rope_sin",

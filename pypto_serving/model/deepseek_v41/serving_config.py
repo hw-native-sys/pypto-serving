@@ -102,7 +102,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         runtime=replace(
             runtime,
             chip_runtime="host_build_graph",
-            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [8 << 30, 0, 0, 0],
+            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [4 << 30, 0, 0, 0],
             kv_cache_groups=groups,
             max_batch_size=global_max_seqs,
             max_num_batched_tokens=step_tokens,

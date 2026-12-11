@@ -13,7 +13,7 @@ from pypto_serving.model.common.eplb.abi import EplbAbiSpec
 from pypto_serving.model.common.eplb.abi import validate_kernel_contract as validate_contract
 from pypto_serving.model.common.eplb.state import Placement
 
-EPLB_ABI_VERSION = 1
+EPLB_ABI_VERSION = 2
 
 DSPARK_EPLB_ABI = EplbAbiSpec(
     version=EPLB_ABI_VERSION,

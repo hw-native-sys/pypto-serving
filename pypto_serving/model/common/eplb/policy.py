@@ -12,12 +12,92 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
 
 import numpy as np
 
 from pypto_serving.config.types import EplbConfig
 from .plan import RebalancePlan, layer_move_plan, validate_plan
 from .state import Placement
+
+logger = logging.getLogger(__name__)
+
+
+def _maximum_overlap_assignment(overlap: np.ndarray) -> np.ndarray:
+    """Return the maximum-weight square assignment with deterministic ties."""
+    size = overlap.shape[0]
+    if overlap.shape != (size, size):
+        raise ValueError("Rank overlap must be square")
+    # The diagonal bonus only resolves ties. Scaling the primary weight by
+    # size + 1 keeps one additional retained slot more valuable than every
+    # possible diagonal tie.
+    weights = overlap.astype(np.int64) * (size + 1)
+    weights[np.arange(size), np.arange(size)] += 1
+    potentials_left = np.zeros(size + 1, dtype=np.int64)
+    potentials_right = np.zeros(size + 1, dtype=np.int64)
+    matched = np.zeros(size + 1, dtype=np.int64)
+    for row in range(1, size + 1):
+        matched[0] = row
+        column = 0
+        predecessor = np.zeros(size + 1, dtype=np.int64)
+        distances = np.full(size + 1, np.iinfo(np.int64).max, dtype=np.int64)
+        used = np.zeros(size + 1, dtype=np.bool_)
+        while True:
+            used[column] = True
+            source = matched[column]
+            delta = np.iinfo(np.int64).max
+            next_column = 0
+            for candidate in range(1, size + 1):
+                if used[candidate]:
+                    continue
+                distance = -weights[source - 1, candidate - 1] - potentials_left[source] - potentials_right[candidate]
+                if distance < distances[candidate]:
+                    distances[candidate] = distance
+                    predecessor[candidate] = column
+                if distances[candidate] < delta:
+                    delta = distances[candidate]
+                    next_column = candidate
+            for candidate in range(size + 1):
+                if used[candidate]:
+                    potentials_left[matched[candidate]] += delta
+                    potentials_right[candidate] -= delta
+                else:
+                    distances[candidate] -= delta
+            column = next_column
+            if matched[column] == 0:
+                break
+        while True:
+            previous = predecessor[column]
+            matched[column] = matched[previous]
+            column = previous
+            if column == 0:
+                break
+    assignment = np.empty(size, dtype=np.int64)
+    for column in range(1, size + 1):
+        assignment[matched[column] - 1] = column - 1
+    return assignment
+
+
+def _retain_rank_slots(old: np.ndarray, target: np.ndarray, ranks: int) -> np.ndarray:
+    """Reorder target rank groups and slots to minimize physical slot changes."""
+    slots = len(old) // ranks
+    old_rows = old.reshape(ranks, slots)
+    target_rows = target.reshape(ranks, slots)
+    overlap = np.zeros((ranks, ranks), dtype=np.int64)
+    for old_rank in range(ranks):
+        for target_rank in range(ranks):
+            overlap[old_rank, target_rank] = len(
+                set(old_rows[old_rank].tolist()) & set(target_rows[target_rank].tolist())
+            )
+    assignment = _maximum_overlap_assignment(overlap)
+    retained = np.empty_like(target_rows)
+    for old_rank, target_rank in enumerate(assignment):
+        old_row = old_rows[old_rank]
+        target_row = set(target_rows[target_rank].tolist())
+        remaining = iter(value for value in target_rows[target_rank].tolist() if value not in old_row)
+        for slot, value in enumerate(old_row):
+            retained[old_rank, slot] = value if value in target_row else next(remaining)
+    return retained.reshape(-1)
 
 
 def objective(history: np.ndarray, mapping: np.ndarray, ranks: int) -> float:
@@ -125,7 +205,7 @@ def balance_layer(history: np.ndarray, old: np.ndarray, *, ranks: int) -> np.nda
             index = rank * slots + slot
             if result[index] == -1:
                 result[index] = next(remaining)
-    return result
+    return _retain_rank_slots(old, result, ranks)
 
 
 def plan_rebalance(base: Placement, history: np.ndarray, config: EplbConfig,
@@ -139,11 +219,14 @@ def plan_rebalance(base: Placement, history: np.ndarray, config: EplbConfig,
     if not history.any():
         return None
     scoring = history if config.policy == "temporal_greedy" else history.sum(axis=0, keepdims=True)
-    layer_limit = config.max_layers_per_rebalance
-    if base.generation == 0 and config.first_rebalance_layers > layer_limit:
-        # The first plan starts from the naive initial layout; cover more layers
-        # once so the remaining plans do not each pay another maintenance pause.
-        layer_limit = min(config.first_rebalance_layers, base.layers)
+    layer_limit = config.max_layers_per_rebalance or base.layers
+    if base.generation == 0 and config.first_rebalance_layers:
+        # A configured first-plan budget overrides the all-layer default or
+        # expands an explicit regular budget.
+        if config.max_layers_per_rebalance is None:
+            layer_limit = min(config.first_rebalance_layers, base.layers)
+        elif config.first_rebalance_layers > layer_limit:
+            layer_limit = min(config.first_rebalance_layers, base.layers)
     candidates = []
     before_costs = [objective(scoring[:, layer], base.physical_to_logical[layer], base.ranks)
                     for layer in range(base.layers)]
@@ -153,8 +236,8 @@ def plan_rebalance(base: Placement, history: np.ndarray, config: EplbConfig,
     total_loads = scoring.sum(axis=2).sum(axis=0)
     slack = np.finfo(np.float64).eps * total_loads * (base.logical_experts + base.ranks + 4)
     upper_gains = np.maximum(np.asarray(before_costs) - total_loads / base.ranks, 0) + slack
-    order = sorted(range(base.layers), key=lambda layer: (-upper_gains[layer], layer))
-    for layer in order:
+    searched = 0
+    for layer in range(base.layers):
         if layer in blocked_layers:
             # Recently migrated; let the layout settle before touching it again.
             continue
@@ -163,63 +246,51 @@ def plan_rebalance(base: Placement, history: np.ndarray, config: EplbConfig,
         # high-throughput workloads without changing candidate admission.
         if upper_gains[layer] < before_costs[layer] * config.min_relative_gain:
             continue
-        remaining_bytes = config.max_migration_bytes
-        selected = []
-        for candidate in sorted(candidates, key=lambda item: (-item[0], item[1])):
-            payload = int(np.count_nonzero(base.physical_to_logical[candidate[1]] != candidate[2])) * expert_bytes
-            if payload <= remaining_bytes:
-                selected.append(candidate)
-                remaining_bytes -= payload
-                if len(selected) == layer_limit:
-                    break
-        if len(selected) == layer_limit and upper_gains[layer] < selected[-1][0]:
-            break
         old = base.physical_to_logical[layer]
         loads = scoring[:, layer]
         if not loads.any():
             continue
+        searched += 1
         new = balance_layer(loads, old, ranks=base.ranks)
         before = before_costs[layer]
         gain = before - objective(loads, new, base.ranks)
         if gain > 0 and gain / before >= config.min_relative_gain:
-            candidates.append((gain, layer, new))
+            payload = int(np.count_nonzero(old != new)) * expert_bytes
+            candidates.append((gain, payload, layer, new))
+    logger.info("[eplb] search base_generation=%d searched_layers=%d candidates=%d",
+                base.generation, searched, len(candidates))
     mapping = base.physical_to_logical.copy()
-    moves = []
+    selected = []
     accepted_gain = 0.0
     used_bytes = 0
 
     def efficiency(candidate):
-        gain, layer, new = candidate
-        payload = int(np.count_nonzero(base.physical_to_logical[layer] != new)) * expert_bytes
+        gain, payload, layer, _ = candidate
         # Maintenance pause grows with the migrated payload, so prefer the layer
         # that returns the most predicted gain per migrated byte. Raw gain breaks
         # ties (and stays first when expert_bytes is unknown).
         return (-(gain / max(1, payload)), -gain, layer)
 
-    for gain, layer, new in sorted(candidates, key=efficiency):
-        if len(moves) >= layer_limit:
+    for gain, payload, layer, new in sorted(candidates, key=efficiency):
+        if len(selected) >= layer_limit:
             break
-        trial_map = mapping.copy()
-        trial_map[layer] = new
-        trial = Placement.from_map(trial_map, logical_experts=base.logical_experts,
-                                   ranks=base.ranks, generation=base.generation + 1)
-        move = layer_move_plan(base, trial, layer, expert_bytes=expert_bytes)
-        if used_bytes + move.payload_bytes > config.max_migration_bytes:
+        if used_bytes + payload > config.max_migration_bytes:
             continue
-        mapping = trial_map
-        moves.append(move)
-        used_bytes += move.payload_bytes
+        mapping[layer] = new
+        selected.append(layer)
+        used_bytes += payload
         accepted_gain += gain
-    if not moves:
+    if not selected:
         return None
     target = Placement.from_map(mapping, logical_experts=base.logical_experts,
                                 ranks=base.ranks, generation=base.generation + 1)
+    moves = tuple(layer_move_plan(base, target, layer, expert_bytes=expert_bytes) for layer in selected)
     target_cost = sum(objective(scoring[:, layer], target.physical_to_logical[layer], base.ranks)
                       for layer in range(base.layers))
     mean_peak = target_cost / (scoring.shape[0] * base.layers)
     mean_load = float(scoring.sum() / (scoring.shape[0] * base.layers * base.ranks))
     target_balance = mean_load / mean_peak if mean_peak > 0 else None
-    plan = RebalancePlan(base.generation, target, tuple(moves), accepted_gain / old_cost,
+    plan = RebalancePlan(base.generation, target, moves, accepted_gain / old_cost,
                          target_balance=target_balance)
     validate_plan(base, plan, expert_bytes=expert_bytes, max_layers=layer_limit,
                   max_migration_bytes=config.max_migration_bytes)

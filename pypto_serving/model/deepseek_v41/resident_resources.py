@@ -55,6 +55,7 @@ from .metadata import (
 from .topology import (
     LayerState,
     MissingCompositeInterface,
+    SAMPLING_EPS,
     SegmentTopology,
     _LOG,
     _SAMPLING_INPUTS,
@@ -152,6 +153,69 @@ def bind_routed_weight_panels(worker, program, param_names, arguments):
     return result
 
 
+def _copy_stacked_host_to_device(worker, host: torch.Tensor, device) -> None:
+    if device is host or not hasattr(device, "shards"):
+        return
+    for rank, shard in enumerate(device.shards):
+        destination = shard.data_ptr
+        if callable(destination):
+            destination = destination()
+        rank_host = host[rank].contiguous()
+        worker.copy_to(
+            destination, rank_host.data_ptr(),
+            rank_host.numel() * rank_host.element_size(), dst_offset=0,
+            worker_id=device.worker_ids[rank],
+        )
+
+
+class ResidentRopeTables:
+    """Keep shared V4.1 target RoPE cos/sin tables resident on every rank."""
+
+    def __init__(self, worker, world: int, max_seq_len: int,
+                 rope_tables, compressed_rope_tables):
+        self.worker = worker
+        self._owned = []
+        width = rope_tables[0].shape[1]
+        shape = (world, 2, max_seq_len, width)
+        base_cos = rope_tables[0][:max_seq_len]
+        base_sin = rope_tables[1][:max_seq_len]
+        comp_cos = compressed_rope_tables[0][:max_seq_len]
+        comp_sin = compressed_rope_tables[1][:max_seq_len]
+        try:
+            self.freqs_cos = self._upload(shape, base_cos, comp_cos)
+            self.freqs_sin = self._upload(shape, base_sin, comp_sin)
+            self.qkv_rope_tables = self._upload(
+                (world, 2, max_seq_len, 2 * width),
+                torch.cat((base_cos, base_sin), dim=-1),
+                torch.cat((comp_cos, comp_sin), dim=-1),
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _upload(self, shape, base: torch.Tensor, compressed: torch.Tensor):
+        device = alloc_device_buffer(self.worker, shape, torch.float32, stacked=True)
+        self._owned.append(device)
+        if hasattr(device, "shards"):
+            rank_table = torch.stack((base, compressed), dim=0).contiguous()
+            nbytes = rank_table.numel() * rank_table.element_size()
+            src_ptr = rank_table.data_ptr()
+            for rank, shard in enumerate(device.shards):
+                destination = shard.data_ptr
+                if callable(destination):
+                    destination = destination()
+                self.worker.copy_to(
+                    destination, src_ptr, nbytes, dst_offset=0,
+                    worker_id=device.worker_ids[rank],
+                )
+        return device
+
+    def close(self):
+        for tensor in reversed(self._owned):
+            self.worker.free_stacked_tensor(tensor)
+        self._owned.clear()
+
+
 class DecodeForwardSegment:
     """Bind one full-backbone dispatch to resident weights, caches and metadata."""
 
@@ -169,19 +233,20 @@ class DecodeForwardSegment:
 
     def __init__(self, worker, program, param_names, run_config, topology,
                  counts_are_tensor,
-                 weights, cache, metadata, final, engram=None):
+                 weights, cache, metadata, final, engram=None, *, rope=None):
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.topology = run_config, topology
         self.counts_are_tensor = counts_are_tensor
         self.metadata = metadata
         self.arguments = self.bind_arguments(param_names, weights, cache, metadata, engram,
-                                             counts_are_tensor=counts_are_tensor)
+                                             counts_are_tensor=counts_are_tensor, rope=rope)
         self.arguments = bind_routed_weight_panels(worker, program, param_names, self.arguments)
         self.failed = False
 
     @classmethod
-    def bind_arguments(cls, param_names, weights, cache, metadata, engram, *, counts_are_tensor=False):
+    def bind_arguments(cls, param_names, weights, cache, metadata, engram, *,
+                       counts_are_tensor=False, rope=None):
         excluded = _UNPACKED_QKV_FIELDS if "wqkv" in param_names else _PACKED_QKV_FIELDS
         arguments = {
             name: weights.full(name)
@@ -189,8 +254,11 @@ class DecodeForwardSegment:
             if name not in excluded
         }
         arguments.update({name: cache.full(name) for name in cache._full})
-        arguments.update({name: metadata.fields[source]
-                          for name, source in cls._METADATA.items()})
+        for name, source in cls._METADATA.items():
+            if rope is not None and name in ("freqs_cos", "freqs_sin", "qkv_rope_tables"):
+                arguments[name] = getattr(rope, name)
+            elif source in metadata.fields:
+                arguments[name] = metadata.fields[source]
         arguments.update({name: metadata.fields[name] for name in (
             "window_indices", "c2a_compressed_slots", "c1a_compressed_slots",
         )})
@@ -293,7 +361,7 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
                       + topology.world * hidden * 2
                       + topology.world * max_logit_rows * vocab * 4
                       + topology.world * max_logit_rows * (1 + sampled_pad) * 4
-                      + topology.world * max_logit_rows * (2 * 4 + 3 * 4))
+                      + topology.world * max_logit_rows * (2 * 4 + 2 * 4 + 8))
     if required_bytes > max_host_bytes:
         raise ValueError(f"final output host buffers require {required_bytes} bytes")
 
@@ -303,11 +371,13 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
     logits = torch.zeros((topology.world, max_logit_rows, vocab), dtype=torch.float32).share_memory_()
     sampled = torch.full((topology.world, max_logit_rows, sampled_pad), -1,
                          dtype=torch.int32).share_memory_()
-    # Default to greedy for rows without a request sampling policy.
-    sampling_temperatures = torch.zeros((topology.world, max_logit_rows), dtype=torch.float32).share_memory_()
-    sampling_top_ks = torch.full((topology.world, max_logit_rows), vocab, dtype=torch.int32).share_memory_()
+    # Default to normalized greedy controls for rows without a request sampling policy.
+    sampling_temperatures = torch.full(
+        (topology.world, max_logit_rows), SAMPLING_EPS, dtype=torch.float32,
+    ).share_memory_()
+    sampling_top_ks = torch.full((topology.world, max_logit_rows), -1, dtype=torch.int32).share_memory_()
     sampling_top_ps = torch.ones((topology.world, max_logit_rows), dtype=torch.float32).share_memory_()
-    sampling_seeds = torch.zeros((topology.world, max_logit_rows), dtype=torch.int32).share_memory_()
+    sampling_seeds = torch.zeros((topology.world, max_logit_rows), dtype=torch.int64).share_memory_()
     sampling_positions = torch.zeros((topology.world, max_logit_rows), dtype=torch.int32).share_memory_()
 
     norm_value = loader.load("norm.weight").weight
@@ -361,7 +431,7 @@ class FinalOutputWeights:
                 or host.sampling_top_ks.shape != (world, 16)
                 or host.sampling_top_ps.dtype != torch.float32
                 or host.sampling_top_ps.shape != (world, 16)
-                or host.sampling_seeds.dtype != torch.int32
+                or host.sampling_seeds.dtype != torch.int64
                 or host.sampling_seeds.shape != (world, 16)
                 or host.sampling_positions.dtype != torch.int32
                 or host.sampling_positions.shape != (world, 16)):
@@ -402,7 +472,8 @@ class PrefillForwardSegment:
 
     def __init__(self, worker, program, param_names, run_config, topology,
                  weights, metadata, cache, final, engram=None, *,
-                 dspark_weights=None, dspark_cache=None, embedding_weight=None):
+                 dspark_weights=None, dspark_cache=None, embedding_weight=None,
+                 rope=None):
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
@@ -410,6 +481,8 @@ class PrefillForwardSegment:
             "embedding_weight" in self.param_names and embedding_weight is not None
         )
         self._embedding_weight = embedding_weight if self._uses_device_embedding else None
+        self._rope = rope
+        self._initial_pre = None
         self.failed = False
         self._owned = []
         try:
@@ -422,6 +495,19 @@ class PrefillForwardSegment:
                 torch.float32, stacked=True)
             self._owned.append(self.pre_mix)
             meta_args = dict(metadata.full_arguments())
+            if self._rope is not None:
+                meta_args["freqs_cos"] = self._rope.freqs_cos
+                meta_args["freqs_sin"] = self._rope.freqs_sin
+            if ("initial_pre" in self.param_names
+                    and "full_initial_pre" in metadata.fields
+                    and hasattr(worker, "copy_to")):
+                host_initial_pre = metadata.fields["full_initial_pre"]
+                self._initial_pre = alloc_device_buffer(
+                    worker, tuple(host_initial_pre.shape), host_initial_pre.dtype, stacked=True,
+                )
+                self._owned.append(self._initial_pre)
+                _copy_stacked_host_to_device(worker, host_initial_pre, self._initial_pre)
+                meta_args["initial_pre"] = self._initial_pre
             if self._uses_device_embedding:
                 meta_args.pop("embedding", None)
                 meta_args["embedding_weight"] = self._embedding_weight
@@ -484,11 +570,16 @@ class PrefillForwardSegment:
             self.close()
             raise
 
-    def _build_arguments(self, *, metadata=None, sampling_inputs=None):
+    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None):
         meta = self.metadata if metadata is None else metadata
         arguments = dict(self.arguments)
         if meta is not self.metadata:
             meta_args = dict(meta.full_arguments())
+            if self._rope is not None:
+                meta_args["freqs_cos"] = self._rope.freqs_cos
+                meta_args["freqs_sin"] = self._rope.freqs_sin
+            if self._initial_pre is not None:
+                meta_args["initial_pre"] = self._initial_pre
             if self._uses_device_embedding:
                 meta_args.pop("embedding", None)
                 meta_args["embedding_weight"] = self._embedding_weight
@@ -500,9 +591,11 @@ class PrefillForwardSegment:
         arguments.update(meta.dynamic_full_arguments())
         if sampling_inputs is not None:
             arguments.update(sampling_inputs)
+        if logits is not None and "logits" in self.param_names:
+            arguments["logits"] = logits
         return arguments
 
-    def run(self, *, metadata=None, sampling_inputs=None):
+    def run(self, *, metadata=None, sampling_inputs=None, logits=None):
         with profile_span('v41.PrefillForwardSegment.run', cat='v41.host', level='verbose'):
             if self.failed:
                 raise RuntimeError("full prefill failed; recreate the worker before reuse")
@@ -513,7 +606,9 @@ class PrefillForwardSegment:
             previous_reset = self.worker._reset_persistent_windows
             self.worker._reset_persistent_windows = False
             try:
-                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
+                arguments = self._build_arguments(
+                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
+                )
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
@@ -525,7 +620,7 @@ class PrefillForwardSegment:
                 self.worker._reset_persistent_windows = previous_reset
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
 
-    def submit(self, *, metadata=None, sampling_inputs=None):
+    def submit(self, *, metadata=None, sampling_inputs=None, logits=None):
         """Submit one full-graph prefill run asynchronously without blocking."""
         with profile_span('v41.PrefillForwardSegment.submit', cat='v41.host', level='verbose'):
             if self.failed:
@@ -537,7 +632,9 @@ class PrefillForwardSegment:
             previous_reset = self.worker._reset_persistent_windows
             self.worker._reset_persistent_windows = False
             try:
-                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
+                arguments = self._build_arguments(
+                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
+                )
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
                                               *(arguments[name] for name in self.param_names),
@@ -765,6 +862,10 @@ class ResidentDSparkBuffers:
                 generations=host_resources.state.generations,
                 tokens=self._alloc(host_resources.state.tokens),
                 meta=self._alloc(host_resources.state.meta),
+                mtp_token_ids_pool=self._alloc(host_resources.state.mtp_token_ids_pool),
+                mtp_confidence_pool=self._alloc(host_resources.state.mtp_confidence_pool),
+                mtp_logprobs_index_pool=self._alloc(host_resources.state.mtp_logprobs_index_pool),
+                mtp_logprobs_pool=self._alloc(host_resources.state.mtp_logprobs_pool),
             )
             self.decode_workspace = {
                 name: self._alloc(host_resources.decode_workspace[name])
@@ -941,6 +1042,7 @@ class V41ResidentResources:
         self.dspark_embedding = None
         self.dspark_cache = None
         self.dspark_buffers = None
+        self.rope = None
         self.ledger = None
         self._dspark_decode_arg_cache = {}
         self._dspark_decode_arg_cache_key = None
@@ -977,8 +1079,17 @@ class V41ResidentResources:
             self.decode_input = (None if decode_input_host is None else
                                  self._own(InputStateRuntime(self.worker, decode_input_host)))
             self.final = self._own(FinalOutputWeights(
-                self.worker, topology, final_host, device_logits=not self.dspark_programs,
+                self.worker, topology, final_host, device_logits=True,
             ))
+            rope_host = decode_host if decode_host is not None else prefill_host
+            if (rope_host is not None
+                    and getattr(rope_host, "tables", None)
+                    and getattr(rope_host, "compressed_tables", None)
+                    and hasattr(self.worker, "copy_to")):
+                self.rope = self._own(ResidentRopeTables(
+                    self.worker, topology.world, rope_host.max_seq_len,
+                    rope_host.tables[""], rope_host.compressed_tables,
+                ))
             self._decode_head_arguments = {
                 "x_hc": None,
                 "pre_mix": None,
@@ -1100,6 +1211,7 @@ class V41ResidentResources:
 
         arguments = DecodeForwardSegment.bind_arguments(
             self._weight_param_names, self.weights, self.cache, self.decode_host, self.engram,
+            rope=getattr(self, "rope", None),
         )
         target = {name: value for name, value in arguments.items()
                   if name not in _TARGET_DYNAMIC_KEYS}
@@ -1190,7 +1302,7 @@ class V41ResidentResources:
             device_state = self.supports_device_dspark_state
             zero_names = (
                 "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
-                "attention_num_tokens", "moe_num_tokens", "sampling_temperatures",
+                "attention_num_tokens", "moe_num_tokens",
                 "sampling_seeds",
             )
             if not device_state:
@@ -1200,7 +1312,7 @@ class V41ResidentResources:
             sampling_params = batch.sampling_params
             if sampling_params and len(sampling_params) != len(request_ids):
                 raise ValueError("DSpark decode sampling parameters must match request order")
-            workspace["sampling_top_ks"].fill_(resources.layout.vocab_size)
+            workspace["sampling_temperatures"].fill_(SAMPLING_EPS)
             workspace["sampling_top_ps"].fill_(1.0)
             workspace["state_block_table"].fill_(-1)
             if not device_state:
@@ -1235,16 +1347,20 @@ class V41ResidentResources:
                 slot_buffers.slot_ids[rank, row] = slot
                 slot_buffers.generations[rank, row] = generation
                 if sampling_params:
-                    start = row * DSPARK_ROWS_PER_REQUEST
-                    # Key each draw by the predicted token position, including
-                    # positions that the verifier may revisit after a mismatch.
                     _stage_sampling(
-                        workspace, rank, slice(start, start + sampling_width), request_id,
+                        workspace, rank, slice(row, row + 1), request_id,
                         sampling_params[index],
-                        position=positions[index] + 1, width=sampling_width,
+                        position=positions[index] + 1, width=1,
                         vocab_size=resources.layout.vocab_size,
-                        include_positions=not device_state,
+                        include_positions=False,
+                        include_top_k=False,
                     )
+                    if not device_state:
+                        start = row * DSPARK_ROWS_PER_REQUEST
+                        workspace["sampling_positions"][rank, start:start + sampling_width] = torch.arange(
+                            positions[index] + 1, positions[index] + 1 + sampling_width,
+                            dtype=torch.int32,
+                        )
                 workspace["state_block_table"][rank, row, 0] = slot
                 workspace["attention_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
                 workspace["moe_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
@@ -1344,7 +1460,7 @@ class V41ResidentResources:
                 self.worker, program, names, run_config, topology,
                 self.weights, self.prefill_host, self.cache, self.final, self.engram,
                 dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache,
-                embedding_weight=emb_weight)
+                embedding_weight=emb_weight, rope=getattr(self, "rope", None))
 
     def _activate_decode(self):
         with profile_span('v41.V41ResidentResources._activate_decode', cat='v41.host', level='verbose'):
@@ -1355,7 +1471,8 @@ class V41ResidentResources:
             program, names, run_config, counts_are_tensor = self._decode_binding
             self._decode_fwd = DecodeForwardSegment(
                 self.worker, program, names, run_config, self.decode_host.topology,
-                counts_are_tensor, self.weights, self.cache, self.decode_host, self.final, self.engram)
+                counts_are_tensor, self.weights, self.cache, self.decode_host, self.final, self.engram,
+                rope=getattr(self, "rope", None))
 
     def prefill_host_slot(self, buffer_slot: int = 0):
         hosts = getattr(self, "prefill_hosts", None)
@@ -1418,8 +1535,6 @@ class V41ResidentResources:
             self._output_rows = prepare_final_output_rows(
                 last_rows, self.final.host.logit_row_indices, local_capacity=host.topology.local_capacity,
             )
-            if step.phase != "decode" or not step.sampling_params:
-                self.final.host.logits.zero_()
             self.final.host.sampled_ids.fill_(-1)
             self._step = step
             self._group_counts = counts
@@ -1431,13 +1546,19 @@ class V41ResidentResources:
                 or self._prefill_fwd is None):
             raise ValueError("full prefill requires the active prefill step")
         sampling_inputs = None
+        logits_buffer = None
         if step.sampling_params:
             if not all(name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS):
                 raise MissingCompositeInterface("V4.1 prefill requires the lib sampling inputs")
             sampling_inputs = self._stage_output_sampling(step)
+            logits_buffer = getattr(self.final, "device_logits", None)
+        if logits_buffer is None:
+            self.final.host.logits.zero_()
         slot = getattr(self, "_active_prefill_slot", 0)
         slot_meta = self.prefill_host_slot(slot)
-        state = self._prefill_fwd.run(metadata=slot_meta, sampling_inputs=sampling_inputs)
+        state = self._prefill_fwd.run(
+            metadata=slot_meta, sampling_inputs=sampling_inputs, logits=logits_buffer,
+        )
         self._record_first_dispatch("prefill")
         return state
 
@@ -1447,7 +1568,12 @@ class V41ResidentResources:
                 or self._prefill_fwd is None):
             raise ValueError("full prefill submit requires an active prefill step")
         slot_meta = self.prefill_host_slot(buffer_slot)
-        handle = self._prefill_fwd.submit(metadata=slot_meta, sampling_inputs=None)
+        logits_buffer = getattr(self.final, "device_logits", None)
+        if logits_buffer is None:
+            self.final.host.logits.zero_()
+        handle = self._prefill_fwd.submit(
+            metadata=slot_meta, sampling_inputs=None, logits=logits_buffer,
+        )
         try:
             self._record_first_dispatch("prefill")
         except Exception:
@@ -1466,8 +1592,8 @@ class V41ResidentResources:
         """Stage controls at the LM-head output slots in absolute token positions."""
         vocab_size = self.final.host.logits.shape[-1]
         inputs = {name: getattr(self.final.host, name) for name in _SAMPLING_INPUTS}
-        inputs["sampling_temperatures"].zero_()
-        inputs["sampling_top_ks"].fill_(vocab_size)
+        inputs["sampling_temperatures"].fill_(SAMPLING_EPS)
+        inputs["sampling_top_ks"].fill_(-1)
         inputs["sampling_top_ps"].fill_(1.0)
         inputs["sampling_seeds"].zero_()
         inputs["sampling_positions"].zero_()
@@ -1527,6 +1653,8 @@ class V41ResidentResources:
         head_arguments = dict(self._decode_head_arguments, x_hc=state.residual, pre_mix=state.pre_mix)
         if step.sampling_params:
             head_arguments.update(self._stage_output_sampling(step), logits=self.final.device_logits)
+        if head_arguments["logits"] is self.final.host.logits:
+            self.final.host.logits.zero_()
         self.worker.run(
             self._decode_head_program.compiled,
             *(head_arguments[name] for name in self._decode_head_param_names),
@@ -1564,6 +1692,10 @@ class V41ResidentResources:
                 bound = dict(arguments)
                 bound["state_tokens"] = self.dspark_buffers.state.tokens
                 bound["state_meta"] = self.dspark_buffers.state.meta
+                bound["mtp_token_ids_pool"] = self.dspark_buffers.state.mtp_token_ids_pool
+                bound["mtp_confidence_pool"] = self.dspark_buffers.state.mtp_confidence_pool
+                bound["mtp_logprobs_index_pool"] = self.dspark_buffers.state.mtp_logprobs_index_pool
+                bound["mtp_logprobs_pool"] = self.dspark_buffers.state.mtp_logprobs_pool
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
@@ -1578,6 +1710,7 @@ class V41ResidentResources:
             id(self.dspark_weights),
             id(self.dspark_embedding),
             id(self.dspark_cache),
+            id(getattr(self, "rope", None)),
             id(self.dspark_programs.get("decode")),
         )
 
@@ -1619,6 +1752,10 @@ class V41ResidentResources:
             generations=slot_buffers.generations,
             state_tokens=resources.state.tokens,
             state_meta=resources.state.meta,
+            mtp_token_ids_pool=resources.state.mtp_token_ids_pool,
+            mtp_confidence_pool=resources.state.mtp_confidence_pool,
+            mtp_logprobs_index_pool=resources.state.mtp_logprobs_index_pool,
+            mtp_logprobs_pool=resources.state.mtp_logprobs_pool,
             target_embedding_weight=target["embedding_weight"],
             target_window_table=slot_buffers.cache_tables["target_window"],
             target_c2a_table=slot_buffers.cache_tables["target_c2a"],
@@ -1635,6 +1772,10 @@ class V41ResidentResources:
         if self.dspark_buffers is not None:
             arguments["state_tokens"] = self.dspark_buffers.state.tokens
             arguments["state_meta"] = self.dspark_buffers.state.meta
+            arguments["mtp_token_ids_pool"] = self.dspark_buffers.state.mtp_token_ids_pool
+            arguments["mtp_confidence_pool"] = self.dspark_buffers.state.mtp_confidence_pool
+            arguments["mtp_logprobs_index_pool"] = self.dspark_buffers.state.mtp_logprobs_index_pool
+            arguments["mtp_logprobs_pool"] = self.dspark_buffers.state.mtp_logprobs_pool
             arguments["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
             for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                 arguments[name] = self.dspark_buffers.decode_workspace[name]
@@ -1782,6 +1923,10 @@ class V41ResidentResources:
         arguments.update(
             slot_ids=lowered.state.slot_ids, generations=lowered.state.generations,
             state_tokens=lowered.state.tokens, state_meta=lowered.state.meta,
+            mtp_token_ids_pool=lowered.state.mtp_token_ids_pool,
+            mtp_confidence_pool=lowered.state.mtp_confidence_pool,
+            mtp_logprobs_index_pool=lowered.state.mtp_logprobs_index_pool,
+            mtp_logprobs_pool=lowered.state.mtp_logprobs_pool,
             target_embedding_weight=target["embedding_weight"],
             target_window_table=lowered.cache_tables["target_window"],
             target_c2a_table=lowered.cache_tables["target_c2a"],
@@ -1969,6 +2114,8 @@ class V41ResidentResources:
                         raise ValueError(f"V4.1 {step.phase} returned an invalid sampled token")
                     if step.phase == "decode":
                         return DecodeResult(hidden_states=None, logits=None, sampled_token_ids=sampled)
+                    if getattr(self.final, "device_logits", None) is not None:
+                        return PrefillResult(last_hidden=None, logits=None, sampled_token_ids=sampled)
                     logits = collect_final_logits(self.final.host.logits, self._output_rows)
                     return PrefillResult(last_hidden=None, logits=logits, sampled_token_ids=sampled)
                 return collect_final_logits(self.final.host.logits, self._output_rows)

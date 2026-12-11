@@ -973,6 +973,9 @@ class V41ModelRunner:
             output = self.bindings.output(state, step, self.resources)
             if isinstance(output, DecodeResult):
                 return output
+            if (isinstance(output, PrefillResult) and output.logits is None
+                    and output.sampled_token_ids is not None):
+                return output
             logits = output.logits if isinstance(output, PrefillResult) else output
             shape = (len(step.requests), self.plan.weights.config.vocab_size)
             if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
@@ -1383,30 +1386,80 @@ class V41ModelRunner:
                 raise
 
 
+_PREFILL_MOE_TOKENS_DEFAULT = 1024
+_MOE_TOKENS_DEPENDENT_MODULES = (
+    "gate",
+    "hc",
+    "expert_routed",
+    "expert_shared",
+    "mega_moe",
+    "prefill_moe",
+    "prefill_layer",
+    "prefill_fwd",
+)
+
+
+def _prefill_moe_tokens(topology) -> int:
+    configured = os.environ.get("PYPTO_V41_PREFILL_MOE_TOKENS")
+    if configured:
+        cap = int(configured)
+        if cap <= 0 or cap % 16:
+            raise ValueError(
+                f"PYPTO_V41_PREFILL_MOE_TOKENS must be a positive multiple of 16, got {configured!r}"
+            )
+    else:
+        cap = _PREFILL_MOE_TOKENS_DEFAULT
+    aligned = (topology.local_capacity + 15) // 16 * 16
+    return min(aligned, cap)
+
+
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
     decode_topology = SegmentTopology.for_decode(
         tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
     )
     load_segment_modules(lib_root, decode_topology)
+    prefill_moe_tokens = _prefill_moe_tokens(topology)
+    config = sys.modules["config"]
+    previous_moe_tokens = config.MOE_TOKENS
+    package = "models.deepseek_v4_1_flash"
+    saved_modules: dict[str, object] = {}
+    if prefill_moe_tokens != previous_moe_tokens:
+        for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
+            for mod_name in (short_name, f"{package}.{short_name}"):
+                if mod_name in sys.modules:
+                    saved_modules[mod_name] = sys.modules.pop(mod_name)
     previous_argv = sys.argv[:]
     try:
         sys.argv = [previous_argv[0], "--tp", str(topology.tp),
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
-                    "--moe-tokens", str(decode_topology.local_capacity)]
+                    "--max-requests", str(_MAX_REQUESTS_PER_DP),
+                    "--moe-tokens", str(prefill_moe_tokens)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
+        if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
+            raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
+        if getattr(module, "PREFILL_REQUEST_CAPACITY", _MAX_REQUESTS_PER_DP) != _MAX_REQUESTS_PER_DP:
+            raise ValueError("lib prefill_fwd request capacity disagrees with the serving ABI")
+        if module.MOE_TOKENS != prefill_moe_tokens:
+            raise ValueError(
+                f"lib prefill MoE extent {module.MOE_TOKENS} disagrees with expected {prefill_moe_tokens}"
+            )
+        entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
+        name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
+        with _engram_projection_codegen():
+            return compiler.compile(name, entry), tuple(entry.param_names)
     finally:
         sys.argv = previous_argv
-    if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
-        raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
-    if module.MOE_TOKENS != decode_topology.local_capacity:
-        raise ValueError("lib prefill MoE extent disagrees with the shared decode kernels")
-    entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
-    name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
-    with _engram_projection_codegen():
-        return compiler.compile(name, entry), tuple(entry.param_names)
+        if prefill_moe_tokens != previous_moe_tokens:
+            config.set_moe_tokens(previous_moe_tokens)
+            for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
+                for mod_name in (short_name, f"{package}.{short_name}"):
+                    if mod_name in saved_modules:
+                        sys.modules[mod_name] = saved_modules[mod_name]
+                    else:
+                        sys.modules.pop(mod_name, None)
 
 
 def _lib_root():
@@ -1646,7 +1699,7 @@ def make_production_bindings(
                 pypto_build_dir=options.pypto_build_dir,
                 runtime=runtime.chip_runtime,
             ),
-            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [8 << 30, 0, 0, 0],
+            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [4 << 30, 0, 0, 0],
             ring_task_window=runtime.ring_task_window,
             # DP4's 8K prefill can exhaust ring 2's default dependency pool.
             ring_dep_pool=(runtime.ring_dep_pool if runtime.ring_dep_pool is not None else
@@ -1681,7 +1734,7 @@ def make_production_bindings(
         decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
         head_entry = getattr(decode_mod, "l3_generation_head", None)
         if head_entry is None:
-            head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
+            raise MissingCompositeInterface("V4.1 decode_fwd must export l3_generation_head")
         decode_head_param_names = tuple(head_entry.param_names)
         decode_head = compiler.compile("v41_generation_head", head_entry)
         _LOG.info("V4.1 kernel preparation %.2fs", time.perf_counter() - startup_started)
@@ -1713,11 +1766,14 @@ def make_production_bindings(
             engram_k=getattr(abi, "ENGRAM_K", 6144),
             dspark_hidden_size=getattr(abi, "DSPARK_MAIN_IN", None),
             bounded_decoder_replay=runtime.bounded_decoder_replay,
+            allocate_rope_tables=False,
         )
         decode_host = PrefillMetadataResources(topology, **host_kwargs)
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
         final_host = load_final_output_host_resources(model_dir, topology)
-        prefill_host_kwargs = dict(host_kwargs, dspark_hidden_size=None)
+        prefill_host_kwargs = dict(
+            host_kwargs, max_requests=_MAX_REQUESTS_PER_DP, dspark_hidden_size=None,
+        )
         prefill_hosts = tuple(
             PrefillMetadataResources(
                 prefill_topology, **prefill_host_kwargs,
@@ -1757,9 +1813,9 @@ def make_production_bindings(
             # uses the same contiguous [cos | sin] table as the target.
             dspark_host.rope_tables["draft_rope_table"].copy_(
                 torch.cat(
-                    (decode_host.fields["full_freqs_cos"][:, 0], decode_host.fields["full_freqs_sin"][:, 0]),
+                    (swa_tables[0][:max_seq_len], swa_tables[1][:max_seq_len]),
                     dim=-1,
-                ),
+                ).unsqueeze(0),
             )
         programs_by_id = {}
         for program in (prefill, decode, decode_head, *dspark_programs.values()):

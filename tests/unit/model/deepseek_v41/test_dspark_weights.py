@@ -44,3 +44,7 @@ def test_main_projection_payload_is_k_contiguous():
     scale = weights["main_proj_scale"]
     assert scale.dtype == torch.float8_e8m0fnu
     assert torch.equal(scale.view(torch.uint8), torch.full((6, hidden), 127, dtype=torch.uint8))
+    confidence = weights["confidence_weight"]
+    assert confidence.shape == (1, hidden + 4)
+    assert confidence.dtype == torch.bfloat16
+    assert confidence.is_contiguous()

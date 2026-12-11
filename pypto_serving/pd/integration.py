@@ -327,7 +327,16 @@ class Application:
         await self.engine.start()
         if self.channel is not None:
             self.channel.close()
-        await self.service.start(self.boot, self.core.config.model_id)
+        engine = self.core.config
+        eplb = engine.executor_kwargs.get("eplb_config")
+        runtime_fields = ("page_size", "max_batch_size", "max_seq_len", "max_num_batched_tokens",
+                          "npu_memory_utilization", "kv_dtype", "kv_offload_bytes", "num_speculative_tokens")
+        logging.getLogger(__name__).info("[eplb] deployment %s", json.dumps(dict(
+            boot=self.boot, node_id=self.service.endpoint.node_id, role=self.service.role,
+            model_id=engine.model_id, model_dir=os.path.realpath(engine.model_dir) if engine.model_dir else None,
+            eplb=asdict(eplb) if eplb is not None else {"enabled": False},
+            runtime={name: getattr(engine.runtime_config, name) for name in runtime_fields})))
+        await self.service.start(self.boot, engine.model_id)
 
     async def stop(self):
         # Unsafe retirement raises before registered allocations can be freed.
