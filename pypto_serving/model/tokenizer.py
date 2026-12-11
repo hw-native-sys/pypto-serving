@@ -137,7 +137,8 @@ class TransformersTokenizerAdapter(TokenizerAdapter):
 
     def encode(self, text: str) -> list[int]:
         """Encode text using the wrapped Hugging Face tokenizer."""
-        return list(self.tokenizer.encode(text, add_special_tokens=False))
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        return encoded if type(encoded) is list else list(encoded)
 
     def decode(
         self,
@@ -151,6 +152,18 @@ class TransformersTokenizerAdapter(TokenizerAdapter):
             skip_special_tokens=skip_special_tokens,
             clean_up_tokenization_spaces=False,
         )
+
+    def convert_tokens_to_ids(self, tokens):
+        """Resolve token string(s) via the wrapped tokenizer when supported."""
+        convert = getattr(self.tokenizer, "convert_tokens_to_ids", None)
+        if callable(convert):
+            return convert(tokens)
+        return None
+
+    @property
+    def unk_token_id(self) -> int | None:
+        """Return the wrapped tokenizer UNK token ID, if any."""
+        return getattr(self.tokenizer, "unk_token_id", None)
 
     def get_vocab(self) -> dict[str, int]:
         """Return a stable copy of the wrapped tokenizer vocabulary."""

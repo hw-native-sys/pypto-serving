@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Sequence
+import weakref
 
 from .types import OutputParserSpec, ParsedDelta, ParsedOutput
 
@@ -41,13 +42,23 @@ Segment = TextSegment | TerminalSegment
 class TokenTerminalScanner:
     """Align token-ID terminals with context-dependent detokenizer text."""
 
-    def __init__(self, tokenizer, terminals: dict[int, str]) -> None:
+    def __init__(
+        self,
+        tokenizer,
+        terminals: dict[int, str],
+        *,
+        terminal_text: dict[int, str] | None = None,
+    ) -> None:
         self._tokenizer = tokenizer
-        self._terminals = dict(terminals)
-        self._terminal_text = {
-            token_id: tokenizer.decode([token_id], skip_special_tokens=False)
-            for token_id in terminals
-        }
+        self._terminals = terminals if terminal_text is not None else dict(terminals)
+        self._terminal_text = (
+            terminal_text
+            if terminal_text is not None
+            else {
+                token_id: tokenizer.decode([token_id], skip_special_tokens=False)
+                for token_id in terminals
+            }
+        )
         self._pending_token_ids: list[int] = []
         self._pending_text = ""
 
@@ -185,6 +196,121 @@ class TokenTerminalScanner:
         return result
 
 
+_TOKENIZER_CACHE: dict[int, dict[object, object]] = {}
+
+
+def _tokenizer_cache_bucket(tokenizer) -> dict[object, object] | None:
+    """Return a GC-safe per-tokenizer cache bucket even for unhashable adapters."""
+    key = id(tokenizer)
+    bucket = _TOKENIZER_CACHE.get(key)
+    if bucket is not None:
+        ref = bucket.get("_ref")
+        if ref is not None and ref() is tokenizer:
+            return bucket
+        _TOKENIZER_CACHE.pop(key, None)
+
+    def _evict(dead_ref, cache_key=key):
+        current = _TOKENIZER_CACHE.get(cache_key)
+        if current is not None and current.get("_ref") is dead_ref:
+            _TOKENIZER_CACHE.pop(cache_key, None)
+
+    try:
+        ref = weakref.ref(tokenizer, _evict)
+    except TypeError:
+        return None
+    bucket = {"_ref": ref}
+    _TOKENIZER_CACHE[key] = bucket
+    return bucket
+
+
+def _cached_vocab(tokenizer) -> dict[str, int]:
+    bucket = _tokenizer_cache_bucket(tokenizer)
+    if bucket is None:
+        return tokenizer.get_vocab()
+    vocab = bucket.get("_vocab")
+    if vocab is None:
+        vocab = tokenizer.get_vocab()
+        bucket["_vocab"] = vocab
+    return vocab
+
+
+def _resolve_fast_token_id(tokenizer, terminal: str) -> int | None:
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        token_id = convert(terminal)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if type(token_id) is int and token_id >= 0 and (unk_id is None or token_id != unk_id):
+            return token_id
+    return None
+
+
+def _cached_terminal_texts(
+    tokenizer,
+    terminals: dict[int, str],
+    bucket: dict[object, object] | None,
+) -> dict[int, str]:
+    if bucket is None:
+        return {
+            token_id: tokenizer.decode([token_id], skip_special_tokens=False)
+            for token_id in terminals
+        }
+    text_cache: dict[int, str] = bucket.setdefault("_terminal_text", {})
+    result: dict[int, str] = {}
+    for token_id in terminals:
+        text = text_cache.get(token_id)
+        if text is None:
+            text = tokenizer.decode([token_id], skip_special_tokens=False)
+            text_cache[token_id] = text
+        result[token_id] = text
+    return result
+
+
+def _cached_parser_terminals(
+    parser: "TokenReasoningParser",
+    tokenizer,
+) -> tuple[dict[int, str], dict[int, str]]:
+    cls = type(parser)
+    has_extra = cls._extra_terminals is not TokenReasoningParser._extra_terminals
+    bucket = _tokenizer_cache_bucket(tokenizer)
+    if not has_extra and bucket is not None:
+        cached = bucket.get(TokenReasoningParser)
+        if cached is not None:
+            return cached
+
+    vocab: dict[str, int] | None = None
+    if has_extra:
+        vocab = _cached_vocab(tokenizer)
+        think_start_id = TokenReasoningParser._require_terminal(vocab, THINK_START)
+        think_end_id = TokenReasoningParser._require_terminal(vocab, THINK_END)
+    else:
+        think_start_id = _resolve_fast_token_id(tokenizer, THINK_START)
+        think_end_id = _resolve_fast_token_id(tokenizer, THINK_END)
+        if think_start_id is None or think_end_id is None:
+            vocab = _cached_vocab(tokenizer)
+            if think_start_id is None:
+                think_start_id = TokenReasoningParser._require_terminal(vocab, THINK_START)
+            if think_end_id is None:
+                think_end_id = TokenReasoningParser._require_terminal(vocab, THINK_END)
+
+    if think_start_id == think_end_id:
+        raise ValueError("reasoning terminals must use distinct token IDs")
+
+    terminals = {
+        think_start_id: START_TERMINAL,
+        think_end_id: END_TERMINAL,
+    }
+    if has_extra:
+        assert vocab is not None
+        terminals.update(parser._extra_terminals(vocab))
+    for raw_token_id in getattr(tokenizer, "all_special_ids", ()):
+        terminals.setdefault(int(raw_token_id), DROP_TERMINAL)
+    terminal_text = _cached_terminal_texts(tokenizer, terminals, bucket)
+    entry = (terminals, terminal_text)
+    if not has_extra and bucket is not None:
+        bucket[TokenReasoningParser] = entry
+    return entry
+
+
 class TokenReasoningParser:
     """Base class for parsers driven by token-level reasoning terminals."""
 
@@ -192,20 +318,10 @@ class TokenReasoningParser:
         self._tokenizer = tokenizer
         self._initial_state = spec.initial_state
         self._include_reasoning = spec.include_reasoning
-        vocab = tokenizer.get_vocab()
-        think_start_id = self._require_terminal(vocab, THINK_START)
-        think_end_id = self._require_terminal(vocab, THINK_END)
-        if think_start_id == think_end_id:
-            raise ValueError("reasoning terminals must use distinct token IDs")
-
-        terminals = {
-            think_start_id: START_TERMINAL,
-            think_end_id: END_TERMINAL,
-        }
-        terminals.update(self._extra_terminals(vocab))
-        for raw_token_id in getattr(tokenizer, "all_special_ids", ()):
-            terminals.setdefault(int(raw_token_id), DROP_TERMINAL)
-        self._scanner = TokenTerminalScanner(tokenizer, terminals)
+        terminals, terminal_text = _cached_parser_terminals(self, tokenizer)
+        self._scanner = TokenTerminalScanner(
+            tokenizer, terminals, terminal_text=terminal_text,
+        )
         self._state = self._initial_state
 
     def _extra_terminals(self, vocab: dict[str, int]) -> dict[int, str]:

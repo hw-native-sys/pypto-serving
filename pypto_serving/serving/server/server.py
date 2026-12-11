@@ -23,7 +23,11 @@ from pypto_serving.config.types import GenerateConfig
 from pypto_serving.model.model_family import read_model_config
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
-from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, TokenOutput
+from pypto_serving.serving.engine.async_engine import (
+    AsyncLLMEngine,
+    TokenOutput,
+    run_in_tokenize_pool,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec, ToolCallDelta, supports_tool_calls
 from pypto_serving.tools.profile import (
     get_profiler,
@@ -395,12 +399,22 @@ class ServingServer:
         constraint_spec = self._constraint_spec(request, output_parser_spec)
         if constraint_spec is not None:
             await self._preflight_constraint(constraint_spec)
-        prompt = self._apply_chat_template(
-            request.messages,
-            request.chat_template_kwargs,
-            reasoning_effort=request.reasoning_effort,
-            tools=request.tools,
-        )
+        total_chars = sum(len(m.content) for m in request.messages if m.content)
+        if total_chars >= 4096:
+            prompt = await run_in_tokenize_pool(
+                self._apply_chat_template,
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                tools=request.tools,
+            )
+        else:
+            prompt = self._apply_chat_template(
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                tools=request.tools,
+            )
         config = self._resolve_generate_config(request)
 
         return prompt, config, output_parser_spec, constraint_spec
