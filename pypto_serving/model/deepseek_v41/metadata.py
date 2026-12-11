@@ -352,6 +352,7 @@ class HostEngramResources:
         self.multipliers = self.host.multipliers.to(torch.int64).contiguous().share_memory_()
         self.primes = self.host.primes.reshape(len(layers), -1).to(torch.int32).contiguous().share_memory_()
         self.offsets = self.host.offsets.to(torch.int32).contiguous().share_memory_()
+        self._staged_rows: dict[tuple[int, int, tuple[int, ...]], list[int]] = {}
 
     @property
     def inherited_host_tensors(self):
@@ -366,24 +367,45 @@ class HostEngramResources:
     def stage_ids(self, target, step, topology, *, row_stride=None):
         with profile_span('v41.HostEngramResources.stage_ids', cat='v41.engram', level='verbose'):
             ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
-            ids.fill_(-1)
+            cache_key = (id(target), target.data_ptr(), tuple(target.shape))
+            staged_rows = getattr(self, "_staged_rows", None)
+            if staged_rows is None:
+                staged_rows = {}
+                self._staged_rows = staged_rows
+            prev_rows = staged_rows.get(cache_key)
+            if prev_rows is None or len(prev_rows) != topology.dp:
+                ids.fill_(-1)
+                prev_rows = [0] * topology.dp
             offsets = [0] * topology.dp
-            for request in step.requests:
-                start = offsets[request.partition]
-                if request.shared_prefix_tokens and request.request_id not in self.host.history:
-                    self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
-                count = len(request.token_ids)
-                if start + count > topology.capacity:
-                    raise ValueError("Engram rows must fit the current-token capacity")
-                if row_stride is not None and count > row_stride:
-                    raise ValueError("Engram active rows exceed the request stride")
-                values = self.host.hash_ids(
-                    request.token_ids, request.start, request_id=request.request_id,
-                )
-                for tp_rank in range(topology.tp):
-                    rank = request.partition * topology.tp + tp_rank
-                    ids[rank, :, start:start + count].copy_(values)
-                offsets[request.partition] += count if row_stride is None else row_stride
+            try:
+                for request in step.requests:
+                    start = offsets[request.partition]
+                    if request.shared_prefix_tokens and request.request_id not in self.host.history:
+                        self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
+                    count = len(request.token_ids)
+                    if start + count > topology.capacity:
+                        raise ValueError("Engram rows must fit the current-token capacity")
+                    if row_stride is not None and count > row_stride:
+                        raise ValueError("Engram active rows exceed the request stride")
+                    values = self.host.hash_ids(
+                        request.token_ids, request.start, request_id=request.request_id,
+                    )
+                    for tp_rank in range(topology.tp):
+                        rank = request.partition * topology.tp + tp_rank
+                        ids[rank, :, start:start + count].copy_(values)
+                        if row_stride is not None and count < row_stride:
+                            ids[rank, :, start + count:start + row_stride].fill_(-1)
+                    offsets[request.partition] += count if row_stride is None else row_stride
+                for dp_rank, used in enumerate(offsets):
+                    prev_used = prev_rows[dp_rank]
+                    if used < prev_used:
+                        for tp_rank in range(topology.tp):
+                            rank = dp_rank * topology.tp + tp_rank
+                            ids[rank, :, used:prev_used].fill_(-1)
+                staged_rows[cache_key] = offsets
+            except BaseException:
+                staged_rows.pop(cache_key, None)
+                raise
 
 
 class ResidentEngramWeights:

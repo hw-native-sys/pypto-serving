@@ -299,12 +299,14 @@ class HostEngram:
         self.primes = torch.tensor(self.layout.primes, dtype=torch.int64)
         self.offsets = torch.tensor(np.array(offsets), dtype=torch.int64)
         self.multipliers = compute_hash_multipliers(self.layout.layer_ids, self.layout.max_ngram_size, vocab_size)
+        self._history_buf: dict[object, torch.Tensor] = {}
         self.history: dict[object, torch.Tensor] = {}
         self.raw_history: dict[object, list[int]] = {}
         self.history_offsets: dict[object, int] = {}
         self.kv_out = (config["hc_mult"] + 1) * config["hidden_size"]
 
     def release_request(self, request_id) -> None:
+        self._history_buf.pop(request_id, None)
         self.history.pop(request_id, None)
         self.raw_history.pop(request_id, None)
         self.history_offsets.pop(request_id, None)
@@ -313,15 +315,29 @@ class HostEngram:
         """Begin a bounded replay with empty n-gram history at an absolute position."""
         if type(start_pos) is not int or start_pos < 0 or request_id in self.history:
             raise ValueError("Engram replay requires a fresh request and a nonnegative position")
-        self.history[request_id] = torch.empty(0, dtype=torch.int64)
+        empty = torch.empty(0, dtype=torch.int64)
+        self._history_buf[request_id] = empty
+        self.history[request_id] = empty
         self.raw_history[request_id] = []
         self.history_offsets[request_id] = start_pos
 
     def append_raw_tokens(self, request_id, start_pos: int, token_ids) -> None:
         """Append raw accepted token IDs for device-side Engram hashing."""
-        ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
-        if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
-            raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+        vocab_limit = self.token_map.numel()
+        if isinstance(token_ids, (list, tuple)):
+            tokens_list = []
+            for item in token_ids:
+                if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                    raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+                val = int(item)
+                if not 0 <= val < vocab_limit:
+                    raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+                tokens_list.append(val)
+        else:
+            ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
+            if ids.ndim != 1 or (ids.numel() > 0 and (int(ids.min()) < 0 or int(ids.max()) >= vocab_limit)):
+                raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+            tokens_list = ids.tolist()
         raw = self.raw_history.get(request_id)
         offset = self.history_offsets.get(request_id, 0)
         length = 0 if raw is None else len(raw)
@@ -333,7 +349,7 @@ class HostEngram:
             self.raw_history[request_id] = raw
         elif local_start < len(raw):
             del raw[local_start:]
-        raw.extend(ids.tolist())
+        raw.extend(tokens_list)
 
     def engram_history_row(self, request_id, anchor_pos: int) -> list[int]:
         """Return the raw tokens immediately preceding ``anchor_pos``, newest first."""
@@ -353,34 +369,64 @@ class HostEngram:
     def hash_ids(self, token_ids, start_pos: int = 0, *, request_id=0) -> torch.Tensor:
         with profile_span("v41.HostEngram.hash_ids", cat="v41.engram", level="verbose"):
             ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
-            if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
+            vocab_limit = self.token_map.numel()
+            count = ids.numel()
+            if ids.ndim != 1 or (count > 0 and (int(ids.min()) < 0 or int(ids.max()) >= vocab_limit)):
                 raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
-            history = self.history.get(request_id, torch.empty(0, dtype=torch.int64))
+            history = self.history.get(request_id)
+            hist_len = 0 if history is None else history.numel()
             raw = self.raw_history.get(request_id)
             offset = self.history_offsets.get(request_id, 0)
-            if (type(start_pos) is not int or not offset <= start_pos <= offset + history.numel()):
+            if type(start_pos) is not int or not offset <= start_pos <= offset + hist_len:
                 raise ValueError("Engram continuation requires all preceding token history")
-            start_pos -= offset
-            compressed = torch.cat((history[:start_pos], self.token_map[ids]))
-            positions = torch.arange(start_pos, compressed.numel(), dtype=torch.int64)
-            lookback = []
-            for shift in range(self.layout.max_ngram_size):
-                source = (positions - shift).clamp_min(0)
-                values = compressed[source]
-                lookback.append(torch.where(positions >= shift, values, self.pad_id))
-            tokens = torch.stack(lookback, dim=-1)
-            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-            rolling, hashes = products[..., 0], []
-            for shift in range(1, self.layout.max_ngram_size):
-                rolling = torch.bitwise_xor(rolling, products[..., shift])
-                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
-            self.history[request_id] = compressed
+            local_start = start_pos - offset
+            new_len = local_start + count
+            buf = self._history_buf.get(request_id)
+            if buf is None or new_len > buf.numel():
+                # Double up to 128K tokens, then grow in bounded 128K increments
+                # so long 1M contexts stay amortized O(L) without wasting 8 MiB/req.
+                cur = 0 if buf is None else buf.numel()
+                cap = max(new_len, 1024 if cur == 0 else cur + min(cur, 131072))
+                new_buf = torch.empty(cap, dtype=torch.int64)
+                if local_start > 0 and history is not None:
+                    new_buf[:local_start].copy_(history[:local_start])
+                buf = new_buf
+                self._history_buf[request_id] = buf
+            if count > 0:
+                buf[local_start:new_len].copy_(self.token_map[ids])
+            self.history[request_id] = buf[:new_len]
             if raw is None:
                 raw = []
                 self.raw_history[request_id] = raw
-            elif start_pos < len(raw):
-                del raw[start_pos:]
-            raw.extend(ids.tolist())
+            elif local_start < len(raw):
+                del raw[local_start:]
+            if isinstance(token_ids, (list, tuple)):
+                raw.extend(token_ids)
+            else:
+                raw.extend(ids.tolist())
+            if count == 0:
+                return torch.empty(
+                    (len(self.layout.layer_ids), 0, self.layout.hash_columns),
+                    dtype=torch.int64,
+                )
+            max_ngram = self.layout.max_ngram_size
+            lookback = []
+            for shift in range(max_ngram):
+                if local_start >= shift:
+                    lookback.append(buf[local_start - shift : new_len - shift])
+                else:
+                    pad_count = min(count, shift - local_start)
+                    col = torch.empty(count, dtype=torch.int64)
+                    col[:pad_count].fill_(self.pad_id)
+                    if pad_count < count:
+                        col[pad_count:].copy_(buf[: count - pad_count])
+                    lookback.append(col)
+            tokens = torch.stack(lookback, dim=-1)
+            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
+            rolling, hashes = products[..., 0], []
+            for shift in range(1, max_ngram):
+                rolling = torch.bitwise_xor(rolling, products[..., shift])
+                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
             return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
 
     def lookup(self, token_ids, capacity: int | None = None, start_pos: int = 0, *, request_id=0) -> torch.Tensor:
