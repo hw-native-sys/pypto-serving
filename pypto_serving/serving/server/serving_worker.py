@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import multiprocessing as mp
 import os
@@ -322,17 +323,64 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        if async_enabled and executor is not None and executor.supports_async_decode_prepare:
-            self._pipelined_busy_loop()
-        else:
-            self._serial_busy_loop()
+        # On CPython 3.10-3.13 keep young collections enabled. A full scan
+        # stops all three worker threads, including output reclaim. Raise the
+        # gen2 threshold to a high safety cap rather than infinity so continuous
+        # traffic with no idle window still bounds cyclic-garbage growth.
+        thresholds = gc.get_threshold()
+        self._idle_gc_threshold = None
+        if (
+            gc.isenabled()
+            and thresholds[0]
+            and thresholds[1]
+            and thresholds[2]
+            and sys.version_info < (3, 14)
+        ):
+            self._idle_gc_threshold = thresholds[2]
+            busy_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2000))
+            gc.set_threshold(thresholds[0], thresholds[1], busy_gen2)
+        try:
+            if async_enabled and executor is not None and executor.supports_async_decode_prepare:
+                self._pipelined_busy_loop()
+            else:
+                self._serial_busy_loop()
+        finally:
+            if self._idle_gc_threshold is not None:
+                gc.set_threshold(*thresholds)
         logger.info("Worker exiting")
+
+    def _worker_is_idle(self) -> bool:
+        if getattr(self, "_req_cache", None):
+            return False
+        cond = getattr(self, "_pending_decode_condition", None)
+        if cond is None:
+            return True
+        with cond:
+            return not (
+                getattr(self, "_pending_decode_request_counts", None)
+                or getattr(self, "_pending_prefill_request_counts", None)
+                or getattr(self, "_pending_deferred_release_counts", None)
+            )
+
+    def _next_command(self) -> bytes:
+        threshold = getattr(self, "_idle_gc_threshold", None)
+        if threshold is None:
+            return self.input_queue.get()
+        # A quiet queue alone can also mean a long prefill is in flight.
+        while True:
+            try:
+                return self.input_queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._worker_is_idle():
+                    if gc.isenabled() and gc.get_count()[2] > threshold:
+                        gc.collect(2)
+                    return self.input_queue.get()
 
     def _serial_busy_loop(self) -> None:
         """Original one-command-at-a-time worker path."""
         while True:
             try:
-                raw: bytes = self.input_queue.get()
+                raw: bytes = self._next_command()
             except Exception:
                 break
 
@@ -403,7 +451,7 @@ class WorkerProcess:
         try:
             while True:
                 try:
-                    raw: bytes = self.input_queue.get()
+                    raw: bytes = self._next_command()
                 except Exception:
                     work_queue.put((ShutdownCommand(), None, {}))
                     break
