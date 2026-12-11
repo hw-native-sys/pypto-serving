@@ -123,7 +123,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          pypto-revision: ${{ inputs.pypto-revision || 'HEAD' }}
+          # Pin PyPTO before #3745 (ef521d9e32), which breaks DSpark's
+          # prefill_attention_csa_cp_core cmp_block_table extent check.
+          pypto-revision: ${{ inputs.pypto-revision || '21a5e46135123657e269b363b98e958eef3de36a' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -293,7 +295,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          pypto-revision: ${{ inputs.pypto-revision || 'HEAD' }}
+          # Pin PyPTO before #3745 (ef521d9e32), which rejects the dynamic-stride
+          # InCore slice in pypto-lib@850b29f4's dspark_drafter.py:565.
+          pypto-revision: ${{ inputs.pypto-revision || '90b8d557851f860f9aacf2345701e5d78f681aca' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
@@ -314,8 +318,8 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
-            --platform a5 --dp 4 --max-num-batched-tokens 1024 --num-speculative-tokens 3 \
-            --skip-if-uncacheable
+            --platform a5 --dp 4 --max-num-batched-tokens 4096 --num-speculative-tokens 3 \
+            --chip-runtime host_build_graph --skip-if-uncacheable
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"

@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
@@ -59,7 +61,12 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
             self.canonicalize_devices = canonicalize_devices
 
         def compile(self, name, entry, **kwargs):
-            calls.append((name, self.run_config.distributed_config.device_ids, self.run_config.distributed_config.runtime))
+            calls.append((
+                name,
+                self.run_config.distributed_config.device_ids,
+                self.run_config.distributed_config.runtime,
+                self.run_config.ring_heap,
+            ))
             return SimpleNamespace(name=name)
 
     seen_lm_head_tps = []
@@ -97,9 +104,9 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     assert set(compiled) == {"decode", "prefill", "generation_head"}
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
-        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph"),
-        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph"),
-        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph"),
+        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
+        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
+        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
     ]
 
 
@@ -131,3 +138,169 @@ def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
 
     assert set(compiled) == {"generation_head"}
     assert calls == ["v41_generation_head"]
+
+
+def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
+    from pypto_serving.model.deepseek_v41.npu_runner import MissingCompositeInterface
+
+    imported = []
+
+    class _FakeCompiler:
+        def __init__(self, *, run_config, canonicalize_devices=False):
+            self.run_config = run_config
+
+    def _fake_import(name):
+        imported.append(name)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(v41_precompile, "KernelCompiler", _FakeCompiler)
+    monkeypatch.setattr(v41_precompile, "load_segment_modules", lambda root, topo: None)
+    monkeypatch.setattr(v41_precompile.importlib, "import_module", _fake_import)
+
+    with pytest.raises(MissingCompositeInterface, match="l3_generation_head"):
+        v41_precompile.precompile_v41_programs(
+            platform="a5", dp=4, max_num_batched_tokens=4096, num_speculative_tokens=3,
+            lib_root="/tmp/fake-lib",
+        )
+
+    assert imported == ["models.deepseek_v4_1_flash.decode_fwd"]
+
+
+def test_compile_prefill_fwd_decouples_moe_tokens_and_restores_decode_state(monkeypatch):
+    from contextlib import nullcontext
+    import sys
+
+    from pypto_serving.model.deepseek_v41 import npu_runner
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    fake_config = SimpleNamespace(MOE_TOKENS=64)
+
+    def _set_moe_tokens(value):
+        fake_config.MOE_TOKENS = value
+
+    fake_config.set_moe_tokens = _set_moe_tokens
+    original_mega_moe = SimpleNamespace(MOE_TOKENS=64)
+    seen = {}
+
+    monkeypatch.setitem(sys.modules, "config", fake_config)
+    monkeypatch.setitem(sys.modules, "mega_moe", original_mega_moe)
+    monkeypatch.setattr(npu_runner, "load_segment_modules", lambda root, topo: None)
+    monkeypatch.setattr(npu_runner, "_engram_projection_codegen", nullcontext)
+    monkeypatch.delenv("PYPTO_V41_PREFILL_MOE_TOKENS", raising=False)
+
+    def _fake_import(name):
+        assert name == "models.deepseek_v4_1_flash.prefill_fwd"
+        assert "mega_moe" not in sys.modules
+        moe_idx = sys.argv.index("--moe-tokens")
+        moe_tokens = int(sys.argv[moe_idx + 1])
+        fake_config.set_moe_tokens(moe_tokens)
+        sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
+        sys.modules["prefill_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
+        entry = SimpleNamespace(param_names=("x", "y"))
+        return SimpleNamespace(
+            CAPACITY=4096,
+            RANKS=8,
+            MOE_TOKENS=moe_tokens,
+            l3_prefill_fwd=entry,
+            l3_prefill_fwd_dspark=entry,
+        )
+
+    monkeypatch.setattr(npu_runner.importlib, "import_module", _fake_import)
+
+    class _FakeCompiler:
+        def compile(self, name, entry):
+            seen["name"] = name
+            seen["config_moe_tokens"] = fake_config.MOE_TOKENS
+            seen["mega_moe_tokens"] = sys.modules["mega_moe"].MOE_TOKENS
+            return SimpleNamespace(name=name)
+
+    topology = SegmentTopology.for_prefill(dp=8, max_tokens=4096, lm_head_tp=1)
+    program, param_names = npu_runner.compile_prefill_fwd(
+        _FakeCompiler(), Path("/tmp/fake-lib"), topology, dspark=True,
+    )
+
+    assert program.name == "v41_prefill_fwd_dspark"
+    assert param_names == ("x", "y")
+    assert seen == {
+        "name": "v41_prefill_fwd_dspark",
+        "config_moe_tokens": 1024,
+        "mega_moe_tokens": 1024,
+    }
+    assert fake_config.MOE_TOKENS == 64
+    assert sys.modules["mega_moe"] is original_mega_moe
+    assert "prefill_moe" not in sys.modules
+
+
+def test_compile_prefill_fwd_respects_env_override_and_restores_on_error(monkeypatch):
+    from contextlib import nullcontext
+    import sys
+
+    from pypto_serving.model.deepseek_v41 import npu_runner
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topology = SegmentTopology.for_prefill(dp=4, max_tokens=4096, lm_head_tp=4)
+    monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", "512")
+    assert npu_runner._prefill_moe_tokens(topology) == 512
+
+    for bad in ("0", "-16", "100"):
+        monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", bad)
+        with pytest.raises(ValueError, match="positive multiple of 16"):
+            npu_runner._prefill_moe_tokens(topology)
+
+    monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", "512")
+    fake_config = SimpleNamespace(MOE_TOKENS=64)
+    fake_config.set_moe_tokens = lambda value: setattr(fake_config, "MOE_TOKENS", value)
+    original_mega_moe = SimpleNamespace(MOE_TOKENS=64)
+
+    monkeypatch.setitem(sys.modules, "config", fake_config)
+    monkeypatch.setitem(sys.modules, "mega_moe", original_mega_moe)
+    monkeypatch.setattr(npu_runner, "load_segment_modules", lambda root, topo: None)
+    monkeypatch.setattr(npu_runner, "_engram_projection_codegen", nullcontext)
+
+    def _fake_import(name):
+        moe_tokens = int(sys.argv[sys.argv.index("--moe-tokens") + 1])
+        fake_config.set_moe_tokens(moe_tokens)
+        sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
+        sys.modules["prefill_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
+        entry = SimpleNamespace(param_names=("x",))
+        return SimpleNamespace(
+            CAPACITY=4096,
+            RANKS=4,
+            MOE_TOKENS=moe_tokens,
+            l3_prefill_fwd=entry,
+            l3_prefill_fwd_dspark=entry,
+        )
+
+    monkeypatch.setattr(npu_runner.importlib, "import_module", _fake_import)
+
+    class _FailingCompiler:
+        def compile(self, name, entry):
+            raise RuntimeError("compile boom")
+
+    with pytest.raises(RuntimeError, match="compile boom"):
+        npu_runner.compile_prefill_fwd(_FailingCompiler(), Path("/tmp/fake-lib"), topology, dspark=True)
+
+    assert fake_config.MOE_TOKENS == 64
+    assert sys.modules["mega_moe"] is original_mega_moe
+    assert "prefill_moe" not in sys.modules
+
+
+def test_load_prepacked_bank_rejects_legacy_v2_sidecar(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    from pypto_serving.model.deepseek_v41.weight_loader import (
+        DecodeWeightLayout,
+        load_prepacked_bank,
+    )
+
+    sidecar = tmp_path / "legacy-v2.safetensors"
+    save_file(
+        {"dummy": torch.zeros((1,), dtype=torch.uint8)},
+        str(sidecar),
+        metadata={"format": "pypto-deepseek-v41-decode-slot-major-v2"},
+    )
+    layout = DecodeWeightLayout(
+        layers=1, kv_sources=1, index_sources=1, c2a_sources=1, world=4, native_moe=True,
+    )
+    assert load_prepacked_bank(tmp_path, layout, (), path=sidecar) is None
