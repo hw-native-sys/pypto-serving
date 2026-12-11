@@ -499,9 +499,10 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     runner.run_config = None
     runner.programs = {"decode": SimpleNamespace(compiled="decode_prog"), "prefill": SimpleNamespace(compiled="prefill_prog")}
     runner._decode_host_slots = [runner._alloc_decode_host_slot()]
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot(), runner._alloc_prefill_host_slot()]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._prefill_replay_slot = 2
     runner._decode_bound_args = [(0,)]
-    runner._prefill_bound_args = [(0,), (1,)]
+    runner._prefill_bound_args = [(0,), (1,), (2,)]
     runner._decode_target_hidden_shards = ["dec_tap"] * 16
     runner._prefill_target_hidden_shards = ["pre_tap"] * 16
     runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
@@ -583,7 +584,8 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     published_ctx.clear()
     runner.c1a_table_pages = 80
     runner.c2a_table_pages = 40
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot(), runner._alloc_prefill_host_slot()]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._prefill_replay_slot = 2
     long_tables = {
         "window": tuple(range(66)),
         "c2a": tuple(range(40)),
@@ -649,4 +651,310 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     # Two replayed prefix chunks (0..8191, 8192..8447) + suffix chunk (8448..8547) all published tail taps.
     assert [entry[3][0] for entry in published_ctx] == [8064, 8320, 8448]
     assert [len(entry[3]) for entry in published_ctx] == [128, 128, 100]
+
+
+def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_capacity: int = 256):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        A3ModelRunner,
+        PREFILL_HOST_SLOTS,
+        PREFILL_REPLAY_SLOT,
+    )
+
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 2
+    runner.tp_size = 2
+    runner.ep_size = 4
+    runner.request_slots = 4
+    runner.context_capacity = 2048
+    runner.decode_capacity = 16
+    runner.prefill_capacity = prefill_capacity
+    runner.c2a_table_pages = 8
+    runner.c1a_table_pages = 16
+    runner.vocab_size = 16
+    runner.speculative = False
+    runner.has_draft_cache = has_draft_cache
+    runner._prefill_tap_rows = 4 * 128
+    runner._lock = threading.RLock()
+    runner._requests = {}
+    runner._free_slots = [list(range(4)) for _ in range(2)]
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner.extension = None
+    runner.run_config = None
+    runner.programs = {"prefill": SimpleNamespace(compiled="prefill_prog")}
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(PREFILL_HOST_SLOTS)]
+    runner._prefill_replay_slot = PREFILL_REPLAY_SLOT
+    runner._prefill_bound_args = [(slot,) for slot in range(PREFILL_HOST_SLOTS)]
+    runner._prefill_target_hidden_shards = ["pre_tap"] * 4
+    runner.weights = SimpleNamespace(
+        lookup_rows=lambda ids: ids.to(torch.bfloat16).unsqueeze(-1).expand(-1, 5120).contiguous()
+    )
+    runner.engram = SimpleNamespace(
+        hash_ids=lambda toks, start_pos=0, request_id=0: torch.zeros((2, len(toks), 24), dtype=torch.int64),
+        prepare_wave=lambda hashes, cap: {"engram_inverse": torch.ones(1, dtype=torch.int32)},
+        release=Mock(),
+    )
+    return runner
+
+
+def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
+    import threading
+    from types import SimpleNamespace
+    import pytest
+    from pypto_serving.config.types import PrefillBatch
+
+    runner = _make_lightweight_prefill_runner(has_draft_cache=True, prefill_capacity=256)
+    events: list[str] = []
+    shared_hidden = {"owner": None}
+    handle_done_event = threading.Event()
+    tap_entered = threading.Event()
+    allow_tap_finish = threading.Event()
+    chunk1_submitted = threading.Event()
+    dispatch_errors: list[BaseException] = []
+    pending_holder: dict[str, object] = {}
+
+    class ImmediateHandle:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def result(self):
+            events.append(f"{self.tag}_handle_done")
+            if self.tag == "chunk0":
+                handle_done_event.set()
+            return None
+
+    submit_idx = {"n": 0}
+
+    def fake_submit(prog, slot_id, *, config):
+        idx = submit_idx["n"]
+        submit_idx["n"] += 1
+        tag = f"chunk{idx}"
+        events.append(f"{tag}_submit_slot{slot_id}")
+        shared_hidden["owner"] = tag
+        if tag == "chunk1":
+            chunk1_submitted.set()
+        return ImmediateHandle(tag)
+
+    def delayed_publish_wave(wave_map, shards, window_rows=128):
+        if shared_hidden["owner"] == "chunk0":
+            tap_entered.set()
+            assert allow_tap_finish.wait(timeout=5.0)
+        assert shared_hidden["owner"] in ("chunk0", "chunk1")
+        events.append(f"{shared_hidden['owner']}_tap_read")
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    runner.dspark = SimpleNamespace(publish_context_wave=delayed_publish_wave)
+    runner.extension = SimpleNamespace(
+        restore_prefix=lambda *a, **kw: False,
+        publish=lambda batch: events.append(f"ext_publish_{batch.chunk_starts[0]}"),
+    )
+
+    tables = {"window": tuple(range(8)), "c2a": tuple(range(8)), "c1a": tuple(range(16))}
+    chunk0 = PrefillBatch(
+        request_ids=["long_req"],
+        token_ids=torch.full((256,), 3, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[256],
+        chunk_starts=[0],
+        chunk_lens=[256],
+        chunk_offsets=[0],
+        prompt_lens=[320],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+    )
+    chunk1 = PrefillBatch(
+        request_ids=["long_req"],
+        token_ids=torch.full((64,), 4, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[320],
+        chunk_starts=[256],
+        chunk_lens=[64],
+        chunk_offsets=[0],
+        prompt_lens=[320],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+
+    prep0 = runner.prepare_prefill(chunk0, buffer_slot=0)
+    pending0 = runner.dispatch_prepared_prefill(chunk0, prep0)
+    prep1 = runner.prepare_prefill(chunk1, buffer_slot=1)
+
+    reclaim_thread = threading.Thread(target=runner.reclaim_prepared_prefill, args=(pending0,))
+    reclaim_thread.start()
+
+    # Wait until chunk0 forward handle already finished, while reclaim is still paused inside DSpark tap read.
+    assert handle_done_event.wait(timeout=5.0)
+    assert tap_entered.wait(timeout=5.0)
+    assert runner._requests["long_req"].committed == 0
+
+    def dispatch_chunk1():
+        try:
+            pending_holder["p1"] = runner.dispatch_prepared_prefill(chunk1, prep1)
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion below
+            dispatch_errors.append(exc)
+
+    dispatch_thread = threading.Thread(target=dispatch_chunk1)
+    dispatch_thread.start()
+
+    # Chunk 1 must remain blocked until chunk 0 finishes reading shared taps, committing position, and publishing.
+    assert not chunk1_submitted.wait(timeout=0.05)
+
+    allow_tap_finish.set()
+    reclaim_thread.join(timeout=5.0)
+    dispatch_thread.join(timeout=5.0)
+    assert not reclaim_thread.is_alive()
+    assert not dispatch_thread.is_alive()
+    assert not dispatch_errors
+
+    assert events == [
+        "chunk0_submit_slot0",
+        "chunk0_handle_done",
+        "chunk0_tap_read",
+        "ext_publish_0",
+        "chunk1_submit_slot1",
+    ]
+    res1 = runner.reclaim_prepared_prefill(pending_holder["p1"])
+    assert res1.sampled_token_ids.tolist() == [0]
+    assert runner._requests["long_req"].committed == 320
+
+    # Verify reclaim errors never deadlock waiting dispatchers and are propagated cleanly.
+    def failing_publish_wave(wave_map, shards, window_rows=128):
+        raise RuntimeError("dspark tap failure")
+
+    runner.dspark = SimpleNamespace(publish_context_wave=failing_publish_wave)
+    err_batch = PrefillBatch(
+        request_ids=["err_req"],
+        token_ids=torch.full((16,), 5, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[16],
+        chunk_starts=[0],
+        chunk_lens=[16],
+        chunk_offsets=[0],
+        prompt_lens=[32],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+    )
+    err_prep = runner.prepare_prefill(err_batch, buffer_slot=0)
+    err_pending = runner.dispatch_prepared_prefill(err_batch, err_prep)
+
+    def reclaim_expect_fail():
+        with pytest.raises(RuntimeError, match="dspark tap failure"):
+            runner.reclaim_prepared_prefill(err_pending)
+
+    t_err = threading.Thread(target=reclaim_expect_fail)
+    t_err.start()
+    with pytest.raises(RuntimeError, match="dspark tap failure"):
+        err_pending.wait_for_scratch()
+    t_err.join(timeout=5.0)
+    assert not t_err.is_alive()
+
+
+def test_prefix_replay_uses_dedicated_slot_without_clobbering_prepared_peer_slot():
+    from types import SimpleNamespace
+    import pytest
+    from pypto_serving.config.types import PrefillBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PREFILL_REPLAY_SLOT
+
+    runner = _make_lightweight_prefill_runner(has_draft_cache=True, prefill_capacity=128)
+    submitted_slots: list[int] = []
+    published_ctx: list[tuple[int, int, int, list[int], int]] = []
+
+    class ImmediateHandle:
+        def result(self):
+            return None
+
+    def fake_submit(prog, slot_id, *, config):
+        submitted_slots.append(slot_id)
+        return ImmediateHandle()
+
+    def fake_publish_wave(wave_map, shards, window_rows=128):
+        for dp, (slot, offset, positions) in wave_map.items():
+            published_ctx.append((dp, slot, offset, list(positions), window_rows))
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    runner.dspark = SimpleNamespace(publish_context_wave=fake_publish_wave)
+    runner.extension = SimpleNamespace(
+        restore_prefix=lambda *a, **kw: False,
+        publish=lambda batch: None,
+    )
+
+    tables_a = {"window": (0, 1, 2, 3), "c2a": (0, 1), "c1a": (0, 1, 2, 3)}
+    tables_b = {"window": (4, 5, 6, 7), "c2a": (4, 5), "c1a": (8, 9, 10, 11)}
+    batch_a = PrefillBatch(
+        request_ids=["req_a"],
+        token_ids=torch.full((16,), 11, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[144],
+        chunk_starts=[128],
+        chunk_lens=[16],
+        chunk_offsets=[0],
+        prompt_lens=[144],
+        block_ids=[],
+        block_ids_by_group=[tables_a],
+        cache_partitions=[0],
+        prefix_token_ids={"req_a": [7] * 128},
+        allow_device_greedy_sampling=True,
+    )
+    batch_b = PrefillBatch(
+        request_ids=["req_b"],
+        token_ids=torch.arange(20, 44, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[24],
+        chunk_starts=[0],
+        chunk_lens=[24],
+        chunk_offsets=[0],
+        prompt_lens=[24],
+        block_ids=[],
+        block_ids_by_group=[tables_b],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+
+    # Simulate 2-slot async pipeline: prepare batch_a into slot 0 and batch_b into peer slot 1
+    # BEFORE batch_a is dispatched and triggers prefix replay.
+    prep_a = runner.prepare_prefill(batch_a, buffer_slot=0)
+    prep_b = runner.prepare_prefill(batch_b, buffer_slot=1)
+
+    tracked_keys = (
+        "embedding",
+        "position_ids",
+        "window_slots",
+        "window_indices",
+        "c2a_compressed_slots",
+        "c1a_compressed_slots",
+        "c2a_index_block_table",
+        "c1a_index_block_table",
+        "counts",
+    )
+    slot1_snapshot = {k: runner._prefill_host_slots[1][k].clone() for k in tracked_keys}
+
+    pending_a = runner.dispatch_prepared_prefill(batch_a, prep_a)
+    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0]
+
+    # Peer slot 1 prepared for batch_b must remain completely untouched after replay.
+    for key in tracked_keys:
+        assert torch.equal(runner._prefill_host_slots[1][key], slot1_snapshot[key]), (
+            f"Replay clobbered prepared peer slot 1 tensor {key!r}"
+        )
+
+    res_a = runner.reclaim_prepared_prefill(pending_a)
+    assert res_a.sampled_token_ids.tolist() == [0]
+    assert runner._requests["req_a"].committed == 144
+
+    pending_b = runner.dispatch_prepared_prefill(batch_b, prep_b)
+    res_b = runner.reclaim_prepared_prefill(pending_b)
+    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0, 1]
+    assert res_b.sampled_token_ids.tolist() == [0]
+    assert runner._requests["req_b"].committed == 24
+
+    # Guard against accidentally targeting either ping-pong slot for replay.
+    with pytest.raises(ValueError, match="dedicated host slot"):
+        runner._replay_prefix_chunks("req_a", 0, (7,) * 16, tables_a, replay_slot=1)
 

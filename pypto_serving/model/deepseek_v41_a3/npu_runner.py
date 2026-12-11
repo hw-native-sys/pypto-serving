@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 from pathlib import Path
@@ -39,6 +39,8 @@ from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, Res
 logger = logging.getLogger(__name__)
 
 PIPELINE_SLOTS = 2
+PREFILL_REPLAY_SLOT = PIPELINE_SLOTS
+PREFILL_HOST_SLOTS = PIPELINE_SLOTS + 1
 MAX_LOGIT_ROWS = 16
 SAMPLED_IDS_PAD = 8
 PREFILL_CAPACITY = 8192
@@ -88,6 +90,13 @@ class PendingPrefill:
     prepared: PreparedPrefillSlot
     allow_device_greedy: bool
     wait_for_scratch: object = None
+    scratch_released: threading.Event = field(default_factory=threading.Event)
+    reclaim_error: BaseException | None = None
+
+    def wait_scratch_released(self) -> None:
+        self.scratch_released.wait()
+        if self.reclaim_error is not None:
+            raise self.reclaim_error
 
 
 @dataclass
@@ -343,12 +352,14 @@ class A3ModelRunner:
             else None
         )
 
-        # Pre-allocate 2-slot ping-pong shared-memory host buffers BEFORE DistributedWorker forks.
+        # Pre-allocate shared-memory host buffers BEFORE DistributedWorker forks:
+        # 2 ping-pong pipeline slots plus 1 dedicated prefill prefix-replay slot.
         self._prefill_host_slots: list[dict[str, torch.Tensor]] = []
+        self._prefill_replay_slot = PREFILL_REPLAY_SLOT
         self._decode_host_slots: list[dict[str, torch.Tensor]] = []
         inherited: list[torch.Tensor] = []
         if "prefill" in self.phases:
-            for _ in range(PIPELINE_SLOTS):
+            for _ in range(PREFILL_HOST_SLOTS):
                 slot_bufs = self._alloc_prefill_host_slot()
                 self._prefill_host_slots.append(slot_bufs)
                 inherited.extend(slot_bufs.values())
@@ -393,7 +404,7 @@ class A3ModelRunner:
         self._prefill_bound_args: list[tuple[object, ...]] = []
         self._decode_bound_args: list[tuple[object, ...]] = []
         if "prefill" in self.phases:
-            for slot in range(PIPELINE_SLOTS):
+            for slot in range(len(self._prefill_host_slots)):
                 bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
                 self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
         if "decode" in self.phases:
@@ -681,22 +692,38 @@ class A3ModelRunner:
         with self._lock:
             self._requests[request_id].committed = committed
 
-    def _drain_in_flight(self) -> None:
-        pending_prefill = self._in_flight_prefill
+    def _drain_in_flight_decode(self) -> None:
+        with self._lock:
+            pending_decodes = tuple(self._in_flight_decode.items())
+        for slot, pending in pending_decodes:
+            pending.handle.result()
+            with self._lock:
+                if self._in_flight_decode.get(slot) is pending:
+                    self._in_flight_decode.pop(slot, None)
+
+    def _drain_in_flight(self, *, request_ids: tuple[str, ...] | None = None) -> None:
+        with self._lock:
+            pending_prefill = self._in_flight_prefill
         if pending_prefill is not None:
-            pending_prefill.handle.result()
-            self._in_flight_prefill = None
-        for slot in tuple(self._in_flight_decode):
-            pending = self._in_flight_decode.pop(slot, None)
-            if pending is not None:
-                pending.handle.result()
+            should_release_pending = request_ids is None or any(
+                rid in pending_prefill.batch.request_ids for rid in request_ids
+            )
+            try:
+                pending_prefill.handle.result()
+            finally:
+                if should_release_pending:
+                    with self._lock:
+                        if self._in_flight_prefill is pending_prefill:
+                            self._in_flight_prefill = None
+                    pending_prefill.scratch_released.set()
+        self._drain_in_flight_decode()
 
     def release(self, request_ids) -> None:
         ids = tuple(request_ids)
         if not ids:
             return
+        self._drain_in_flight(request_ids=ids)
         with self._lock:
-            self._drain_in_flight()
             for rid in ids:
                 if self.extension is not None:
                     self.extension.release_request(rid)
@@ -878,24 +905,25 @@ class A3ModelRunner:
             )
 
     def _wait_prefill_scratch(self) -> None:
-        pending = self._in_flight_prefill
+        with self._lock:
+            pending = self._in_flight_prefill
         if pending is not None:
-            pending.handle.result()
-            self._in_flight_prefill = None
+            pending.wait_scratch_released()
 
     def dispatch_prepared_prefill(
         self, batch: PrefillBatch, prepared: PreparedPrefillSlot
     ) -> PendingPrefill:
         """Bind request state slots and Engram hashes on device lane, then submit non-blocking."""
         with profile_span("a3.dispatch_prefill", args={"slot": prepared.buffer_slot}):
-            # Single-buffered device scratch requires prior prefill compute to finish before overwrite.
+            # Wait until prior prefill reclaim finishes reading shared device scratch and commits positions.
             self._wait_prefill_scratch()
             bufs = self._prefill_host_slots[prepared.buffer_slot]
 
             # Handle optional PD or standalone prefix checkpoint restore or replay fallback.
+            replay_slot = getattr(self, "_prefill_replay_slot", PREFILL_REPLAY_SLOT)
             for rid, dp, prompt_len, prefix_tokens, tables in prepared.prefix_restores:
                 state = self._admit_or_get(rid, dp, prompt_len)
-                if state.committed == len(prefix_tokens):
+                if state.committed >= len(prefix_tokens):
                     continue
                 restored = False
                 if self.extension is not None:
@@ -903,9 +931,9 @@ class A3ModelRunner:
                 if restored:
                     state.committed = len(prefix_tokens)
                 else:
-                    # Evicted rolling checkpoint or standalone prefix hit: replay chunks in alternate slot.
+                    # Evicted rolling checkpoint or standalone prefix hit: replay chunks in dedicated slot.
                     self._replay_prefix_chunks(
-                        rid, dp, prefix_tokens, tables, replay_slot=1 - prepared.buffer_slot
+                        rid, dp, prefix_tokens, tables, replay_slot=replay_slot
                     )
 
             for dp, group in prepared.dp_groups.items():
@@ -951,8 +979,9 @@ class A3ModelRunner:
                 prepared=prepared,
                 allow_device_greedy=bool(batch.allow_device_greedy_sampling),
             )
-            pending.wait_for_scratch = lambda: self._wait_prefill_scratch()
-            self._in_flight_prefill = pending
+            pending.wait_for_scratch = pending.wait_scratch_released
+            with self._lock:
+                self._in_flight_prefill = pending
             return pending
 
     def _publish_prefill_taps(self, prepared: PreparedPrefillSlot) -> None:
@@ -980,9 +1009,15 @@ class A3ModelRunner:
         prefix_tokens: tuple[int, ...],
         tables: dict[str, tuple[int, ...]],
         *,
-        replay_slot: int = 0,
+        replay_slot: int = PREFILL_REPLAY_SLOT,
     ) -> None:
         """Recompute evicted rolling window/state/draft_cache by replaying prefix chunks synchronously."""
+        if replay_slot < PIPELINE_SLOTS or replay_slot >= len(self._prefill_host_slots):
+            raise ValueError(
+                f"A3 prefix replay requires a dedicated host slot outside ping-pong slots "
+                f"0..{PIPELINE_SLOTS - 1}, got replay_slot={replay_slot} "
+                f"(allocated={len(self._prefill_host_slots)})"
+            )
         total = len(prefix_tokens)
         for start in range(0, total, self.prefill_capacity):
             chunk = prefix_tokens[start : start + self.prefill_capacity]
@@ -1001,24 +1036,39 @@ class A3ModelRunner:
             )
             prepared = self.prepare_prefill(replay_batch, buffer_slot=replay_slot)
             pending = self.dispatch_prepared_prefill(replay_batch, prepared)
-            pending.handle.result()
-            self._in_flight_prefill = None
-            self._publish_prefill_taps(prepared)
-            self.mark_committed(request_id, start + len(chunk))
+            try:
+                pending.handle.result()
+                self._publish_prefill_taps(prepared)
+                self.mark_committed(request_id, start + len(chunk))
+            except BaseException as exc:
+                pending.reclaim_error = exc
+                raise
+            finally:
+                with self._lock:
+                    if self._in_flight_prefill is pending:
+                        self._in_flight_prefill = None
+                pending.scratch_released.set()
         self.mark_committed(request_id, total)
 
     def reclaim_prepared_prefill(self, pending: PendingPrefill) -> PrefillResult:
         """Wait for prefill completion, project DSpark tail taps, extract outputs, and publish PD metadata."""
         with profile_span("a3.reclaim_prefill", args={"slot": pending.buffer_slot}):
-            pending.handle.result()
-            if self._in_flight_prefill is pending:
-                self._in_flight_prefill = None
-            self._publish_prefill_taps(pending.prepared)
-            for group in pending.prepared.dp_groups.values():
-                for rid, _row_idx, start, _prompt_len, chunk, _tables, _term in group:
-                    self.mark_committed(rid, start + len(chunk))
-            if self.extension is not None:
-                self.extension.publish(pending.batch)
+            try:
+                pending.handle.result()
+                self._publish_prefill_taps(pending.prepared)
+                for group in pending.prepared.dp_groups.values():
+                    for rid, _row_idx, start, _prompt_len, chunk, _tables, _term in group:
+                        self.mark_committed(rid, start + len(chunk))
+                if self.extension is not None:
+                    self.extension.publish(pending.batch)
+            except BaseException as exc:
+                pending.reclaim_error = exc
+                raise
+            finally:
+                with self._lock:
+                    if self._in_flight_prefill is pending:
+                        self._in_flight_prefill = None
+                pending.scratch_released.set()
             bufs = self._prefill_host_slots[pending.buffer_slot]
             logits, sampled_ids = _extract_outputs(
                 bufs["logits"],
@@ -1261,7 +1311,8 @@ class A3ModelRunner:
             return DecodeResult(hidden_states=None, logits=None, accepted_token_ids=[], num_draft_tokens=[])
 
         with profile_span("a3.speculative_decode", args={"batch_size": len(batch.request_ids)}):
-            self._drain_in_flight()
+            self._wait_prefill_scratch()
+            self._drain_in_flight_decode()
             if self.extension is not None:
                 self.extension.restore(batch)
 
