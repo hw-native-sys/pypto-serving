@@ -60,6 +60,13 @@ normal Decode load window. Budgets, windows and generation counters remain local
 to each node. The common model/cache contract contains no expert placement or
 EPLB generation, and maintenance keeps registered cache/hidden backing stable.
 
+By default the planner uses the last 128 successful selected steps in each
+interval of 1,024. The executor skips device counter writes and host readback
+when a submitted step is guaranteed to fall outside that window, including
+when earlier in-flight steps fail. Set `PYPTO_SERVING_EPLB_TRACE_STEPS=1` on
+the measured node to log per-dispatch reclaim time and rank load for every
+selected sample. Use the same trace setting on both sides of a timing comparison.
+
 Every native transfer now reserves a source permit before destination plan
 admission. The destination closes admission during maintenance and returns a
 retry response without authorizing a write. P returns its source permit before
@@ -125,8 +132,10 @@ disabled run using the same prompts, token limit, model and sampling settings.
 `--exercise-lifecycle` checks streamed output, disconnect after the first
 nonempty chunk, source-pin/destination-reservation retirement, and recovery.
 Stream records include client TTFT and mean time per output token using the
-server's completion-token count. K7 can emit several tokens in a chunk, so these
-records do not measure individual token intervals. Latency summaries include
+server's completion-token count. They also include arrival times for every
+nonempty chunk. With the Decode log, the replay matches request IDs and chunk
+positions to report stream gaps that overlap a maintenance pause. Each host
+uses its own monotonic clock. K7 can emit several tokens per chunk. Latency summaries include
 sample counts, means and nearest-rank p50/p95/p99; TPOT percentiles summarize
 request means. The throughput field covers
 the main request loop, excluding startup and the cancellation/recovery probe.

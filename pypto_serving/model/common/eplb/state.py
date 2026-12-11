@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -21,7 +22,7 @@ def immutable_ints(value, *, name: str) -> np.ndarray:
     array = np.asarray(value)
     if array.dtype.kind not in "iu" or (array.dtype.kind == "u" and np.any(array > np.iinfo(np.int64).max)):
         raise ValueError(f"{name} must contain signed 64-bit representable integers")
-    return np.frombuffer(array.astype(np.int64).tobytes(), dtype=np.int64).reshape(array.shape)
+    return np.frombuffer(array.astype(np.int64, copy=False).tobytes(), dtype=np.int64).reshape(array.shape)
 
 
 def _placement_tables(mapping: np.ndarray, experts: int, ranks: int) -> tuple[np.ndarray, np.ndarray]:
@@ -90,6 +91,22 @@ class Placement:
     @property
     def layers(self) -> int:
         return self.physical_to_logical.shape[0]
+
+    @cached_property
+    def _sample_indices(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Flat indices into a rank-major load sample, shared by this placement's dispatches."""
+        def flat_slots(layer, physical):
+            rank, slot = np.divmod(physical, self.local_slots)
+            return (rank * self.layers + layer) * self.local_slots + slot
+
+        inverse = self.logical_to_physical
+        primary = flat_slots(np.arange(self.layers)[:, None], inverse[:, :, 0])
+        layer, expert, replica = np.nonzero(inverse[:, :, 1:] >= 0)
+        extra = flat_slots(layer, inverse[layer, expert, replica + 1])
+        destinations = layer * self.logical_experts + expert
+        for index in (primary, destinations, extra):
+            index.flags.writeable = False
+        return primary, destinations, extra
 
     @classmethod
     def from_map(cls, mapping, *, logical_experts: int, ranks: int, generation: int = 0) -> Placement:
@@ -163,13 +180,9 @@ class LoadSample:
 
     def logical_counts(self) -> np.ndarray:
         """Interpret counts using the layout captured at submission, never the latest one."""
-        if self.placement.physical_to_logical.shape[1] == self.placement.logical_experts:
-            # Coverage plus one physical slot per expert guarantees a permutation.
-            # Gather through the captured inverse even after a placement change.
-            physical = self.local_counts.transpose(1, 0, 2).reshape(self.placement.replica_count.shape)
-            return np.take_along_axis(physical, self.placement.logical_to_physical[:, :, 0], axis=1)
-        logical = np.zeros_like(self.placement.replica_count)
-        for layer in range(self.placement.layers):
-            np.add.at(logical[layer], self.placement.physical_to_logical[layer],
-                      self.local_counts[:, layer, :].reshape(-1))
+        primary, destinations, extra = self.placement._sample_indices
+        physical = self.local_counts.reshape(-1)
+        logical = physical[primary]
+        if extra.size:
+            np.add.at(logical.reshape(-1), destinations, physical[extra])
         return logical

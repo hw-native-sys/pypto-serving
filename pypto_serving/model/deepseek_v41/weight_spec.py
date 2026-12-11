@@ -281,13 +281,6 @@ def _unpack_mx_b_scale(scale: torch.Tensor) -> torch.Tensor:
     return logical.contiguous().reshape(*leading, k_groups, output_dim)
 
 
-def unpack_legacy_o_proj(weight: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert legacy NZ [..., K, N] + MX_B_NN E8M0 [..., K/32, N] wo_a/wo_b to NT + INT16."""
-    nt_weight = _unpack_fp8_nz(weight).transpose(-1, -2).contiguous()
-    logical_codes = _unpack_mx_b_scale(scale.view(torch.uint8))
-    return nt_weight, _pack_o_proj_scale(logical_codes)
-
-
 def pack_qkv_proj_weights(
     wq_a: torch.Tensor,
     wq_a_scale: torch.Tensor,

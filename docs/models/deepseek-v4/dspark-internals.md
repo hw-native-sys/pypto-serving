@@ -10,7 +10,7 @@ This page describes the DSpark runner and kernel contracts. For checkpoint prepa
 | Executor | `model/deepseek_dspark/npu_executor.py`: `DeepSeekV4DSparkPyptoExecutor._compile_model()` imports and compiles the DSpark prefill/decode programs; `_create_runner()` constructs the runner. |
 | Runner | `model/deepseek_dspark/npu_runner.py`: `DSparkModelRunner.init_kv_cache()` allocates post-weight pools; `prepare_prefill_inputs()` and `prepare_decode_inputs()` lower scheduler batches into the frozen kernel ABI. |
 | Worker | `serving/server/serving_worker.py`: `_make_prefill_batch()` and `_make_decode_batch()` pass group block IDs and cache partitions; `_batch_prefill()` calls `finalize_prefill()` for terminal chunks. |
-| Weights | `model/deepseek_dspark/weight_loader.py`: `DSparkWeightStore` packs target slabs and, for K=7, the three-layer drafter bank. |
+| Weights | `model/deepseek_dspark/weight_loader.py` and `prepacked.py`: `DSparkWeightStore` packs target slabs online (or maps an optional prepacked sidecar) and packs the three-layer drafter bank when speculative decoding is enabled. |
 
 The CLI accepts two or four TP4 groups (`--ep 8` or `16`, with `--dp 2` or `4`). The 16-rank deployment discussed below has four scheduler cache partitions. Physical block IDs are local to each partition and replicated across its four TP ranks.
 
@@ -105,11 +105,13 @@ changing the kernel ABI.
   only accepted row in this milestone (one token per step); rows 1-7 carry
   the DSpark noise token and their compressed-boundary writes are masked so
   uncommitted rows never publish cache entries.
-- **Weights** load through the standard lazy store (no prepack sidecar). The
-  decode weight bank stacks all layers with the HC function matrices padded
-  to 32 storage rows; the unpadded prefill slabs are derived from the same
-  data. The output projection is TP-sharded (2 of 8 groups per rank) and
-  regathered on device.
+- **Weights** load through the standard lazy store by default, or map an
+  optional prepacked target sidecar via `PYPTO_DSPARK_PREPACKED_WEIGHTS`
+  ([Optional Prepacked Target Weights](dspark.md#optional-prepacked-target-weights);
+  EPLB launches still pack online). The decode weight bank stacks all layers
+  with the HC function matrices padded to 32 storage rows; the unpadded
+  prefill slabs are derived from the same data. The output projection is
+  TP-sharded (2 of 8 groups per rank) and regathered on device.
 
 ## Constrained Decode ABI
 

@@ -23,7 +23,6 @@ import importlib
 import logging
 import os
 from pathlib import Path
-import sys
 import tempfile
 import time
 
@@ -32,6 +31,7 @@ from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
 from .npu_runner import (
     MAX_PREFILL_TOKENS_PER_DP,
+    MissingCompositeInterface,
     SegmentTopology,
     compile_decode_fwd,
     compile_decode_fwd_dspark,
@@ -123,7 +123,11 @@ def precompile_v41_programs(
             pypto_build_dir=None,
             runtime=chip_runtime,
         ),
-        ring_heap=prefill_ring_heap(prefill_topology.capacity),
+        ring_heap=(
+            [4 << 30, 0, 0, 0]
+            if chip_runtime == "host_build_graph"
+            else prefill_ring_heap(prefill_topology.capacity)
+        ),
         ring_dep_pool=(16384, 16384, 32764, 16384) if dp == 4 else None,
     )
     compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
@@ -135,26 +139,10 @@ def precompile_v41_programs(
 
     # Compile the small generation head first (~3-5s) so toolchain/cache
     # bypasses fail fast before spending ~10 min on decode and prefill.
-    # prefill_fwd parses sys.argv at import time if not already loaded, so
-    # supply the exact topology flags expected by compile_prefill_fwd.
-    old_argv = sys.argv[:]
-    sys.argv = [
-        old_argv[0],
-        "--tp", str(prefill_topology.tp),
-        "--lm-head-tp", str(prefill_topology.lm_head_tp),
-        "--ep", str(prefill_topology.world),
-        "--dp", str(prefill_topology.dp),
-        "--capacity", str(prefill_topology.local_capacity),
-        "--max-requests", "16",
-        "--moe-tokens", str(decode_topology.local_capacity),
-    ]
-    try:
-        decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
-        head_entry = getattr(decode_mod, "l3_generation_head", None)
-        if head_entry is None:
-            head_entry = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd").l3_generation_head
-    finally:
-        sys.argv = old_argv
+    decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
+    head_entry = getattr(decode_mod, "l3_generation_head", None)
+    if head_entry is None:
+        raise MissingCompositeInterface("V4.1 decode_fwd must export l3_generation_head")
     compiled["generation_head"] = compiler.compile("v41_generation_head", head_entry)
     if skip_if_uncacheable:
         bypass_reason = _cache_bypass_reason()

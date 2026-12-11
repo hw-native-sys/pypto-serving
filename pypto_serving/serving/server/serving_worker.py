@@ -17,7 +17,7 @@ import sys
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -160,6 +160,7 @@ class WorkerProcess:
     """
 
     _decode_metrics: DecodeStepRecorder | None = None
+    _eplb_attempt = 0
 
     def __init__(
         self,
@@ -722,43 +723,56 @@ class WorkerProcess:
         plan = self.executor.take_ready_eplb_plan(model)
         if plan is None:
             return
+        self._eplb_attempt += 1
         pause_started = perf_counter()
         settings = getattr(self.executor, "eplb_config", None)
-        timeout = getattr(settings, "maintenance_timeout_seconds", 1.0)
-        deadline = pause_started + timeout
+        deadline = pause_started + getattr(settings, "maintenance_timeout_seconds", 1.0)
         services = getattr(self, "_services", None)
+        config = getattr(self, "config", None)
+        role = getattr(config, "executor_kwargs", {}).get("execution_role", "mixed")
+        generation = getattr(plan, "base_generation", None)
+        sampled_at = getattr(plan, "sampled_at", None)
+        age_ms = (monotonic() - sampled_at) * 1000 if sampled_at is not None else None
         acquired = False
+        output_seconds = kv_seconds = 0.0
+        maintenance_started = None
+        outcome = "failed"
 
         def defer():
             operation = getattr(self.executor, "defer_eplb_plan", None)
             if callable(operation):
                 operation(model, plan)
-            logger.info("[eplb] maintenance deferred before installation")
 
-        self.executor.validate_eplb_plan(model, plan)
-        if output_work_queue is not None:
-            barrier = _EplbDrainBarrier(threading.Event())
-            output_work_queue.put(barrier)
-            if not barrier.completed.wait(max(0, deadline - perf_counter())):
-                defer()
-                return
-            if barrier.error is not None:
-                if services is not None:
-                    services.end_maintenance(RuntimeError(barrier.error))
-                raise RuntimeError(f"EPLB output drain failed: {barrier.error}")
         try:
-            # Progress and completion run independently while compute is paused.
+            if output_work_queue is not None:
+                barrier = _EplbDrainBarrier(threading.Event())
+                output_work_queue.put(barrier)
+                drained = barrier.completed.wait(max(0, deadline - perf_counter()))
+                output_seconds = perf_counter() - pause_started
+                if not drained:
+                    outcome = "deferred_output"
+                    defer()
+                    return
+                if barrier.error is not None:
+                    raise RuntimeError(f"EPLB output drain failed: {barrier.error}")
             if services is not None:
-                acquired = services.begin_maintenance(max(0, deadline - perf_counter()))
+                waiting = perf_counter()
+                acquired = services.begin_maintenance(max(0, deadline - waiting))
+                kv_seconds = perf_counter() - waiting
                 if not acquired:
+                    outcome = "deferred_kv"
                     defer()
                     return
             current = getattr(self.executor, "eplb_plan_is_current", None)
             if callable(current) and not current(model, plan):
+                outcome = "rejected_at_install"
                 return
-            self.executor.validate_eplb_plan(model, plan)
+            # apply rechecks the base and quiescence immediately before writing.
             maintenance_started = perf_counter()
+            if sampled_at is not None:
+                age_ms = (monotonic() - sampled_at) * 1000
             self.executor.apply_eplb_plan(model, plan)
+            outcome = "committed"
         except BaseException as error:
             if services is not None:
                 services.end_maintenance(error)
@@ -767,13 +781,20 @@ class WorkerProcess:
         finally:
             if acquired:
                 services.end_maintenance()
-        resumed = perf_counter()
+            resumed = perf_counter()
+            pause = resumed - pause_started
+            logger.info("[eplb] maintenance role=%s base_generation=%s attempt=%d outcome=%s "
+                        "start_ns=%d end_ns=%d age_ms=%s output_drain_ms=%.3f kv_wait_ms=%.3f "
+                        "drain_ms=%.3f maintenance_ms=%.3f pause_ms=%.3f",
+                        role, generation, self._eplb_attempt, outcome, int(pause_started * 1e9), int(resumed * 1e9),
+                        f"{age_ms:.3f}" if age_ms is not None else "n/a",
+                        output_seconds * 1000, kv_seconds * 1000,
+                        ((maintenance_started or resumed) - pause_started) * 1000,
+                        (resumed - maintenance_started) * 1000 if maintenance_started is not None else 0,
+                        pause * 1000)
         record_pause = getattr(self.executor, "record_eplb_pause", None)
         if callable(record_pause):
-            record_pause(model, plan, resumed - pause_started)
-        logger.info("[eplb] resumed submissions drain_ms=%.3f maintenance_ms=%.3f pause_ms=%.3f",
-                    (maintenance_started - pause_started) * 1000,
-                    (resumed - maintenance_started) * 1000, (resumed - pause_started) * 1000)
+            record_pause(model, plan, pause)
 
     def _track_pending_decode_requests(self, requests: list[DecodeRequest]) -> None:
         """Retain request lifecycle state until this decode is reclaimed."""
@@ -1334,7 +1355,7 @@ class WorkerProcess:
                 if will_be_computed >= len(cached.prompt_token_ids):
                     logits = (
                         prefill_result.logits[i]
-                        if prefill_result.logits.dim() > 1
+                        if prefill_result.logits is not None and prefill_result.logits.dim() > 1
                         else prefill_result.logits
                     )
                     params = self._sampling_params(pr.request_id)
