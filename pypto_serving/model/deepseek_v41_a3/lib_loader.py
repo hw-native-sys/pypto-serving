@@ -1,0 +1,156 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Load and compile DeepSeek V4.1 A3 W8A8 kernels from pypto-lib."""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import os
+from pathlib import Path
+import sys
+from types import ModuleType
+
+from pypto_serving.model.common.compiler.compiler import KernelCompiler
+from pypto_serving.model.common.executor.utils import build_pypto_run_config
+
+from .weights import AttentionFormat
+
+DEFAULT_A3_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 2 * 1024**3, 1024**3)
+DEFAULT_A3_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 2 * 1024**3)
+DEFAULT_A3_RING_DEP_POOL = 131072
+W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
+
+
+def resolve_w8a8_dir(explicit_lib_root: str | Path | None = None) -> Path:
+    """Locate pypto-lib/models/deepseek_v4_1_flash_w8a8 without external forks."""
+    if explicit_lib_root is not None:
+        root = Path(explicit_lib_root).expanduser().resolve()
+    elif os.environ.get("PYPTO_LIB_ROOT"):
+        root = Path(os.environ["PYPTO_LIB_ROOT"]).expanduser().resolve()
+    else:
+        repo_lib = Path(__file__).resolve().parents[3] / "pypto-lib"
+        root = repo_lib if (repo_lib / W8A8_SUBDIR).is_dir() else (Path.cwd() / "pypto-lib")
+        root = root.resolve()
+    package_dir = root / W8A8_SUBDIR
+    if not (package_dir / "config.py").is_file():
+        raise FileNotFoundError(f"DeepSeek V4.1 A3 W8A8 kernels are missing: {package_dir}")
+    return package_dir
+
+
+def load_w8a8_modules(
+    *,
+    attention_format: AttentionFormat,
+    tp_size: int = 4,
+    dp_size: int = 4,
+    ep_size: int = 16,
+    request_slots: int = 1,
+    decode_capacity: int = 16,
+    capture_decode_taps: bool = False,
+    phases: tuple[str, ...] = ("prefill", "decode"),
+    include_dspark_context: bool = False,
+    include_dspark_drafter: bool = False,
+    lib_root: str | Path | None = None,
+) -> dict[str, ModuleType]:
+    """Configure w8a8/config.py before importing the flat kernel modules."""
+    w8a8_dir = resolve_w8a8_dir(lib_root)
+    # Add both pypto-lib root (for `golden` and shared packages) and w8a8_dir (for flat imports).
+    for entry in (str(w8a8_dir.parents[1]), str(w8a8_dir)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+    cfg = importlib.import_module("config")
+    cfg.configure(
+        input_dtype=attention_format.input_dtype,
+        rms_norm_eps=attention_format.rms_norm_eps,
+        tp=tp_size,
+        dp=dp_size,
+        ep=ep_size,
+        request_slots=request_slots,
+        decode_capacity=decode_capacity,
+        capture_decode_taps=capture_decode_taps,
+    )
+    loaded: dict[str, ModuleType] = {
+        "config": cfg,
+        "engram": importlib.import_module("engram"),
+        "utils": importlib.import_module("utils"),
+    }
+    if "prefill" in phases:
+        loaded["prefill_fwd"] = importlib.import_module("prefill_fwd")
+    if "decode" in phases:
+        loaded["decode_fwd"] = importlib.import_module("decode_fwd")
+    if include_dspark_context or include_dspark_drafter:
+        loaded["dspark_context"] = importlib.import_module("dspark_context")
+    if include_dspark_drafter:
+        loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
+        loaded["dspark_markov"] = importlib.import_module("dspark_markov")
+    return loaded
+
+
+def build_a3_run_config(
+    *,
+    device_ids: tuple[int, ...] | list[int],
+    pypto_build_dir: str | None = None,
+    ring_heap: int | tuple[int, ...] | None = None,
+    ring_dep_pool: int | tuple[int, ...] | None = None,
+    ring_task_window: int | tuple[int, ...] | None = None,
+    include_prefill: bool = False,
+    aicpu_thread_num: int = 4,
+    num_sub_workers: int = 0,
+):
+    """Build a PyPTO RunConfig for Ascend A3 with CLI/env ring overrides."""
+    base = build_pypto_run_config(
+        platform="a2a3",
+        device_ids=list(device_ids),
+        pypto_build_dir=pypto_build_dir,
+        aicpu_thread_num=aicpu_thread_num,
+        num_sub_workers=num_sub_workers,
+        runtime="tensormap_and_ringbuffer",
+    )
+    default_heap = DEFAULT_A3_PREFILL_RING_HEAP if include_prefill else DEFAULT_A3_RING_HEAP
+    overrides: dict[str, object] = {
+        "ring_heap": default_heap if ring_heap is None else ring_heap,
+        "ring_dep_pool": DEFAULT_A3_RING_DEP_POOL if ring_dep_pool is None else ring_dep_pool,
+    }
+    if ring_task_window is not None:
+        overrides["ring_task_window"] = ring_task_window
+    return dataclasses.replace(base, **overrides)
+
+
+def compile_a3_programs(
+    modules: dict[str, ModuleType],
+    *,
+    run_config,
+    phases: tuple[str, ...],
+    tp_size: int = 4,
+    include_dspark_context: bool = False,
+    include_dspark_drafter: bool = False,
+    canonicalize_devices: bool = True,
+) -> dict[str, object]:
+    """Compile the requested A3 phase and DSpark L3 entries through PyPTO's JIT cache."""
+    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=canonicalize_devices)
+    compiled: dict[str, object] = {}
+    if "prefill" in phases:
+        compiled["prefill"] = compiler.compile("v41_a3_prefill_fwd", modules["prefill_fwd"].l3_prefill_fwd)
+    if "decode" in phases:
+        compiled["decode"] = compiler.compile("v41_a3_decode_fwd", modules["decode_fwd"].l3_decode_fwd)
+    if include_dspark_context or include_dspark_drafter:
+        from .dspark import build_l3_context_tp
+
+        ctx_fn = build_l3_context_tp(modules["dspark_context"], tp_size)
+        compiled["dspark_context"] = compiler.compile(f"v41_a3_dspark_context_tp{tp_size}", ctx_fn)
+    if include_dspark_drafter:
+        from .dspark import build_l3_markov_ep16
+
+        compiled["dspark_drafter"] = compiler.compile(
+            f"v41_a3_dspark_drafter_tp{tp_size}", modules["dspark_drafter"].l3_drafter
+        )
+        markov_fn = build_l3_markov_ep16(modules["dspark_markov"])
+        compiled["dspark_markov"] = compiler.compile("v41_a3_dspark_markov_ep16", markov_fn)
+    return compiled

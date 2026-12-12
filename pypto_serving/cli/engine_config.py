@@ -38,6 +38,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         detect_model_family(checkpoint),
         getattr(args, "speculative_config", None),
         getattr(args, "num_speculative_tokens", None),
+        platform=args.platform,
     )
     options = ServingOptions(
         model_dir=str(model_dir),
@@ -62,7 +63,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     return EngineConfig(
         model_id=args.served_model_name or model_path.name or model_dir.name,
         model_dir=options.model_dir,
-        platform=options.platform,
+        platform="a3" if model.executor_cls == "PyptoDeepSeekV41A3Executor" else options.platform,
         device_id=first_group[0],
         device_ids=first_group if model.parallel.num_replicas == 1 else (),
         parallel_config=model.parallel,

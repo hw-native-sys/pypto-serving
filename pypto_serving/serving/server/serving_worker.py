@@ -21,6 +21,7 @@ from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Literal
 
 import torch
+import msgspec
 
 from pypto_serving.config.types import (
     DecodeBatch,
@@ -270,6 +271,10 @@ class WorkerProcess:
             return num_pages
 
     def _resolve_executor_cls(self):
+        if self.config.executor_cls == "PyptoDeepSeekV41A3Executor":
+            from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
+
+            return DeepSeekV41A3PyptoExecutor
         if self.config.executor_cls == "PyptoDeepSeekV41Executor":
             from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 
@@ -314,7 +319,9 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        if async_enabled and executor is not None and executor.supports_async_decode_prepare:
+        if async_enabled and executor is not None and (
+            executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
+        ):
             self._pipelined_busy_loop()
         else:
             self._serial_busy_loop()
@@ -628,6 +635,10 @@ class WorkerProcess:
                     )
                 continue
             try:
+                if (cmd.decode_requests and prepared is not None and prepared.prepared is not None
+                        and getattr(self.executor, "supports_async_decode_reclaim", False)
+                        and self.executor.prepared_decode_requires_token(prepared.prepared)):
+                    self._wait_for_pending_decode_reclaims([request.request_id for request in cmd.decode_requests])
                 result = self._execute_step(cmd, prepared_decode=prepared)
             except Exception as exc:
                 logger.error("Worker step failed: %s", exc, exc_info=True)
@@ -1006,7 +1017,14 @@ class WorkerProcess:
         try:
             if self._services is None:
                 raise RuntimeError("worker extension control is not configured")
-            payload = self._services.handle_command(cmd.operation, cmd.payload)
+            if cmd.operation == "snapshot_sampler":
+                request_id = msgspec.msgpack.decode(cmd.payload, type=str)
+                seed = self._req_cache[request_id].seed
+                if seed is None:
+                    raise ValueError("sampler snapshot requires a seeded request")
+                payload = msgspec.msgpack.encode(self.sampler.export_cpu_state(request_id, seed))
+            else:
+                payload = self._services.handle_command(cmd.operation, cmd.payload)
             if not isinstance(payload, bytes):
                 raise TypeError("worker control handler must return bytes")
         except Exception as exc:
@@ -1056,6 +1074,8 @@ class WorkerProcess:
             self._constraint_states = {}
         if not hasattr(self, "_accepted_output_lengths"):
             self._accepted_output_lengths = {}
+        if not hasattr(self, "_last_tokens"):
+            self._last_tokens = {}
         released = self._release_finished_request_state(
             cmd.finished_request_ids,
             expected_cache_entries=expected_cache_entries,
@@ -1066,6 +1086,10 @@ class WorkerProcess:
             release_sampler = getattr(getattr(self, "sampler", None), "release_requests", None)
             if new_request.initial_output_tokens == 0 and callable(release_sampler):
                 release_sampler([new_request.request_id])
+            if new_request.sampler_state is not None:
+                if new_request.seed is None or not new_request.initialize_from_cache:
+                    raise ValueError("sampler handoff requires a seeded prefilled request")
+                self.sampler.restore_cpu_state(new_request.request_id, new_request.seed, new_request.sampler_state)
             previous_state = self._constraint_states.pop(new_request.request_id, None)
             if previous_state is not None:
                 previous_state.close()
@@ -1270,7 +1294,7 @@ class WorkerProcess:
         embedding_lookup = None
         if not self.executor.supports_device_embedding:
             embedding_lookup = lambda token_ids: self.executor.lookup_embeddings(runtime_model, token_ids)
-        return pack_prefill_batch(
+        batch = pack_prefill_batch(
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
             seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
@@ -1286,6 +1310,18 @@ class WorkerProcess:
             checkpoint_block_ids_by_group=[pr.checkpoint_block_ids_by_group for pr in scheduled],
             cache_partitions=[pr.cache_partition for pr in scheduled],
         )
+
+        if getattr(self.executor, "requires_prefill_prefix_tokens", False):
+            batch.prefix_token_ids = {
+                pr.request_id: tuple(self._req_cache[pr.request_id].prompt_token_ids[:pr.num_computed_tokens])
+                for pr in scheduled
+                if (
+                    pr.num_computed_tokens
+                    and pr.prefix_cache_hit_tokens
+                    and pr.num_computed_tokens <= pr.prefix_cache_hit_tokens
+                )
+            }
+        return batch
 
     def _bind_prefill_sampling(self, batch: PrefillBatch, scheduled: list[PrefillRequest]) -> None:
         # Grammar and accepted length exist only after the FIFO lifecycle step.

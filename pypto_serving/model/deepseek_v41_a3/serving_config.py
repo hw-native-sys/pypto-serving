@@ -1,0 +1,146 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Resolve DeepSeek V4.1 A3 cache and serving settings for pypto-lib w8a8."""
+
+from dataclasses import replace
+
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
+
+from .dspark import DSPARK_SPEC_TOKENS
+
+A3_MAX_PREFILL_TOKENS = 8192
+
+
+def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | None) -> int:
+    """Resolve DeepSeek V4.1 A3 speculative width (0 for target-only, 5 for DSpark K=5)."""
+    if legacy_tokens not in (None, 0):
+        raise ValueError("DeepSeek V4.1 A3 requires --speculative-config with method='dspark'")
+    if config is None:
+        return 0
+    if config.get("method") != "dspark":
+        raise ValueError("DeepSeek V4.1 A3 --speculative-config requires method='dspark'")
+    tokens = config.get("num_speculative_tokens", DSPARK_SPEC_TOKENS)
+    if type(tokens) is not int or tokens <= 0:
+        raise ValueError(f"DeepSeek V4.1 A3 DSpark requires num_speculative_tokens={DSPARK_SPEC_TOKENS}")
+    return tokens
+
+
+def configure(options: ServingOptions) -> ModelServingConfig:
+    """Build the A3 target-only or DSpark K=5 model configuration from checkpoint metadata."""
+    if options.platform not in ("a2a3", "a3"):
+        raise ValueError("DeepSeek V4.1 A3 serving requires --platform a2a3 or a3")
+    if (
+        len(options.devices) != 16
+        or len(set(options.devices)) != 16
+        or options.tp_size not in (1, 2, 4)
+        or options.ep_size != 16
+        or options.tp_size * options.dp_size != 16
+    ):
+        raise ValueError("DeepSeek V4.1 A3 serving requires EP16 with TP in (1, 2, 4) on 16 devices")
+
+    runtime = options.runtime
+    if runtime.page_size != 128:
+        raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128")
+    max_requests_limit = min(options.dp_size * 16, 48 if options.dp_size == 4 else options.dp_size * 16)
+    max_batch_size = runtime.max_batch_size
+    if not options.max_requests_explicit and options.pd_role == "decode":
+        max_batch_size = max_requests_limit
+    if not 1 <= max_batch_size <= max_requests_limit:
+        raise ValueError(f"DeepSeek V4.1 A3 serving supports 1 to {max_requests_limit} requests")
+    if runtime.num_speculative_tokens not in (0, DSPARK_SPEC_TOKENS):
+        raise ValueError(
+            f"DeepSeek V4.1 A3 supports num_speculative_tokens in (0, {DSPARK_SPEC_TOKENS}), "
+            f"got {runtime.num_speculative_tokens}"
+        )
+    spec_tokens = runtime.num_speculative_tokens
+
+    text = options.checkpoint.get("text_config", options.checkpoint)
+    layers = tuple(range(int(text["num_hidden_layers"])))
+    sources = tuple(text["kv_source_layer_ids"])
+    ratios = tuple(text["compress_ratios"])
+    c2a = tuple(layer for layer in sources if ratios[layer] == 2)
+    c1a = tuple(layer for layer in sources if ratios[layer] == 1)
+
+    dp_size = options.dp_size
+    per_dp_batched_tokens = min(runtime.max_num_batched_tokens, A3_MAX_PREFILL_TOKENS)
+    prefill_threshold = options.long_prefill_token_threshold or per_dp_batched_tokens
+    max_prefill_per_req = min(per_dp_batched_tokens, prefill_threshold, A3_MAX_PREFILL_TOKENS)
+    max_batched_tokens = per_dp_batched_tokens * dp_size
+
+    slots = (max_batch_size + dp_size - 1) // dp_size
+    c1a_blocks = (runtime.max_seq_len + 127) // 128
+    # w8a8 stores 128 compressed rows per physical page: 256 original tokens for C2A, 128 for C1A/SWA.
+    c2a_blocks = (runtime.max_seq_len + 255) // 256
+    window_blocks = min(c1a_blocks, max(3, (max_prefill_per_req + 127) // 128 + 2))
+
+    groups = (
+        KVCacheGroupSpec(
+            name="window",
+            layer_indices=layers,
+            spec=KVCacheSpec(128, 16, 1),
+            max_blocks_per_seq=window_blocks,
+            num_blocks=window_blocks * slots,
+            num_partitions=dp_size,
+            max_requests_per_partition=slots,
+            sliding_window=128,
+            prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=c2a,
+            spec=KVCacheSpec(256, 16, 2),
+            max_blocks_per_seq=c2a_blocks,
+            num_blocks=c2a_blocks * slots,
+            num_partitions=dp_size,
+            max_requests_per_partition=slots,
+            sliding_window=None,
+            prefix_cacheable=True,
+        ),
+        KVCacheGroupSpec(
+            name="c1a",
+            layer_indices=c1a,
+            spec=KVCacheSpec(128, 16, 1),
+            max_blocks_per_seq=c1a_blocks,
+            num_blocks=c1a_blocks * slots,
+            num_partitions=dp_size,
+            max_requests_per_partition=slots,
+            sliding_window=None,
+            prefix_cacheable=True,
+        ),
+    )
+    parallel = options.parallel_config("overlapped", model_local_attention=True)
+    # Speculative decode runs synchronously via run_decode; Prefill stays async even with tail capture.
+    async_scheduling = spec_tokens == 0 or options.pd_role == "prefill"
+    return ModelServingConfig(
+        executor_cls="PyptoDeepSeekV41A3Executor",
+        parallel=parallel,
+        runtime=replace(
+            runtime,
+            max_batch_size=max_batch_size,
+            max_num_batched_tokens=max_batched_tokens,
+            max_num_batched_tokens_per_partition=per_dp_batched_tokens,
+            max_prefill_tokens_per_request=max_prefill_per_req,
+            requires_homogeneous_prefill_decode=True,
+            kv_cache_groups=groups,
+            num_speculative_tokens=spec_tokens,
+            prefill_chunk_alignment=256 if options.enable_prefix_caching else 1,
+            speculative_prefix_cache_replay_tokens=256 if spec_tokens else 0,
+            prefix_cache_replay_before_hit=bool(spec_tokens),
+        ),
+        executor_kwargs={
+            "prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role in (None, "prefill")),
+            "tp_size": options.tp_size,
+            "dp_size": options.dp_size,
+            "ep_size": options.ep_size,
+        },
+        supports_prefix_cache=bool(options.enable_prefix_caching),
+        supports_async_scheduling=async_scheduling,
+    )

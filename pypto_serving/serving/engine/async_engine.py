@@ -141,7 +141,9 @@ class EngineConfig:
         }:
             raise ValueError("HBG requires a Qwen3-14B or DeepSeek V4.1 executor")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
-        is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
+        is_deepseek_v41 = self.executor_cls in (
+            "PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor",
+        )
         homogeneous_prefill_decode = (
             runtime.requires_homogeneous_prefill_decode or is_deepseek_v4 or is_deepseek_v41
         )
@@ -150,8 +152,8 @@ class EngineConfig:
         max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
-            # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
-            v41_capacity = 4096
+            # Matches deepseek_v41 (4096) / deepseek_v41_a3 w8a8 (8192) without importing torch.
+            v41_capacity = 8192 if self.executor_cls == "PyptoDeepSeekV41A3Executor" else 4096
             partitions = (
                 runtime.kv_cache_groups[0].num_partitions
                 if runtime.kv_cache_groups else 1
@@ -215,6 +217,7 @@ class _RequestContext:
     # Optional receipt for externally reserved state. Unlike release_done,
     # only an actual worker ACK sets it, never an initial terminal token.
     worker_release_ack: asyncio.Event | None = None
+    sampler_state: bytes | None = None
     # The terminal output is queued, but its worker release may still be in
     # flight. Cancellation must not schedule a second release in that window.
     terminal_output_queued: bool = False
@@ -306,7 +309,7 @@ class ReplicaEngineCore:
             self.config = self._cache_tiering.configure(self.config)
         self._async_scheduling = self.config.resolve_async_scheduling()
         max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
-        if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+        if self.config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
             max_num_scheduled_tokens = min(max_num_scheduled_tokens, runtime.max_num_batched_tokens)
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,
@@ -341,6 +344,7 @@ class ReplicaEngineCore:
         self._executor_fatal_error: str | None = None
         self._worker_cleanup_fatal = False
         self._loop_task: asyncio.Task | None = None
+        self._admission_waiter: asyncio.Future | None = None
         self._request_counter = 0
         self._pending_free_ids: list[str] = []
 
@@ -690,6 +694,7 @@ class ReplicaEngineCore:
             self._request_contexts[request_id] = ctx
             try:
                 self.scheduler.add_request(request)
+                self._notify_admission()
             except BaseException:
                 self._request_contexts.pop(request_id, None)
                 raise
@@ -818,6 +823,7 @@ class ReplicaEngineCore:
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
         worker_release_ack: asyncio.Event | None = None,
+        sampler_state: bytes | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Continue from an initialized cache lease using normal output delivery."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -844,9 +850,12 @@ class ReplicaEngineCore:
             stream=stream,
             output_parser=parser,
             worker_release_ack=worker_release_ack,
+            sampler_state=sampler_state,
         )
         self._request_contexts[request_id] = ctx
         self._publish_outputs([first_output], release_worker=False)
+        if not first_output.finished:
+            self._notify_admission()
         if first_output.finished:
             # Publication can also finish the first token through a stop
             # string. No Decode execution was scheduled; externally reserved
@@ -855,6 +864,11 @@ class ReplicaEngineCore:
         async with contextlib.aclosing(self._iterate_request_output(ctx)) as outputs:
             async for output in outputs:
                 yield output
+
+    def _notify_admission(self) -> None:
+        waiter = getattr(self, "_admission_waiter", None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
 
     def _schedule_worker_free(self, request_id: str) -> None:
         """Queue a request id for worker-side release on the next StepCommand.
@@ -917,7 +931,9 @@ class ReplicaEngineCore:
                     or not dispatched
                     or oldest_step_id in self._initialization_steps
                 ):
-                    applied = await self._await_and_apply_oldest()
+                    can_admit = (len(self._batch_queue) < self._max_in_flight
+                                 and oldest_step_id not in self._initialization_steps)
+                    applied = await self._await_and_apply_oldest(accept_arrivals=can_admit)
                     if not applied:
                         continue
             elif not dispatched:
@@ -1010,7 +1026,27 @@ class ReplicaEngineCore:
             self._initialization_steps.add(self._step_counter)
         return True
 
-    async def _await_and_apply_oldest(self) -> bool:
+    async def _read_while_accepting_requests(self) -> bytes:
+        """Fill a spare pipeline slot if a request arrives during the oldest device step."""
+        reader = asyncio.create_task(self._get_live_result())
+        try:
+            while not reader.done() and len(self._batch_queue) < self._max_in_flight:
+                arrival = asyncio.get_running_loop().create_future()
+                self._admission_waiter = arrival
+                try:
+                    await asyncio.wait((reader, arrival), return_when=asyncio.FIRST_COMPLETED)
+                    if not reader.done() and self._running:
+                        self._try_dispatch_step()
+                finally:
+                    self._admission_waiter = None
+                    arrival.cancel()
+            return await reader
+        finally:
+            if not reader.done():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+
+    async def _await_and_apply_oldest(self, *, accept_arrivals=False) -> bool:
         """Block on the oldest in-flight step's result and apply it.
 
         Returns True on success, False if the step errored/timed out (the batch
@@ -1018,19 +1054,22 @@ class ReplicaEngineCore:
         The worker is FIFO and emits exactly one result per command, so the
         oldest dispatched step is the next result off the output queue.
         """
-        step_id, scheduler_output = self._batch_queue.popleft()
+        step_id, scheduler_output = self._batch_queue[0]
         getattr(self, "_initialization_steps", set()).discard(step_id)
         pending = getattr(self, "_worker_free_ids_by_step", {})
         try:
             with profile_span("scheduler.wait_worker_output", cat="scheduler"):
-                raw_output = await self._get_live_result()
+                raw_output = (await self._read_while_accepting_requests() if accept_arrivals
+                              else await self._get_live_result())
         except queue.Empty:
+            self._batch_queue.popleft()
             logger.error(f"Worker response timed out ({self._step_timeout:g}s)")
             # Timeout: the failed step's own result is still in transit.
             self._handle_step_error(step_id, scheduler_output, result_pending=True,
                                     finished_ids=pending.pop(step_id, ()))
             return False
 
+        self._batch_queue.popleft()
         step_result = decode_result(raw_output)
         finished_ids = pending.pop(step_id, ())
         if step_result.step_id != step_id:
@@ -1159,6 +1198,7 @@ class ReplicaEngineCore:
                     initial_output_tokens=len(req.output_token_ids),
                     constraint_spec=req.constraint_spec.to_wire() if req.constraint_spec else None,
                     initialize_from_cache=req.requires_initial_step,
+                    sampler_state=context.sampler_state if req.requires_initial_step and context else None,
                     allow_token_feedback=req.ignore_eos and not req.stop_strings,
                     initial_output_token_ids=(
                         (int(req.output_token_ids[0]),) if req.requires_initial_step else ()

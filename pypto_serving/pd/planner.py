@@ -147,7 +147,7 @@ def _mapped_runs(pages):
 
 
 def plan_chunk(binding, chunk, placement, contract, groups, source, destination, p_hit, mapping,
-               continuation_digest, state_ranges):
+               continuation_digest, state_ranges, *, partial_pages=False):
     specs = {g.name: g for g in groups}
     src = {g.name: g for g in source}
     dst = {g.name: g for g in destination}
@@ -186,16 +186,20 @@ def plan_chunk(binding, chunk, placement, contract, groups, source, destination,
                              for logical, _ in indices)
                 else:
                     pages = ((chunk.state_slots[component.group], placement.state_slots[component.group]),)
-                mapped[key] = _mapped_runs(pages)
+                if partial_pages and component.group in specs:
+                    # Preserve the valid row count of the last logical page.
+                    mapped[key] = [(sb, db, 1, rows) for (sb, db), (_, rows) in zip(pages, indices, strict=True)]
+                else:
+                    mapped[key] = [(sb, db, count, None) for sb, db, count in _mapped_runs(pages)]
             runs = mapped[key]
             if any(min(sb, db) < 0 or sb + count > a.blocks or db + count > b.blocks
-                   for sb, db, count in runs):
+                   for sb, db, count, _ in runs):
                 raise ValueError("physical block outside registered region")
             for layer in range(len(a.layers)):
-                for sb, db, count in runs:
-                    # Final partial pages are exclusively reserved and copied whole.
+                for sb, db, count, rows in runs:
+                    size = count * a.page_bytes if rows is None else rows * a.row_bytes
                     copy = Copy(component.name, sr, dr, (layer * a.blocks + sb) * a.page_bytes,
-                                (layer * b.blocks + db) * b.page_bytes, count * a.page_bytes)
+                                (layer * b.blocks + db) * b.page_bytes, size)
                     if copies and copies[-1].component == copy.component:
                         previous = copies[-1]
                         if (previous.source_rank == sr and previous.destination_rank == dr

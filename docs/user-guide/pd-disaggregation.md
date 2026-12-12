@@ -4,7 +4,7 @@ PD is opt-in. Without `--pd-role`, Serving does not load PD or Mooncake, create 
 
 ## Requirements
 
-The adapter supports DeepSeek V4 Flash DSpark K5/K7, greedy sampling, identical model weights and compatible cache formats on P and D. Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
+P and D require identical model weights and compatible cache layouts. The DeepSeek V4 Flash DSpark adapter supports K5/K7 with greedy sampling. The DeepSeek V4.1 A3 adapter runs target-only generation on two 16-device nodes. Greedy generation has been verified against mixed serving. For temperature, top-k and top-p sampling, the host sampler uses full-vocabulary logits. A seeded request includes the CPU generator state in its final handoff so Decode resumes from the first sampled token. Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. No owner-service SDK patch is required. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
@@ -14,7 +14,7 @@ Follow the SDK's normal source-build instructions with its matching runtime pin 
 
 Model nodes require Linux Python with `os.pidfd_open` and a Mooncake Ascend build that supports `register_memory(address, extent, "npu")`. Startup checks the binding before loading weights. [Mooncake #2191](https://github.com/kvcache-ai/Mooncake/pull/2191)
 
-Each rank has an independent transfer process and ACL context. It imports leased buffers on the same host and registers its own mapped addresses with Mooncake before the first transfer. The compute Worker retains allocation ownership; registration never exposes its process-local pointer to another process. Adding regions after a peer connection is established is not supported. Transfers are device-to-device without Host staging. Deploy on a trusted network: internal control endpoints are not authenticated.
+Each rank has an independent transfer process and ACL context. It imports leased buffers on the same host and registers its own mapped addresses with Mooncake before the first transfer. Shared native buffers (such as V4.1 A3's combined C2A/C1A pools) are exported once per buffer and registered by aligned sub-region offset. The compute Worker retains allocation ownership; registration never exposes its process-local pointer to another process. Adding regions after a peer connection is established is not supported. Mooncake transfers registered native cache regions directly between devices without host bounce copies. Deploy on a trusted network: internal control endpoints are not authenticated.
 
 On RoCE hosts, set these variables on both model nodes before starting Serving or loading the SDK.
 
@@ -31,6 +31,39 @@ HTTP proxy variables for its node clients. Health, generation and cancellation
 must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
+
+## DeepSeek V4.1 Flash on A3
+
+Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
+Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Both PD nodes
+use TP4, DP4 and EP16 on 16 devices. Configure Mooncake and RoCE on both hosts
+as described above, using a shared PD configuration with one Prefill replica and
+one Decode replica. On each host, set `PD_ROLE` to its configured role and
+`PD_PORT` to the matching port.
+
+```bash
+task-submit --device auto --device-num 16 --run \
+  'pypto-serving --model "$MODEL_DIR" --platform a2a3 --devices "$TASK_DEVICE" \
+     --tp 4 --dp 4 --ep 16 --pd-config "$PD_CONFIG" --pd-role "$PD_ROLE" \
+     --host 0.0.0.0 --port "$PD_PORT" --max-model-len 8192 --max-num-seqs 16 \
+     --max-num-batched-tokens 4096 --async-scheduling'
+```
+
+Export the variables used in the command before submitting the job. Each role
+compiles only its own L3 phase (`l3_prefill_fwd` or `l3_decode_fwd`) through
+PyPTO's persistent JIT cache (`PYPTO_CACHE=1` / `PYPTO_CACHE_DIR`), or you can
+precompile on CPU via `python -m pypto_serving.model.deepseek_v41_a3.precompile`.
+Start the Router with the same PD configuration.
+
+Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
+and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
+C1A at 256-token alignment. On the final chunk, P also hands off the rolling
+window, recurrent state (`STATE_CAPACITY=8`), and first token directly from
+`exportable=True` native caches over Mooncake RDMA. Greedy requests read device
+`sampled_ids` directly; stochastic requests fall back to host logits with seeded
+generator handoff. D rebuilds the request's Engram history and continues
+decoding with 2-slot ping-pong pipelining. Use `--no-async-scheduling` on both
+nodes for a synchronous run.
 
 ## Expert load balancing
 

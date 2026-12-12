@@ -244,9 +244,9 @@ class Application:
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         draft_tokens = engine_config.runtime_config.num_speculative_tokens
-        if draft_tokens <= 0:
+        if self.adapter.requires_speculative_pd and draft_tokens <= 0:
             raise ValueError("PD deployment requires speculative decoding")
-        if role == "decode" and draft_tokens not in (5, 7):
+        if self.adapter.requires_speculative_pd and role == "decode" and draft_tokens not in (5, 7):
             raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}")
         self.config = config
         parent, channel = socket.socketpair()
@@ -256,11 +256,12 @@ class Application:
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
                                   config.handoff_timeout)
         tokens = 0 if role == "prefill" else draft_tokens
+        capture_tail = role == "prefill" and (self.adapter.requires_speculative_pd or draft_tokens > 0)
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,
                 "execution_role": role,
-                "capture_prefill_tail": role == "prefill",
+                **({"capture_prefill_tail": True} if capture_tail else {}),
                 "runner_extension_factory": partial(self.adapter.worker_factory,
                                                       settings=settings, progress_channel=channel)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(

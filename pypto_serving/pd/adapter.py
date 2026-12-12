@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 from pypto_serving.tools.observe import record, span
 from pypto_serving.tools.profile import profile_span
+from .deepseek_v41_a3 import DeepSeekV41A3
 from .planner import Geometry, rank_mapping
 from .protocol import Component, Contract, Prefix, digest
 from .worker import WorkerRuntime
@@ -66,6 +67,10 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
 
 
 class DeepSeekDSpark:
+    partial_pages = False
+    requires_speculative_pd = True
+    needs_prompt_history = False
+
     @staticmethod
     def drafter_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "bootstrap_hidden")
@@ -124,7 +129,8 @@ class DeepSeekDSpark:
         return DSparkExtension(**kwargs)
 
 
-ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark}
+ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark,
+            "PyptoDeepSeekV41A3Executor": DeepSeekV41A3}
 
 
 def select_adapter(executor):

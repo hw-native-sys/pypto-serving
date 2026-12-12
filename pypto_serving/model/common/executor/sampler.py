@@ -138,6 +138,29 @@ class Sampler:
         for request_id in request_ids:
             self._generators.pop(request_id, None)
 
+    def export_cpu_state(self, request_id: str, seed: int) -> bytes:
+        """Snapshot the stream after Prefill, including a first-token greedy fallback."""
+        seed = int(seed) & 0x3FFFFFFF
+        cached = self._generators.get(request_id)
+        if cached is None:
+            generator = torch.Generator().manual_seed(seed)
+        else:
+            cached_seed, device, generator = cached
+            if (cached_seed, device) != (seed, "cpu"):
+                raise ValueError("sampler handoff requires the request's seeded CPU stream")
+        return generator.get_state().numpy().tobytes()
+
+    def restore_cpu_state(self, request_id: str, seed: int, state: bytes) -> None:
+        """Resume the exact Prefill stream before the first Decode sample."""
+        generator = torch.Generator()
+        if not isinstance(state, bytes) or len(state) != generator.get_state().numel():
+            raise ValueError("incompatible CPU sampler state")
+        generator.set_state(torch.frombuffer(bytearray(state), dtype=torch.uint8))
+        seed = int(seed) & 0x3FFFFFFF
+        if generator.initial_seed() != seed:
+            raise ValueError("sampler handoff seed differs from the request")
+        self._generators[request_id] = (seed, "cpu", generator)
+
     def _generator(
         self,
         values: torch.Tensor,

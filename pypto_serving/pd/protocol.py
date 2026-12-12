@@ -164,6 +164,7 @@ class Plan(msgspec.Struct, frozen=True):
     units: tuple[tuple[int, str], ...]
     first_token: int | None = None
     valid_from: dict[str, int] = msgspec.field(default_factory=dict)
+    sampler_state: bytes | msgspec.UnsetType = msgspec.UNSET
 
 
 class Completion(msgspec.Struct, frozen=True):

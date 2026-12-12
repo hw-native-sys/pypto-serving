@@ -71,6 +71,7 @@ class Request:
     normalized_digest: str = ""
     state_task: object = None
     state_slots: dict = field(default_factory=dict)
+    sampler_state: bytes | None = None
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
@@ -275,8 +276,20 @@ class Service:
             except KVCacheCapacityError as exc:
                 raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
             entry.reservation = reservation
-            entry.state_task = asyncio.create_task(self.worker("reserve_state", dict(
-                request=request, partition=reservation.partition, prompt_len=prompt_tokens)))
+            state = dict(request=request, partition=reservation.partition, prompt_len=prompt_tokens)
+            if self.adapter.needs_prompt_history:
+                state["tokens"] = entry.continuation.tokens
+            if self.adapter.partial_pages:
+                tail_blocks = {}
+                for group in self.cache.group_specs:
+                    page, tail = divmod(prompt_tokens, group.spec.token_capacity)
+                    if tail:
+                        block = physical(group, reservation.block_ids_by_group[group.name], page)
+                        if block not in reservation.writable_block_ids_by_group[group.name]:
+                            raise ValueError("partial prompt page must belong to the reservation")
+                        tail_blocks[group.name] = block
+                state["tail_blocks"] = tail_blocks
+            entry.state_task = asyncio.create_task(self.worker("reserve_state", state))
             slots = await asyncio.shield(entry.state_task)
             if entry.cancelled:
                 raise ValueError("request cancelled during state reservation")
@@ -492,6 +505,8 @@ class Service:
                         await self.preflight(ConstraintSpec.from_wire(entry.continuation.constraint),
                                              (plan.first_token,))
                     entry.first_token = plan.first_token
+                    if plan.sampler_state is not msgspec.UNSET:
+                        entry.sampler_state = plan.sampler_state
                     entry.transferred.set()
                 except Exception as exc:
                     self.fail(entry, exc)
@@ -518,6 +533,12 @@ class Service:
                 or plan.final != (plan.end == len(entry.continuation.tokens))
                 or (plan.final and plan.first_token is None)):
             raise ValueError("invalid chunk sequence or final boundary")
+        config = entry.continuation.config
+        needs_sampler = plan.final and config.get("seed") is not None and config.get("temperature", 0) > 0
+        if needs_sampler != (plan.sampler_state is not msgspec.UNSET):
+            raise ValueError("seeded sampler handoff differs from continuation")
+        if needs_sampler and not 0 < len(plan.sampler_state) <= 65536:
+            raise ValueError("invalid sampler state size")
         topology = self.node.topology
         self.adapter.validate_mapping(source_topology, topology, entry.reservation, plan.mapping)
         if entry.mapping and entry.mapping != plan.mapping:
@@ -542,6 +563,7 @@ class Service:
         geo = {g.name: g for g in self.geometry}
         sources = {g.name: g for g in geometry}
         component_group = {c.name: c.group for c in self.node.contract.components}
+        partial = self.adapter.partial_pages
         occupied, writable_sets = {}, {}
         for copy in plan.copies:
             if ((copy.destination_rank, copy.component) not in expected
@@ -551,7 +573,7 @@ class Service:
                 raise ValueError("copy outside request rank mapping")
             g, src = geo[copy.component], sources[copy.component]
             if (g.layout != src.layout or min(copy.source_offset, copy.destination_offset) < 0
-                    or copy.length <= 0 or copy.length % g.page_bytes
+                    or copy.length <= 0 or copy.length % (g.row_bytes if partial else g.page_bytes)
                     or copy.destination_offset % g.page_bytes or copy.source_offset % src.page_bytes
                     or copy.destination_offset + copy.length > g.extent
                     or copy.source_offset + copy.length > src.extent):
@@ -562,8 +584,8 @@ class Service:
                             if group_name in entry.reservation.writable_block_ids_by_group
                             else (entry.state_slots[group_name],))
                 writable_sets[group_name] = frozenset(writable)
-            begin = copy.destination_offset // g.page_bytes
-            end = (copy.destination_offset + copy.length) // g.page_bytes
+            begin = copy.destination_offset
+            end = begin + copy.length
             occupied.setdefault((copy.destination_rank, copy.component), []).append((begin, end))
         required, local_ranges = {}, {}
         groups = {group.name: group for group in self.cache.group_specs}
@@ -574,24 +596,31 @@ class Service:
                     continue
                 if component.name not in required:
                     g = geo[component.name]
-                    key = component.group, component.final
+                    key = component.group, component.final, g.rows
                     if key not in local_ranges:
                         if component.group in groups:
                             group = groups[component.group]
                             table = entry.reservation.block_ids_by_group[component.group]
-                            blocks = (physical(group, table, logical) for logical, _ in page_indices(
+                            indexed = page_indices(
                                 group, component, plan.start, plan.end, plan.final,
-                                table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges))
+                                table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
+                            spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
                         else:
-                            blocks = (entry.state_slots[component.group],)
-                        blocks = frozenset(blocks)
+                            spans = [(entry.state_slots[component.group], None)]
+                        blocks = frozenset(block for block, _ in spans)
                         # Exact coverage below makes authorization of required
                         # local pages sufficient for every layer and rank.
                         if not blocks.issubset(writable_sets.get(component.group, ())):
                             raise ValueError("write aliases shared Prefix or another write")
-                        local_ranges[key] = page_ranges(blocks)
+                        if partial:
+                            local_ranges[key] = [(block * g.rows, block * g.rows + (rows or g.rows))
+                                                 for block, rows in spans]
+                        else:
+                            local_ranges[key] = [(start * g.rows, end * g.rows)
+                                                 for start, end in page_ranges(blocks)]
                     required[component.name] = merge_ranges(
-                        (layer * g.blocks + start, layer * g.blocks + end)
+                        ((layer * g.blocks * g.rows + start) * g.row_bytes,
+                         (layer * g.blocks * g.rows + end) * g.row_bytes)
                         for layer in range(len(g.layers)) for start, end in local_ranges[key])
                 actual = merge_ranges(occupied.get((rank, component.name), ()), reject_overlap=True)
                 if actual != required[component.name]:
@@ -731,6 +760,9 @@ class Service:
                         raise ValueError("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
+                    sampler_state = msgspec.UNSET
+                    if chunk.final and config.seed is not None and config.temperature > 0:
+                        sampler_state = await self.worker("snapshot_sampler", request)
                     with span(logger, "pd.plan.build", log=False, thread_cpu=True,
                               request=request, chunk=chunk.chunk) as plan_timing:
                         with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
@@ -740,7 +772,9 @@ class Service:
                                                                    chunk.partition, placement.partition),
                                               entry.normalized_digest,
                                               self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {})
+                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages)
+                            if sampler_state is not msgspec.UNSET:
+                                plan = msgspec.structs.replace(plan, sampler_state=sampler_state)
                         with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
                             plan_digest = digest(plan)
                     plan_timing.update(construct_ms=construct_timing["duration_ms"],
@@ -850,6 +884,7 @@ class Service:
                 first_token=entry.first_token, max_new_tokens=config.max_new_tokens,
                 min_tokens=config.min_tokens, ignore_eos=config.ignore_eos,
                 temperature=config.temperature, top_p=config.top_p, top_k=config.top_k, seed=config.seed,
+                sampler_state=entry.sampler_state,
                 stop_strings=tuple(config.stop), eos_token_id=self.core.tokenizer.eos_token_id,
                 stream=config.stream, output_parser_spec=(OutputParserSpec(**continuation.parser)
                                                          if continuation.parser else None),
