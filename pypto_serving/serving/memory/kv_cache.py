@@ -181,6 +181,7 @@ class _GroupBlockPool:
     blocks_per_partition: int
     free_queues: tuple[FreeKVCacheBlockQueue, ...]
     request_blocks: dict[str, list[KVCacheBlock | None]] = field(default_factory=dict)
+    request_local_ids: dict[str, list[int]] = field(default_factory=dict)
     request_partitions: dict[str, int] = field(default_factory=dict)
     request_logical_blocks: dict[str, int] = field(default_factory=dict)
     hash_to_block: dict[tuple[int, bytes], KVCacheBlock] = field(default_factory=dict)
@@ -201,6 +202,17 @@ class _GroupBlockPool:
         return self.blocks[partition * self.blocks_per_partition + block_id]
 
 
+class _RequestPinToken:
+    """Per-request-ownership pin state for O(1) full-history snapshot fencing."""
+
+    __slots__ = ("live_snapshots", "deferred_groups")
+
+    def __init__(self) -> None:
+        # Maps each live snapshot id -> {group_name: visible_block_count}.
+        self.live_snapshots: dict[int, dict[str, int]] = {}
+        self.deferred_groups: dict[str, tuple[_GroupBlockPool, int, list[KVCacheBlock]]] | None = None
+
+
 @dataclass(slots=True, eq=False)
 class GroupBlockSnapshot:
     """Host-only pin returned by the cache manager; release through that manager."""
@@ -208,6 +220,7 @@ class GroupBlockSnapshot:
     _owner: KvCacheManager | None = field(repr=False)
     # The ring endpoint is frozen at capture; live tables may subsequently wrap/COW.
     _groups: tuple[tuple[_GroupBlockPool, int, tuple[KVCacheBlock, ...], int | None], ...] = field(repr=False)
+    _request_pin: _RequestPinToken | None = field(default=None, repr=False)
 
 
 class KvCacheManager:
@@ -229,7 +242,9 @@ class KvCacheManager:
         self.hash_to_block: dict[bytes, KVCacheBlock] = {}
         self.request_blocks: dict[str, list[KVCacheBlock]] = {}
         self._group_pools: dict[str, _GroupBlockPool] = {}
+        self._group_pool_names: frozenset[str] = frozenset()
         self._group_request_partitions: dict[str, int] = {}
+        self._request_pin_tokens: dict[str, _RequestPinToken] = {}
         self._group_revisions: list[int] = []
         self._next_group_partition = 0
         self._group_checkpoints: GroupPrefixCheckpoints | None = None
@@ -752,6 +767,7 @@ class KvCacheManager:
                 blocks_per_partition=blocks_per_partition,
                 free_queues=free_queues,
             )
+        self._group_pool_names = frozenset(self._group_pools)
 
     def required_group_block_counts(self, token_count: int) -> dict[str, int]:
         """Return the per-group allocation size needed for ``token_count``."""
@@ -898,6 +914,10 @@ class KvCacheManager:
             pool.request_blocks[request_id] = list(owned)
             pool.request_partitions[request_id] = partition
             pool.request_logical_blocks[request_id] = boundary // pool.spec.spec.token_capacity
+            if pool.spec.sliding_window is None and all(block is not None for block in owned):
+                pool.request_local_ids[request_id] = [pool.local_block_id(block) for block in owned]
+            else:
+                pool.request_local_ids.pop(request_id, None)
             for block in owned:
                 if block is None:
                     continue
@@ -1195,6 +1215,7 @@ class KvCacheManager:
         partition: int,
         *,
         token_count: int | None = None,
+        record_span: bool = True,
     ) -> GroupBlockSnapshot:
         """Pin one scheduled grouped block-table snapshot until its step settles.
 
@@ -1203,50 +1224,197 @@ class KvCacheManager:
         until that step is confirmed or discarded, matching vLLM's in-flight
         block lifetime fence.
         """
-        with profile_span("cache.snapshot.retain", cat="cache"):
-            if block_ids_by_group and set(block_ids_by_group) != set(self._group_pools):
-                raise ValueError("Grouped block snapshot does not match configured cache groups")
+        if record_span:
+            with profile_span("cache.snapshot.retain", cat="cache"):
+                return self._retain_group_block_snapshot_impl(
+                    block_ids_by_group, partition, token_count=token_count,
+                )
+        return self._retain_group_block_snapshot_impl(
+            block_ids_by_group, partition, token_count=token_count,
+        )
 
-            groups = []
-            for name, block_ids in block_ids_by_group.items():
-                pool = self._group_pools[name]
-                if not 0 <= partition < len(pool.free_queues):
-                    raise ValueError(f"Invalid cache partition {partition}")
-                if len(block_ids) != len(set(block_ids)):
-                    raise ValueError(f"Cache group {name!r} snapshot contains duplicate block IDs")
-                blocks = []
-                for block_id in block_ids:
-                    block = pool.block_from_local_id(partition, block_id)
-                    if block.ref_cnt <= 0:
-                        raise RuntimeError(
-                            f"Cannot retain unowned grouped KV block {name}:{block_id}"
+    def _retain_group_block_snapshot_impl(
+        self,
+        block_ids_by_group: dict[str, Sequence[int]],
+        partition: int,
+        *,
+        token_count: int | None = None,
+    ) -> GroupBlockSnapshot:
+        if block_ids_by_group and (
+            len(block_ids_by_group) != len(self._group_pool_names)
+            or block_ids_by_group.keys() != self._group_pool_names
+        ):
+            raise ValueError("Grouped block snapshot does not match configured cache groups")
+
+        groups = []
+        for name, block_ids in block_ids_by_group.items():
+            pool = self._group_pools[name]
+            if not 0 <= partition < len(pool.free_queues):
+                raise ValueError(f"Invalid cache partition {partition}")
+            if len(block_ids) > 1 and len(block_ids) != len(set(block_ids)):
+                raise ValueError(f"Cache group {name!r} snapshot contains duplicate block IDs")
+            bpp = pool.blocks_per_partition
+            base = partition * bpp
+            pool_blocks = pool.blocks
+            blocks = []
+            for block_id in block_ids:
+                if not 0 <= block_id < bpp:
+                    raise ValueError(
+                        f"Invalid local block ID {block_id} for cache group {pool.spec.name!r}"
+                    )
+                block = pool_blocks[base + block_id]
+                if block.ref_cnt <= 0:
+                    raise RuntimeError(
+                        f"Cannot retain unowned grouped KV block {name}:{block_id}"
+                    )
+                blocks.append(block)
+            end = (self._logical_group_blocks(pool, token_count)
+                   if token_count is not None and pool.spec.sliding_window is not None else None)
+            groups.append((pool, partition, tuple(blocks), end))
+
+        # Resolve and validate everything before acquiring any references.
+        snapshot = GroupBlockSnapshot(self, tuple(groups))
+        for _, _, blocks, _ in snapshot._groups:
+            for block in blocks:
+                block.ref_cnt += 1
+        return snapshot
+
+    def retain_request_group_block_snapshot(
+        self,
+        request_id: str,
+        block_ids_by_group: dict[str, Sequence[int]],
+        partition: int,
+        *,
+        token_count: int | None = None,
+        record_span: bool = True,
+    ) -> GroupBlockSnapshot:
+        """Pin a live request's current grouped block tables in O(sliding_blocks + 1).
+
+        Sliding-window pools (which rotate/COW per step) are pinned per block as
+        usual. Full-history pools (which only release on request free/abort/preempt)
+        are fenced via a per-ownership pin token that defers block release until
+        all in-flight snapshots settle.
+        """
+        if record_span:
+            with profile_span("cache.snapshot.retain", cat="cache"):
+                return self._retain_request_group_block_snapshot_impl(
+                    request_id, block_ids_by_group, partition, token_count=token_count,
+                )
+        return self._retain_request_group_block_snapshot_impl(
+            request_id, block_ids_by_group, partition, token_count=token_count,
+        )
+
+    def _retain_request_group_block_snapshot_impl(
+        self,
+        request_id: str,
+        block_ids_by_group: dict[str, Sequence[int]],
+        partition: int,
+        *,
+        token_count: int | None = None,
+    ) -> GroupBlockSnapshot:
+        if (
+            self._group_request_partitions.get(request_id) != partition
+            or len(block_ids_by_group) != len(self._group_pools)
+        ):
+            return self._retain_group_block_snapshot_impl(
+                block_ids_by_group, partition, token_count=token_count,
+            )
+
+        sliding_groups = []
+        non_sliding_counts: dict[str, int] = {}
+        for name, pool in self._group_pools.items():
+            block_ids = block_ids_by_group.get(name)
+            owned = pool.request_blocks.get(request_id)
+            if block_ids is None or owned is None or len(owned) != len(block_ids):
+                return self._retain_group_block_snapshot_impl(
+                    block_ids_by_group, partition, token_count=token_count,
+                )
+            if pool.spec.sliding_window is not None:
+                # Sliding rings are tiny (<= 3 blocks) and rotate/COW while in flight.
+                base = partition * pool.blocks_per_partition
+                blocks_tuple = tuple(owned)
+                for block, bid in zip(blocks_tuple, block_ids):
+                    if block is None or block.ref_cnt <= 0 or block.block_id != base + bid:
+                        return self._retain_group_block_snapshot_impl(
+                            block_ids_by_group, partition, token_count=token_count,
                         )
-                    blocks.append(block)
-                end = (self._logical_group_blocks(pool, token_count)
-                       if token_count is not None and pool.spec.sliding_window is not None else None)
-                groups.append((pool, partition, tuple(blocks), end))
+                end = self._logical_group_blocks(pool, token_count) if token_count is not None else None
+                sliding_groups.append((pool, partition, blocks_tuple, end))
+            else:
+                expected_ids = pool.request_local_ids.get(request_id)
+                if expected_ids is None or (
+                    block_ids != expected_ids
+                    if type(block_ids) is list
+                    else list(block_ids) != expected_ids
+                ):
+                    return self._retain_group_block_snapshot_impl(
+                        block_ids_by_group, partition, token_count=token_count,
+                    )
+                non_sliding_counts[name] = len(block_ids)
 
-            # Resolve and validate everything before acquiring any references.
-            snapshot = GroupBlockSnapshot(self, tuple(groups))
-            for _, _, blocks, _ in snapshot._groups:
-                for block in blocks:
-                    block.ref_cnt += 1
-            return snapshot
+        token: _RequestPinToken | None = None
+        if non_sliding_counts:
+            token = self._request_pin_tokens.get(request_id)
+            if token is None:
+                token = _RequestPinToken()
+                self._request_pin_tokens[request_id] = token
+
+        for _, _, blocks_tuple, _ in sliding_groups:
+            for block in blocks_tuple:
+                block.ref_cnt += 1
+        snapshot = GroupBlockSnapshot(self, tuple(sliding_groups), _request_pin=token)
+        if token is not None:
+            token.live_snapshots[id(snapshot)] = non_sliding_counts
+        return snapshot
 
     def release_group_block_snapshot(
         self,
         snapshot: GroupBlockSnapshot,
+        *,
+        record_span: bool = True,
     ) -> None:
         """Release pins acquired by :meth:`retain_group_block_snapshot`."""
-        with profile_span("cache.snapshot.release", cat="cache"):
-            if snapshot._owner is not self:
-                raise RuntimeError("Grouped KV snapshot belongs to another manager or was already released")
-            for pool, partition, blocks, end in snapshot._groups:
-                self._release_group_blocks(pool, partition, self._group_tail(blocks, end))
-            # A retired handle must not keep the manager or its pages alive.
-            snapshot._groups = ()
-            snapshot._owner = None
-            self._maintain_group_checkpoints()
+        if record_span:
+            with profile_span("cache.snapshot.release", cat="cache"):
+                self._release_group_block_snapshot_impl(snapshot)
+        else:
+            self._release_group_block_snapshot_impl(snapshot)
+
+    def _release_group_block_snapshot_impl(self, snapshot: GroupBlockSnapshot) -> None:
+        if snapshot._owner is not self:
+            raise RuntimeError("Grouped KV snapshot belongs to another manager or was already released")
+        for pool, partition, blocks, end in snapshot._groups:
+            self._release_group_blocks(pool, partition, self._group_tail(blocks, end))
+        pin = snapshot._request_pin
+        if pin is not None:
+            snapshot._request_pin = None
+            pin.live_snapshots.pop(id(snapshot), None)
+            if pin.deferred_groups is not None:
+                if not pin.live_snapshots:
+                    deferred = pin.deferred_groups
+                    pin.deferred_groups = None
+                    for pool, partition, blocks in deferred.values():
+                        self._release_group_blocks(pool, partition, reversed(blocks))
+                else:
+                    # Shrink any deferred prefix whose tail is no longer covered by a live snapshot.
+                    for name in list(pin.deferred_groups):
+                        pool, partition, blocks = pin.deferred_groups[name]
+                        new_pinned = max(
+                            (counts.get(name, 0) for counts in pin.live_snapshots.values()),
+                            default=0,
+                        )
+                        if new_pinned < len(blocks):
+                            self._release_group_blocks(pool, partition, reversed(blocks[new_pinned:]))
+                            if new_pinned == 0:
+                                del pin.deferred_groups[name]
+                            else:
+                                pin.deferred_groups[name] = (pool, partition, blocks[:new_pinned])
+                    if not pin.deferred_groups:
+                        pin.deferred_groups = None
+        # A retired handle must not keep the manager or its pages alive.
+        snapshot._groups = ()
+        snapshot._owner = None
+        self._maintain_group_checkpoints()
 
     @staticmethod
     def _group_tail(blocks: Sequence, end: int | None = None):
@@ -1258,22 +1426,35 @@ class KvCacheManager:
 
     def _release_group_blocks(self, pool, partition, blocks: Iterable[KVCacheBlock | None]):
         """Return references in supplied tail order; pins remain allocator fences."""
-        released, orphaned = [], []
+        released = None
+        orphaned = None
         checkpoints = self._group_checkpoints
+        is_sliding = pool.spec.sliding_window is not None
         for block in blocks:
             if block is None:
                 continue
-            if block.ref_cnt <= 0:
-                raise RuntimeError(f"Grouped KV block {block.block_id} has invalid ref_cnt={block.ref_cnt}")
-            block.ref_cnt -= 1
-            if block.ref_cnt == 0:
-                orphan = (checkpoints is not None and pool.spec.sliding_window is not None
-                          and (pool.spec.name, block.block_id) not in checkpoints.pages)
-                (orphaned if orphan else released).append(block)
-        queue = pool.free_queues[partition]
-        queue.append_n(released)
-        queue.append_n(orphaned, front=True)
-        if released or orphaned:
+            rc = block.ref_cnt
+            if rc <= 0:
+                raise RuntimeError(f"Grouped KV block {block.block_id} has invalid ref_cnt={rc}")
+            rc -= 1
+            block.ref_cnt = rc
+            if rc == 0:
+                if checkpoints is not None and is_sliding and (pool.spec.name, block.block_id) not in checkpoints.pages:
+                    if orphaned is None:
+                        orphaned = [block]
+                    else:
+                        orphaned.append(block)
+                else:
+                    if released is None:
+                        released = [block]
+                    else:
+                        released.append(block)
+        if released is not None or orphaned is not None:
+            queue = pool.free_queues[partition]
+            if released is not None:
+                queue.append_n(released)
+            if orphaned is not None:
+                queue.append_n(orphaned, front=True)
             self._group_revisions[partition] += 1
 
     def _maintain_group_checkpoints(self):
@@ -1749,6 +1930,8 @@ class KvCacheManager:
                         f"KV cache group {name!r} has an unallocated table slot"
                     )
                 block_ids.append(pool.local_block_id(block))
+            if pool.spec.sliding_window is None:
+                pool.request_local_ids[request_id] = block_ids.copy()
             result[name] = block_ids
         return result
 
@@ -1756,6 +1939,11 @@ class KvCacheManager:
         """Release every grouped block owned by a request."""
         if self._group_checkpoints is not None:
             self._group_checkpoints.release(request_id)
+        pin = self._request_pin_tokens.pop(request_id, None)
+        defer_non_sliding = pin is not None and bool(pin.live_snapshots)
+        deferred_groups: dict[str, tuple[_GroupBlockPool, int, list[KVCacheBlock]]] | None = (
+            {} if defer_non_sliding else None
+        )
         for pool in self._group_pools.values():
             partition = pool.request_partitions.get(request_id)
             blocks = pool.request_blocks.get(request_id, [])
@@ -1765,10 +1953,29 @@ class KvCacheManager:
             pool.request_partitions.pop(request_id, None)
             end = pool.request_logical_blocks.pop(request_id, len(blocks))
             pool.request_blocks.pop(request_id, None)
+            pool.request_local_ids.pop(request_id, None)
             if partition is None:
                 continue
-            self._release_group_blocks(pool, partition, self._group_tail(
-                blocks, end if pool.spec.sliding_window is not None else None))
+            if defer_non_sliding and pool.spec.sliding_window is None:
+                assert pin is not None and deferred_groups is not None
+                pinned_len = min(
+                    max(
+                        (counts.get(pool.spec.name, 0) for counts in pin.live_snapshots.values()),
+                        default=0,
+                    ),
+                    len(blocks),
+                )
+                if pinned_len < len(blocks):
+                    # Immediately return any tail blocks appended after all live snapshots.
+                    self._release_group_blocks(pool, partition, reversed(blocks[pinned_len:]))
+                if pinned_len > 0:
+                    deferred_groups[pool.spec.name] = (pool, partition, blocks[:pinned_len])
+            else:
+                self._release_group_blocks(pool, partition, self._group_tail(
+                    blocks, end if pool.spec.sliding_window is not None else None))
+        if deferred_groups:
+            assert pin is not None
+            pin.deferred_groups = deferred_groups
         partition = self._group_request_partitions.pop(request_id, None)
         if partition is not None and next(iter(self._group_pools.values())).spec.max_requests_per_partition is not None:
             # The request slot opens even if a snapshot still holds every page.
