@@ -713,6 +713,7 @@ class DSparkCacheLayout:
     prefill_local_tokens: int = DSPARK_PREFILL_LOCAL_TOKENS
     prefill_batch: int = DSPARK_PREFILL_MAX_BATCH
     prefill_requests: int = DSPARK_PREFILL_MAX_REQUESTS
+    max_seq_len: int = DSPARK_MAX_SEQ_LEN
 
     @classmethod
     def for_ranks(
@@ -754,6 +755,12 @@ class DSparkCacheLayout:
     @property
     def draft_tokens(self) -> int:
         return self.decode_seq - 1
+
+    @property
+    def hca_cmp_table_blocks(self) -> int:
+        """Cover the configured context with whole tiles of compressed pages."""
+        pages_per_tile = 32
+        return pages_per_tile * math.ceil(self.max_seq_len / (pages_per_tile * DSPARK_COMPRESSED_BLOCK_TOKENS))
 
     @property
     def csa_state_table_blocks(self) -> int:
@@ -2248,7 +2255,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                             (
                                 ranks,
                                 self._compiled.layout.decode_batch,
-                                DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
+                                self._compiled.layout.hca_cmp_table_blocks,
                             ),
                             torch.int32,
                             name="dspark_group_hca_cmp_block_tables",
@@ -5049,7 +5056,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 dtype=torch.int32,
             )
             group_hca_cmp_block_tables = torch.empty(
-                (layout.ranks, layout.decode_batch, DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS),
+                (layout.ranks, layout.decode_batch, layout.hca_cmp_table_blocks),
                 dtype=torch.int32,
             )
             group_csa_cmp_block_tables = torch.empty(
@@ -5150,7 +5157,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 hca_cmp_tables=batch_tables(
                     "cmp_c128",
                     blocks_by_name["cmp_c128"],
-                    depth=DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
+                    depth=layout.hca_cmp_table_blocks,
                     ring=False,
                     out=(
                         group_hca_cmp_block_tables[group_rank_begin]

@@ -464,6 +464,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
             )
         layout = replace(
             self._topology_layout,
+            max_seq_len=model.runtime.max_seq_len,
             prefill_batch=min(
                 model.runtime.max_batch_size, self._topology_layout.prefill_batch
             ),
