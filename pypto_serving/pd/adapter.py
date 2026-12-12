@@ -132,6 +132,10 @@ ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark}
 
 
 def select_adapter(executor):
+    if executor == "PyptoDeepSeekV41A3Executor":
+        from pypto_serving.model.deepseek_v41_a3.pd_adapter import DeepSeekV41A3
+
+        return DeepSeekV41A3()
     try:
         return ADAPTERS[executor]()
     except KeyError:

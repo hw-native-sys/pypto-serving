@@ -38,6 +38,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         detect_model_family(checkpoint),
         getattr(args, "speculative_config", None),
         getattr(args, "num_speculative_tokens", None),
+        platform=args.platform,
     )
     options = ServingOptions(
         model_dir=str(model_dir),
