@@ -44,6 +44,7 @@ from pypto_serving.serving.sched.scheduler import (
 )
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
+    WORKER_INIT_FAILED,
     DecodeRequest,
     NewRequestData,
     ControlCommand,
@@ -316,6 +317,7 @@ class ReplicaEngineCore:
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
             prefill_chunk_size_choices=runtime.prefill_chunk_size_choices,
+            preserve_prefill_chunks=runtime.preserve_prefill_chunks,
             max_seq_len=runtime.max_seq_len,
             enable_prefix_cache=self.config.enable_prefix_cache,
             enable_chunk_prefill=self.config.enable_chunk_prefill,
@@ -436,6 +438,12 @@ class ReplicaEngineCore:
                         f"Worker failed to initialize within {self._init_timeout:g}s timeout; "
                         "set PYPTO_WORKER_INIT_TIMEOUT to allow more time for large checkpoints"
                     )
+                if cache_capacity[0] == WORKER_INIT_FAILED:
+                    try:
+                        reason = await asyncio.to_thread(output_q.get, timeout=5)
+                    except (queue.Empty, EOFError, OSError):
+                        reason = "check the worker log for the startup error"
+                    raise RuntimeError(f"Worker failed to initialize: {reason}")
             except BaseException:
                 await asyncio.to_thread(self._shutdown_worker, timeout=5)
                 raise

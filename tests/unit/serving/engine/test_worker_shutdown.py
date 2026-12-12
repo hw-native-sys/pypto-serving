@@ -22,6 +22,8 @@ them -- uvicorn waiting out the requests already accepted.
 from __future__ import annotations
 
 import asyncio
+from queue import Queue
+from threading import Event
 
 import pytest
 
@@ -32,6 +34,7 @@ from pypto_serving.serving.engine.async_engine import (
     ReplicaEngineCore,
 )
 from pypto_serving.serving.utils.env import graceful_shutdown_timeout_seconds
+from pypto_serving.serving.server.ipc import WORKER_INIT_FAILED
 
 
 class _FakeProcess:
@@ -94,6 +97,25 @@ def test_a_worker_that_stops_when_asked_is_not_signalled():
     assert _core(process, queue)._shutdown_worker(timeout=0.01) is True
     assert len(queue.sent) == 1, "the cooperative shutdown command goes first"
     assert process.signals == [], "a worker that stopped must not be signalled"
+
+
+def test_worker_startup_surfaces_initialization_error_and_reaps_process():
+    process = _FakeProcess()
+    core = _core(process)
+    input_queue = _FakeQueue()
+    output_queue = Queue()
+    output_queue.put("RuntimeError: Qwen3.8 cannot fit on NPU 7")
+    ready = Event()
+    ready.set()
+    core._init_timeout = 1
+    core._worker_factory = lambda config: (
+        process, input_queue, output_queue, None, ready, [WORKER_INIT_FAILED],
+    )
+
+    with pytest.raises(RuntimeError, match="Worker failed to initialize: RuntimeError: Qwen3.8 cannot fit"):
+        asyncio.run(core.start())
+    assert core._worker_process is None
+    assert process.joins
 
 
 def test_a_worker_that_ignores_the_command_is_terminated_then_killed():
