@@ -121,17 +121,22 @@ def test_dspark_ping_pong_slot_isolation():
     assert id(slot0.slot_ids) in inherited_ids
     assert id(slot1.slot_ids) in inherited_ids
 
-    # Per-step Host I/O buffers are distinct across slots 0 and 1.
+    # Per-step Host I/O buffers are distinct across slots 0 and 1, and slot 0
+    # never aliases resident state or top-level cache tables mutated by reset_request().
     assert slot0.slot_ids is not slot1.slot_ids
     assert slot0.generations is not slot1.generations
+    assert slot0.slot_ids is not resources.state.slot_ids
+    assert slot0.generations is not resources.state.generations
     for key in ("target_window", "target_c2a", "target_c1a", "draft"):
         assert slot0.cache_tables[key] is not slot1.cache_tables[key]
+        assert slot0.cache_tables[key] is not resources.cache_tables[key]
     for key in (
         "active_widths", "accepted_ids", "accepted_counts", "last_sampled",
         "state_block_table", "attention_num_tokens", "moe_num_tokens",
         "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
     ):
         assert slot0.workspace[key] is not slot1.workspace[key]
+        assert slot0.workspace[key] is not resources.decode_workspace[key]
 
     # Writing into slot 1 does not clobber slot 0.
     slot0.slot_ids[0, 0] = 3
@@ -296,7 +301,7 @@ class _FakeAsyncWorker:
 
 def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512):
     groups = _make_cache_groups(dp_size=dp_size, max_seq_len=max_seq_len, request_slots=4)
-    layout = DSparkResourceLayout(dp_size=dp_size, max_seq_len=max_seq_len, vocab_size=64)
+    layout = DSparkResourceLayout(dp_size=dp_size, max_seq_len=max_seq_len, vocab_size=128)
     host_resources = allocate_dspark_host_resources(layout, pipeline_slots=2)
     worker = _FakeAsyncWorker()
 
@@ -375,7 +380,7 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
     executor.runners["v41"] = runner
 
     model_cfg = ModelConfig(
-        model_id="v41", architecture="DeepseekV41ForCausalLM", vocab_size=64,
+        model_id="v41", architecture="DeepseekV41ForCausalLM", vocab_size=128,
         hidden_size=16, intermediate_size=32, num_hidden_layers=1,
         num_attention_heads=1, num_key_value_heads=1, head_dim=16,
         max_position_embeddings=max_seq_len, rms_norm_eps=1e-5, rope_theta=10000.0,
