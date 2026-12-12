@@ -66,6 +66,10 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
 
 
 class DeepSeekDSpark:
+    partial_pages = False
+    requires_speculative_pd = True
+    needs_prompt_history = False
+
     @staticmethod
     def drafter_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "bootstrap_hidden")
