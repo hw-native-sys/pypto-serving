@@ -29,4 +29,6 @@ finish() {
 }
 trap finish EXIT
 snapshot before
-python -m pytest tests/test_qwen3_accuracy.py -q -s --basetemp="$diagnostics/pytest"
+python -m pytest tests/test_qwen3_serving.py -q -s \
+    --basetemp="$diagnostics/pytest" --junitxml="$diagnostics/results.xml" \
+    2>&1 | tee "$diagnostics/pytest.log"
