@@ -153,54 +153,31 @@ jobs:
           cd "$GITHUB_WORKSPACE/dist-checkout"
           python -m pytest tests/unit/serving -q
 
-      - name: Run Qwen3 accuracy guard
-        env:
-          PYTHONPATH: ${{ github.workspace }}/dist-checkout
+      - name: Run Qwen3 Program guards (TMR/HBG, batching, chunking, prefix cache)
         run: |
           source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
-          run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
-          run_cmd="$run_cmd && source activate.sh"
-          run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
-          run_cmd="$run_cmd PYTHONPATH=$PYTHONPATH"
-          run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$PYPTO_QWEN3_MODEL_DIR"
-          printf -v diagnostics '%q' "$GITHUB_WORKSPACE/dist-checkout/qwen-ci-diagnostics/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          run_cmd="$run_cmd bash .github/scripts/qwen-accuracy-guard.sh $diagnostics"
-          task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
+          printf -v checkout '%q' "$GITHUB_WORKSPACE/dist-checkout"
+          printf -v lib_root '%q' "$GITHUB_WORKSPACE/dist-checkout/pypto-lib"
+          printf -v model '%q' "$PYPTO_QWEN3_MODEL_DIR"
+          for runtime in tensormap_and_ringbuffer host_build_graph; do
+            printf -v diagnostics '%q' "$GITHUB_WORKSPACE/dist-checkout/qwen-ci-diagnostics/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/$runtime"
+            run_cmd="cd $checkout && source activate.sh"
+            run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
+            run_cmd="$run_cmd PYTHONPATH=$checkout PYPTO_LIB_ROOT=$lib_root"
+            run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$model"
+            run_cmd="$run_cmd PYPTO_QWEN3_RUNTIME=$runtime"
+            run_cmd="$run_cmd bash .github/scripts/qwen-program-guard.sh $diagnostics"
+            task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
+          done
 
-      - name: Preserve Qwen accuracy failure diagnostics
+      - name: Preserve Qwen Program failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: qwen-accuracy-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: qwen-program-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist-checkout/qwen-ci-diagnostics/${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: warn
-
-      - name: Run Qwen3 serving guard (prefix cache, chunked prefill, multi-batch)
-        env:
-          PYTHONPATH: ${{ github.workspace }}/dist-checkout
-        run: |
-          source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
-          run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
-          run_cmd="$run_cmd && source activate.sh"
-          run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
-          run_cmd="$run_cmd PYTHONPATH=$PYTHONPATH"
-          run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$PYPTO_QWEN3_MODEL_DIR"
-          run_cmd="$run_cmd python -m pytest tests/test_qwen3_serving.py -q -s"
-          task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
-
-      - name: Run Qwen3 HBG serving guard (prefix cache, chunked prefill, multi-batch)
-        run: |
-          source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
-          printf -v lib_root '%q' "$GITHUB_WORKSPACE/dist-checkout/pypto-lib"
-          run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
-          run_cmd="$run_cmd && source activate.sh"
-          run_cmd="$run_cmd && DEVICE_ID=\$TASK_DEVICE"
-          run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
-          run_cmd="$run_cmd PYPTO_QWEN3_MODEL_DIR=$PYPTO_QWEN3_MODEL_DIR"
-          run_cmd="$run_cmd PYPTO_QWEN3_RUNTIME=host_build_graph PYPTO_LIB_ROOT=$lib_root"
-          run_cmd="$run_cmd python -m pytest tests/test_qwen3_serving.py -q -s"
-          task-submit --device auto --timeout 0 --max-time 1800 --run "$run_cmd"
 
       - name: Run DSpark HTTP guard (K=7, one 8-card server)
         env:

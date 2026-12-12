@@ -9,9 +9,7 @@
 
 """Qwen3 serving-path accuracy guards for CI.
 
-The baseline accuracy guard (``test_qwen3_accuracy.py``) runs a single
-request, so it cannot exercise prefix caching or chunked prefill. Those
-features run on the scheduler path
+The non-streaming baseline and streaming optimization guards share the scheduler path
 (``AsyncLLMEngine`` -> ``Scheduler`` -> ``WorkerProcess``). This module drives
 that real path and guards three optimizations, each of which must keep greedy
 output identical to the baseline while the scheduler is observed to actually
@@ -233,23 +231,22 @@ def harness():
             asyncio.set_event_loop(None)
 
 
-def test_serving_single_request_matches_expected_tokens(harness):
-    """Baseline: the serving path reproduces the offline greedy output."""
+def test_non_streaming_matches_expected_tokens(harness):
+    """Keep the offline generation API's token gate without another model load."""
+    from pypto_serving.config.types import GenerateConfig
+
     harness.reset()
-
-    tokens = harness.run(_collect(harness.engine, PROMPT, SHORT_NEW_TOKENS, expected=EXPECTED_TOKEN_IDS))
-
-    assert tokens == EXPECTED_TOKEN_IDS, (
-        f"Serving path greedy output diverged from the offline baseline:\n"
-        f"expected: {EXPECTED_TOKEN_IDS}\n"
-        f"actual:   {tokens}"
-    )
+    result = harness.run(harness.engine.generate_result(
+        PROMPT,
+        GenerateConfig(max_new_tokens=SHORT_NEW_TOKENS, temperature=0.0, top_p=1.0, top_k=None),
+    ))
+    assert result.token_ids == EXPECTED_TOKEN_IDS
 
 
-def test_multi_batch_matches_single_request(harness):
-    """A full decode batch matches the single-request baseline."""
+@pytest.mark.parametrize("num_requests", [1, 4, MAX_BATCH_SIZE])
+def test_multi_batch_matches_single_request(harness, num_requests):
+    """Partial and full decode batches match the frozen greedy baseline."""
     harness.reset()
-    num_requests = MAX_BATCH_SIZE
 
     async def _run_all():
         return await asyncio.gather(
@@ -266,13 +263,13 @@ def test_multi_batch_matches_single_request(harness):
             f"actual:   {tokens}"
         )
 
-    # Require an actual full decode batch after prefill.
+    # Require actual co-batching, not just concurrent submission.
     max_width = max(
         (sum(not is_prefill for _, is_prefill, _ in event) for event in harness.schedule_events),
         default=0,
     )
-    assert max_width == MAX_BATCH_SIZE, (
-        f"Expected a {MAX_BATCH_SIZE}-request decode batch, "
+    assert max_width == num_requests, (
+        f"Expected a {num_requests}-request decode batch, "
         f"but the widest decode step had {max_width} request(s)."
     )
 
@@ -320,7 +317,8 @@ def test_prefix_cache_reuses_prefix_and_preserves_output(harness):
     # Cold run publishes the prefix blocks; hot run must reuse them.
     cold = harness.run(_collect(harness.engine, LONG_PROMPT, LONG_NEW_TOKENS))
     hits_after_cold = max(harness.cache_hits, default=0)
-    hot = harness.run(_collect(harness.engine, LONG_PROMPT, LONG_NEW_TOKENS))
+    assert len(cold) == LONG_NEW_TOKENS
+    hot = harness.run(_collect(harness.engine, LONG_PROMPT, LONG_NEW_TOKENS, expected=cold))
 
     assert hot == cold, (
         f"Prefix-cache hit changed greedy output:\n"

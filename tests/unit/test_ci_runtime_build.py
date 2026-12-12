@@ -233,7 +233,7 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
     diagnostics = tmp_path / "diagnostics with spaces"
     calls = tmp_path / "calls"
     result = subprocess.run(
-        ["bash", str(ROOT / ".github/scripts/qwen-accuracy-guard.sh"), str(diagnostics)],
+        ["bash", str(ROOT / ".github/scripts/qwen-program-guard.sh"), str(diagnostics)],
         env={"PATH": str(tools) + os.pathsep + os.defpath, "CALLS": str(calls)},
         capture_output=True, text=True, timeout=15,
     )
@@ -241,9 +241,59 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
     for phase in ("before", "after"):
         assert "memory-snapshot" in (diagnostics / f"npu-{phase}.txt").read_text()
     args = calls.read_text().splitlines()
-    assert "tests/test_qwen3_accuracy.py" in args
+    assert "tests/test_qwen3_serving.py" in args
     assert f"--basetemp={diagnostics}/pytest" in args
+    assert f"--junitxml={diagnostics}/results.xml" in args
+    assert (diagnostics / "pytest.log").is_file()
     assert (diagnostics / "ascend").is_dir()
+
+
+@pytest.mark.parametrize("task_status", [0, 1])
+def test_qwen_program_ci_selects_both_runtimes_and_propagates_failure(tmp_path, task_status):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["unit-tests"]["steps"]
+    guards = [step for step in steps if step.get("name", "").startswith("Run Qwen3")]
+    assert len(guards) == 1
+    guard = guards[0]
+    checkout = tmp_path / "dist-checkout"
+    checkout.mkdir()
+    (checkout / "activate.sh").write_text("")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    task = tools / "task-submit"
+    task.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.exit(int(os.environ["TASK_STATUS"]))
+''')
+    task.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", guard["run"]],
+        env={
+            "PATH": str(tools) + os.pathsep + os.defpath,
+            "GITHUB_WORKSPACE": str(tmp_path),
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
+            "PYPTO_QWEN3_MODEL_DIR": str(tmp_path / "model with spaces"),
+            "CALLS": str(calls), "TASK_STATUS": str(task_status),
+        },
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == task_status, result.stdout + result.stderr
+    records = [json.loads(line) for line in calls.read_text().splitlines()]
+    runtimes = ["tensormap_and_ringbuffer", "host_build_graph"] if task_status == 0 else [
+        "tensormap_and_ringbuffer"
+    ]
+    assert len(records) == len(runtimes)
+    for args, runtime in zip(records, runtimes):
+        assert args[:6] == ["--device", "auto", "--timeout", "0", "--max-time", "1800"]
+        command = args[args.index("--run") + 1]
+        assert "DEVICE_ID=$TASK_DEVICE" in command
+        assert f"PYPTO_QWEN3_RUNTIME={runtime}" in command
+        assert f"PYPTO_LIB_ROOT={checkout}/pypto-lib" in command
+        assert "model\\ with\\ spaces" in command
+        assert ".github/scripts/qwen-program-guard.sh" in command
+        assert f"qwen-ci-diagnostics/123-2/{runtime}" in command
 
 
 @pytest.mark.parametrize("ci_job,guard_name", [
