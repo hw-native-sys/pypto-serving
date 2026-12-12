@@ -717,6 +717,7 @@ class DSparkCacheLayout:
     prefill_local_tokens: int = DSPARK_PREFILL_LOCAL_TOKENS
     prefill_batch: int = DSPARK_PREFILL_MAX_BATCH
     prefill_requests: int = DSPARK_PREFILL_MAX_REQUESTS
+    max_seq_len: int = DSPARK_MAX_SEQ_LEN
 
     @classmethod
     def for_ranks(
@@ -758,6 +759,12 @@ class DSparkCacheLayout:
     @property
     def draft_tokens(self) -> int:
         return self.decode_seq - 1
+
+    @property
+    def hca_cmp_table_blocks(self) -> int:
+        """Cover the configured context with whole tiles of compressed pages."""
+        pages_per_tile = 32
+        return pages_per_tile * math.ceil(self.max_seq_len / (pages_per_tile * DSPARK_COMPRESSED_BLOCK_TOKENS))
 
     @property
     def csa_state_table_blocks(self) -> int:
@@ -1687,18 +1694,19 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         # generation is useful for diagnosing the fused decode graph itself.
         decode_dep_gen = os.environ.get("PYPTO_DSPARK_ENABLE_DEP_GEN", "0") == "1"
         decode_chip_swimlane = int(os.environ.get("PYPTO_DSPARK_CHIP_SWIMLANE", "0"))
-        self._decode_run_config = RunConfig(
-            ring_heap=decode_ring_heap,
+        base_config = self._l3_run_config or RunConfig()
+        self._decode_run_config = replace(
+            base_config, ring_heap=decode_ring_heap,
             enable_dep_gen=decode_dep_gen,
             enable_chip_swimlane=decode_chip_swimlane,
         )
         if self.speculative:
             # Markov does not allocate the target's HCA attention partials.
-            self._drafter_run_config = RunConfig(
-                ring_heap=heap if heap is not None else DSPARK_DRAFTER_RING_HEAP
+            self._drafter_run_config = replace(
+                base_config, ring_heap=heap if heap is not None else DSPARK_DRAFTER_RING_HEAP
             )
-            self._markov_run_config = RunConfig(
-                ring_heap=heap if heap is not None else DSPARK_MARKOV_RING_HEAP
+            self._markov_run_config = replace(
+                base_config, ring_heap=heap if heap is not None else DSPARK_MARKOV_RING_HEAP
             )
         record = self._compiled.runtime_model
         if record is None or not self._compiled.l3_callables():
@@ -1708,6 +1716,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
         logger.info("[init_kv_cache] preparing DSpark worker and resident weights ...")
         self._ensure_l3_shared_buffers(record)
+        if self._compiled.prefill is not None and self._prefill_task_args is not None:
+            from pypto_serving.model.deepseek_dspark.task_args import materialize_prefill_scratch
+
+            with profile_span("DSparkModelRunner.prepare.prefill_scratch", cat="executor"):
+                materialize_prefill_scratch(self, self._prefill_task_args)
         self._cache_group_num_blocks = self._compute_kv_cache_pages(runtime)
         self._initialize_decode_table_rows()
         try:
@@ -2262,7 +2275,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                             (
                                 ranks,
                                 self._compiled.layout.decode_batch,
-                                DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
+                                self._compiled.layout.hca_cmp_table_blocks,
                             ),
                             torch.int32,
                             name="dspark_group_hca_cmp_block_tables",
@@ -2779,11 +2792,12 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         shards = []
         allocation_options = (self.runtime_extension.allocation_options(scope, name)
                               if self.runtime_extension is not None else {})
+        initial_shard = torch.full(full_shape[1:], init_value, dtype=dtype)
         try:
             for worker_id in worker_ids:
                 shards.append(
                     worker.alloc_tensor(
-                        full_shape[1:], dtype, init=torch.full(full_shape[1:], init_value, dtype=dtype),
+                        full_shape[1:], dtype, init=initial_shard,
                         worker_id=worker_id, **allocation_options,
                     )
                 )
@@ -5074,7 +5088,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 dtype=torch.int32,
             )
             group_hca_cmp_block_tables = torch.empty(
-                (layout.ranks, layout.decode_batch, DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS),
+                (layout.ranks, layout.decode_batch, layout.hca_cmp_table_blocks),
                 dtype=torch.int32,
             )
             group_csa_cmp_block_tables = torch.empty(
@@ -5175,7 +5189,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 hca_cmp_tables=batch_tables(
                     "cmp_c128",
                     blocks_by_name["cmp_c128"],
-                    depth=DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
+                    depth=layout.hca_cmp_table_blocks,
                     ring=False,
                     out=(
                         group_hca_cmp_block_tables[group_rank_begin]

@@ -125,6 +125,10 @@ def build_parser() -> argparse.ArgumentParser:
         "(weights + activations + KV cache). Default: 0.90.",
     )
     parser.add_argument(
+        "--chip-runtime", choices=("tensormap_and_ringbuffer", "host_build_graph"),
+        help="Chip runtime for PROGRAM kernels. Defaults to the model's runtime.",
+    )
+    parser.add_argument(
         "--ring-dep-pool",
         type=_parse_ring_value,
         default=None,

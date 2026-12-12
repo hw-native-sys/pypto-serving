@@ -15,6 +15,7 @@ load -> pack -> stack path end to end. The fixtures span at least two NZ column
 blocks per weight, so unpacked round-trips verify the actual byte order rather
 than coinciding with an unpacked slab.
 """
+
 from __future__ import annotations
 
 import json
@@ -322,3 +323,70 @@ def test_dspark_stacked_weights_nz_round_trip(deepseek_checkpoint, tp_size):
         assert name not in weights.prefill_tensors, name
     for name in ("wo_a", "wo_b", "csa_weights_proj"):
         assert name in weights.prefill_tensors, name
+
+
+def test_resident_routed_weights_skip_reads_and_keep_other_banks(deepseek_checkpoint):
+    layout = dict(compress_ratios=(0, 4, 128), n_routed_experts=4, num_hash_layers=1, ranks=_RANKS)
+    checkpoint = deepseek_checkpoint(**layout)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    full = store.load_stacked_layer_weights(**layout)
+    # Removing these index entries makes any attempt to read a resident payload fail.
+    available = {
+        key: shard
+        for key, shard in checkpoint.weight_map.items()
+        if not (".ffn.experts." in key and key.endswith(".weight"))
+    }
+    partial = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=available)
+    actual = partial.load_stacked_layer_weights(**layout, include_routed_weights=False)
+    assert actual.tensors.keys() == full.tensors.keys() - {"routed_w1", "routed_w2", "routed_w3"}
+    assert actual.prefill_tensors.keys() == full.prefill_tensors.keys()
+    for key, bank in actual.tensors.items():
+        assert torch.equal(bank, full.tensors[key]), key
+    for key, bank in actual.prefill_tensors.items():
+        assert torch.equal(bank, full.prefill_tensors[key]), key
+
+
+@pytest.mark.parametrize(("tp_size", "replicas", "load_routed"), [(4, 0, False), (2, 8, False), (4, 0, True)])
+def test_rank_local_decode_banks_match_world_slices(deepseek_checkpoint, tp_size, replicas, load_routed):
+    layout = dict(compress_ratios=(0, 4, 128), n_routed_experts=8, num_hash_layers=1, ranks=8)
+    checkpoint = deepseek_checkpoint(**layout)
+    placement = (
+        Placement.initial(layers=3, logical_experts=8, ranks=8, redundant_experts=replicas) if replicas else None
+    )
+    options = dict(**layout, tp_size=tp_size, expert_placement=placement, include_routed_weights=load_routed)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    world = store.load_stacked_layer_weights(**options)
+    # These ranks share a TP shard and own different EP slots.
+    for rank in (3, 7):
+        available = {}
+        for key, shard in checkpoint.weight_map.items():
+            if ".ffn.experts." in key:
+                prefix, expert_suffix = key.split(".ffn.experts.")
+                layer = int(prefix.split(".")[-1])
+                expert = int(expert_suffix.split(".")[0])
+                owned = placement.physical_to_logical[layer].reshape(8, -1)[rank] if placement else (rank,)
+                if expert not in owned or (not load_routed and key.endswith(".weight")):
+                    continue
+            available[key] = shard
+        worker = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=available)
+        local = worker.load_stacked_layer_weights(**options, local_rank=rank)
+        assert local.tensors.keys() == world.tensors.keys()
+        for key, bank in local.tensors.items():
+            assert torch.equal(bank, world.tensors[key][rank : rank + 1]), (rank, key)
+        for key, bank in local.prefill_tensors.items():
+            assert torch.equal(bank, world.prefill_tensors[key][rank : rank + 1]), (rank, key)
+
+
+def test_rank_local_drafter_banks_match_world_slices(dspark_drafter_checkpoint):
+    model_dir, index = dspark_drafter_checkpoint
+    options = dict(ranks=8, tp_size=4, n_routed_experts=8)
+    full = DSparkWeightStore(model_dir=model_dir, weight_map=index).load_drafter_weights(**options)
+    for rank in (2, 6):
+        # Keep the complete checkpoint index, but make another rank's expert payload unreadable.
+        partial = {name: ("absent.safetensors" if ".experts." in name and f".experts.{rank}." not in name else shard)
+                   for name, shard in index.items()}
+        store = DSparkWeightStore(model_dir=model_dir, weight_map=partial)
+        local = store.load_drafter_weights(**options, local_rank=rank)
+        assert local.tensors.keys() == full.tensors.keys()
+        for name, bank in local.tensors.items():
+            assert torch.equal(bank, full.tensors[name][rank : rank + 1]), (rank, name)

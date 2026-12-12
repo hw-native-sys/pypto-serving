@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import mmap
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
 
@@ -177,12 +177,14 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         include_gate_bias: bool = False,
         expert_ids=None,
         physical_to_logical=None,
+        include_routed_weights: bool = True,
+        local_rank: int | None = None,
         destinations: Mapping[str, torch.Tensor] | None = None,
     ) -> DeepSeekV4PackedLayerWeights:
         """Pack one layer under the DSpark rank layout (TP o-proj, padded HC)."""
         from pypto_serving.model.common.weights.nz import pack_nz  # noqa: PLC0415
         from pypto_serving.model.common.weights.packer import pack_layer  # noqa: PLC0415
-        from pypto_serving.model.common.weights.spec import LayerContext  # noqa: PLC0415
+        from pypto_serving.model.common.weights.spec import ExpertWeightRule, LayerContext  # noqa: PLC0415
 
         from pypto_serving.model.deepseek.weight_loader import (  # noqa: PLC0415
             deepseek_v4_layer_weight_names,
@@ -197,20 +199,37 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             dspark_shard_policy,
         )
 
+        policy = dspark_shard_policy(ranks, tp_size=tp_size, local_rank=local_rank)
         expert_policy = dspark_expert_parallel(
-            int(ranks), int(n_routed_experts), physical_to_logical=physical_to_logical,
+            ranks, n_routed_experts, physical_to_logical=physical_to_logical
         )
+        if local_rank is not None:
+            if expert_ids is not None:
+                raise ValueError("Specify either local_rank or expert_ids")
+            expert_ids = expert_policy.ids_for(local_rank)
+            expert_policy = replace(expert_policy, rank_ids=policy.rank_ids)
         all_experts = range(n_routed_experts) if expert_ids is None else tuple(expert_ids)
-        raw = self.load_many(
-            deepseek_v4_layer_weight_names(
-                layer_id,
-                n_routed_experts=n_routed_experts,
-                compress_ratio=compress_ratio,
-                include_tid2eid=include_tid2eid,
-                include_gate_bias=include_gate_bias,
-                expert_ids=all_experts,
-            )
+        names = deepseek_v4_layer_weight_names(
+            layer_id,
+            n_routed_experts=n_routed_experts,
+            compress_ratio=compress_ratio,
+            include_tid2eid=include_tid2eid,
+            include_gate_bias=include_gate_bias,
+            expert_ids=all_experts,
         )
+        rules = (*DSPARK_LAYER_RULES, *DSPARK_PREFILL_LAYER_RULES)
+        if not include_routed_weights:
+            omitted = tuple(
+                r for r in rules if isinstance(r, ExpertWeightRule) and r.source.endswith(".weight")
+            )
+            rules = tuple(r for r in rules if r not in omitted)
+            omitted_names = {
+                f"layers.{layer_id}.ffn.experts.{expert}.{rule.source}"
+                for expert in all_experts
+                for rule in omitted
+            }
+            names = tuple(name for name in names if name not in omitted_names)
+        raw = self.load_many(names)
         context = LayerContext(
             layer_id=int(layer_id),
             prefix=f"layers.{int(layer_id)}",
@@ -221,10 +240,10 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             include_gate_bias=bool(include_gate_bias),
         )
         tensors = pack_layer(
-            (*DSPARK_LAYER_RULES, *DSPARK_PREFILL_LAYER_RULES),
+            rules,
             raw,
             context,
-            policy=dspark_shard_policy(int(ranks), tp_size=tp_size),
+            policy=policy,
             expert_policy=expert_policy,
             factories=dspark_factories(),
             destinations=destinations,
@@ -244,6 +263,8 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         tp_size: int = 4,
         use_prepacked: bool = True,
         expert_placement=None,
+        include_routed_weights: bool = True,
+        local_rank: int | None = None,
         prepacked_path: Path | str | None = None,
         shared_expert_weights: bool = False,
     ) -> DSparkStackedLayerWeights:
@@ -252,7 +273,9 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         The FWD bank stacks all 43 layers, the CSA bank the 21 ratio-4 layers,
         and the HCA bank the 20 ratio-128 layers, each flattened along the first
         rank-local axis.  The two HC function matrices are stacked in the
-        decode-padded layout and re-derived unpadded for prefill.
+        decode-padded layout and re-derived unpadded for prefill. Callers that
+        supply resident routed expert matrices can omit them while retaining scales.
+        With local_rank, each output bank carries only that physical rank at index zero.
         """
         from pypto_serving.model.common.weights.stacker import stack_layers  # noqa: PLC0415
 
@@ -278,7 +301,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         def layer_placement(layer_id):
             return None if expert_placement is None else expert_placement.physical_to_logical[layer_id]
 
-        if use_prepacked and prepacked_path is not None:
+        if use_prepacked and prepacked_path is not None and local_rank is None and include_routed_weights:
             if expert_placement is not None:
                 logger.info("Skipping DSpark prepacked weights because EPLB requires online expert placement")
             else:
@@ -319,6 +342,8 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             include_tid2eid=num_hash_layers > 0,
             include_gate_bias=num_hash_layers <= 0,
             physical_to_logical=layer_placement(0),
+            include_routed_weights=include_routed_weights,
+            local_rank=local_rank,
         )
 
         def pack_into(layer_id: int, destinations: Mapping[str, torch.Tensor]) -> None:
@@ -332,6 +357,8 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
                 include_gate_bias=layer_id >= num_hash_layers,
                 physical_to_logical=layer_placement(layer_id),
                 destinations=destinations,
+                include_routed_weights=include_routed_weights,
+                local_rank=local_rank,
             )
 
         def log_progress(layer_id: int) -> None:
@@ -386,6 +413,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         ranks: int,
         n_routed_experts: int,
         tp_size: int = 4,
+        local_rank: int | None = None,
     ) -> DSparkDrafterWeights:
         """Pack the ``mtp.0/1/2`` drafter into the kernel's stacked banks.
 
@@ -398,12 +426,13 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         hash layers as INT32, and the o-projection / routed experts are
         TP- / EP-sharded per rank.  Model dims are inferred from the loaded
         tensors and cross-checked so a mismatched checkpoint fails here, not
-        on device.
+        on device. Supply local_rank to allocate and read expert payloads for one worker.
         """
         from pypto_serving.model.deepseek_dspark.weight_spec import (  # noqa: PLC0415
             DSPARK_DRAFT_LAYERS,
             DSPARK_DRAFTER_HASH_LAYERS,
             DSPARK_DRAFTER_LAYERS,
+            dspark_weight_ranks,
         )
 
         if tp_size not in (1, 2, 4) or ranks <= 0 or ranks % tp_size:
@@ -414,6 +443,8 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             raise ValueError(
                 f"DSpark drafter needs experts divisible by ranks={ranks}, got {n_routed_experts}"
             )
+        rank_ids = dspark_weight_ranks(ranks, local_rank)
+        count = len(rank_ids)
         self.validate_drafter_startup_contract(n_routed_experts=n_routed_experts)
 
         # ---- replicated heads; these also fix the reference dims ----
@@ -567,11 +598,11 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
                 # An NZ row-stacked weight cannot flatten its draft layers onto the
                 # row axis (a fractal-blocked row axis admits no row window), so the
                 # bank carries a dedicated draft-layer axis instead.
-                destination = torch.empty((ranks, DSPARK_DRAFT_LAYERS, *per_layer_shape), dtype=dtype)
+                destination = torch.empty((count, DSPARK_DRAFT_LAYERS, *per_layer_shape), dtype=dtype)
             else:
                 rows = per_layer_shape[0]
                 destination = torch.empty(
-                    (ranks, DSPARK_DRAFT_LAYERS * rows, *per_layer_shape[1:]), dtype=dtype
+                    (count, DSPARK_DRAFT_LAYERS * rows, *per_layer_shape[1:]), dtype=dtype
                 )
             tensors[name] = destination
             return destination
@@ -686,7 +717,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             raise ValueError(
                 f"DSpark tid2eid covers {int(tid2eid.shape[0])} rows, expected {DSPARK_DRAFT_LAYERS * vocab}"
             )
-        tensors["tid2eid"] = tid2eid.unsqueeze(0).expand(ranks, *tid2eid.shape).contiguous()
+        tensors["tid2eid"] = tid2eid.unsqueeze(0).expand(count, *tid2eid.shape).contiguous()
         del tid2eid
 
         # O-projection: both names shard whole leading groups per TP rank. wo_b is
@@ -715,13 +746,13 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             .contiguous()
             for layer in DSPARK_DRAFTER_LAYERS
         ]
-        for rank in range(ranks):
+        for slot, rank in enumerate(rank_ids):
             tp_rank = rank % tp_size
             for layer in range(DSPARK_DRAFT_LAYERS):
-                wo_a[rank, layer * local_o_groups : (layer + 1) * local_o_groups].copy_(
+                wo_a[slot, layer * local_o_groups : (layer + 1) * local_o_groups].copy_(
                     wo_a_sources[layer][tp_rank * local_o_groups : (tp_rank + 1) * local_o_groups]
                 )
-                wo_b[rank, layer * local_o_groups : (layer + 1) * local_o_groups].copy_(
+                wo_b[slot, layer * local_o_groups : (layer + 1) * local_o_groups].copy_(
                     wo_b_sources[layer][tp_rank * local_o_groups : (tp_rank + 1) * local_o_groups]
                 )
         del wo_a_sources, wo_b_sources
@@ -739,22 +770,24 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         )
         expert_banks: dict[str, torch.Tensor] = {}
         for name, _, tail, dtype in routed_specs:
-            destination = torch.empty((ranks, DSPARK_DRAFT_LAYERS * n_local, *tail), dtype=dtype)
+            destination = torch.empty((count, DSPARK_DRAFT_LAYERS * n_local, *tail), dtype=dtype)
             tensors[name] = destination
             expert_banks[name] = destination
+        expert_groups = [
+            deepseek_v4_local_expert_ids(rank=rank, ranks=ranks, n_routed_experts=n_routed_experts)
+            for rank in rank_ids
+        ]
         for layer in range(DSPARK_DRAFT_LAYERS):
             prefix_layer = DSPARK_DRAFTER_LAYERS[layer]
             raw = self.load_many(
                 [
                     f"mtp.{prefix_layer}.ffn.experts.{expert}.{suffix}"
-                    for expert in range(n_routed_experts)
+                    for ids in expert_groups
+                    for expert in ids
                     for _, suffix, _, _ in routed_specs
                 ]
             )
-            for rank in range(ranks):
-                local_ids = deepseek_v4_local_expert_ids(
-                    rank=rank, ranks=ranks, n_routed_experts=n_routed_experts
-                )
+            for slot, local_ids in enumerate(expert_groups):
                 for local_index, expert in enumerate(local_ids):
                     row = layer * n_local + local_index
                     prefix = f"mtp.{prefix_layer}.ffn.experts.{expert}"
@@ -765,7 +798,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
                                 f"DSpark drafter expert {expert} {name} must be {shape}, "
                                 f"got {tuple(source.shape)}"
                             )
-                        expert_banks[name][rank, row].copy_(source)
+                        expert_banks[name][slot, row].copy_(source)
             del raw
         del expert_banks
 
@@ -781,7 +814,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         def replicate(name: str, source: torch.Tensor, dtype: torch.dtype) -> None:
             if source.dtype is not dtype:
                 source = source.to(dtype=dtype)
-            tensors[name] = source.contiguous().unsqueeze(0).expand(ranks, *source.shape).contiguous()
+            tensors[name] = source.contiguous().unsqueeze(0).expand(count, *source.shape).contiguous()
 
         replicate("main_proj_weight", main_proj, torch.bfloat16)
         replicate("main_norm_weight", main_norm, torch.bfloat16)
@@ -800,6 +833,6 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             "DSpark drafter weights loaded: %d banks, %.2f GiB host across %d ranks",
             len(tensors),
             total_bytes / (1 << 30),
-            ranks,
+            count,
         )
         return DSparkDrafterWeights(tensors=tensors)

@@ -64,6 +64,14 @@ pypto-serving \
   --port 8000
 ```
 
+DSpark defaults to `tensormap_and_ringbuffer`. Select PROGRAM HBG with
+`--chip-runtime host_build_graph` and set `PYPTO_LIB_ROOT` to a Lib checkout
+with DSpark PROGRAM HBG support. The eight-device K7 configuration uses
+`--dp 2 --ep 8 --tp 4 --max-model-len 256 --max-num-seqs 4` and
+`--max-num-batched-tokens 128` with chunked prefill and async scheduling
+disabled. HBG defaults to an 8 GiB heap on ring 0 and a task window of
+65,536. Omit the example's explicit heap to use these defaults.
+
 Set `num_speculative_tokens` to `5` or `7` to enable the DSpark speculative chain. K is fixed when the instance starts. Both use the checkpoint's three MTP layers and matching `dspark_target_layer_ids`, `dspark_noise_token_id`, and `dspark_markov_rank` metadata. `--enable-prefix-caching` supports target-only and speculative decoding. Cached prefixes are aligned to 128 source tokens; speculative decoding keeps at least 128 trailing tokens for drafter reconstruction, so a prompt needs at least 256 tokens for its first possible hit. K=0 needs at least 129 tokens. See [Tool Calling](../../user-guide/tool-calling.md) for the client workflow and [Constrained Tool Deployment](tool-constraints.md) for the structural setup.
 
 The checkpoint cadence is controlled by `--prefix-cache-retention-interval`

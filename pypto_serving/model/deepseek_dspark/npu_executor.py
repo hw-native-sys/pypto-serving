@@ -13,9 +13,8 @@ with local attention TP, independent head TP and an EP-wide world, then hands
 them to :class:`DSparkModelRunner`. The DSpark kernels freeze
 their shapes from ``sys.argv`` at import, so every import runs inside
 ``_dspark_import_context``; the module names collide with the MTP variant's
-(``config``, ``moe``, ``lm_head`` ...), so the context evicts any same-named
-module that resolves to either kernel directory on entry and restores the
-prior state on exit.
+(``config``, ``decode_moe``, ``lm_head`` ...). Each load temporarily shadows
+all top-level kernel names and restores the previous modules on exit.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from threading import RLock
 
 import torch
 
@@ -50,63 +50,8 @@ from pypto_serving.tools.profile import profile_span
 
 _DSPARK_KERNEL_DIRNAME = "deepseek_v4_flash_dspark"
 
-# Every top-level module in the DSpark kernel directory.  The eviction set is
-# the full directory (not just what M1 imports) so a later drafter import can
-# never observe a stale MTP module under one of these names.
-_DSPARK_IMPORT_MODULES = (
-    "config",
-    "decode_compressor_ratio128",
-    "decode_compressor_ratio4",
-    "decode_cp_allgather",
-    "decode_csa",
-    "decode_fwd",
-    "decode_fwd_dspark",
-    "decode_hca",
-    "decode_indexer",
-    "decode_indexer_compressor",
-    "decode_layer",
-    "decode_o_proj",
-    "decode_prepare",
-    "decode_sparse_attn_csa",
-    "decode_sparse_attn_hca",
-    "decode_sparse_attn_swa",
-    "decode_swa",
-    "dspark_attention",
-    "dspark_context_kv",
-    "dspark_drafter",
-    "dspark_markov",
-    "expert_routed",
-    "eplb",
-    "expert_shared",
-    "gate",
-    "hc_head",
-    "hc_post",
-    "hc_pre",
-    "lm_head",
-    "lookup_embedding",
-    "markov_head",
-    "moe",
-    "prefill_compressor_ratio128",
-    "prefill_compressor_ratio4",
-    "prefill_cp_token_allgather",
-    "prefill_csa",
-    "prefill_fwd",
-    "prefill_hca",
-    "prefill_indexer",
-    "prefill_indexer_compressor",
-    "prefill_layer",
-    "prefill_o_proj",
-    "prefill_state",
-    "prefill_bootstrap",
-    "prefill_bootstrap_metadata",
-    "prefill_bootstrap_one_l2",
-    "prefill_sparse_attn",
-    "prefill_swa",
-    "qkv_proj_rope",
-    "rmsnorm",
-    "rope_interleave",
-    "utils",
-)
+# DSpark imports temporarily change process-wide arguments, paths and module bindings.
+_DSPARK_IMPORT_LOCK = RLock()
 
 
 def _find_pypto_lib_dspark_dir(pypto_lib_root: str | None = None) -> Path:
@@ -131,15 +76,6 @@ def _find_pypto_lib_dspark_dir(pypto_lib_root: str | None = None) -> Path:
     )
 
 
-def _is_dspark_module_file(path: Path, kernel_dir: Path) -> bool:
-    """Return whether ``path`` is one of the top-level DSpark kernel modules."""
-    resolved = path.resolve()
-    if resolved.is_relative_to(kernel_dir):
-        return True
-    parts = resolved.parts
-    return len(parts) >= 3 and parts[-3:-1] == ("models", _DSPARK_KERNEL_DIRNAME)
-
-
 @contextlib.contextmanager
 def _dspark_import_context(
     kernel_dir: Path,
@@ -149,20 +85,16 @@ def _dspark_import_context(
     weight_bank_size: int,
     enable_eplb: bool = False,
     num_redundant_experts: int = 0,
+    hbg_program_context_limit: int = 0,
 ):
     """Import kernels with one node's independent attention and head shapes."""
-    old_argv = list(sys.argv)
+    old_argv = sys.argv
     old_path = list(sys.path)
     missing = object()
-    old_modules = {
-        module_name: sys.modules.get(module_name, missing)
-        for module_name in _DSPARK_IMPORT_MODULES
-    }
-    for module_name in _DSPARK_IMPORT_MODULES:
-        module = sys.modules.get(module_name)
-        module_file = getattr(module, "__file__", None)
-        if module_file is not None and _is_dspark_module_file(Path(module_file), kernel_dir):
-            sys.modules.pop(module_name, None)
+    # Transitive imports also freeze config values. Discover them in the selected
+    # Lib checkout so new kernel files cannot silently reuse a previous runtime.
+    names = {path.stem for path in kernel_dir.glob("*.py") if path.name != "__init__.py"}
+    old_modules = {name: sys.modules.get(name, missing) for name in names}
     sys.argv = [
         "pypto-serving-dspark",
         "--tp", str(layout.tp_size),
@@ -174,13 +106,17 @@ def _dspark_import_context(
     ]
     if enable_eplb:
         sys.argv.extend(("--enable-eplb", "--num-redundant-experts", str(num_redundant_experts)))
-    sys.path.insert(0, str(kernel_dir))
-    sys.path.insert(0, str(pypto_lib_root))
+    sys.path[:0] = [str(kernel_dir), str(pypto_lib_root)]
     try:
+        for name in names:
+            sys.modules.pop(name, None)
         # Small standalone programs must not depend on importing MoE first to
         # replace config's default EP=8 with the requested topology.
-        sys.modules.pop("config", None)
         config = importlib.import_module("config")
+        if hbg_program_context_limit:
+            if not hasattr(config, "HBG_PROGRAM_CONTEXT_LIMIT"):
+                raise RuntimeError("DSpark HBG requires pypto-lib kernels with HBG_PROGRAM_CONTEXT_LIMIT support")
+            config.HBG_PROGRAM_CONTEXT_LIMIT = hbg_program_context_limit
         config.EP = layout.ranks
         config.TP = layout.tp_size
         config.DP = layout.partitions
@@ -216,16 +152,18 @@ def load_dspark_kernel_modules(
     layout: DSparkCacheLayout,
     *,
     speculative: bool = False,
+    hbg_program_context_limit: int = 0,
     enable_eplb: bool = False,
     num_redundant_experts: int = 0,
 ) -> dict[str, object]:
     """Import the DSpark pypto-lib modules with the canonical shapes frozen."""
     pypto_lib_root = kernel_dir.parents[1]
-    with _dspark_import_context(
+    with _DSPARK_IMPORT_LOCK, _dspark_import_context(
         kernel_dir,
         pypto_lib_root=pypto_lib_root,
         layout=layout,
         weight_bank_size=DSPARK_FWD_NUM_LAYERS,
+        hbg_program_context_limit=hbg_program_context_limit,
         enable_eplb=enable_eplb,
         num_redundant_experts=num_redundant_experts,
     ):
@@ -321,13 +259,16 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
                 logical_experts=256, ranks=cache_ranks, tp_size=tp_size, execution_role=execution_role,
             )
         self._embedding_cache: dict[str, torch.Tensor] = {}
-        # The persistent JIT cache is resolved by PyPTO through the run config
-        # policy; an explicit build dir stays a diagnostic/output request.
-        self._compiler = KernelCompiler(
+        self._compiler_runtime = "tensormap_and_ringbuffer"
+        self._compiler = self._make_compiler(self._compiler_runtime)
+
+    def _make_compiler(self, runtime: str) -> KernelCompiler:
+        return KernelCompiler(
             run_config=build_pypto_run_config(
                 platform=self._platform,
                 device_ids=self._device_ids,
                 pypto_build_dir=self._pypto_build_dir,
+                runtime=runtime,
             ),
             canonicalize_devices=True,
         )
@@ -454,6 +395,7 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
             )
         layout = replace(
             self._topology_layout,
+            max_seq_len=model.runtime.max_seq_len,
             prefill_batch=min(
                 model.runtime.max_batch_size, self._topology_layout.prefill_batch
             ),
@@ -549,7 +491,13 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
         eplb_transfer = None
         rope: DSparkRopeTables | None = None
         if self._compile_kernels:
-            modules = self._load_kernel_modules(layout, speculative=speculative)
+            if self._compiler_runtime != model.runtime.chip_runtime:
+                self._compiler = self._make_compiler(model.runtime.chip_runtime)
+                self._compiler_runtime = model.runtime.chip_runtime
+            modules = self._load_kernel_modules(
+                layout, speculative=speculative,
+                hbg_program_context_limit=model.runtime.max_seq_len if model.runtime.chip_runtime == "host_build_graph" else 0,
+            )
             if eplb_placement is not None:
                 from pypto_serving.model.deepseek_dspark.eplb_abi import validate_kernel_contract
 
@@ -691,13 +639,14 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
             raise ValueError("DSpark speculation requires a positive dspark_markov_rank")
 
     def _load_kernel_modules(
-        self, layout: DSparkCacheLayout, *, speculative: bool = False
+        self, layout: DSparkCacheLayout, *, speculative: bool = False, hbg_program_context_limit: int = 0
     ) -> dict[str, object]:
         """Import the DSpark pypto-lib modules with the canonical shapes frozen."""
         return load_dspark_kernel_modules(
             self._kernel_dir,
             layout,
             speculative=speculative,
+            hbg_program_context_limit=hbg_program_context_limit,
             enable_eplb=self._eplb_config.enabled,
             num_redundant_experts=self._eplb_config.num_redundant_experts,
         )

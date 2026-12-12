@@ -59,6 +59,20 @@ def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract(dspark_args):
     assert config.runtime_config.max_prefill_tokens_per_request == 128
 
 
+@pytest.mark.parametrize(("flags", "runtime", "heap", "window"), [
+    ([], "tensormap_and_ringbuffer", None, None),
+    (["--chip-runtime", "host_build_graph"], "host_build_graph", [8 << 30, 0, 0, 0], 65536),
+    (["--chip-runtime", "host_build_graph", "--ring-heap", "4096", "--ring-task-window", "512"],
+     "host_build_graph", 4096, 512),
+])
+def test_dspark_chip_runtime_and_ring_settings(dspark_args, flags, runtime, heap, window):
+    config = cli.build_serving_engine_config(dspark_args(*flags, ep=8, tokens=7))
+    resolved = config.resolve_runtime_config()
+    assert resolved.chip_runtime == runtime
+    assert resolved.ring_heap == heap
+    assert resolved.ring_task_window == window
+
+
 def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
     config = cli.build_serving_engine_config(dspark_args(ep=8, tokens=7))
     assert config.runtime_config.num_speculative_tokens == config.executor_kwargs["num_speculative_tokens"] == 7

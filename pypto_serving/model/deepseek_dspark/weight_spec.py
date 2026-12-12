@@ -139,6 +139,15 @@ DSPARK_SOURCE_MISSING_ERROR = "missing raw DeepSeekV4 layer tensor: {name}"
 DSPARK_EXPERT_MISSING_ERROR = "missing raw DeepSeekV4 expert tensor: {name}"
 
 
+def dspark_weight_ranks(ranks: int, local_rank: int | None) -> range:
+    """Physical ranks represented on the leading axis of a packed bank."""
+    if local_rank is None:
+        return range(ranks)
+    if not 0 <= local_rank < ranks:
+        raise ValueError(f"DSpark weight rank {local_rank} is outside world size {ranks}")
+    return range(local_rank, local_rank + 1)
+
+
 class DSParkShardPolicy:
     """Pack one layer tensor under the DSpark rank layout.
 
@@ -149,14 +158,15 @@ class DSParkShardPolicy:
     per-name layouts.
     """
 
-    def __init__(self, ranks: int, *, tp_size: int = DSPARK_TP_SIZE) -> None:
-        self.ranks = int(ranks)
+    def __init__(self, ranks: int, *, tp_size: int = DSPARK_TP_SIZE, local_rank: int | None = None) -> None:
         self.tp_size = int(tp_size)
         # The generic packer's zero-fill path reads this attribute for its
         # destination-shape diagnostics, mirroring Replicate/ExpertParallel.
         self.mismatch_error = DSPARK_MISMATCH_ERROR
-        if self.ranks <= 0 or self.ranks % self.tp_size:
+        if ranks <= 0 or ranks % self.tp_size:
             raise ValueError(f"DSpark packing needs a rank count divisible by TP={self.tp_size}, got {ranks}")
+        self.rank_ids = dspark_weight_ranks(ranks, local_rank)
+        self.ranks = len(self.rank_ids)
 
     def apply(
         self,
@@ -221,7 +231,7 @@ class DSParkShardPolicy:
         local_groups = DSPARK_O_GROUPS // self.tp_size
         shards = [
             source[(rank % self.tp_size) * local_groups : (rank % self.tp_size + 1) * local_groups]
-            for rank in range(self.ranks)
+            for rank in self.rank_ids
         ]
         return self._stack_shards(name, shards, output_dtype, destination)
 
@@ -276,9 +286,11 @@ class DSParkShardPolicy:
         return packed.contiguous()
 
 
-def dspark_shard_policy(ranks: int, *, tp_size: int = DSPARK_TP_SIZE) -> DSParkShardPolicy:
+def dspark_shard_policy(
+    ranks: int, *, tp_size: int = DSPARK_TP_SIZE, local_rank: int | None = None
+) -> DSParkShardPolicy:
     """The DSpark rank policy, carrying the diagnostics its users recognise."""
-    return DSParkShardPolicy(ranks=ranks, tp_size=tp_size)
+    return DSParkShardPolicy(ranks=ranks, tp_size=tp_size, local_rank=local_rank)
 
 
 def dspark_expert_parallel(ranks: int, n_routed_experts: int, *, physical_to_logical=None):
