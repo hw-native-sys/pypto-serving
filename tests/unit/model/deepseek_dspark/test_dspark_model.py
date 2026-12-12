@@ -54,6 +54,36 @@ def test_speculative_dispatches_keep_the_configured_ring_sizes():
         assert profile.ring_heap == heap
 
 
+@pytest.mark.parametrize("mode", ["decode-only", "device-hidden", "host-hidden"])
+def test_prefill_scratch_is_resident_before_kv_sizing(mode):
+    pytest.importorskip("pypto.runtime")
+    runner = _runner()
+    runner._compiled.runtime_model = object()
+    runner._compiled.decode = object()
+    runner._compiled.prefill = None if mode == "decode-only" else object()
+    runner._compiled.prefill_async = mode == "host-hidden"
+    runner._prefill_task_args = task_args_module.prefill_task_args(runner)
+    runner._prefill_task_args.allocate_host_shared(None)
+    allocated = set()
+    runner._alloc_zeroed_stacked_tensor = lambda name, *args, scope: allocated.add((scope, name))
+    runner._ensure_l3_shared_buffers = Mock()
+    runner._initialize_decode_table_rows = Mock()
+    runner._materialize_decode_device_cache = Mock()
+    runner._check_memory_target = Mock()
+
+    def size_pages(runtime):
+        if mode == "decode-only":
+            assert not allocated
+        else:
+            assert {("prefill", "attn_stage"), ("prefill", "logits")} <= allocated
+            assert (("prefill", "dspark_target_hidden") in allocated) == (mode == "device-hidden")
+        return {"ori": 8}
+
+    runner._compute_kv_cache_pages = size_pages
+    config = SimpleNamespace(num_hidden_layers=43)
+    assert runner.init_kv_cache("dspark", config, RuntimeConfig()) == 8
+
+
 @pytest.mark.parametrize("tp_size", [1, 4])
 @pytest.mark.parametrize("prefill_tokens", [128, 8192])
 @pytest.mark.parametrize("max_seq_len,budget", [(310000, 8530341888), (262144, 8457752576)],
