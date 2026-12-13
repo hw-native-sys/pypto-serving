@@ -427,6 +427,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
         TP- / EP-sharded per rank.  Model dims are inferred from the loaded
         tensors and cross-checked so a mismatched checkpoint fails here, not
         on device. Supply local_rank to allocate and read expert payloads for one worker.
+        The checkpoint index must still list every drafter expert.
         """
         from pypto_serving.model.deepseek_dspark.weight_spec import (  # noqa: PLC0415
             DSPARK_DRAFT_LAYERS,

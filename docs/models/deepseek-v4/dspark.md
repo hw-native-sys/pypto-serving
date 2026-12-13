@@ -66,7 +66,12 @@ pypto-serving \
 
 DSpark defaults to `tensormap_and_ringbuffer`. Select PROGRAM HBG with
 `--chip-runtime host_build_graph` and set `PYPTO_LIB_ROOT` to a Lib checkout
-with DSpark PROGRAM HBG support. The eight-device K7 configuration uses
+with DSpark PROGRAM HBG support. The kernels must expose
+`HBG_PROGRAM_CONTEXT_LIMIT` and accept `embedding` as the first prefill input.
+[PyPTO Lib revision ee39a8c68](https://github.com/hw-native-sys/pypto-lib/commit/ee39a8c689c92cc15ad21e5714b2c2e40e01d267)
+supports this interface. Use TMR for DSpark with Lib revision `7faccdaf6`.
+
+The eight-device K7 configuration uses
 `--dp 2 --ep 8 --tp 4 --max-model-len 256 --max-num-seqs 4` and
 `--max-num-batched-tokens 128` with chunked prefill and async scheduling
 disabled. HBG defaults to an 8 GiB heap on ring 0 and a task window of

@@ -11,6 +11,7 @@
 import ast
 import math
 import ctypes
+import os
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import make_dataclass, replace
@@ -22,6 +23,7 @@ import pytest
 import torch
 
 from pypto_serving.config.types import DecodeBatch, EplbConfig, PrefillBatch, RuntimeConfig
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.deepseek_dspark import task_args as task_args_module
 from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
@@ -868,6 +870,32 @@ def _pypto_lib_function(module_name: str, function_name: str) -> ast.FunctionDef
         for node in module.body
         if isinstance(node, ast.FunctionDef) and node.name == function_name
     )
+
+
+def test_prefill_task_args_bind_to_selected_lib():
+    """Bind the runner's arguments to the actual TMR and, when available, HBG entries."""
+    pytest.importorskip("pypto.runtime")
+    if not os.environ.get("PYPTO_LIB_ROOT") and not _DSPARK_KERNEL_DIR.is_dir():
+        pytest.skip("DSpark kernels require pypto-lib or PYPTO_LIB_ROOT")
+    kernel_dir = executor_module._find_pypto_lib_dspark_dir()
+    runner = _runner(speculative=True)
+    names = runner._prefill_task_args.names
+
+    def bind(limit):
+        modules = executor_module.load_dspark_kernel_modules(
+            kernel_dir, runner._compiled.layout, speculative=True, hbg_program_context_limit=limit,
+        )
+        entry = modules["prefill_fwd"].l3_prefill_fwd
+        assert align_positional_args(entry, names, names) == entry.param_names
+        return modules["config"]
+
+    tmr = bind(0)
+    if hasattr(tmr, "HBG_PROGRAM_CONTEXT_LIMIT"):
+        assert bind(256).HBG_PROGRAM_CONTEXT_LIMIT == 256
+        assert tmr.HBG_PROGRAM_CONTEXT_LIMIT == 0
+    else:
+        with pytest.raises(RuntimeError, match="HBG_PROGRAM_CONTEXT_LIMIT"):
+            bind(256)
 
 
 @_requires_dspark_kernels

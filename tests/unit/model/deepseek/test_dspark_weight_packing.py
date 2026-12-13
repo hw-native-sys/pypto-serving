@@ -356,8 +356,8 @@ def test_rank_local_decode_banks_match_world_slices(deepseek_checkpoint, tp_size
     options = dict(**layout, tp_size=tp_size, expert_placement=placement, include_routed_weights=load_routed)
     store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
     world = store.load_stacked_layer_weights(**options)
-    # These ranks share a TP shard and own different EP slots.
-    for rank in (3, 7):
+    # Cover rank zero and two ranks that share a TP shard but own different EP slots.
+    for rank in (0, 3, 7):
         available = {}
         for key, shard in checkpoint.weight_map.items():
             if ".ffn.experts." in key:
@@ -381,7 +381,7 @@ def test_rank_local_drafter_banks_match_world_slices(dspark_drafter_checkpoint):
     model_dir, index = dspark_drafter_checkpoint
     options = dict(ranks=8, tp_size=4, n_routed_experts=8)
     full = DSparkWeightStore(model_dir=model_dir, weight_map=index).load_drafter_weights(**options)
-    for rank in (2, 6):
+    for rank in (0, 2, 6, 7):
         # Keep the complete checkpoint index, but make another rank's expert payload unreadable.
         partial = {name: ("absent.safetensors" if ".experts." in name and f".experts.{rank}." not in name else shard)
                    for name, shard in index.items()}
@@ -390,3 +390,20 @@ def test_rank_local_drafter_banks_match_world_slices(dspark_drafter_checkpoint):
         assert local.tensors.keys() == full.tensors.keys()
         for name, bank in local.tensors.items():
             assert torch.equal(bank, full.tensors[name][rank : rank + 1]), (rank, name)
+
+
+@pytest.mark.parametrize("bad_rank", [False, True, 1.5, -1, 8])
+def test_main_invalid_physical_rank(deepseek_checkpoint, bad_rank):
+    layout = dict(compress_ratios=(0, 4, 128), n_routed_experts=8, num_hash_layers=1, ranks=8)
+    checkpoint = deepseek_checkpoint(**layout)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    with pytest.raises(ValueError, match="DSpark weight rank"):
+        store.load_stacked_layer_weights(**layout, tp_size=4, local_rank=bad_rank)
+
+
+@pytest.mark.parametrize("bad_rank", [False, True, 1.5, -1, 8])
+def test_drafter_invalid_physical_rank(dspark_drafter_checkpoint, bad_rank):
+    model_dir, index = dspark_drafter_checkpoint
+    store = DSparkWeightStore(model_dir=model_dir, weight_map=index)
+    with pytest.raises(ValueError, match="DSpark weight rank"):
+        store.load_drafter_weights(ranks=8, n_routed_experts=8, tp_size=4, local_rank=bad_rank)

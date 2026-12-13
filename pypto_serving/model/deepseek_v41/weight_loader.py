@@ -952,6 +952,7 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
 
     By default each slice contains every EP rank. With ep_rank, load only
     that physical rank's experts and keep a size-one leading rank axis.
+    The checkpoint index must still list the experts for every rank.
     """
     raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     layers = plan_layers(raw)

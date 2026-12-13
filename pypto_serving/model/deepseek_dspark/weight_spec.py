@@ -143,6 +143,8 @@ def dspark_weight_ranks(ranks: int, local_rank: int | None) -> range:
     """Physical ranks represented on the leading axis of a packed bank."""
     if local_rank is None:
         return range(ranks)
+    if type(local_rank) is not int:
+        raise ValueError("DSpark weight rank must be an integer")
     if not 0 <= local_rank < ranks:
         raise ValueError(f"DSpark weight rank {local_rank} is outside world size {ranks}")
     return range(local_rank, local_rank + 1)

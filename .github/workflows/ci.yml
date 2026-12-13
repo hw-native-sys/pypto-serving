@@ -145,6 +145,25 @@ jobs:
             tests/unit/model/qwen/test_npu_executor.py \
             tests/unit/model/qwen/test_npu_runner_inputs.py
 
+      - name: Run DeepSeek rank-local weight and DSpark runtime CPU guards
+        env:
+          OMP_NUM_THREADS: '1'
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: |
+          source "$GITHUB_WORKSPACE/dist-checkout/activate.sh"
+          cd "$GITHUB_WORKSPACE/dist-checkout"
+          python -m pytest -q \
+            tests/unit/cli/test_parallel_options.py::test_dspark_chip_runtime_and_ring_settings \
+            tests/unit/model/deepseek/test_dspark_weight_packing.py \
+            tests/unit/model/deepseek_v41/test_weight_loader_budget.py \
+            tests/unit/model/deepseek_dspark/test_precompile.py \
+            tests/unit/model/deepseek_dspark/test_eplb_abi.py \
+            tests/unit/model/deepseek_dspark/test_cache_tables.py::test_decode_hca_page_table_covers_configured_context \
+            tests/unit/model/deepseek_dspark/test_dspark_model.py::test_speculative_dispatches_keep_the_configured_ring_sizes \
+            tests/unit/model/deepseek_dspark/test_dspark_model.py::test_prefill_scratch_is_resident_before_kv_sizing \
+            tests/unit/model/deepseek_dspark/test_dspark_model.py::test_dspark_task_arg_orders_match_pypto_lib_abis \
+            tests/unit/model/deepseek_dspark/test_dspark_model.py::test_prefill_task_args_bind_to_selected_lib
+
       - name: Run Serving scheduler and worker CPU guards
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
