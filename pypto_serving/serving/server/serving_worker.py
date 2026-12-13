@@ -270,6 +270,10 @@ class WorkerProcess:
             return num_pages
 
     def _resolve_executor_cls(self):
+        if self.config.executor_cls == "PyptoDeepSeekV41A3Executor":
+            from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
+
+            return DeepSeekV41A3PyptoExecutor
         if self.config.executor_cls == "PyptoDeepSeekV41Executor":
             from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 
@@ -314,7 +318,9 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        if async_enabled and executor is not None and executor.supports_async_decode_prepare:
+        if async_enabled and executor is not None and (
+            executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
+        ):
             self._pipelined_busy_loop()
         else:
             self._serial_busy_loop()
@@ -1270,7 +1276,7 @@ class WorkerProcess:
         embedding_lookup = None
         if not self.executor.supports_device_embedding:
             embedding_lookup = lambda token_ids: self.executor.lookup_embeddings(runtime_model, token_ids)
-        return pack_prefill_batch(
+        batch = pack_prefill_batch(
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
             seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
@@ -1286,6 +1292,18 @@ class WorkerProcess:
             checkpoint_block_ids_by_group=[pr.checkpoint_block_ids_by_group for pr in scheduled],
             cache_partitions=[pr.cache_partition for pr in scheduled],
         )
+
+        if getattr(self.executor, "requires_prefill_prefix_tokens", False):
+            batch.prefix_token_ids = {
+                pr.request_id: tuple(self._req_cache[pr.request_id].prompt_token_ids[:pr.num_computed_tokens])
+                for pr in scheduled
+                if (
+                    pr.num_computed_tokens
+                    and pr.prefix_cache_hit_tokens
+                    and pr.num_computed_tokens <= pr.prefix_cache_hit_tokens
+                )
+            }
+        return batch
 
     def _bind_prefill_sampling(self, batch: PrefillBatch, scheduled: list[PrefillRequest]) -> None:
         # Grammar and accepted length exist only after the FIFO lifecycle step.

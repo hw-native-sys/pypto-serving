@@ -1445,6 +1445,9 @@ def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy
         replay, = scheduled
         assert (replay.cache_partition, replay.num_computed_tokens) == ((1, 0) if busy else (0, 2))
     else:
+        assert not scheduled and cache.group_request_partition("replay") is None
+        scheduler.advance_after_schedule(output)
+        scheduler.prepare_after_dispatch()
         assert not scheduled and not scheduler.waiting
         assert scheduler.num_waiting_reqs == 1
         assert cache.group_request_partition("replay") == 0

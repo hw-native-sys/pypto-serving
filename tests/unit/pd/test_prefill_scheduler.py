@@ -89,10 +89,19 @@ def test_prefill_bypasses_once_per_round_until_head_leaves(monkeypatch, window):
 
 
 @pytest.mark.parametrize("partitions", [1, 2])
-def test_prefill_starts_multiple_loads_and_admits_in_compute_ready_order(partitions):
+def test_prefill_starts_multiple_loads_and_admits_in_compute_ready_order(partitions, monkeypatch):
     cache, tier, backend = fixture(partitions)
     prompts = [prompt(i, 512) for i in (1, 2)]
     hits = {str(i): warm(cache, tokens, f"seed-{i}") for i, tokens in enumerate(prompts)}
+    resident = scheduler(cache)
+    add(resident, "resident", prompts[1])
+    with monkeypatch.context() as patch:
+        patch.setattr(tier, "matching_checkpoint_boundaries", lambda *_: pytest.fail("resident prefix scanned DDR"))
+        output = resident.schedule()
+        step, = output.scheduled_requests
+        assert step.num_computed_tokens == hits["1"]
+    confirm(resident, output)
+    tier.progress()
     evict(cache)
     sched = scheduler(cache)
     if partitions == 1:
@@ -102,6 +111,9 @@ def test_prefill_starts_multiple_loads_and_admits_in_compute_ready_order(partiti
     backend.hold = True
 
     output = sched.schedule()
+    if partitions == 1:
+        assert not tier.pending and list(sched.waiting) == [early, late]
+        sched.prepare_after_dispatch()
     assert not sched.waiting and set(tier.pending) == {"0", "1"}
     assert len({early.cache_partition, late.cache_partition}) == partitions
     assert [step.request.request_id for step in output.scheduled_requests] == (["old"] if partitions == 1 else [])

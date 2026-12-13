@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from pypto.runtime import StackedDeviceTensor
 
@@ -59,6 +60,7 @@ from .topology import (
     SegmentTopology,
     _LOG,
     _SAMPLING_INPUTS,
+    _encode_sampling_seed,
     _stage_sampling,
 )
 
@@ -1247,43 +1249,179 @@ class V41ResidentResources:
             return value.detach().cpu()
         return torch.as_tensor(value)
 
-    def _stage_dspark_tables(self, resources, batch, request_ranks, request_rows, *, slot_buffers=None):
-        tables = slot_buffers.cache_tables if slot_buffers is not None else resources.cache_tables
+    def _get_or_init_dspark_table_cache(self, tables, dp_size: int):
+        """Return per-buffer-slot numpy views and incremental staged-row shadow state."""
+        cache = getattr(self, "_dspark_table_stage_cache", None)
+        if cache is None:
+            cache = {}
+            self._dspark_table_stage_cache = cache
+        win_t = tables["target_window"]
+        c1a_t = tables["target_c1a"]
+        c2a_t = tables["target_c2a"]
+        draft_t = tables["draft"]
+        cache_id = id(tables)
+        ptrs = (
+            win_t.data_ptr(), c1a_t.data_ptr(), c2a_t.data_ptr(), draft_t.data_ptr(),
+            win_t.shape, c1a_t.shape, c2a_t.shape, draft_t.shape, dp_size,
+        )
+        entry = cache.get(cache_id)
+        if entry is not None and entry["ptrs"] == ptrs:
+            return entry
         for value in tables.values():
             value.fill_(-1)
+        pages_per_slot = draft_t.shape[-1]
+        draft_rows = tuple(
+            np.arange(slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=np.int32)
+            for slot in range(DSPARK_MAX_BATCH_PER_DP)
+        )
+        entry = {
+            "ptrs": ptrs,
+            "np_window": win_t.numpy(),
+            "np_c1a": c1a_t.numpy(),
+            "np_c2a": c2a_t.numpy(),
+            "np_draft": draft_t.numpy(),
+            "draft_rows": draft_rows,
+            "win_cap": win_t.shape[-1],
+            "c1a_cap": c1a_t.shape[-1],
+            "c2a_cap": c2a_t.shape[-1],
+            "window_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
+            "c1a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
+            "c2a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
+            "draft_state": [[-1] * DSPARK_MAX_BATCH_PER_DP for _ in range(dp_size)],
+            "active_counts": [0] * dp_size,
+        }
+        cache[cache_id] = entry
+        return entry
+
+    def _stage_dspark_tables(self, resources, batch, request_ranks, request_rows, *, slot_buffers=None):
+        tables = slot_buffers.cache_tables if slot_buffers is not None else resources.cache_tables
+        dp_size = resources.layout.dp_size
         if not getattr(batch, "block_ids_by_group", None):
+            # Preserve exact error semantics; invalidate cache since caller may retry.
+            for value in tables.values():
+                value.fill_(-1)
+            cache = getattr(self, "_dspark_table_stage_cache", None)
+            if cache is not None:
+                cache.pop(id(tables), None)
             raise MissingCompositeInterface(
                 "V4.1 DSpark requires scheduler block_ids_by_group for all cache families"
             )
+        entry = self._get_or_init_dspark_table_cache(tables, dp_size)
+        np_window = entry["np_window"]
+        np_c1a = entry["np_c1a"]
+        np_c2a = entry["np_c2a"]
+        np_draft = entry["np_draft"]
+        draft_rows = entry["draft_rows"]
+        win_cap = entry["win_cap"]
+        c1a_cap = entry["c1a_cap"]
+        c2a_cap = entry["c2a_cap"]
+        window_state = entry["window_state"]
+        c1a_state = entry["c1a_state"]
+        c2a_state = entry["c2a_state"]
+        draft_state = entry["draft_state"]
+        prev_active = entry["active_counts"]
         families = self.cache.plan.family_groups
         window_name, c2a_name, c1a_name = families.window, families.c2a, families.c1a
-        for index, (rank, row) in enumerate(zip(request_ranks, request_rows, strict=True)):
-            if not 0 <= rank < resources.layout.dp_size or not 0 <= row < DSPARK_MAX_BATCH_PER_DP:
-                raise ValueError("DSpark batch row exceeds the selected DP topology")
-            groups = batch.block_ids_by_group[index]
-            for name, target in ((window_name, tables["target_window"]),
-                                 (c1a_name, tables["target_c1a"])):
-                pages = tuple(groups.get(name, ()))
-                if not pages:
-                    raise MissingCompositeInterface(f"DSpark request is missing {name} pages")
-                if len(pages) > target.shape[-1]:
-                    raise ValueError(f"DSpark {name} page table exceeds its ABI capacity")
-                target[rank, row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
-            pages = tuple(groups.get(c2a_name, ()))
-            if not pages:
-                raise MissingCompositeInterface(f"DSpark request is missing {c2a_name} pages")
-            if len(pages) > tables["target_c2a"].shape[-1]:
-                raise ValueError("DSpark C2A page table exceeds its ABI capacity")
-            tables["target_c2a"][rank, row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
-            draft = tables["draft"]
-            slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
-            if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP:
-                raise ValueError("DSpark draft cache slot exceeds its capacity")
-            # Target page IDs belong to another allocation. Draft pages follow
-            # the stable state slot, even when the request's batch row changes.
-            pages_per_slot = draft.shape[-1]
-            draft[rank, :, row] = torch.arange(
-                slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=torch.int32)
+        new_active = [0] * dp_size
+        try:
+            for index, (rank, row) in enumerate(zip(request_ranks, request_rows, strict=True)):
+                if not 0 <= rank < dp_size or not 0 <= row < DSPARK_MAX_BATCH_PER_DP:
+                    raise ValueError("DSpark batch row exceeds the selected DP topology")
+                if row + 1 > new_active[rank]:
+                    new_active[rank] = row + 1
+                groups = batch.block_ids_by_group[index]
+
+                # Window pages (sliding ring, <= 3 pages)
+                raw_win = groups.get(window_name, ())
+                win_pages = raw_win if type(raw_win) is tuple else tuple(raw_win)
+                win_n = len(win_pages)
+                if not win_n:
+                    raise MissingCompositeInterface(f"DSpark request is missing {window_name} pages")
+                if win_n > win_cap:
+                    raise ValueError(f"DSpark {window_name} page table exceeds its ABI capacity")
+                prev_win = window_state[rank][row]
+                if win_pages != prev_win:
+                    np_window[rank, row, :win_n] = win_pages
+                    if win_n < len(prev_win):
+                        np_window[rank, row, win_n:len(prev_win)] = -1
+                    window_state[rank][row] = win_pages
+
+                # C1A full-history pages (append-only for live requests)
+                raw_c1a = groups.get(c1a_name, ())
+                c1a_pages = raw_c1a if type(raw_c1a) is tuple else tuple(raw_c1a)
+                c1a_n = len(c1a_pages)
+                if not c1a_n:
+                    raise MissingCompositeInterface(f"DSpark request is missing {c1a_name} pages")
+                if c1a_n > c1a_cap:
+                    raise ValueError(f"DSpark {c1a_name} page table exceeds its ABI capacity")
+                prev_c1a = c1a_state[rank][row]
+                prev_c1a_n = len(prev_c1a)
+                if c1a_n == prev_c1a_n and (c1a_pages is prev_c1a or c1a_pages == prev_c1a):
+                    pass
+                elif c1a_n > prev_c1a_n and prev_c1a_n > 0 and c1a_pages[:prev_c1a_n] == prev_c1a:
+                    np_c1a[rank, row, prev_c1a_n:c1a_n] = c1a_pages[prev_c1a_n:]
+                    c1a_state[rank][row] = c1a_pages
+                else:
+                    np_c1a[rank, row, :c1a_n] = c1a_pages
+                    if c1a_n < prev_c1a_n:
+                        np_c1a[rank, row, c1a_n:prev_c1a_n] = -1
+                    c1a_state[rank][row] = c1a_pages
+
+                # C2A full-history pages (append-only for live requests)
+                raw_c2a = groups.get(c2a_name, ())
+                c2a_pages = raw_c2a if type(raw_c2a) is tuple else tuple(raw_c2a)
+                c2a_n = len(c2a_pages)
+                if not c2a_n:
+                    raise MissingCompositeInterface(f"DSpark request is missing {c2a_name} pages")
+                if c2a_n > c2a_cap:
+                    raise ValueError("DSpark C2A page table exceeds its ABI capacity")
+                prev_c2a = c2a_state[rank][row]
+                prev_c2a_n = len(prev_c2a)
+                if c2a_n == prev_c2a_n and (c2a_pages is prev_c2a or c2a_pages == prev_c2a):
+                    pass
+                elif c2a_n > prev_c2a_n and prev_c2a_n > 0 and c2a_pages[:prev_c2a_n] == prev_c2a:
+                    np_c2a[rank, row, prev_c2a_n:c2a_n] = c2a_pages[prev_c2a_n:]
+                    c2a_state[rank][row] = c2a_pages
+                else:
+                    np_c2a[rank, row, :c2a_n] = c2a_pages
+                    if c2a_n < prev_c2a_n:
+                        np_c2a[rank, row, c2a_n:prev_c2a_n] = -1
+                    c2a_state[rank][row] = c2a_pages
+
+                # Draft table follows the stable state slot, even when batch row shifts.
+                slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
+                if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP:
+                    raise ValueError("DSpark draft cache slot exceeds its capacity")
+                if draft_state[rank][row] != slot:
+                    np_draft[rank, :, row] = draft_rows[slot]
+                    draft_state[rank][row] = slot
+
+            # Clear any previously active rows that vacated on this rank.
+            for rank in range(dp_size):
+                old_count = prev_active[rank]
+                cur_count = new_active[rank]
+                if cur_count < old_count:
+                    for row in range(cur_count, old_count):
+                        pw = window_state[rank][row]
+                        if pw:
+                            np_window[rank, row, :len(pw)] = -1
+                            window_state[rank][row] = ()
+                        pc1 = c1a_state[rank][row]
+                        if pc1:
+                            np_c1a[rank, row, :len(pc1)] = -1
+                            c1a_state[rank][row] = ()
+                        pc2 = c2a_state[rank][row]
+                        if pc2:
+                            np_c2a[rank, row, :len(pc2)] = -1
+                            c2a_state[rank][row] = ()
+                        if draft_state[rank][row] != -1:
+                            np_draft[rank, :, row] = -1
+                            draft_state[rank][row] = -1
+                prev_active[rank] = cur_count
+        except BaseException:
+            # Invalidate shadow state on partial error so the next call resets cleanly.
+            self._dspark_table_stage_cache.pop(id(tables), None)
+            raise
 
     def _stage_dspark_decode(self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False):
         with profile_span('v41.V41ResidentResources._stage_dspark_decode', cat='v41.host', level='verbose'):
@@ -1319,53 +1457,65 @@ class V41ResidentResources:
                 workspace["engram_history"].fill_(-1)
             slot_buffers.slot_ids.fill_(-1)
             slot_buffers.generations.zero_()
+            np_slot_ids = slot_buffers.slot_ids.numpy()
+            np_generations = slot_buffers.generations.numpy()
+            np_state_bt = workspace["state_block_table"].numpy()
+            np_attn_tok = workspace["attention_num_tokens"].numpy()
+            np_moe_tok = workspace["moe_num_tokens"].numpy()
+            np_temps = workspace["sampling_temperatures"].numpy() if sampling_params else None
+            np_top_ps = workspace["sampling_top_ps"].numpy() if sampling_params else None
+            np_seeds = workspace["sampling_seeds"].numpy() if sampling_params else None
             tokens = self._host_tensor(batch.token_ids).reshape(-1).tolist()
             # DecodeBatch.seq_lens includes the sampled anchor token, as in
             # decode_requests; the anchor sits at seq_len - 1.
             positions = [int(end) - 1 for end in self._host_tensor(batch.seq_lens).reshape(-1).tolist()]
             if len(tokens) != len(request_ids) or len(positions) != len(request_ids):
                 raise ValueError("DSpark decode token and position rows must match requests")
+            dp_size = resources.layout.dp_size
+            ledger = self.ledger
+            max_seq_len = ledger.max_seq_len
+            owners = ledger.owners
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
-                if not 0 <= rank < resources.layout.dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= rank < dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
-                request_state = self.ledger.owners[request_id]
+                request_state = owners[request_id]
+                pos = positions[index]
                 if async_mode:
-                    if not 0 <= positions[index] < self.ledger.max_seq_len:
+                    if not 0 <= pos < max_seq_len:
                         raise ValueError("DSpark active target rows exceed the request position limit")
                     sampling_width = DSPARK_ROWS_PER_REQUEST
                 else:
-                    if positions[index] != request_state.length:
+                    if pos != request_state.length:
                         raise ValueError("DSpark scheduler position disagrees with the committed anchor")
                     if request_state.anchor_token is not None and int(tokens[index]) != request_state.anchor_token:
                         raise ValueError("DSpark scheduler token disagrees with the committed anchor")
-                    width = 1 + (DSPARK_SPECULATIVE_TOKENS if request_state.length + DSPARK_SPECULATIVE_TOKENS < self.ledger.max_seq_len else 0)
-                    if not 0 <= positions[index] < positions[index] + width <= self.ledger.max_seq_len:
+                    width = 1 + (DSPARK_SPECULATIVE_TOKENS if request_state.length + DSPARK_SPECULATIVE_TOKENS < max_seq_len else 0)
+                    if not 0 <= pos < pos + width <= max_seq_len:
                         raise ValueError("DSpark active target rows exceed the request position limit")
                     sampling_width = width
-                slot, generation = self._resolve_dspark_state(request_id)
-                slot_buffers.slot_ids[rank, row] = slot
-                slot_buffers.generations[rank, row] = generation
+                slot = request_state.slot
+                generation = request_state.generation
+                np_slot_ids[rank, row] = slot
+                np_generations[rank, row] = generation
                 if sampling_params:
-                    _stage_sampling(
-                        workspace, rank, slice(row, row + 1), request_id,
-                        sampling_params[index],
-                        position=positions[index] + 1, width=1,
-                        vocab_size=resources.layout.vocab_size,
-                        include_positions=False,
-                        include_top_k=False,
-                    )
+                    params = sampling_params[index]
+                    if params.temperature >= SAMPLING_EPS:
+                        np_temps[rank, row] = params.temperature
+                        np_top_ps[rank, row] = params.top_p
+                        np_seeds[rank, row] = _encode_sampling_seed(request_id, params.seed)
                     if not device_state:
                         start = row * DSPARK_ROWS_PER_REQUEST
                         workspace["sampling_positions"][rank, start:start + sampling_width] = torch.arange(
-                            positions[index] + 1, positions[index] + 1 + sampling_width,
+                            pos + 1, pos + 1 + sampling_width,
                             dtype=torch.int32,
                         )
-                workspace["state_block_table"][rank, row, 0] = slot
-                workspace["attention_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
-                workspace["moe_num_tokens"][rank] = (row + 1) * DSPARK_ROWS_PER_REQUEST
+                np_state_bt[rank, row, 0] = slot
+                tok_count = (row + 1) * DSPARK_ROWS_PER_REQUEST
+                np_attn_tok[rank] = tok_count
+                np_moe_tok[rank] = tok_count
                 if not device_state and self.engram_host is not None:
-                    history = self.engram_host.host.engram_history_row(request_id, positions[index])
+                    history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
             self._stage_dspark_tables(resources, batch, partitions, request_rows, slot_buffers=slot_buffers)
             return tuple(partitions), tuple(request_rows)
@@ -2138,6 +2288,17 @@ class V41ResidentResources:
                 host.state.slot_ids[rank, released] = -1
                 host.state.generations[rank, released] = 0
                 host.cache_tables["draft"][rank, :, released] = -1
+                cache = getattr(self, "_dspark_table_stage_cache", None)
+                if cache is not None:
+                    entry = cache.get(id(host.cache_tables))
+                    if entry is not None:
+                        draft_state_rank = entry["draft_state"][rank]
+                        np_draft = entry["np_draft"]
+                        for row_idx, was_released in enumerate(released.tolist()):
+                            if was_released or draft_state_rank[row_idx] == slot:
+                                if not was_released:
+                                    np_draft[rank, :, row_idx] = -1
+                                draft_state_rank[row_idx] = -1
                 # Slot-owned pages can be reused after this synchronous reset:
                 # prefill overwrites the visible draft window before decode
                 # activates the new generation, so stale KV rows stay unreachable.
@@ -2150,6 +2311,9 @@ class V41ResidentResources:
         if self.closed:
             return
         self._step = self._group_counts = self._output_rows = None
+        cache = getattr(self, "_dspark_table_stage_cache", None)
+        if cache is not None:
+            cache.clear()
         try:
             if self._prefill_fwd is not None:
                 self._prefill_fwd.close()

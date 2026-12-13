@@ -20,6 +20,7 @@ from enum import Enum, auto
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.memory.kv_cache import GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager
+from pypto_serving.tools.profile import profile_span
 
 logger = logging.getLogger(__name__)
 
@@ -1030,17 +1031,30 @@ class Scheduler:
         """
         if not self.config.async_scheduling:
             return
+        has_grouped = any(s.block_ids_by_group for s in scheduler_output.scheduled_requests)
+        if has_grouped:
+            with profile_span("cache.snapshot.retain", cat="cache"):
+                for scheduled in scheduler_output.scheduled_requests:
+                    if not scheduled.block_ids_by_group:
+                        continue
+                    if scheduled.cache_partition is None:
+                        raise RuntimeError("Grouped async step has no cache partition")
+                    request = scheduled.request
+                    scheduled.group_block_snapshot = (
+                        self.kv_cache_manager.retain_request_group_block_snapshot(
+                            request.request_id,
+                            scheduled.block_ids_by_group,
+                            scheduled.cache_partition,
+                            token_count=(
+                                scheduled.num_computed_tokens
+                                + scheduled.num_new_tokens
+                                + self._speculative_tokens_for(request, scheduled)
+                            ),
+                            record_span=False,
+                        )
+                    )
         for scheduled in scheduler_output.scheduled_requests:
             request = scheduled.request
-            if scheduled.block_ids_by_group:
-                if scheduled.cache_partition is None:
-                    raise RuntimeError("Grouped async step has no cache partition")
-                scheduled.group_block_snapshot = self.kv_cache_manager.retain_group_block_snapshot(
-                    scheduled.block_ids_by_group,
-                    scheduled.cache_partition,
-                    token_count=(scheduled.num_computed_tokens + scheduled.num_new_tokens
-                                 + self._speculative_tokens_for(request, scheduled)),
-                )
             completes_prompt = (
                 request.num_computed_tokens + scheduled.num_new_tokens
                 >= request.num_prefill_tokens
@@ -1105,92 +1119,107 @@ class Scheduler:
 
     def _apply_output(self, scheduler_output, new_token_ids) -> list[RequestOutput]:
         outputs: list[RequestOutput] = []
+        deferred_releases: list[ScheduledRequest] = []
 
-        for scheduled in scheduler_output.scheduled_requests:
-            request = scheduled.request
-            # Async pipelining: a request that finished (EOS/length/stop), was
-            # aborted, or was preempted at step N may still have step N+1 in
-            # flight. Discard that stale result — the request has left `running`
-            # (blocks freed) or had its computed-token/placeholder state reset,
-            # so applying tokens/advancing state would corrupt bookkeeping.
-            #
-            # NOTE: the PREEMPTED check is correct while max_in_flight == 2 —
-            # after preempting a request with an in-flight step, the batch queue
-            # is full, so that step is drained (and discarded here) before the
-            # next schedule() can re-admit the request to RUNNING. If pipeline
-            # depth grows past 2, switch to a per-request scheduling epoch to
-            # also catch the preempt -> re-RUNNING case.
-            if request.status.is_finished or request.status is RequestStatus.PREEMPTED:
-                self._release_scheduled_group_blocks(scheduled)
-                continue
-            if (
-                scheduled.is_prefill
-                and self.config.enable_prefix_cache
-                and self.kv_cache_manager.has_groups
-            ):
-                request.group_cache_valid_from = self.kv_cache_manager.group_cache_valid_from_after_prefill(
-                    scheduled.num_computed_tokens + scheduled.num_new_tokens,
-                    scheduled.num_new_tokens,
-                    request.group_cache_valid_from,
-                )
-            if (
-                scheduled.is_prefill
-                and scheduled.num_computed_tokens + scheduled.num_new_tokens
-                >= request.num_prefill_tokens
-            ):
-                request.terminal_prefill_in_flight = False
-            token_value = new_token_ids.get(request.request_id)
-            token_ids = (
-                []
-                if token_value is None
-                else [int(token_value)]
-                if isinstance(token_value, int)
-                else [int(token_id) for token_id in token_value]
-            )
-            if self.config.async_scheduling:
-                # num_computed_tokens and block caching were already advanced in
-                # advance_after_schedule(); here we only apply the real sampled
-                # token(s) and release the matching placeholder(s).
-                self._reconcile_async_output(request, scheduled, token_ids, outputs)
-            elif scheduled.is_prefill:
-                request.num_computed_tokens += scheduled.num_new_tokens
-                try:
-                    self._cache_completed_blocks(request)
-                    self.kv_cache_manager.checkpoint_writer.complete(
-                        request.request_id, request.group_block_hashes, request.num_computed_tokens,
-                        scheduled.checkpoint_plan,
-                    )
-                finally:
-                    self._release_scheduled_group_blocks(scheduled)
-                if request.num_computed_tokens < request.num_prefill_tokens:
+        try:
+            for scheduled in scheduler_output.scheduled_requests:
+                request = scheduled.request
+                # Async pipelining: a request that finished (EOS/length/stop), was
+                # aborted, or was preempted at step N may still have step N+1 in
+                # flight. Discard that stale result — the request has left `running`
+                # (blocks freed) or had its computed-token/placeholder state reset,
+                # so applying tokens/advancing state would corrupt bookkeeping.
+                #
+                # NOTE: the PREEMPTED check is correct while max_in_flight == 2 —
+                # after preempting a request with an in-flight step, the batch queue
+                # is full, so that step is drained (and discarded here) before the
+                # next schedule() can re-admit the request to RUNNING. If pipeline
+                # depth grows past 2, switch to a per-request scheduling epoch to
+                # also catch the preempt -> re-RUNNING case.
+                if request.status.is_finished or request.status is RequestStatus.PREEMPTED:
+                    deferred_releases.append(scheduled)
                     continue
-                for token_id in token_ids:
-                    request.output_token_ids.append(token_id)
-                    output = RequestOutput(
-                        request_id=request.request_id,
-                        new_token_id=token_id,
-                        num_output_tokens=len(request.output_token_ids),
-                        prefill_finished=self.config.stop_after_prefill,
+                if (
+                    scheduled.is_prefill
+                    and self.config.enable_prefix_cache
+                    and self.kv_cache_manager.has_groups
+                ):
+                    request.group_cache_valid_from = self.kv_cache_manager.group_cache_valid_from_after_prefill(
+                        scheduled.num_computed_tokens + scheduled.num_new_tokens,
+                        scheduled.num_new_tokens,
+                        request.group_cache_valid_from,
                     )
-                    outputs.append(output)
-                    if self.config.stop_after_prefill:
-                        request.prefill_complete = True
-                        break
-                    if self._check_finish(request) is not None:
-                        break
-            else:
-                retained_tokens = 0
-                for token_id in token_ids:
-                    request.output_token_ids.append(token_id)
-                    retained_tokens += 1
-                    outputs.append(RequestOutput(
-                        request_id=request.request_id, new_token_id=token_id,
-                        num_output_tokens=len(request.output_token_ids),
-                    ))
-                    if self._check_finish(request) is not None:
-                        break
-                request.num_computed_tokens += retained_tokens
-                self._cache_completed_blocks(request)
+                if (
+                    scheduled.is_prefill
+                    and scheduled.num_computed_tokens + scheduled.num_new_tokens
+                    >= request.num_prefill_tokens
+                ):
+                    request.terminal_prefill_in_flight = False
+                token_value = new_token_ids.get(request.request_id)
+                token_ids = (
+                    []
+                    if token_value is None
+                    else [int(token_value)]
+                    if isinstance(token_value, int)
+                    else [int(token_id) for token_id in token_value]
+                )
+                if self.config.async_scheduling:
+                    # num_computed_tokens and block caching were already advanced in
+                    # advance_after_schedule(); here we only apply the real sampled
+                    # token(s) and release the matching placeholder(s).
+                    self._reconcile_async_output(
+                        request, scheduled, token_ids, outputs,
+                        deferred_releases=deferred_releases,
+                    )
+                elif scheduled.is_prefill:
+                    request.num_computed_tokens += scheduled.num_new_tokens
+                    try:
+                        self._cache_completed_blocks(request)
+                        self.kv_cache_manager.checkpoint_writer.complete(
+                            request.request_id, request.group_block_hashes, request.num_computed_tokens,
+                            scheduled.checkpoint_plan,
+                        )
+                    finally:
+                        deferred_releases.append(scheduled)
+                    if request.num_computed_tokens < request.num_prefill_tokens:
+                        continue
+                    for token_id in token_ids:
+                        request.output_token_ids.append(token_id)
+                        output = RequestOutput(
+                            request_id=request.request_id,
+                            new_token_id=token_id,
+                            num_output_tokens=len(request.output_token_ids),
+                            prefill_finished=self.config.stop_after_prefill,
+                        )
+                        outputs.append(output)
+                        if self.config.stop_after_prefill:
+                            request.prefill_complete = True
+                            break
+                        if self._check_finish(request) is not None:
+                            break
+                else:
+                    retained_tokens = 0
+                    for token_id in token_ids:
+                        request.output_token_ids.append(token_id)
+                        retained_tokens += 1
+                        outputs.append(RequestOutput(
+                            request_id=request.request_id, new_token_id=token_id,
+                            num_output_tokens=len(request.output_token_ids),
+                        ))
+                        if self._check_finish(request) is not None:
+                            break
+                    request.num_computed_tokens += retained_tokens
+                    self._cache_completed_blocks(request)
+        finally:
+            if deferred_releases and any(
+                item.checkpoint_plan is not None
+                or item.group_block_snapshot is not None
+                or item.group_read_snapshot is not None
+                for item in deferred_releases
+            ):
+                with profile_span("cache.snapshot.release", cat="cache"):
+                    for item in deferred_releases:
+                        self._release_scheduled_group_blocks(item, record_span=False)
 
         finished_ids: list[str] = []
         for request in self.running:
@@ -1228,6 +1257,8 @@ class Scheduler:
         scheduled: "ScheduledRequest",
         token_ids: list[int],
         outputs: list["RequestOutput"],
+        *,
+        deferred_releases: list["ScheduledRequest"] | None = None,
     ) -> None:
         """Apply the real sampled token(s) for an optimistically-scheduled step.
 
@@ -1289,7 +1320,10 @@ class Scheduler:
             else:
                 self._cache_completed_blocks(request, confirmed_tokens)
         finally:
-            self._release_scheduled_group_blocks(scheduled)
+            if deferred_releases is not None:
+                deferred_releases.append(scheduled)
+            else:
+                self._release_scheduled_group_blocks(scheduled, record_span=True)
 
         retained_tokens = 0
         source_final = self.config.stop_after_prefill and scheduled.is_prefill and sampled_this_step
@@ -1319,14 +1353,18 @@ class Scheduler:
             accepted_speculative = max(0, retained_tokens - 1)
             request.num_computed_tokens += accepted_speculative - (reserved - 1)
 
-    def _release_scheduled_group_blocks(self, scheduled: ScheduledRequest) -> None:
+    def _release_scheduled_group_blocks(
+        self, scheduled: ScheduledRequest, *, record_span: bool = True,
+    ) -> None:
         if scheduled.checkpoint_plan is not None:
-            self.kv_cache_manager.release_group_block_snapshot(scheduled.checkpoint_plan.snapshot)
+            self.kv_cache_manager.release_group_block_snapshot(
+                scheduled.checkpoint_plan.snapshot, record_span=record_span,
+            )
             scheduled.checkpoint_plan = None
         for name in ("group_block_snapshot", "group_read_snapshot"):
             snapshot = getattr(scheduled, name)
             if snapshot is not None:
-                self.kv_cache_manager.release_group_block_snapshot(snapshot)
+                self.kv_cache_manager.release_group_block_snapshot(snapshot, record_span=record_span)
                 setattr(scheduled, name, None)
 
     def discard_scheduled_request(self, scheduled: ScheduledRequest) -> None:

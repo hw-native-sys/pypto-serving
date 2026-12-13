@@ -263,6 +263,13 @@ class RequestLedger:
         self.epoch = 1
         self.poisoned = False
         self.sliding_groups = frozenset(sliding_groups)
+        # Incremental exact page-ownership indices for committed owners:
+        # - _non_sliding_index[(partition, group, page)] -> {req_id: (immutable, index)}
+        # - _sliding_index[(partition, group, page)] -> {req_id, ...}
+        self._non_sliding_index: dict[tuple[int, str, int], dict[str, tuple[bool, int]]] = {}
+        self._sliding_index: dict[tuple[int, str, int], set[str]] = {}
+        self._in_flight_max_adv: dict[str, int] = {}
+        self._in_flight_min_adv: dict[str, int] = {}
 
     @property
     def pending(self) -> ForwardStep | None:
@@ -273,23 +280,153 @@ class RequestLedger:
         return tuple(self._in_flight)
 
     def _in_flight_request_ids(self) -> set[str]:
-        return {request.request_id for step in self._in_flight for request in step.requests}
+        return set(self._in_flight_min_adv)
 
     def _in_flight_max_advance(self, request_id: str) -> int:
-        return sum(
-            len(request.token_ids)
-            for step in self._in_flight
-            for request in step.requests
-            if request.request_id == request_id
-        )
+        return self._in_flight_max_adv.get(request_id, 0)
 
     def _in_flight_min_advance(self, request_id: str) -> int:
-        return sum(
-            1
-            for step in self._in_flight
-            for request in step.requests
-            if request.request_id == request_id
-        )
+        return self._in_flight_min_adv.get(request_id, 0)
+
+    def _record_in_flight_step(self, step: ForwardStep) -> None:
+        self._in_flight.append(step)
+        max_adv = self._in_flight_max_adv
+        min_adv = self._in_flight_min_adv
+        for req in step.requests:
+            key = req.request_id
+            max_adv[key] = max_adv.get(key, 0) + len(req.token_ids)
+            min_adv[key] = min_adv.get(key, 0) + 1
+
+    def _pop_in_flight_step(self, step: ForwardStep) -> None:
+        max_adv = self._in_flight_max_adv
+        min_adv = self._in_flight_min_adv
+        for req in step.requests:
+            key = req.request_id
+            rem_min = min_adv[key] - 1
+            if rem_min <= 0:
+                del min_adv[key]
+                max_adv.pop(key, None)
+            else:
+                min_adv[key] = rem_min
+                max_adv[key] -= len(req.token_ids)
+
+    def _index_remove_owner(self, key: str, owner: RequestProgress) -> None:
+        partition = owner.partition
+        non_sliding = self._non_sliding_index
+        sliding = self._sliding_index
+        sliding_groups = self.sliding_groups
+        for group, pages in owner.pages.items():
+            if group in sliding_groups:
+                for page in pages:
+                    addr = (partition, group, page)
+                    holders = sliding.get(addr)
+                    if holders is not None:
+                        holders.discard(key)
+                        if not holders:
+                            del sliding[addr]
+            else:
+                for page in pages:
+                    addr = (partition, group, page)
+                    holders = non_sliding.get(addr)
+                    if holders is not None:
+                        holders.pop(key, None)
+                        if not holders:
+                            del non_sliding[addr]
+
+    def _index_update_owner(
+        self,
+        key: str,
+        owner: RequestProgress,
+        prev_length: int,
+        prev_pages: Mapping[str, tuple[int, ...]],
+        next_length: int,
+        next_pages: Mapping[str, tuple[int, ...]],
+    ) -> None:
+        partition = owner.partition
+        non_sliding = self._non_sliding_index
+        sliding = self._sliding_index
+        sliding_groups = self.sliding_groups
+        prev_imm = max(prev_length, owner.shared_prefix_tokens) // 128
+        next_imm = max(next_length, owner.shared_prefix_tokens) // 128
+
+        for group, pages in next_pages.items():
+            old_pages = prev_pages.get(group, ())
+            if group in sliding_groups:
+                if pages == old_pages:
+                    continue
+                for page in old_pages:
+                    addr = (partition, group, page)
+                    holders = sliding.get(addr)
+                    if holders is not None:
+                        holders.discard(key)
+                        if not holders:
+                            del sliding[addr]
+                for page in pages:
+                    addr = (partition, group, page)
+                    holders = sliding.get(addr)
+                    if holders is None:
+                        sliding[addr] = {key}
+                    else:
+                        holders.add(key)
+            else:
+                old_len = len(old_pages)
+                new_len = len(pages)
+                if old_len and pages[:old_len] == old_pages:
+                    # Common case: append-only continuation.
+                    if next_imm > prev_imm:
+                        end_flip = min(next_imm, old_len)
+                        for idx in range(prev_imm, end_flip):
+                            holders = non_sliding.get((partition, group, pages[idx]))
+                            if holders is not None:
+                                holders[key] = (True, idx)
+                    if new_len > old_len:
+                        for idx in range(old_len, new_len):
+                            addr = (partition, group, pages[idx])
+                            entry = (idx < next_imm, idx)
+                            holders = non_sliding.get(addr)
+                            if holders is None:
+                                non_sliding[addr] = {key: entry}
+                            else:
+                                holders[key] = entry
+                else:
+                    # Full group replacement (e.g. abort merge or initial commit).
+                    for page in old_pages:
+                        addr = (partition, group, page)
+                        holders = non_sliding.get(addr)
+                        if holders is not None:
+                            holders.pop(key, None)
+                            if not holders:
+                                del non_sliding[addr]
+                    for idx, page in enumerate(pages):
+                        addr = (partition, group, page)
+                        entry = (idx < next_imm, idx)
+                        holders = non_sliding.get(addr)
+                        if holders is None:
+                            non_sliding[addr] = {key: entry}
+                        else:
+                            holders[key] = entry
+
+        # Remove any groups present in prev_pages that disappeared from next_pages.
+        if len(prev_pages) > len(next_pages) or not (prev_pages.keys() <= next_pages.keys()):
+            for group, old_pages in prev_pages.items():
+                if group in next_pages:
+                    continue
+                if group in sliding_groups:
+                    for page in old_pages:
+                        addr = (partition, group, page)
+                        holders = sliding.get(addr)
+                        if holders is not None:
+                            holders.discard(key)
+                            if not holders:
+                                del sliding[addr]
+                else:
+                    for page in old_pages:
+                        addr = (partition, group, page)
+                        holders = non_sliding.get(addr)
+                        if holders is not None:
+                            holders.pop(key, None)
+                            if not holders:
+                                del non_sliding[addr]
 
     def _latest_pages(self, request_id: str, owner: RequestProgress) -> Mapping[str, tuple[int, ...]]:
         for step in reversed(self._in_flight):
@@ -307,52 +444,122 @@ class RequestLedger:
         ownership against the new tables for scheduled requests.
         """
         scheduled = {request.request_id for request in slices}
-        occupied = {}
-        for key, owner in self.owners.items():
-            for group, pages in owner.pages.items():
-                if key in scheduled and group in self.sliding_groups:
-                    continue
-                for index, page in enumerate(pages):
-                    immutable = group not in self.sliding_groups and (index + 1) * 128 <= max(owner.length, owner.shared_prefix_tokens)
-                    occupied.setdefault((owner.partition, group, page), []).append((key, immutable, index))
+        sliding_groups = self.sliding_groups
+        non_sliding_index = self._non_sliding_index
+        sliding_index = self._sliding_index
+        owners = self.owners
+
+        # Build compact maps from in-flight steps (at most max_in_flight - 1, typically 0 or 1).
+        in_flight_latest: dict[str, Mapping[str, tuple[int, ...]]] = {}
+        in_flight_non_sliding: dict[tuple[int, str, int], list[tuple[str, bool, int]]] = {}
+        in_flight_sliding: dict[tuple[int, str, int], set[str]] = {}
         for step in self._in_flight:
             for in_flight_req in step.requests:
+                req_id = in_flight_req.request_id
+                in_flight_latest[req_id] = in_flight_req.pages
+                owner = owners.get(req_id)
+                owner_pages = owner.pages if owner is not None else None
+                in_sched = req_id in scheduled
+                part = in_flight_req.partition
+                imm_bound = max(in_flight_req.shared_prefix_tokens, in_flight_req.start) // 128
                 for group, pages in in_flight_req.pages.items():
-                    if in_flight_req.request_id in scheduled and group in self.sliding_groups:
-                        continue
-                    for index, page in enumerate(pages):
-                        immutable = (
-                            group not in self.sliding_groups
-                            and (index + 1) * 128 <= max(
-                                in_flight_req.shared_prefix_tokens, in_flight_req.start
-                            )
-                        )
-                        occupied.setdefault((in_flight_req.partition, group, page), []).append(
-                            (in_flight_req.request_id, immutable, index)
-                        )
+                    if group in sliding_groups:
+                        if in_sched:
+                            continue
+                        for page in pages:
+                            addr = (part, group, page)
+                            holders = in_flight_sliding.get(addr)
+                            if holders is None:
+                                in_flight_sliding[addr] = {req_id}
+                            else:
+                                holders.add(req_id)
+                    else:
+                        committed = owner_pages.get(group, ()) if owner_pages is not None else ()
+                        committed_len = len(committed)
+                        start_idx = committed_len if (committed_len and pages[:committed_len] == committed) else 0
+                        for idx in range(start_idx, len(pages)):
+                            addr = (part, group, pages[idx])
+                            in_flight_non_sliding.setdefault(addr, []).append((req_id, idx < imm_bound, idx))
+
+        batch_non_sliding: dict[tuple[int, str, int], list[tuple[str, bool, int]]] = {}
+        batch_sliding: dict[tuple[int, str, int], str] = {}
+
         for request in slices:
-            owner = self.owners.get(request.request_id)
-            if owner is not None:
-                latest_pages = self._latest_pages(request.request_id, owner)
+            req_id = request.request_id
+            part = request.partition
+            owner = owners.get(req_id)
+            latest_pages = in_flight_latest.get(req_id)
+            if latest_pages is None and owner is not None:
+                latest_pages = owner.pages
+
+            if owner is not None and latest_pages is not None:
                 for group, previous in latest_pages.items():
-                    if group in self.sliding_groups:
+                    if group in sliding_groups:
                         continue
                     current = request.pages.get(group, ())
-                    if tuple(current[:len(previous)]) != tuple(previous):
+                    prev_len = len(previous)
+                    if len(current) < prev_len or (
+                        current is not previous and current[:prev_len] != previous
+                    ):
                         raise ValueError("continuation must preserve committed full-history pages")
+
+            imm_bound = max(request.shared_prefix_tokens, request.start) // 128
             for group, pages in request.pages.items():
-                if len(set(pages)) != len(pages):
-                    raise ValueError("request must not alias its own cache pages")
-                for index, page in enumerate(pages):
-                    address = (request.partition, group, page)
-                    immutable = (group not in self.sliding_groups
-                                 and (index + 1) * 128 <= max(request.shared_prefix_tokens, request.start))
-                    for key, previous_immutable, previous_index in occupied.get(address, ()):
-                        if key != request.request_id and not (
-                            immutable and previous_immutable and index == previous_index
-                        ):
+                if group in sliding_groups:
+                    if len(pages) > 1 and len(set(pages)) != len(pages):
+                        raise ValueError("request must not alias its own cache pages")
+                    for page in pages:
+                        addr = (part, group, page)
+                        existing_holders = sliding_index.get(addr)
+                        if existing_holders is not None:
+                            for other_key in existing_holders:
+                                if other_key != req_id and other_key not in scheduled:
+                                    raise ValueError("cache page belongs to another live request")
+                        in_flight_holders = in_flight_sliding.get(addr)
+                        if in_flight_holders is not None:
+                            for other_key in in_flight_holders:
+                                if other_key != req_id:
+                                    raise ValueError("cache page belongs to another live request")
+                        batch_holder = batch_sliding.get(addr)
+                        if batch_holder is not None and batch_holder != req_id:
                             raise ValueError("cache page belongs to another live request")
-                    occupied.setdefault(address, []).append((request.request_id, immutable, index))
+                        batch_sliding[addr] = req_id
+                else:
+                    previous = () if latest_pages is None else latest_pages.get(group, ())
+                    prev_len = len(previous)
+                    # Unchanged prefix pages [0:prev_len] were already validated for
+                    # self-uniqueness and ownership when first admitted; only check
+                    # newly added tail pages [prev_len:len(pages)].
+                    if len(pages) == prev_len and (prev_len == 0 or pages == previous):
+                        continue
+                    if prev_len == 0:
+                        if len(pages) > 1 and len(set(pages)) != len(pages):
+                            raise ValueError("request must not alias its own cache pages")
+                    else:
+                        prev_set = set(previous)
+                        for idx in range(prev_len, len(pages)):
+                            page = pages[idx]
+                            if page in prev_set:
+                                raise ValueError("request must not alias its own cache pages")
+                            prev_set.add(page)
+                    for idx in range(prev_len, len(pages)):
+                        page = pages[idx]
+                        addr = (part, group, page)
+                        immutable = idx < imm_bound
+                        committed_holders = non_sliding_index.get(addr)
+                        if committed_holders is not None:
+                            for other_key, (prev_imm, prev_idx) in committed_holders.items():
+                                if other_key != req_id and not (immutable and prev_imm and idx == prev_idx):
+                                    raise ValueError("cache page belongs to another live request")
+                        if in_flight_non_sliding:
+                            for other_key, prev_imm, prev_idx in in_flight_non_sliding.get(addr, ()):
+                                if other_key != req_id and not (immutable and prev_imm and idx == prev_idx):
+                                    raise ValueError("cache page belongs to another live request")
+                        if batch_non_sliding:
+                            for other_key, prev_imm, prev_idx in batch_non_sliding.get(addr, ()):
+                                if other_key != req_id and not (immutable and prev_imm and idx == prev_idx):
+                                    raise ValueError("cache page belongs to another live request")
+                        batch_non_sliding.setdefault(addr, []).append((req_id, immutable, idx))
 
     def begin_prefill(self, requests, *, prefix_cache_hits=None, sampling_params=None):
         """Validate the complete batch before taking ownership of any new slot.
@@ -406,7 +613,9 @@ class RequestLedger:
                 raise ValueError("request partition, committed position or prompt length changed")
             if owner.length == owner.prompt_length:
                 raise ValueError("prefill already completed")
-            immutable_pages = MappingProxyType({name: tuple(ids) for name, ids in pages.items()})
+            immutable_pages = MappingProxyType({
+                name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
+            })
             slices.append(RequestSlice(key, partition, owner.slot, start, tuple(tokens),
                                        prompt_length, immutable_pages, shared, read_pages))
         self._validate_page_ownership(slices)
@@ -414,7 +623,7 @@ class RequestLedger:
         self.owners.update(additions)
         step = ForwardStep("prefill", tuple(slices), self.epoch,
                            sampling_params=MappingProxyType(dict(sampling_params or {})))
-        self._in_flight.append(step)
+        self._record_in_flight_step(step)
         return step
 
     def begin_decode(self, requests, *, drafts=None, sampling_params=None,
@@ -449,13 +658,15 @@ class RequestLedger:
                     raise ValueError("decode exceeds sequence capacity")
             elif start + len(tokens) > self.max_seq_len:
                 raise ValueError("decode exceeds sequence capacity")
+            immutable_pages = MappingProxyType({
+                name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
+            })
             slices.append(RequestSlice(key, partition, owner.slot, start, tokens, owner.prompt_length,
-                                       MappingProxyType({name: tuple(ids) for name, ids in pages.items()}),
-                                       owner.shared_prefix_tokens))
+                                       immutable_pages, owner.shared_prefix_tokens))
         self._validate_page_ownership(slices)
         step = ForwardStep("decode", tuple(slices), self.epoch,
                            sampling_params=MappingProxyType(dict(sampling_params or {})))
-        self._in_flight.append(step)
+        self._record_in_flight_step(step)
         return step
 
     def validate_commit(self, step, *, accepted_counts=None):
@@ -482,11 +693,16 @@ class RequestLedger:
 
     def commit(self, step, *, accepted_counts=None):
         updates = self.validate_commit(step, accepted_counts=accepted_counts)
-        for owner, next_length, pages in updates:
+        for request, (owner, next_length, pages) in zip(step.requests, updates):
             # Rejected proposals still wrote the reserved pages. Retain all
             # ownership until release, but advance only the accepted prefix.
+            prev_length, prev_pages = owner.length, owner.pages
             owner.length, owner.pages = next_length, pages
+            self._index_update_owner(
+                request.request_id, owner, prev_length, prev_pages, next_length, pages
+            )
         self._in_flight.popleft()
+        self._pop_in_flight_step(step)
         self.epoch += 1
 
     def release(self, request_ids, reset):
@@ -504,20 +720,57 @@ class RequestLedger:
             except Exception:
                 self.poisoned = True
                 raise
+            self._index_remove_owner(key, owner)
             self._generations[owner.partition][owner.slot] = owner.generation + 1
             del self.owners[key]
             self.free[owner.partition].append(owner.slot)
+
+    def detach_for_deferred_reset(self, request_ids):
+        """Detach finished requests from ownership/page indices while quarantining their slots.
+
+        Frees KV page ownership immediately so concurrent decode steps may reuse freed blocks,
+        while keeping hardware state slots out of ``free`` until a synchronous reset completes.
+        """
+        in_flight_ids = self._in_flight_request_ids()
+        ordered_ids = tuple(dict.fromkeys(request_ids))
+        if any(key in in_flight_ids for key in ordered_ids):
+            raise RuntimeError("cannot release an in-flight batch")
+        detached = []
+        for key in ordered_ids:
+            owner = self.owners.pop(key, None)
+            if owner is None:
+                continue
+            self._index_remove_owner(key, owner)
+            detached.append((key, owner))
+        return detached
+
+    def finish_deferred_reset(self, key, owner, reset):
+        """Run the synchronous slot reset for a detached owner and return its slot."""
+        try:
+            reset(key, owner)
+        except Exception:
+            self.poisoned = True
+            raise
+        self._generations[owner.partition][owner.slot] = owner.generation + 1
+        # Insert at the front of the free list so LIFO prefill slot predictions remain valid.
+        self.free[owner.partition].insert(0, owner.slot)
 
     def abort(self, step, reset):
         idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
         if idx is None:
             raise ValueError("stale or foreign failed forward")
         del self._in_flight[idx]
+        self._pop_in_flight_step(step)
         for request in step.requests:
             owner = self.owners[request.request_id]
-            names = owner.pages.keys() | request.pages.keys()
-            owner.pages = MappingProxyType({name: tuple(dict.fromkeys(
-                (*owner.pages.get(name, ()), *request.pages.get(name, ())))) for name in names})
+            prev_pages = owner.pages
+            names = prev_pages.keys() | request.pages.keys()
+            merged_pages = MappingProxyType({name: tuple(dict.fromkeys(
+                (*prev_pages.get(name, ()), *request.pages.get(name, ())))) for name in names})
+            owner.pages = merged_pages
+            self._index_update_owner(
+                request.request_id, owner, owner.length, prev_pages, owner.length, merged_pages
+            )
         # All layer/cache writes are potentially partial. Release requests no
         # longer referenced by remaining in-flight steps immediately, and defer
         # only those still in flight while poisoning the ledger.
