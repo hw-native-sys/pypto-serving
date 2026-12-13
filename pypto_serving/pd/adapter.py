@@ -66,6 +66,10 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
 
 
 class DeepSeekDSpark:
+    partial_pages = False
+    requires_speculative_pd = True
+    needs_prompt_history = False
+
     @staticmethod
     def drafter_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "bootstrap_hidden")
@@ -128,6 +132,10 @@ ADAPTERS = {"PyptoDeepSeekV4DSparkExecutor": DeepSeekDSpark}
 
 
 def select_adapter(executor):
+    if executor == "PyptoDeepSeekV41A3Executor":
+        from pypto_serving.model.deepseek_v41_a3.pd_adapter import DeepSeekV41A3
+
+        return DeepSeekV41A3()
     try:
         return ADAPTERS[executor]()
     except KeyError:

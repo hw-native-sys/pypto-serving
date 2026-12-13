@@ -275,8 +275,20 @@ class Service:
             except KVCacheCapacityError as exc:
                 raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
             entry.reservation = reservation
-            entry.state_task = asyncio.create_task(self.worker("reserve_state", dict(
-                request=request, partition=reservation.partition, prompt_len=prompt_tokens)))
+            state = dict(request=request, partition=reservation.partition, prompt_len=prompt_tokens)
+            if self.adapter.needs_prompt_history:
+                state["tokens"] = entry.continuation.tokens
+            if self.adapter.partial_pages:
+                tail_blocks = {}
+                for group in self.cache.group_specs:
+                    page, tail = divmod(prompt_tokens, group.spec.token_capacity)
+                    if tail:
+                        block = physical(group, reservation.block_ids_by_group[group.name], page)
+                        if block not in reservation.writable_block_ids_by_group[group.name]:
+                            raise ValueError("partial prompt page must belong to the reservation")
+                        tail_blocks[group.name] = block
+                state["tail_blocks"] = tail_blocks
+            entry.state_task = asyncio.create_task(self.worker("reserve_state", state))
             slots = await asyncio.shield(entry.state_task)
             if entry.cancelled:
                 raise ValueError("request cancelled during state reservation")
@@ -542,6 +554,7 @@ class Service:
         geo = {g.name: g for g in self.geometry}
         sources = {g.name: g for g in geometry}
         component_group = {c.name: c.group for c in self.node.contract.components}
+        partial = self.adapter.partial_pages
         occupied, writable_sets = {}, {}
         for copy in plan.copies:
             if ((copy.destination_rank, copy.component) not in expected
@@ -551,7 +564,7 @@ class Service:
                 raise ValueError("copy outside request rank mapping")
             g, src = geo[copy.component], sources[copy.component]
             if (g.layout != src.layout or min(copy.source_offset, copy.destination_offset) < 0
-                    or copy.length <= 0 or copy.length % g.page_bytes
+                    or copy.length <= 0 or copy.length % (g.row_bytes if partial else g.page_bytes)
                     or copy.destination_offset % g.page_bytes or copy.source_offset % src.page_bytes
                     or copy.destination_offset + copy.length > g.extent
                     or copy.source_offset + copy.length > src.extent):
@@ -562,8 +575,8 @@ class Service:
                             if group_name in entry.reservation.writable_block_ids_by_group
                             else (entry.state_slots[group_name],))
                 writable_sets[group_name] = frozenset(writable)
-            begin = copy.destination_offset // g.page_bytes
-            end = (copy.destination_offset + copy.length) // g.page_bytes
+            begin = copy.destination_offset
+            end = begin + copy.length
             occupied.setdefault((copy.destination_rank, copy.component), []).append((begin, end))
         required, local_ranges = {}, {}
         groups = {group.name: group for group in self.cache.group_specs}
@@ -574,24 +587,31 @@ class Service:
                     continue
                 if component.name not in required:
                     g = geo[component.name]
-                    key = component.group, component.final
+                    key = component.group, component.final, g.rows
                     if key not in local_ranges:
                         if component.group in groups:
                             group = groups[component.group]
                             table = entry.reservation.block_ids_by_group[component.group]
-                            blocks = (physical(group, table, logical) for logical, _ in page_indices(
+                            indexed = page_indices(
                                 group, component, plan.start, plan.end, plan.final,
-                                table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges))
+                                table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
+                            spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
                         else:
-                            blocks = (entry.state_slots[component.group],)
-                        blocks = frozenset(blocks)
+                            spans = [(entry.state_slots[component.group], None)]
+                        blocks = frozenset(block for block, _ in spans)
                         # Exact coverage below makes authorization of required
                         # local pages sufficient for every layer and rank.
                         if not blocks.issubset(writable_sets.get(component.group, ())):
                             raise ValueError("write aliases shared Prefix or another write")
-                        local_ranges[key] = page_ranges(blocks)
+                        if partial:
+                            local_ranges[key] = [(block * g.rows, block * g.rows + (rows or g.rows))
+                                                 for block, rows in spans]
+                        else:
+                            local_ranges[key] = [(start * g.rows, end * g.rows)
+                                                 for start, end in page_ranges(blocks)]
                     required[component.name] = merge_ranges(
-                        (layer * g.blocks + start, layer * g.blocks + end)
+                        ((layer * g.blocks * g.rows + start) * g.row_bytes,
+                         (layer * g.blocks * g.rows + end) * g.row_bytes)
                         for layer in range(len(g.layers)) for start, end in local_ranges[key])
                 actual = merge_ranges(occupied.get((rank, component.name), ()), reject_overlap=True)
                 if actual != required[component.name]:
@@ -740,7 +760,7 @@ class Service:
                                                                    chunk.partition, placement.partition),
                                               entry.normalized_digest,
                                               self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {})
+                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages)
                         with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
                             plan_digest = digest(plan)
                     plan_timing.update(construct_ms=construct_timing["duration_ms"],
