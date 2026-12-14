@@ -669,3 +669,122 @@ def test_scheduler_normal_async_completion_emits_batch_release_profile_span(monk
     assert spans == ["cache.snapshot.release"]
     assert req0.status is RequestStatus.RUNNING
     assert req1.status is RequestStatus.RUNNING
+
+
+def test_select_disable_pgo_programs_policy(monkeypatch):
+    """A5 Calendar PGO is disabled for all V4.1 programs unless decode opt-in is set."""
+    from pypto_serving.model.deepseek_v41.resident_resources import _select_disable_pgo_programs
+
+    prefill_prog = SimpleNamespace(name="prefill")
+    decode_prog = SimpleNamespace(name="decode")
+    gen_prog = SimpleNamespace(name="generation_head")
+    programs = [prefill_prog, decode_prog, gen_prog]
+
+    monkeypatch.delenv("PYPTO_V41_ENABLE_DECODE_PGO", raising=False)
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (
+        prefill_prog,
+        decode_prog,
+        gen_prog,
+    )
+
+    monkeypatch.setenv("PYPTO_V41_ENABLE_DECODE_PGO", "1")
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (prefill_prog,)
+    assert _select_disable_pgo_programs([decode_prog], None) == ()
+
+
+def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch):
+    """A5 disable_pgo wiring must pass disable_pgo=True only for selected ChipCallables."""
+    import sys
+    import types
+
+    from pypto_serving.model.deepseek_v41.resident_resources import make_segment_worker
+
+    class _FakeChipCallable:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    prefill_cc = _FakeChipCallable("l2_prefill_fwd_dspark")
+    decode_cc = _FakeChipCallable("l2_decode_fwd_dspark")
+    prefill_prog = SimpleNamespace(compiled=object())
+    decode_prog = SimpleNamespace(compiled=object())
+    calls: list[tuple[object, dict]] = []
+
+    class _FakeInnerWorker:
+        level = 3
+        _config = {"platform": "a5", "runtime": "host_build_graph"}
+
+        def register(self, target, *, workers=None, disable_pgo: bool = False):
+            calls.append((target, {"workers": workers, "disable_pgo": disable_pgo}))
+            return len(calls)
+
+    class _FakeDistributedWorker:
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _FakeInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"))
+
+        def _register_and_start_worker(self, loaded, config):
+            for _, chip_callables, _ in loaded:
+                for cc in chip_callables.values():
+                    self._w.register(cc)
+
+    fake_pypto_runtime = types.ModuleType("pypto.runtime")
+    fake_pypto_runtime.DistributedWorker = _FakeDistributedWorker
+    fake_simpler_worker = types.ModuleType("simpler.worker")
+    fake_simpler_worker.ChipCallable = _FakeChipCallable
+    monkeypatch.setitem(sys.modules, "pypto.runtime", fake_pypto_runtime)
+    monkeypatch.setitem(sys.modules, "simpler.worker", fake_simpler_worker)
+
+    worker = make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog,),
+    )
+    assert worker._w.register.__name__ == "register"
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": False}),
+    ]
+
+    calls.clear()
+    worker_all = make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog, decode_prog),
+    )
+    assert worker_all._w.register.__name__ == "register"
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": True}),
+    ]
+
+    # Older simpler runtimes without a disable_pgo parameter fall back cleanly.
+    legacy_calls: list[object] = []
+
+    class _LegacyInnerWorker:
+        level = 3
+        _config = {"platform": "a5", "runtime": "host_build_graph"}
+
+        def register(self, target, *, workers=None):
+            legacy_calls.append(target)
+            return len(legacy_calls)
+
+    class _LegacyDistributedWorker(_FakeDistributedWorker):
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _LegacyInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"))
+
+    fake_pypto_runtime.DistributedWorker = _LegacyDistributedWorker
+    make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog, decode_prog),
+    )
+    assert legacy_calls == [prefill_cc, decode_cc]
