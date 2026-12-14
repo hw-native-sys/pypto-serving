@@ -199,21 +199,28 @@ class V41Extension:
         with runner._lock:
             ledger = runner._request_ledger()
             if operation == "reserve_state":
+                if self.use_dspark:
+                    # The K3 control barrier has drained Decode, just like a local Prefill boundary.
+                    runner._flush_deferred_resets_locked()
                 request = value["request"]
                 owner = ledger.reserve_import(request, value["partition"], value["prompt_len"])
-                try:
-                    runner._reset_request(request, owner)
-                except Exception:
-                    ledger.poisoned = True
-                    raise
+                if owner is None:
+                    return {"capacity_exhausted": True}
+                # K0 receives a complete compressor slot before Decode. Only K3 needs a draft reset.
+                if self.use_dspark:
+                    try:
+                        runner._reset_request(request, owner)
+                    except Exception:
+                        ledger.poisoned = True
+                        raise
                 return {STATE: owner.slot}
             if operation == "commit_state":
                 request, tokens = value["request"], value["tokens"]
                 if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                     raise ValueError("imported V4.1 pages must match all cache groups")
+                ledger.commit_import(request, tokens, value["pages"], value["hit"])
                 if runner.resources.engram_host is not None:
                     runner.resources.engram_host.host.seed_continuation(request, tokens)
-                ledger.commit_import(request, tokens, value["pages"], value["hit"])
                 if self.use_dspark:
                     runner.finalize_prefill((request,), (value["first_token"],))
                 return None

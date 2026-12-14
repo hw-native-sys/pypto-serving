@@ -31,7 +31,7 @@ def check_acl(status, operation, *, uncertain=False):
 
 
 def _build_dir():
-    return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"])
+    return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"]).resolve()
 
 
 class CopyRange(ct.Structure):
@@ -155,8 +155,11 @@ class FabricStore:
             bare_pid = acl_function(acl, "aclrtDeviceGetBareTgid", ct.POINTER(ct.c_int32))
             check_acl(bare_pid(ct.byref(pid)), "get Fabric data PID")
             self.pid = pid.value
-        except Exception:
-            check_acl(self.finalize(), "finalize Fabric ACL")
+        except Exception as setup:
+            try:
+                check_acl(self.finalize(), "finalize Fabric ACL")
+            except Exception as cleanup:
+                raise TransferError(f"{setup} (cleanup failed: {cleanup})") from setup
             raise
 
     def prepare(self, regions):
@@ -287,6 +290,8 @@ class FabricDataProcess:
         parent, child = context.Pipe()
         self.channel = FabricChannel(parent, timeout, "Fabric data process")
         self.process = context.Process(target=_serve_data, args=(child, rank, device), name=f"pd-fabric-data-{rank}")
+        self.stop_acknowledged = False
+        self.stop_error = None
         try:
             with child:
                 self.process.start()
@@ -296,15 +301,35 @@ class FabricDataProcess:
             raise
 
     def close(self, *, startup_failed=False):
-        if not startup_failed:
-            self.channel.call("stop")
+        if self.process is not None:
+            if not startup_failed and not self.stop_acknowledged and self.stop_error is None:
+                # A prior unknown write or unmap must stay isolated. Only a drained
+                # sender that failed during stop can be retired by closing its pipe.
+                if self.channel.uncertain:
+                    raise TransferError("Fabric data process is gated", uncertain=True)
+                try:
+                    self.channel.call("stop")
+                    self.stop_acknowledged = True
+                except TransferError as exc:
+                    self.stop_error = str(exc)
+            try:
+                self._join(startup_failed)
+            except Exception as exc:
+                if self.stop_error is None:
+                    raise
+                raise TransferError(f"{self.stop_error} (retirement failed: {exc})", uncertain=True) from exc
+        # A clean process exit cannot confirm a failed or missing ACL stop reply.
+        if self.stop_error is not None:
+            raise TransferError(self.stop_error, uncertain=True)
+
+    def _join(self, startup_failed):
         self.channel.connection.close()
-        if self.process.pid is None:
-            return
-        self.process.join(10)
-        if startup_failed and self.process.is_alive():
-            self.process.terminate()
-            self.process.join(5)
-        if self.process.is_alive() or (not startup_failed and self.process.exitcode != 0):
-            raise TransferError("Fabric data process did not retire", uncertain=True)
+        if self.process.pid is not None:
+            self.process.join(10)
+            if startup_failed and self.process.is_alive():
+                self.process.terminate()
+                self.process.join(5)
+            if self.process.is_alive() or (not startup_failed and self.process.exitcode != 0):
+                raise TransferError("Fabric data process did not retire", uncertain=True)
         self.process.close()
+        self.process = None

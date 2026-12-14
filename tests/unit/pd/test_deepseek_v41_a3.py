@@ -85,7 +85,7 @@ def test_a3_partial_handoff(length, dp):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
     groups = (
-        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128, prefix_cacheable=False),
         KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
         KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
     )
@@ -130,6 +130,8 @@ def test_a3_partial_handoff(length, dp):
         total_c2a_bytes += sum(c.length for c in slices if c.component == "c2a_payload")
         assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
+            if length == 256:
+                assert plan.valid_from == {"window": 0}
             copy = next(c for c in slices if c.component == "c1a_payload")
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(

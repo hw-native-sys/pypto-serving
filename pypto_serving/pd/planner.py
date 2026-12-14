@@ -56,7 +56,7 @@ def rolling_bounds(group, p_hit, end, alignment):
     return lower, upper
 
 
-def valid_from(groups, components, p_hit, end, source, destination):
+def valid_from(groups, components, p_hit, end, source, destination, *, partial_pages=False):
     final = {c.group for c in components if c.final}
     alignment = math.lcm(*(g.spec.token_capacity for g in groups))
     floors = {}
@@ -70,7 +70,8 @@ def valid_from(groups, components, p_hit, end, source, destination):
                     len(destination[group.name]))) * page)
         if floor > upper:
             raise ValueError("rolling snapshot cannot cover the Decode tail")
-        floors[group.name] = floor
+        # Whole-page transfers of private rings need only the Decode window.
+        floors[group.name] = floor if partial_pages or group.prefix_cacheable else upper
     return floors
 
 
@@ -162,8 +163,8 @@ def plan_chunk(binding, chunk, placement, contract, groups, source, destination,
         if any(len(table) != len(set(table)) or any(type(b) is not int or b < 0 for b in table)
                for table in tables.values()):
             raise ValueError("invalid physical block table")
-    floors = (valid_from(groups, contract.components, p_hit, chunk.end,
-                         chunk.blocks, placement.blocks) if chunk.final else {})
+    floors = (valid_from(groups, contract.components, p_hit, chunk.end, chunk.blocks,
+                         placement.blocks, partial_pages=partial_pages) if chunk.final else {})
     copies, units, mapped = [], [], {}
     for sr, dr in mapping:
         for component in contract.components:

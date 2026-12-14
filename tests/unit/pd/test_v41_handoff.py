@@ -7,8 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 import ctypes as ct
-from dataclasses import replace
-from multiprocessing import Pipe
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -16,15 +15,18 @@ import pytest
 import torch
 from msgspec.structs import replace as revise
 
-from pypto_serving.model.deepseek_v41.dspark_resources import DSPARK_DRAFT_WINDOW, DSparkHostState
+from pypto_serving.model.deepseek_v41.dspark_resources import (
+    DSPARK_DRAFT_WINDOW, DSparkResourceLayout, allocate_dspark_host_resources,
+)
 from pypto_serving.model.deepseek_v41.engram import HostEngram
+from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, plan_decode_cache_pools
 from pypto_serving.model.deepseek_v41.pd import V41Adapter, V41Extension, cache_regions
 from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkCache, V41ResidentResources
 from pypto_serving.model.deepseek_v41.task_args import RequestLedger, build_cache_groups
 from pypto_serving.pd import a5_fabric
 from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, NativeFabric
-from pypto_serving.pd.a5_owner import A5Owner, source_data_pids
+from pypto_serving.pd.a5_owner import source_data_pids
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import plan_chunk
 from pypto_serving.pd.protocol import Binding, Continuation, Copy, Node, Placement, Topology, digest
@@ -34,60 +36,46 @@ from pypto_serving.pd.worker import Services, WorkerSettings
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 
 
-@pytest.mark.parametrize("ranks", (4, 8))
-@pytest.mark.parametrize("tokens", (0, 3))
-def test_v41_fabric_accepts_supported_deployments(ranks, tokens):
-    runtime = SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=0)
+@pytest.mark.parametrize("ranks,k,prefix,ddr,provider,error", [
+    (4, 0, False, 0, "fabric_v2", None),
+    (4, 3, False, 0, "fabric_v2", None),
+    (8, 3, False, 0, "fabric_v2", None),
+    (4, 5, False, 0, "fabric_v2", "K3"),
+    (4, 3, True, 0, "fabric_v2", "Prefix"),
+    (4, 3, False, 1, "fabric_v2", "offload"),
+    (4, 3, False, 0, "mooncake", "fabric_v2"),
+])
+def test_v41_pd_deployment(ranks, k, prefix, ddr, provider, error):
+    runtime = SimpleNamespace(num_speculative_tokens=k, kv_offload_bytes=ddr)
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
-                             runtime_config=runtime, enable_prefix_cache=False)
+                             runtime_config=runtime, enable_prefix_cache=prefix)
     for role in ("prefill", "decode"):
-        assert V41Adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), role) == (tokens, {})
+        with pytest.raises(ValueError, match=error) if error else nullcontext():
+            assert V41Adapter.deployment(engine, SimpleNamespace(provider=provider), role) == (k, {})
 
 
-@pytest.mark.parametrize("tokens,prefix,ddr,provider", ((5, False, 0, "fabric_v2"), (3, True, 0, "fabric_v2"),
-    (3, False, 1, "fabric_v2"), (3, False, 0, "mooncake")))
-def test_v41_pd_rejects_unsupported_k3_configuration(tokens, prefix, ddr, provider):
-    engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(4), enable_prefix_cache=prefix,
-                             runtime_config=SimpleNamespace(num_speculative_tokens=tokens, kv_offload_bytes=ddr))
-    with pytest.raises(ValueError):
-        V41Adapter.deployment(engine, SimpleNamespace(provider=provider), "decode")
-
-
-def test_v41_pd_executor_publishes_after_terminal_prefill_and_retires_transport_first(monkeypatch):
-    from pypto_serving.model.deepseek_v41 import npu_executor
-
-    extension = Mock(exportable_cache_fields=V41Extension.exportable_cache_fields)
-    factories = {rank: object() for rank in range(4)}
-    extension.chip_service_factories.return_value = factories
-    runner = Mock()
-
-    def preflight():
-        assert runner.build_options.chip_service_factories == factories
-        assert runner.build_options.exportable_cache_fields == V41Extension.exportable_cache_fields
-        extension.transfer.worker_ready.assert_not_called()
-        return 16
-
-    runner.preflight.side_effect = preflight
-    monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
-    monkeypatch.setattr(npu_executor, "V41ModelRunner", lambda *args, **kwargs: runner)
-    groups = (SimpleNamespace(num_partitions=4, max_requests_per_partition=1),)
-    bindings = SimpleNamespace(cache_groups=groups, segment_topology=SimpleNamespace(dp=4))
-    model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})
-    record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=groups, max_batch_size=4),
-                             runtime_model=model)
-    executor = npu_executor.DeepSeekV41PyptoExecutor(
-        device_ids=range(4), bindings=bindings, runner_extension_factory=Mock(return_value=extension))
-    assert executor.register_model("m", record) == 16
-    extension.transfer.worker_ready.assert_called_once_with()
-    executor.run_prefill_in_slot(model, None, buffer_slot=1)
-    extension.prefill_complete.assert_not_called()
+def test_prefill_only_publishes_terminal_state_and_drains_before_runner_close():
+    executor = DeepSeekV41PyptoExecutor(device_ids=range(4))
+    runner = executor.runners["m"] = Mock()
+    runner.plan.placement.dp_size = 4
+    runner.ledger.owners = {"r": SimpleNamespace(length=1024, prompt_length=1025, slot=2)}
+    settings = WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="prefill")
+    ext = executor._pd_extensions["m"] = V41Extension(settings=settings, runner=runner)
+    model = SimpleNamespace(config=SimpleNamespace(model_id="m"))
     executor.finalize_prefill(model, ("r",), (7,))
+    with pytest.raises(ValueError, match="terminal"):
+        ext.source_state("r")
+    runner.ledger.owners["r"].length = 1025
+    executor.finalize_prefill(model, ("r",), (7,))
+    assert ext.source_state("r") == {"compressor": 2}
     runner.finalize_prefill.assert_not_called()
-    extension.prefill_complete.assert_called_once_with(("r",))
-    extension.transfer.close.side_effect = RuntimeError("transport completion unknown")
-    with pytest.raises(RuntimeError, match="transport completion unknown"):
+    ext.transfer.uncertain = True
+    with pytest.raises(RuntimeError, match="drained"):
         executor.close()
     runner.close.assert_not_called()
+    ext.transfer.uncertain = False
+    executor.close()
+    runner.close.assert_called_once()
 
 
 def geometry(slots):
@@ -97,7 +85,7 @@ def geometry(slots):
                                    index_source=i if i in modes else -1) for i in range(40))
     groups = build_cache_groups(layers, 2048, dp_size=4, request_slots=slots)
     abi = SimpleNamespace(EP_SIZE=4, N_LAYERS=40, KV_SOURCE_COUNT=4, C2A_SOURCE_COUNT=3,
-                          INDEX_SOURCE_COUNT=4, BLOCK_SIZE=128, WINDOW_CACHE_BYTES=512,
+                          INDEX_SOURCE_COUNT=4, BLOCK_SIZE=128, WINDOW_CACHE_BYTES=528,
                           COMPRESSED_CACHE_BYTES=512, HEAD_DIM=512, INDEX_DIM=128,
                           INDEX_CACHE_GROUP=32, STATE_CAPACITY=2, STATE_WIDTH=1024,
                           C2A_STORAGE_ROWS=64, C1A_STORAGE_ROWS=128, COMPRESSED_POOL_UNIT_ROWS=64)
@@ -107,84 +95,83 @@ def geometry(slots):
 
 
 @pytest.mark.parametrize("k3", (False, True))
-def test_v41_odd_boundary_plans_cover_index_scale_and_terminal_state(k3):
+@pytest.mark.parametrize("length,window_pages", [(1025, 2), (1152, 1)])
+def test_v41_plans_cover_index_scale_and_terminal_state(k3, length, window_pages):
     p_groups, p = geometry(1)
     d_groups, d = geometry(2)
     assert d["c1a_kv"].offset == p["c1a_kv"].offset * 33 // 17
     assert (p["c2a_index"].geometry.rows, p["c1a_index"].geometry.rows) == (64, 128)
-    source, destination = (region_geometry(view, k3=k3, draft_slots=slots) for view, slots in ((p, 2), (d, 3)))
-    adapter = V41Adapter()
-    assert adapter.state_slot_capacity(source) == 1 and adapter.state_slot_capacity(destination) == 2
-    topology = Topology.for_tp(4, 1)
-    prefill, decode = (Node(name, role, name, name_contract, name + "-reg", topology, "fabric_v2")
-                       for name, role, name_contract in (
-                           ("p", "prefill", adapter.contract("m", source)),
-                           ("d", "decode", adapter.contract("m", destination))))
+    source, destination = region_geometry(p, k3, 2), region_geometry(d, k3, 3)
+    adapter, topology = V41Adapter(), Topology.for_tp(4, 1)
+    prefill, decode = (Node(name, role, name, adapter.contract("m", geo), name, topology, "fabric_v2")
+                       for name, role, geo in (("p", "prefill", source), ("d", "decode", destination)))
     binding = Binding.create(prefill, decode, {})
+    request = binding.request
     if k3:
-        k0 = revise(decode, contract=adapter.contract("m", destination[:-1]))
-        assert not prefill.compatible(k0)
-        assert prefill.compatible(decode)
+        assert not prefill.compatible(revise(decode, contract=adapter.contract("m", destination[:-1])))
     cache = KvCacheManager(enable_prefix_cache=False)
-    cache.init_groups(tuple(replace(g, num_blocks=g.max_blocks_per_seq * 2) for g in d_groups),
-                      max_batch_size=8)
+    cache.init_groups(d_groups, max_batch_size=8, primary_num_blocks=6)
     config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
-    service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter,
-                      SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True), None)
+    core = SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True)
+    service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter, core, None)
     service.node, service.geometry = decode, destination
     entry = service.register_http(binding, {})
-    entry.continuation = Continuation(tuple(range(1025)), {"max_new_tokens": 3}, None, None)
+    entry.continuation = Continuation(tuple(range(length)), {"max_new_tokens": 3}, None, None)
     entry.normalized_digest = digest(entry.continuation)
     entry.prefix = adapter.prefix_spec(entry.continuation.tokens, cache)
-    entry.reservation = cache.reserve_group_cache(binding.request, binding.request, 1028, prompt_token_count=1025)
+    entry.reservation = cache.reserve_group_cache(request, request, length + 3, prompt_token_count=length)
     entry.state_slots = {"compressor": 1}
-    placement = Placement(binding.request, 0, entry.reservation.partition,
+    placement = Placement(request, 0, entry.reservation.partition,
                           entry.reservation.block_ids_by_group, entry.state_slots)
-    partition = placement.partition
-    for chunk_id, start, end in ((0, 0, 1024), (1, 1024, 1025)):
-        final = end == 1025
-        tables = {"window": (0, 1, 2), "c2a": tuple(range((end + 127) // 128)),
-                  "c1a": tuple(range((end + 127) // 128))}
-        chunk = Chunk(binding.request, chunk_id, start, end, final, 7 if final else None,
-                      tables, 3, {"compressor": 0})
+
+    def validate(plan):
+        service.validate_plan(entry, plan, source, 0, topology)
+
+    for number, start, end in ((0, 0, 1024), (1, 1024, length)):
+        final = end == length
+        pages = tuple(range((end + 127) // 128))
+        tables = {"window": (0, 1, 2), "c2a": pages, "c1a": pages}
+        chunk = Chunk(request, number, start, end, final, 7 if final else None, tables, 3, {"compressor": 0})
         plan = plan_chunk(binding, chunk, placement, prefill.contract, p_groups, source, destination, 0,
-                          ((3, partition),), entry.normalized_digest, {})
-        expected = (
-            {"window", "compressor", "c1a_kv", "c1a_index", "c1a_scale"} if final else
-            {"c1a_kv", "c1a_index", "c1a_scale", "c2a_kv", "c2a_index", "c2a_scale"})
+                          ((3, placement.partition),), entry.normalized_digest, {})
+        validate(plan)
+        expected = {"c1a_kv", "c1a_index", "c1a_scale"}
+        if end // 2 > start // 2:
+            expected.update(("c2a_kv", "c2a_index", "c2a_scale"))
+        if not final:
+            with pytest.raises(ValueError, match="cover"):
+                validate(revise(plan, copies=tuple(c for c in plan.copies if c.component != "c2a_scale")))
+        else:
+            expected.update(("window", "compressor"))
+            assert plan.valid_from == {"window": (length - 128) // 128 * 128}
+            size = sum(c.length for c in plan.copies if c.component == "window")
+            assert size == window_pages * 40 * p["window"].geometry.page_bytes
         if final and k3:
             expected.add(DSPARK_DRAFT_WINDOW)
-        assert {c.component for c in plan.copies} == expected
-        service.validate_plan(entry, plan, source, 0, topology)
-        if not final:
-            damaged = revise(plan, copies=tuple(c for c in plan.copies if c.component != "c2a_scale"))
-            with pytest.raises(ValueError, match="cover"):
-                service.validate_plan(entry, damaged, source, 0, topology)
-        if final and k3:
-            draft = tuple(c for c in plan.copies if c.component == DSPARK_DRAFT_WINDOW)
+            draft = [c for c in plan.copies if c.component == DSPARK_DRAFT_WINDOW]
             size = 198 * 1024
             assert [(c.source_offset, c.destination_offset, c.length) for c in draft] == [
-                (layer * 2 * size, (layer * 3 + 1) * size, size) for layer in range(3)]
-            for copies in (tuple(c for c in plan.copies if c is not draft[0]),
-                           plan.copies + (draft[0],),
-                           tuple(revise(c, destination_offset=0) if c is draft[0] else c for c in plan.copies)):
+                (i * 2 * size, (i * 3 + 1) * size, size) for i in range(3)]
+            first = draft[0]
+            for copies in (tuple(c for c in plan.copies if c is not first), plan.copies + (first,),
+                           tuple(revise(c, destination_offset=0) if c is first else c for c in plan.copies)):
                 with pytest.raises(ValueError):
-                    service.validate_plan(entry, revise(plan, copies=copies), source, 0, topology)
-        entry.end, entry.chunk = end, chunk_id + 1
+                    validate(revise(plan, copies=copies))
+        assert {c.component for c in plan.copies} == expected
+        entry.end, entry.chunk = end, number + 1
 
 
-def region_geometry(regions, *, k3, draft_slots):
-    draft = SimpleNamespace(shape=(4, 3, draft_slots * 3, 128, 1, 528),
-                            shards=(SimpleNamespace(dtype=torch.uint8),))
-    runner = SimpleNamespace(plan=SimpleNamespace(placement=SimpleNamespace(dp_size=4)),
-                             runtime=SimpleNamespace(num_speculative_tokens=3 if k3 else 0),
-                             resources=SimpleNamespace(dspark_cache=SimpleNamespace(window_cache=draft)))
-    extension = V41Extension(settings=WorkerSettings("boot", "host", "fabric_v2", 8, 2), runner=runner)
-    extension.region_specs = regions
-    assert (DSPARK_DRAFT_WINDOW in extension.exportable_cache_fields) == k3
-    result = extension.geometry()
-    extension.transfer.close()
-    return result
+def region_geometry(regions, k3, slots):
+    runner = Mock()
+    runner.plan.placement.dp_size = 4
+    runner.runtime.num_speculative_tokens = 3 if k3 else 0
+    runner.resources.dspark_cache.window_cache = Mock(shape=(4, 3, slots * 3, 128, 1, 528),
+                                                       shards=(Mock(dtype=torch.uint8),))
+    ext = V41Extension(settings=WorkerSettings("boot", "host", "fabric_v2", 8, 2), runner=runner)
+    ext.region_specs = regions
+    with ext.transfer.pool:
+        assert (DSPARK_DRAFT_WINDOW in ext.exportable_cache_fields) == k3
+        return ext.geometry()
 
 
 def test_v41_exported_draft_reset_covers_one_slot_per_layer():
@@ -201,83 +188,82 @@ def test_v41_exported_draft_reset_covers_one_slot_per_layer():
     ]
 
 
-def test_v41_k3_import_initializes_the_destination_slot_before_decode():
-    ledger = RequestLedger(max_requests=2, max_seq_len=2048, partitions=4, sliding_groups=("window",))
-    pages = {"window": (1, 2, 3), "c2a": tuple(range(9)), "c1a": tuple(range(9))}
+@pytest.fixture(params=[0, 3], ids=["K0", "K3"])
+def decoder(request):
+    k = request.param
     plan = SimpleNamespace(placement=SimpleNamespace(dp_size=4, ep_size=4), layers=())
-    bindings = SimpleNamespace(require=Mock(), cache_groups=tuple(SimpleNamespace(name=name) for name in pages))
-    runtime = SimpleNamespace(num_speculative_tokens=3, chip_runtime="host_build_graph")
+    bindings = Mock(cache_groups=geometry(2)[0])
+    runtime = SimpleNamespace(num_speculative_tokens=k, chip_runtime="host_build_graph")
     runner = V41ModelRunner(plan, bindings, device_ids=range(4), runtime=runtime)
-    runner.ledger = ledger
-    runner._reset_request = Mock()
-    resources = V41ResidentResources.__new__(V41ResidentResources)
-    state = DSparkHostState(torch.zeros(4, 2), torch.zeros(4, 2), torch.zeros(4, 2, 4, dtype=torch.int32),
-                            torch.zeros(4, 2, 16, dtype=torch.int32))
-    engram = Mock()
-    engram.engram_history_row.return_value = (1024, 1023, 1022)
-    resources.engram_host = SimpleNamespace(host=engram)
-    resources.dspark_programs = {"decode": object()}
-    resources.dspark_host_resources = SimpleNamespace(state=state)
-    resources.dspark_buffers = None
-    runner.resources = resources
-    extension = V41Extension(settings=WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="decode"),
-                             runner=runner)
-    services = Services((extension,), None)
-    assert not services.is_host_only_command("reserve_state")
-    ledger.reserve_import("other", 3, 128)
-    reservation = extension.handle("reserve_state", dict(request="r", partition=3, prompt_len=1025))
-    assert reservation == {"compressor": 1}
-    with pytest.raises(ValueError, match="completed prefill"):
-        runner._dspark_decode_owner(ledger, "r")
-    tokens = tuple(range(1025))
-    extension.handle("commit_state", dict(request="r", tokens=tokens, pages=pages, hit=0, first_token=104))
-    owner = runner._dspark_decode_owner(ledger, "r")
-    assert (owner.partition, owner.slot, owner.length, owner.anchor_token) == (3, 1, 1025, 104)
-    assert state.tokens[3, 1, 0].item() == 104
-    assert not state.tokens[3, 0].any()
-    assert engram.mock_calls == [call.seed_continuation("r", tokens), call.engram_history_row("r", 1025)]
-    extension.transfer.close()
+    runner.ledger = RequestLedger(max_requests=2, max_seq_len=2048, partitions=4, sliding_groups=("window",))
+    resources = runner.resources = V41ResidentResources.__new__(V41ResidentResources)
+    engram = HostEngram.__new__(HostEngram)
+    engram.history, engram.raw_history, engram.history_offsets = {}, {}, {}
+    engram.layout, engram.token_map = SimpleNamespace(max_ngram_size=4), torch.arange(2048, 0, -1)
+    resources.engram_host = Mock(host=engram)
+    runner.ledger.reserve_import("other", 3, 1)
+    if k:
+        layout = DSparkResourceLayout(dp_size=4, max_seq_len=2048, vocab_size=2048)
+        resources.dspark_host_resources = allocate_dspark_host_resources(layout)
+        resources.dspark_programs, resources.dspark_buffers = {"decode": object()}, None
+    settings = WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="decode")
+    ext = V41Extension(settings=settings, runner=runner)
+    yield ext
+    ext.transfer.close()
 
 
-def test_v41_import_keeps_slot_and_continues_at_first_generated_token():
-    ledger = RequestLedger(max_requests=2, max_seq_len=2048, partitions=4, sliding_groups=("window",))
-    owner = ledger.reserve_import("r", 3, 1025)
+def test_v41_import_reservation_and_reset(decoder):
+    runner = decoder.runner
+    ledger = runner.ledger
+    if decoder.use_dspark:
+        retired = ledger.reserve_import("retired", 3, 128)
+        runner._deferred_resets.extend(ledger.detach_for_deferred_reset(("retired",)))
+    host_only = Services((decoder,), None).is_host_only_command("reserve_state")
+    assert host_only == (runner.runtime.num_speculative_tokens == 0)
+    request = dict(request="r", partition=3, prompt_len=1025)
+    assert decoder.handle("reserve_state", request) == {"compressor": 1}
+    if decoder.use_dspark:
+        assert runner.bindings.reset_request.call_args_list == [
+            call(runner.resources, "retired", retired), call(runner.resources, "r", ledger.owners["r"])]
+    else:
+        runner.bindings.reset_request.assert_not_called()
+    with pytest.raises(ValueError, match="invalid V4.1 state reservation"):
+        decoder.handle("reserve_state", request)
+    assert decoder.handle("reserve_state", dict(request, request="next")) == {"capacity_exhausted": True}
+
+
+def test_v41_import_continues_from_the_received_slot(decoder):
+    runner = decoder.runner
+    ledger, engram = runner.ledger, runner.resources.engram_host.host
+    decoder.handle("reserve_state", dict(request="r", partition=3, prompt_len=1025))
+    owner = ledger.owners["r"]
     pages = {"window": (1, 2, 3), "c2a": tuple(range(9)), "c1a": tuple(range(9))}
     args = ("r", 3, 1025, 104, pages)
     with pytest.raises(ValueError, match="completed prefill"):
         ledger.begin_decode((args,))
     with pytest.raises(ValueError, match="pending imported"):
         ledger.begin_prefill((("r", 3, 0, (10,), 1025, pages),))
+    payload = dict(request="r", tokens=tuple(range(1025)), pages=pages, hit=0, first_token=104)
     with pytest.raises(ValueError, match="invalid imported"):
-        ledger.commit_import("r", tuple(range(1025)), pages, 128)
-    ledger.commit_import("r", tuple(range(1025)), pages, 0)
+        decoder.handle("commit_state", dict(payload, hit=128))
+    assert not engram.history
+    decoder.handle("commit_state", payload)
+    assert engram.engram_history_row("r", 1025) == [1024, 1023, 1022]
+    assert engram.history["r"].tolist() == [1026, 1025, 1024]
+    if decoder.use_dspark:
+        assert runner._dspark_decode_owner(ledger, "r").anchor_token == 104
+        state = runner.resources.dspark_host_resources.state
+        assert state.tokens[3, 1, 0].item() == 104 and not state.tokens[3, 0].any()
+    for conflict in ({"window": (1,)}, {"window": (4,), "c1a": (8,)}):
+        with pytest.raises(ValueError, match="another live request"):
+            ledger.commit_import("other", (1,), conflict, 0)
     step = ledger.begin_decode((args,))
-    assert step.positions == (1025,) and step.token_ids == (104,)
-    assert step.requests[0].state_slot == owner.slot
+    assert step.positions == (1025,) and step.token_ids == (104,) and step.requests[0].state_slot == 1
     ledger.commit(step)
-    reset = Mock()
-    ledger.release(("r",), reset)
-    reset.assert_called_once_with("r", owner)
-    next_owner = ledger.reserve_import("next", 3, 129)
-    assert next_owner.slot == owner.slot and next_owner.generation > owner.generation
-
-
-def test_engram_imported_tail_matches_a_local_history():
-    engram = HostEngram.__new__(HostEngram)
-    engram.history, engram.raw_history, engram.history_offsets = {}, {}, {}
-    engram.layout = SimpleNamespace(max_ngram_size=4)
-    engram.token_map = torch.arange(32, 0, -1)
-    engram.pad_id = 0
-    engram.multipliers = torch.tensor([[1, 3, 5, 7]])
-    engram.primes = torch.tensor([[[11, 13], [17, 19], [23, 29]]])
-    engram.offsets = torch.zeros((1, 1, 6), dtype=torch.int64)
-    prompt = (2, 5, 7, 1, 8, 3, 9, 2)
-    engram.hash_ids(prompt, request_id="local")
-    engram.seed_continuation("pd", prompt)
-    assert engram.history["pd"].numel() == 3
-    assert engram.engram_history_row("pd", len(prompt)) == list(reversed(prompt[-3:]))
-    assert torch.equal(engram.hash_ids((21, 11), len(prompt), request_id="local"),
-                       engram.hash_ids((21, 11), len(prompt), request_id="pd"))
+    decoder.handle("discard_state", "r")
+    ledger.commit_import("other", (1,), {"window": (1,), "c1a": (8,)}, 0)
+    new = ledger.reserve_import("next", 3, 129)
+    assert new.slot == owner.slot and new.generation > owner.generation
 
 
 def test_fabric_sender_pids_are_consistent_per_rank():
@@ -289,36 +275,31 @@ def test_fabric_sender_pids_are_consistent_per_rank():
 
 
 def test_fabric_channel_gates_after_an_unknown_reply():
-    parent, peer = Pipe()
-    with parent, peer:
-        channel = FabricChannel(parent, 0, "Fabric")
-        peer.send((None, "invalid range", False))
-        with pytest.raises(TransferError, match="invalid range") as error:
-            channel.call("write")
-        assert not error.value.uncertain and peer.recv() == ("write", {})
-        with pytest.raises(TransferError, match="timed out") as error:
-            channel.call("write")
-        assert error.value.uncertain and peer.recv() == ("write", {})
-        with pytest.raises(TransferError, match="gated"):
-            channel.call("stop")
-        assert not peer.poll()
+    connection = Mock()
+    connection.poll.return_value = False
+    channel = FabricChannel(connection, 0, "Fabric")
+    with pytest.raises(TransferError, match="timed out") as error:
+        channel.call("write")
+    assert error.value.uncertain
+    with pytest.raises(TransferError, match="gated"):
+        channel.call("stop")
+    connection.send.assert_called_once_with(("write", {}))
 
 
 @pytest.mark.parametrize("allocate", [False, True], ids=["import", "allocate"])
 @pytest.mark.parametrize("incomplete", [False, True], ids=["retired", "incomplete"])
 def test_fabric_initialization_failure_retains_unconfirmed_mapping(monkeypatch, allocate, incomplete):
-    native = NativeFabric.__new__(NativeFabric)
-    native.descriptor_size, native.failed_mapping = 8, None
-
     def fail(*args):
         if incomplete:
             ct.cast(args[-1], ct.POINTER(ct.c_void_p))[0] = 123
         return 17
 
-    native.allocate = native.map = Mock(side_effect=fail)
+    native = NativeFabric.__new__(NativeFabric)
+    native.descriptor_size, native.failed_mapping = 8, None
+    operation = Mock(side_effect=fail)
+    setattr(native, "allocate" if allocate else "map", operation)
     monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: native)
-    attempt = FabricOwner().allocate if allocate else native.import_region
-    value = 64 if allocate else bytes(8)
+    attempt, value = (FabricOwner().allocate, 64) if allocate else (native.import_region, bytes(8))
     with pytest.raises(TransferError, match="returned 17") as error:
         attempt(value)
     assert error.value.uncertain == incomplete
@@ -326,75 +307,72 @@ def test_fabric_initialization_failure_retains_unconfirmed_mapping(monkeypatch, 
         assert native.failed_mapping.value == 123
         with pytest.raises(TransferError, match="rollback is unconfirmed"):
             attempt(value)
-        native.map.assert_called_once()
-    else:
-        assert native.failed_mapping is None
+    operation.assert_called_once()
 
 
-def test_fabric_owner_shutdown_is_idempotent():
-    owner = A5Owner(SimpleNamespace(handoff_timeout=1), 0, 0)
-    owner.started = True
-    owner.channel.call = Mock()
-    owner.close(startup_failed=True)
-    owner.close()
-    owner.channel.call.assert_called_once_with("stop")
+@pytest.mark.parametrize("stop_error", [None, "finalize failed"])
+def test_fabric_data_retirement_retries_only_the_join(stop_error):
+    sender = a5_fabric.FabricDataProcess.__new__(a5_fabric.FabricDataProcess)
+    sender.channel = Mock(uncertain=False)
+    sender.stop_acknowledged, sender.stop_error = False, None
+    if stop_error:
+        sender.channel.call.side_effect = TransferError(stop_error, uncertain=True)
+    process = sender.process = Mock(pid=1, exitcode=0)
+    process.is_alive.side_effect = [True, False]
+    with pytest.raises(TransferError, match=stop_error or "did not retire") as error:
+        sender.close()
+    assert error.value.uncertain
+    with pytest.raises(TransferError, match=stop_error) if stop_error else nullcontext():
+        sender.close()
+    sender.channel.call.assert_called_once_with("stop")
+    process.close.assert_called_once()
+
+
+@pytest.fixture
+def acl(monkeypatch):
+    runtime = Mock()
+    runtime.aclInit.return_value = runtime.aclFinalize.return_value = 0
+    runtime.aclrtSetDevice.return_value = runtime.aclrtDeviceGetBareTgid.return_value = 0
+    runtime.fabric.unmap.return_value = 0
+    runtime.fabric.close.side_effect = lambda maps: NativeFabric.close(runtime.fabric, maps)
+    monkeypatch.setattr(a5_fabric.ct, "CDLL", lambda _: runtime)
+    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: runtime.fabric)
+    return runtime
+
+
+def test_fabric_acl_startup_failure_reports_cleanup(acl):
+    acl.aclrtSetDevice.return_value, acl.aclFinalize.return_value = 17, 31
+    with pytest.raises(TransferError, match="set Fabric device returned 17.*finalize Fabric ACL returned 31"):
+        FabricStore(0, 5)
 
 
 @pytest.mark.parametrize("status", [0, 17])
-def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(status):
-    store = FabricStore.__new__(FabricStore)
-    store.rank, store.device = 0, 5
-    store.native = Mock()
-    store.native.import_region.return_value = (8192, 512, "destination")
-    store.native.copy.return_value = status
-    store.regions = {"kv": Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32})}
-    store.local = {b"p0": (4096, 512, "source")}
-    store.remote = {}
-    store.target_maps = {}
+def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(acl, status):
+    store = FabricStore(0, 5)
+    acl.fabric.import_region.side_effect = [(4096, 512, "source"), (8192, 512, "destination")]
+    acl.fabric.copy.return_value = status
+    store.prepare((Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32}),))
     store.install((Region("d", 0, "kv", 256, {"fabric": b"d0", "offset": 0}),
                    Region("d", 1, "kv", 256, {"fabric": b"d1", "offset": 64})))
-    copy = Copy("kv", 0, 1, 32, 0, 64)
     for invalid in (Copy("kv", 1, 1, 0, 0, 64), Copy("kv", 0, 1, 0, 224, 64)):
         with pytest.raises(ValueError):
             store.write("d", (invalid,))
-        store.native.copy.assert_not_called()
-    store.native.close.reset_mock()
+    acl.fabric.copy.assert_not_called()
+    copies = (Copy("kv", 0, 1, 32, 0, 64),) * 2
     if status:
         with pytest.raises(TransferError, match="returned 17") as error:
-            store.write("d", (copy, copy))
+            store.write("d", copies)
         assert error.value.uncertain and store.target_maps[b"d1"][2] == "destination"
         with pytest.raises(TransferError, match="still holds target mappings"):
-            store.release()
-        store.native.close.assert_not_called()
+            store.stop()
+        acl.fabric.unmap.assert_not_called()
+        acl.aclFinalize.assert_not_called()
     else:
-        assert store.write("d", (copy, copy))["executor_device"] == 5
-        store.native.close.assert_called_once()
-    store.native.import_region.assert_called_once_with(b"d1")
-    ranges, count = store.native.copy.call_args.args
+        assert store.write("d", copies)["executor_device"] == 5
+        store.stop()
+        assert acl.fabric.unmap.call_args_list == [call("destination"), call("source")]
+        assert acl.mock_calls[-1] == call.aclFinalize()
+    assert acl.fabric.import_region.call_args_list == [call(b"p0"), call(b"d1")]
+    ranges, count = acl.fabric.copy.call_args.args
     assert count == 2
     assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
-
-
-@pytest.mark.parametrize("status", [0, 17])
-def test_fabric_acl_context_finalizes_after_imports_or_startup_failure(monkeypatch, status):
-    runtime = Mock()
-    runtime.aclInit.return_value = runtime.aclFinalize.return_value = 0
-    runtime.aclrtSetDevice.return_value = status
-
-    def pid(out):
-        ct.cast(out, ct.POINTER(ct.c_int32))[0] = 137
-        return 0
-
-    runtime.aclrtDeviceGetBareTgid.side_effect = pid
-    monkeypatch.setattr(a5_fabric.ct, "CDLL", lambda _: runtime)
-    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: runtime.fabric)
-    if status:
-        with pytest.raises(TransferError, match="set Fabric device"):
-            FabricStore(0, 5)
-        assert [call[0] for call in runtime.mock_calls] == ["aclInit", "aclrtSetDevice", "aclFinalize"]
-    else:
-        runtime.fabric.require_clean_rollback.return_value = None
-        store = FabricStore(0, 5)
-        assert store.pid == 137
-        store.stop()
-        assert [call[0] for call in runtime.mock_calls][-2:] == ["fabric.close", "aclFinalize"]

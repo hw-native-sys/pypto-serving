@@ -194,10 +194,18 @@ Decode starts after native completion of the final chunk and state commit.
 
 Build the Fabric mapping and copy helper on each host before allocating devices.
 Use matching A5 CANN, PyPTO, Simpler and PTOAS builds with the V4.1
-[Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582),
-[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611) and
-[Fabric V2](https://github.com/hw-native-sys/simpler/pull/3246).
-The example overlay adds the cache allocator hooks to a private SDK copy.
+[Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582) and
+[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611).
+PD also needs the per-rank service hooks proposed in [PyPTO #3545](https://github.com/hw-native-sys/pypto/pull/3545)
+and [Simpler #3231](https://github.com/hw-native-sys/simpler/pull/3231).
+The compute rank must also allocate and release its own exportable Fabric V2
+cache. [Simpler #3104](https://github.com/hw-native-sys/simpler/issues/3104)
+tracks the A5 VMM allocation lifecycle.
+
+The stock A5 CI pins lack these hooks. The example overlay expects the
+Simpler chip service code from #3231 and a compatible PyPTO revision that
+still needs the service factory argument. It patches a private SDK copy
+and stops if the source layout differs.
 
 ```bash
 export PYPTO_A5_PD_FABRIC_BUILD="$PWD/build/a5-fabric"

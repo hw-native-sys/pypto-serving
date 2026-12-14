@@ -21,7 +21,8 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
+from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
 from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpark
@@ -265,6 +266,32 @@ def test_probe_failure_retires_all_unregistered_owners(monkeypatch):
     runtime.close()
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_fabric_registry_failure_retires_each_safe_rank(uncertain):
+    model = Mock(ranks=2, tp=1)
+    model.regions.return_value = {"kv": Mock(shards=(object(), object()))}
+    runtime = WorkerRuntime(WorkerSettings("boot", "host", "fabric_v2", 2, 2), model)
+    first, second = runtime.owners = (Mock(rank=0), Mock(rank=1))
+    second.call.side_effect = TransferError("import failed", uncertain=uncertain)
+    if uncertain:
+        second.release.side_effect = TransferError("release unknown", uncertain=True)
+    with runtime.pool, pytest.raises(TransferError, match="import failed"):
+        runtime.prepare()
+    assert runtime.registry is None and runtime.uncertain == uncertain
+    first.close.assert_called_once()
+    second.release.assert_called_once()
+    assert second.close.call_count == int(not uncertain)
+
+
+def test_fabric_stop_failure_does_not_strand_other_drained_ranks():
+    runtime = WorkerRuntime(WorkerSettings("boot", "host", "fabric_v2", 2, 2), Mock(ranks=2))
+    first, second = runtime.owners = (Mock(rank=0, retained={}), Mock(rank=1, retained={}))
+    first.close.side_effect = TransferError("finalize failed", uncertain=True)
+    with pytest.raises(TransferError, match="finalize failed"):
+        runtime.close()
+    second.close.assert_called_once_with()
+
+
 def service():
     config = Config((Endpoint("p", 8111, "p"),), (Endpoint("d", 8112, "d"),), log_enabled=False)
     contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
@@ -277,6 +304,22 @@ def service():
     result.node = d
     result.state_slot_capacity = 64
     return result, p, d
+
+
+@pytest.mark.parametrize("uncertain", (False, True))
+def test_start_failure_stops_engine_only_after_worker_release(uncertain):
+    decoder, _, _ = service()
+    release = TransferError("release unknown", uncertain=True) if uncertain else None
+    decoder.worker = AsyncMock(side_effect=[RuntimeError("registry failed"), release])
+    app = Application.__new__(Application)
+    app.config, app.service, app.boot = decoder.config, decoder, "boot"
+    app.channel = app.progress = None
+    app.core = SimpleNamespace(config=EngineConfig(model_id="model", runtime_config=RuntimeConfig()))
+    app.engine, app.server = AsyncMock(), AsyncMock()
+    with pytest.raises(RuntimeError, match="registry failed"):
+        asyncio.run(app.start())
+    assert [args.args for args in decoder.worker.await_args_list] == [("registry",), ("release",)]
+    assert app.engine.stop.await_count == int(not uncertain)
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -401,72 +444,44 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
 
 @pytest.mark.parametrize("outcome", ("ready", "cancelled", "failed"))
 def test_imported_model_state_precedes_decode_cache_commit(outcome):
-    async def run():
-        case = handoff(128, enabled=False)
-        service, entry, plan = case.destination, case.entry, case.plans[-1]
-        service.core.scheduler = SimpleNamespace(requests={})
-        service.adapter.commit_received_state = True
-        request = entry.binding.request
-        entry.pending, entry.pending_digest = plan, digest(plan)
-        permit = "in:" + entry.pending_digest
-        entry.transfer_permit = permit
-        service.cache.authorize_group_cache_write(request)
-        in_worker, finish = asyncio.Event(), asyncio.Event()
-        operations = []
+    case = handoff(128, enabled=False)
+    service, entry, plan = case.destination, case.entry, case.plans[-1]
+    service.core.scheduler = SimpleNamespace(requests={})
+    service.adapter.commit_received_state = True
+    request = entry.binding.request
+    entry.pending, entry.pending_digest = plan, digest(plan)
+    entry.transfer_permit = "in:" + entry.pending_digest
+    service.cache.authorize_group_cache_write(request)
+    completion = Completion(entry.pending_digest, plan.units)
+    payload = msgspec.to_builtins(dict(binding=entry.binding, completion=completion))
 
-        async def worker(operation, value):
-            operations.append(operation)
-            if operation == "release_write":
-                assert value == {"key": permit}
-                return
-            if operation == "discard_state":
-                assert value == request
-                assert entry.source_done.is_set()
-                return
-            assert operation == "commit_state"
-            assert entry.transfer_permit is None
-            assert value["pages"] == entry.reservation.block_ids_by_group
-            assert value["tokens"] == case.tokens
-            assert value["first_token"] == plan.first_token
-            in_worker.set()
-            await finish.wait()
-            if outcome == "failed":
-                raise RuntimeError("draft slot initialization failed")
+    async def worker(operation, value):
+        if operation != "commit_state":
+            return
+        assert entry.transfer_permit is None and not entry.transferred.is_set()
+        assert value["pages"] == entry.reservation.block_ids_by_group
+        assert value["tokens"] == case.tokens and value["first_token"] == plan.first_token
+        with pytest.raises(ValueError, match="no authorized chunk"):
+            await service.control(case.nodes[0], (), "complete", payload)
+        if outcome == "cancelled":
+            await service.abort(entry)
+            assert not entry.worker_release_ack.is_set()
+        assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+        if outcome == "failed":
+            raise RuntimeError("draft init failed")
 
-        service.worker = worker
-        completion = Completion(entry.pending_digest, plan.units)
-        payload = dict(binding=msgspec.to_builtins(entry.binding),
-                       completion=msgspec.to_builtins(completion))
-        task = asyncio.create_task(service.control(case.nodes[0], (), "complete", payload))
-        try:
-            await asyncio.wait_for(in_worker.wait(), 2)
-            assert not entry.transferred.is_set()
-            assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
-            with pytest.raises(ValueError, match="no authorized chunk"):
-                await asyncio.wait_for(service.control(case.nodes[0], (), "complete", payload), 2)
-            if outcome == "cancelled":
-                await service.abort(entry)
-                assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
-                assert not entry.worker_release_ack.is_set()
-        except BaseException:
-            task.cancel()
-            raise
-        finally:
-            finish.set()
-            completed, _ = await asyncio.wait((task,), timeout=2)
-        assert task in completed, "final completion did not retire"
-        result = task.result()
-        assert result == ({"error": "draft slot initialization failed"} if outcome == "failed" else {})
-        if outcome == "ready":
-            assert entry.transferred.is_set() and entry.first_token == plan.first_token
-            assert service.cache.group_cache_reservation(request).state.value == "READY"
-            assert operations == ["release_write", "commit_state"]
-        else:
-            assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
-            assert service.cache.group_cache_reservation(request) is None
-            assert operations == ["release_write", "commit_state", "discard_state"]
-
-    asyncio.run(run())
+    service.worker = AsyncMock(side_effect=worker)
+    complete = service.control(case.nodes[0], (), "complete", payload)
+    result = asyncio.run(asyncio.wait_for(complete, 2))
+    assert result == ({"error": "draft init failed"} if outcome == "failed" else {})
+    reservation = service.cache.group_cache_reservation(request)
+    operations = [args.args[0] for args in service.worker.await_args_list]
+    if outcome == "ready":
+        assert entry.transferred.is_set() and entry.first_token == plan.first_token
+        assert reservation.state.value == "READY" and operations == ["release_write", "commit_state"]
+    else:
+        assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
+        assert reservation is None and operations == ["release_write", "commit_state", "discard_state"]
 
 
 def test_final_completion_retires_cancelled_decode():

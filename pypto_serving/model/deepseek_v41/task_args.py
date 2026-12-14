@@ -280,8 +280,8 @@ class RequestLedger:
     def in_flight(self) -> tuple[ForwardStep, ...]:
         return tuple(self._in_flight)
 
-    def reserve_import(self, request, partition, prompt_length):
-        """Reserve a private compressor slot before granting a remote write."""
+    def reserve_import(self, request, partition, prompt_length) -> RequestProgress | None:
+        """Reserve a compressor slot or return None for a full partition without taking a lease."""
         if self.poisoned or self.pending is not None:
             raise RuntimeError("cannot reserve state on an unavailable V4.1 ledger")
         if (not isinstance(request, str) or not request or request in self.owners
@@ -289,7 +289,7 @@ class RequestLedger:
                 or type(prompt_length) is not int or not 0 < prompt_length <= self.max_seq_len):
             raise ValueError("invalid V4.1 state reservation")
         if not self.free[partition]:
-            raise ValueError("compressor state slot capacity exhausted")
+            return None
         slot = self.free[partition].pop()
         owner = RequestProgress(partition, slot, prompt_length,
                                 generation=self._generations[partition][slot] + 1, awaiting_import=True)
@@ -310,6 +310,7 @@ class RequestLedger:
         pages = MappingProxyType({name: tuple(ids) for name, ids in pages.items()})
         span = RequestSlice(request, owner.partition, owner.slot, owner.prompt_length, (), owner.prompt_length, pages)
         self._validate_page_ownership((span,))
+        self._index_update_owner(request, owner, owner.length, owner.pages, owner.prompt_length, pages)
         owner.pages = pages
         owner.length = owner.prompt_length
         owner.awaiting_import = False

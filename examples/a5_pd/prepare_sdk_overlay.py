@@ -12,6 +12,7 @@ from importlib.util import find_spec
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 
 
 def replace_once(source, before, after):
@@ -84,17 +85,21 @@ def patch_simpler(source):
 
 
 def prepare(output):
-    for package, filename, patch in (
-        ("pypto", "runtime/distributed_runner.py", patch_pypto),
-        ("simpler", "worker.py", patch_simpler),
-    ):
-        source = Path(find_spec(package).origin).parent
-        target = output / package
-        shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
-        path = target / filename
-        text = patch(path.read_text())
-        compile(text, str(path), "exec")
-        path.write_text(text)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as temporary:
+        staging = Path(temporary) / "sdk"
+        for package, filename, patch in (
+            ("pypto", "runtime/distributed_runner.py", patch_pypto),
+            ("simpler", "worker.py", patch_simpler),
+        ):
+            source = Path(find_spec(package).origin).parent
+            target = staging / package
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+            path = target / filename
+            text = patch(path.read_text())
+            compile(text, str(path), "exec")
+            path.write_text(text)
+        staging.rename(output)
 
 
 if __name__ == "__main__":
