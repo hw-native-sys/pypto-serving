@@ -56,6 +56,7 @@ class CacheTier:
         self.closing = False
         self.trace = trace
         self.notify = notify
+        self.on_store = None
         self.counters = dict(stored_bytes=0, loaded_bytes=0, evicted_bytes=0, stores=0, loads=0)
 
     def capture(self, key, source, size, lease, *, charge=None):
@@ -236,6 +237,8 @@ class CacheTier:
                     max_pin_age_ns = max(max_pin_age_ns, time.monotonic_ns()-page.queued_ns)
                 if not page.units:
                     self.policy.on_publish(("page", page.handle), self.clock())
+                if self.on_store is not None and not self.closing:
+                    self.on_store(page)
                 for identity in tuple(self.pending_by_page.get(page.key, ())):
                     pending = self.pending_units[identity]
                     pending.remaining -= 1

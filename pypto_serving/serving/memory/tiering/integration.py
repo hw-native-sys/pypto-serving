@@ -48,8 +48,12 @@ class Session:
         capacity = config.runtime_config.kv_offload_bytes // PAGESIZE * PAGESIZE
         if capacity <= 0:
             raise ValueError("DDR pool is smaller than one physical page")
+        self.ssd_capacity = config.runtime_config.kv_ssd_bytes // PAGESIZE * PAGESIZE
+        if config.runtime_config.kv_ssd_bytes and not self.ssd_capacity:
+            raise ValueError("SSD pool is smaller than one physical page")
         context = mp.get_context("spawn")
         self.owners = endpoints(context, len(config.worker_device_ids()))
+        self.file_owner = None
         self.metadata = context.Queue(maxsize=1)
         self.cache = None
         self._worker_started = False
@@ -69,6 +73,9 @@ class Session:
             raise
         self.pool_wire = descriptor_wire(self.pool.to_descriptor())
         self.pool_wire["copy_library"] = str(Path(self.copy_library.name) / "libcache_copy.so")
+        if self.ssd_capacity:
+            self.file_owner, = endpoints(context, 1)
+            self.pool_wire["ssd"] = (self.file_owner.child, config.runtime_config.kv_ssd_path, self.ssd_capacity)
 
     def configure(self, config):
         kwargs = dict(config.executor_kwargs)
@@ -88,6 +95,8 @@ class Session:
     async def start(self):
         for owner in self.owners:
             owner.child.close()
+        if self.file_owner is not None:
+            self.file_owner.child.close()
         geometry = await asyncio.to_thread(self.metadata.get, timeout=30)
         manager = self.core.kv_cache_manager
         expected = {group.name for group in self.offload_groups} if self.is_v41 else set(manager.group_names)
@@ -97,18 +106,28 @@ class Session:
             raise RuntimeError("offload worker/cache-manager geometry mismatch")
         self.trace = OffloadTrace.from_env()
         backend = SimplerBackend(self.owners, geometry, self.pool.nbytes, trace=self.trace,
-                                 batch_bytes=self.batch_bytes)
+                                 batch_bytes=self.batch_bytes, restore_windows=self.file_owner is not None)
         self._loop = asyncio.get_running_loop()
         self._failure = self._loop.create_future()
-        self.cache = TieredCache(manager, backend, self.pool.nbytes, trace=self.trace, notify=self._notify)
+        self.cache = TieredCache(manager, backend, backend.capacity, trace=self.trace, notify=self._notify)
+        if self.file_owner is not None:
+            from .archive import SSDArchive
+
+            try:
+                self.cache.archive = SSDArchive(self.cache.tier, self.file_owner, self.ssd_capacity,
+                                                write_bytes=self.batch_bytes["store"])
+            except BaseException:
+                await asyncio.to_thread(backend.close)
+                self.cache = None
+                raise
         backend.set_notify(self._notify)
         manager.tiering = self.cache
         if self.trace is not None:
             self.trace.emit("ready", capacity_bytes=self.pool.nbytes, ranks=geometry["ranks"],
                             tp=geometry["tp"], groups=geometry["groups"])
             self.trace.snapshot(self.cache, force=True)
-        logger.info("kv_offload_ready backend=simpler capacity_bytes=%d ranks=%d tp=%d",
-                    self.cache.tier.capacity, geometry["ranks"], geometry["tp"])
+        logger.info("kv_offload_ready backend=simpler capacity_bytes=%d ssd_bytes=%d ranks=%d tp=%d",
+                    backend.capacity, self.ssd_capacity, geometry["ranks"], geometry["tp"])
 
     def _notify(self):
         with self._notify_lock:
@@ -162,6 +181,9 @@ class Session:
             if self._worker_started:
                 await asyncio.gather(*(asyncio.to_thread(owner.stop) for owner in self.owners
                                        if owner.started.value and not owner.stopped.value))
+            if self.file_owner is not None:
+                self.file_owner.parent.close()
+                self.file_owner.child.close()
             self.pool.close()
             self.copy_library.cleanup()
             return
@@ -182,12 +204,16 @@ class Session:
             drained = True
         finally:
             try:
+                if self.cache.archive is not None:
+                    await asyncio.to_thread(self.cache.archive.close)
                 await asyncio.to_thread(self.cache.backend.close)
             except BaseException as error:
                 if drained:
                     self.cache.tier.error = error
                     raise
                 logger.exception("DDR backend shutdown also failed; preserving the drain error")
+        if self.file_owner is not None:
+            self.file_owner.parent.close()
         self.pool.close()
         self.copy_library.cleanup()
         self.cache.tier.finish_close()

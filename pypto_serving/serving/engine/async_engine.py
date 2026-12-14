@@ -142,7 +142,9 @@ class EngineConfig:
         }:
             raise ValueError("HBG requires a Qwen3-14B or DeepSeek V4.1 executor")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
-        is_deepseek_v41 = self.executor_cls == "PyptoDeepSeekV41Executor"
+        is_deepseek_v41 = self.executor_cls in (
+            "PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor",
+        )
         homogeneous_prefill_decode = (
             runtime.requires_homogeneous_prefill_decode or is_deepseek_v4 or is_deepseek_v41
         )
@@ -151,8 +153,8 @@ class EngineConfig:
         max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
-            # Matches deepseek_v41.npu_runner.MAX_PREFILL_TOKENS_PER_DP without importing torch.
-            v41_capacity = 4096
+            # Matches deepseek_v41 (4096) / deepseek_v41_a3 w8a8 (8192) without importing torch.
+            v41_capacity = 8192 if self.executor_cls == "PyptoDeepSeekV41A3Executor" else 4096
             partitions = (
                 runtime.kv_cache_groups[0].num_partitions
                 if runtime.kv_cache_groups else 1
@@ -294,13 +296,20 @@ class ReplicaEngineCore:
         self._cache_tiering = None
         if runtime.kv_offload_bytes < 0:
             raise ValueError("DDR offload capacity must not be negative")
+        if runtime.kv_ssd_bytes < 0 or bool(runtime.kv_ssd_bytes) != bool(runtime.kv_ssd_path):
+            raise ValueError("SSD offload requires a positive capacity and an SSD path together")
+        if runtime.kv_ssd_bytes and (
+            self.config.platform != "a5" or self.config.executor_cls != "PyptoDeepSeekV41Executor"
+            or not self.config.enable_prefix_cache or not runtime.kv_offload_bytes
+        ):
+            raise ValueError("SSD offload requires A5 V4.1 with DDR offload and prefix caching")
         if runtime.kv_offload_bytes:
             from pypto_serving.serving.memory.tiering.integration import Session
             self._cache_tiering = Session(self)
             self.config = self._cache_tiering.configure(self.config)
         self._async_scheduling = self.config.resolve_async_scheduling()
         max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
-        if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+        if self.config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
             max_num_scheduled_tokens = min(max_num_scheduled_tokens, runtime.max_num_batched_tokens)
         scheduler_config = SchedulerConfig(
             max_num_running_reqs=self.config.max_num_running_reqs,

@@ -113,6 +113,17 @@ Prefix caching and chunked prefill are enabled by default for Qwen serving.
 
 ## Program Request Acceptance
 
+The pull-request CI runs `tests/test_qwen3_serving.py` once per runtime (TMR
+and HBG), loading one shared engine per runtime. It checks the non-streaming
+generation API and frozen streaming tokens for batches of 1, 4 and 16, then
+observes actual chunked prefill and prefix-cache reuse. Runtime-specific
+failure diagnostics retain device snapshots and pytest output. These short
+guards do not qualify the long-request workload below.
+
+Kernel eager/capture integration and its request/lifecycle smoke belong to
+[Lib's Qwen vLLM integration](https://github.com/hw-native-sys/pypto-lib/blob/main/.github/scripts/qwen-vllm-kernel/README.md).
+Serving does not install a vLLM environment or duplicate that Kernel matrix.
+
 `examples/qwen3_program_acceptance.py` checks complete requests through
 `AsyncLLMEngine`, the scheduler and the model worker. It defaults to two rounds
 of 16 concurrent requests, each with a frozen 3338-token prompt and 128 output

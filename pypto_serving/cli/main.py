@@ -111,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Instance-wide DDR prefix-cache capacity in bytes; zero disables offload.")
     parser.add_argument("--kv-offload-backend", choices=("simpler",), default="simpler",
                         help="DDR cache storage/transfer backend (default: simpler).")
+    parser.add_argument("--kv-ssd-bytes", type=int, default=0,
+                        help="Local SSD prefix-cache capacity in bytes; zero disables SSD offload.")
+    parser.add_argument("--kv-ssd-path", default=None,
+                        help="Existing local SSD directory for ordinary A5 V4.1 serving.")
     parser.add_argument("--max-model-len", type=int, default=1024, help="Maximum sequence length (prompt + generated; default: 1024).")
     parser.add_argument("--block-size", type=int, default=128, help="KV cache block size (default: 128).")
     parser.add_argument(

@@ -9,7 +9,7 @@
 """DSpark per-dispatch-class :class:`TaskArgs` builders.
 
 The ``_PREFILL_TENSOR_ORDER`` / ``_DECODE_TENSOR_ORDER`` tuples below ARE the
-positional contracts of ``l3_prefill_fwd`` (103 args) and ``l3_decode_fwd``
+positional contracts of ``l3_prefill_fwd`` (104 args) and ``l3_decode_fwd``
 (110 args). Fused decode also binds draft counts and resident state.
 Every argument declares its
 kind at registration: host-shared slots (per-step metadata), static weights
@@ -24,6 +24,7 @@ sub-tile KV tails are not a supported device contract.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -105,7 +106,7 @@ def _prefill_slots(layout, *, host_hidden: bool = False) -> dict[str, tuple[torc
     checkpoint_tiles = (tokens + DSPARK_CHECKPOINT_TILE_TOKENS - 1) // DSPARK_CHECKPOINT_TILE_TOKENS
     group_rope = (tokens, DSPARK_ROPE_HEAD_DIM)
     slot_specs = {
-        "x_hc": (torch.float32, (ranks, tokens, DSPARK_HC_MULT, layout.hidden_size)),
+        "embedding": (torch.bfloat16, (ranks, tokens, layout.hidden_size)),
         # Packed-prefill boundaries (pypto-lib#1095): one entry per request plus
         # the terminal logical length.
         "query_start_loc": (
@@ -220,7 +221,7 @@ def _prefill_scratch_sources(runner: DSparkModelRunner) -> dict[str, Any]:
     }
 
 
-def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
+def prefill_task_args(runner: DSparkModelRunner, *, embedding: Callable[[], Any] | None = None) -> TaskArgs:
     """Build the ``TaskArgs`` for the packed ``l3_prefill_fwd`` dispatch."""
     layout = runner._compiled.layout
     slot_specs = _prefill_slots(
@@ -232,9 +233,13 @@ def prefill_task_args(runner: DSparkModelRunner) -> TaskArgs:
 
     ta = TaskArgs(stacked=True)
     for name in _PREFILL_TENSOR_ORDER:
-        if name in slot_specs:
+        if name == "embedding" and embedding is not None:
+            ta.add_arg(name, embedding)
+        elif name in slot_specs:
             dtype, shape = slot_specs[name]
             ta.add_slot(Slot(name, Placement.HOST_SHARED, dtype, lambda _, s=shape: s))
+        elif name == "x_hc":
+            ta.add_arg(name, runner._require_prefill_hc_workspace)
         elif name in ("hc_attn_fn", "hc_ffn_fn", "wo_a", "wo_b", "csa_weights_proj"):
             # The prefill-only slabs: unpadded HC derivatives plus the layout-divergent
             # copies (ND o-projection pair, NZ CSA indexer projection) that decode
@@ -439,6 +444,7 @@ def _add_eplb_args(ta: TaskArgs, runner: DSparkModelRunner) -> None:
 # staging buffers, the output collapse and device LM head, and the
 # greedy-sampled ids.
 _PREFILL_TENSOR_ORDER = (
+    "embedding",
     "query_start_loc",
     "state_checkpoint_ends",
     "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_w",
@@ -467,10 +473,10 @@ _PREFILL_TENSOR_ORDER = (
     "shared_w2", "shared_w2_scale",
     "hc_head_fn", "hc_head_scale", "hc_head_base",
     "final_norm_w", "lm_head_weight", "logit_row_indices", "grammar_mask",
-    "x_hc", "kv_cache", "hca_cmp_kv", "csa_cmp_kv",
+    "kv_cache", "hca_cmp_kv", "csa_cmp_kv",
     "hca_compress_state", "csa_compress_state", "csa_inner_compress_state",
     "idx_kv_cache", "idx_kv_scale",
-    "attn_stage", "o_proj_wo_a_full", "o_proj_wo_b_full",
+    "attn_stage", "x_hc", "o_proj_wo_a_full", "o_proj_wo_b_full",
     "x_mixed", "post_ffn", "comb_ffn", "ffn_out",
     "dspark_target_hidden", "x_out", "logits", "sampled_ids",
 )

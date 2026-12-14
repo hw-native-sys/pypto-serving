@@ -14,7 +14,6 @@ import ast
 import importlib
 import inspect
 import json
-import math
 import os
 import queue
 import subprocess
@@ -244,7 +243,7 @@ def _validate_dp_capacity(
         )
 
 
-def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=False):
+def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=False, previous_pages=None):
     """Copy private full-history page tables and reject active request aliases.
 
     Physical IDs are local to each DP partition. Without an explicit num_blocks
@@ -261,37 +260,76 @@ def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=Fals
     if len(rows) != len(partitions) or len(rows) != len(ends):
         raise ValueError("page tables, partitions and request extents must have matching rows")
     required = {group.name for group in groups}
-    owners, result = set(), []
-    for pages, partition, end in zip(rows, partitions, ends):
+    group_count = len(groups)
+    owners = None if defer_ownership else set()
+    result = []
+    for row_idx, (pages, partition, end) in enumerate(zip(rows, partitions, ends)):
         if type(partition) is not int or not 0 <= partition < dp_size:
             raise ValueError(f"requests require an explicit DP cache partition in [0, {dp_size})")
         if type(end) is not int or end <= 0:
             raise ValueError("cache request extent must be a positive integer")
-        if not isinstance(pages, Mapping) or set(pages) != required:
+        if not isinstance(pages, Mapping) or len(pages) != group_count or pages.keys() != required:
             raise ValueError("request page tables must match the declared cache groups")
+        prev_row = previous_pages[row_idx] if previous_pages is not None else None
         copied = {}
         for group in groups:
-            ids = pages[group.name]
+            gname = group.name
+            ids = pages[gname]
             if not isinstance(ids, Sequence) or isinstance(ids, (str, bytes)):
                 raise ValueError("a cache page table must be a sequence of physical IDs")
-            ids = tuple(ids)
-            if any(type(page) is not int or page < 0 for page in ids):
-                raise ValueError("physical page IDs must be nonnegative integers")
-            if group.num_blocks is not None and any(page >= group.num_blocks for page in ids):
-                raise ValueError("physical page ID exceeds the configured cache pool")
-            required_pages = math.ceil(end / group.spec.token_capacity)
-            if group.sliding_window is not None:
-                required_pages = min(required_pages, group.max_blocks_per_seq)
-            if not required_pages <= len(ids) <= group.max_blocks_per_seq:
+            ids_len = len(ids)
+            token_cap = group.spec.token_capacity
+            required_pages = (end + token_cap - 1) // token_cap
+            if group.sliding_window is not None and required_pages > group.max_blocks_per_seq:
+                required_pages = group.max_blocks_per_seq
+            if not required_pages <= ids_len <= group.max_blocks_per_seq:
                 raise ValueError("cache page table does not cover the request extent within its capacity")
-            if len(set(ids)) != len(ids):
-                raise ValueError("a full-history request must not alias its own cache pages")
-            addresses = {(partition, group.name, page) for page in ids}
-            if not defer_ownership and owners.intersection(addresses):
-                raise ValueError("active requests must not share writable cache pages")
-            owners.update(addresses)
-            copied[group.name] = ids
-        result.append(copied)
+            prev_ids = prev_row.get(gname) if prev_row is not None else None
+            prev_len = len(prev_ids) if prev_ids is not None else 0
+            # Fast continuation path: if ids starts with an already-validated
+            # tuple prefix prev_ids, only validate newly appended tail pages.
+            ids_tuple = ids if type(ids) is tuple else tuple(ids)
+            if (
+                prev_len > 0
+                and ids_len >= prev_len
+                and (
+                    ids_tuple is prev_ids
+                    or (
+                        ids_tuple[:prev_len] == prev_ids
+                        and all(type(page) is int for page in ids_tuple[:prev_len])
+                    )
+                )
+            ):
+                if ids_len == prev_len:
+                    ids_tuple = prev_ids
+                else:
+                    num_blocks = group.num_blocks
+                    prev_set = set(prev_ids)
+                    for idx in range(prev_len, ids_len):
+                        page = ids_tuple[idx]
+                        if type(page) is not int or page < 0:
+                            raise ValueError("physical page IDs must be nonnegative integers")
+                        if num_blocks is not None and page >= num_blocks:
+                            raise ValueError("physical page ID exceeds the configured cache pool")
+                        if page in prev_set:
+                            raise ValueError("a full-history request must not alias its own cache pages")
+                        prev_set.add(page)
+            else:
+                num_blocks = group.num_blocks
+                for page in ids_tuple:
+                    if type(page) is not int or page < 0:
+                        raise ValueError("physical page IDs must be nonnegative integers")
+                    if num_blocks is not None and page >= num_blocks:
+                        raise ValueError("physical page ID exceeds the configured cache pool")
+                if ids_len > 1 and len(set(ids_tuple)) != ids_len:
+                    raise ValueError("a full-history request must not alias its own cache pages")
+            if owners is not None:
+                addresses = {(partition, gname, page) for page in ids_tuple}
+                if owners.intersection(addresses):
+                    raise ValueError("active requests must not share writable cache pages")
+                owners.update(addresses)
+            copied[gname] = ids_tuple
+        result.append(MappingProxyType(copied))
     return tuple(result)
 
 
@@ -359,7 +397,7 @@ def prefill_requests(batch, config, runtime, groups):
     ]
 
 
-def decode_requests(batch, config, runtime, groups):
+def decode_requests(batch, config, runtime, groups, *, validate_pages: bool = True):
     """Decode consumes exactly one supplied token per request; no padding rows."""
     count = len(batch.request_ids)
     if not count or count > min(runtime.max_batch_size, runtime.max_num_batched_tokens):
@@ -383,8 +421,12 @@ def decode_requests(batch, config, runtime, groups):
         raise ValueError("decode requires one partition and grouped page table per request")
     _validate_dp_capacity(batch.cache_partitions, (1 for _ in range(count)), phase="decode",
                           dp_size=groups[0].num_partitions)
-    pages = validate_page_tables(batch.block_ids_by_group, batch.cache_partitions, ends, groups,
-                                 defer_ownership=True)
+    pages = (
+        validate_page_tables(batch.block_ids_by_group, batch.cache_partitions, ends, groups,
+                             defer_ownership=True)
+        if validate_pages
+        else batch.block_ids_by_group
+    )
     return [(key, partition, end - 1, token, table)
             for key, partition, end, token, table in zip(
                 batch.request_ids, batch.cache_partitions, ends, ids, pages)]
@@ -571,6 +613,7 @@ class V41ModelRunner:
         self._in_flight_prefills = 0
         self._in_flight_prefill_slots: set[int] = set()
         self._committed_upper_bounds: dict[str, int] = {}
+        self._deferred_resets: list[tuple[object, object]] = []
         self._plans = None
 
     def preflight(self):
@@ -653,6 +696,9 @@ class V41ModelRunner:
         self._wait_for_in_flight_decodes()
         if self.closed:
             return
+        deferred = getattr(self, "_deferred_resets", None)
+        if deferred is not None:
+            deferred.clear()
         if self.resources is not None:
             self.bindings.close(self.resources)
             self.resources = None
@@ -676,11 +722,67 @@ class V41ModelRunner:
             self.bindings.reset_request(self.resources, key, owner)
             self.resources.release_request(key)
 
+    def _reset_request_device_only(self, key, owner):
+        with profile_span('v41.V41ModelRunner._reset_request', cat='v41.host', level='verbose'):
+            self.bindings.reset_request(self.resources, key, owner)
+
+    def _flush_deferred_resets_locked(self) -> bool:
+        """Complete quarantined slot resets once the decode pipeline is idle.
+
+        Returns True if ``bindings.wait(self.resources)`` was executed.
+        """
+        deferred = getattr(self, "_deferred_resets", None)
+        if not deferred:
+            return False
+        if self.failed or self.closed or self.resources is None or getattr(self.resources, "failed", False):
+            return False
+        ledger = self.ledger
+        if ledger is None:
+            deferred.clear()
+            return False
+        while self._in_flight_decodes > 0:
+            self._decode_cond.wait()
+        if (
+            not deferred
+            or self.failed
+            or self.closed
+            or self.resources is None
+            or getattr(self.resources, "failed", False)
+            or self.ledger is None
+        ):
+            return False
+        ledger = self.ledger
+        try:
+            with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                self.bindings.wait(self.resources)
+        except Exception as exc:
+            self.failed = True
+            if self.resources is not None:
+                self.resources.failed = True
+            ledger.poisoned = True
+            if not isinstance(exc, ExecutorFatalError):
+                raise ExecutorFatalError(f"V4.1 deferred reset wait failed: {exc}") from exc
+            raise
+        while deferred:
+            key, owner = deferred[0]
+            try:
+                ledger.finish_deferred_reset(key, owner, self._reset_request_device_only)
+            except Exception as exc:
+                self.failed = True
+                if self.resources is not None:
+                    self.resources.failed = True
+                if not isinstance(exc, ExecutorFatalError):
+                    raise ExecutorFatalError(f"V4.1 deferred slot reset failed: {exc}") from exc
+                raise
+            deferred.pop(0)
+        return True
+
     def run_prefill(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
+                self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 requests = prefill_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
                 hits = batch.prefix_cache_hit_tokens
@@ -783,6 +885,7 @@ class V41ModelRunner:
                     raise RuntimeError(
                         f"V4.1 prefill buffer_slot {prepared.buffer_slot} is already in flight"
                     )
+                self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 new_requests = tuple(
                     item[0] for item in prepared.requests if item[0] not in ledger.owners
@@ -872,6 +975,7 @@ class V41ModelRunner:
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
+                self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 new_requests = tuple(
                     item[0] for item in prepared.requests if item[0] not in ledger.owners
@@ -999,6 +1103,7 @@ class V41ModelRunner:
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
+                self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
                 sampling = {}
@@ -1016,13 +1121,49 @@ class V41ModelRunner:
                 return
             live_targets = [rid for rid in dict.fromkeys(request_ids) if rid in self.ledger.owners]
             if not live_targets:
+                if self._in_flight_decodes == 0:
+                    self._flush_deferred_resets_locked()
                 return
-            while self._in_flight_decodes > 0:
+            # Wait only for in-flight decode steps that actually reference the finishing requests.
+            while any(rid in self.ledger._in_flight_request_ids() for rid in live_targets):
                 self._decode_cond.wait()
-            with profile_span("v41.wait", cat="v41.host", level="verbose"):
-                self.bindings.wait(self.resources)
-            self.ledger.release(live_targets, self._reset_request)
+            live_targets = [rid for rid in live_targets if rid in self.ledger.owners]
             bounds = getattr(self, "_committed_upper_bounds", None)
+            if not live_targets:
+                if self._in_flight_decodes == 0:
+                    self._flush_deferred_resets_locked()
+                return
+            if self._in_flight_decodes > 0:
+                # Unrelated decode steps are still in flight: detach KV page ownership and
+                # Engram host history immediately so ZOS overlap continues unbroken, and
+                # quarantine the device state slots until the next idle/prefill boundary.
+                detached = self.ledger.detach_for_deferred_reset(live_targets)
+                deferred = getattr(self, "_deferred_resets", None)
+                if deferred is None:
+                    deferred = []
+                    self._deferred_resets = deferred
+                for key, owner in detached:
+                    if self.resources is not None:
+                        self.resources.release_request(key)
+                    deferred.append((key, owner))
+                if bounds is not None:
+                    for rid in live_targets:
+                        bounds.pop(rid, None)
+                return
+            waited = self._flush_deferred_resets_locked()
+            if not waited:
+                try:
+                    with profile_span("v41.wait", cat="v41.host", level="verbose"):
+                        self.bindings.wait(self.resources)
+                except Exception as exc:
+                    self.failed = True
+                    if self.resources is not None:
+                        self.resources.failed = True
+                    self.ledger.poisoned = True
+                    if not isinstance(exc, ExecutorFatalError):
+                        raise ExecutorFatalError(f"V4.1 release wait failed: {exc}") from exc
+                    raise
+            self.ledger.release(live_targets, self._reset_request)
             if bounds is not None:
                 for rid in live_targets:
                     bounds.pop(rid, None)
@@ -1109,6 +1250,7 @@ class V41ModelRunner:
             ends,
             self.bindings.cache_groups,
             defer_ownership=True,
+            previous_pages=[ledger.owners[k].pages for k, _, _, _, _ in rebased_requests],
         )
         return tuple(rebased_requests), MappingProxyType(rebased_drafts)
 
@@ -1146,13 +1288,18 @@ class V41ModelRunner:
                         f"DSpark decode buffer_slot {buffer_slot} is still in flight"
                     )
                 ledger = self._request_ledger()
-                requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
+                raw_requests = decode_requests(
+                    batch, model.config, self.runtime, self.bindings.cache_groups,
+                    validate_pages=False,
+                )
                 planned_drafts = {}
                 predecessor_upper_bounds: dict[str, int] = {}
                 committed_bounds = getattr(self, "_committed_upper_bounds", {})
                 ends = []
-                for key, _, start, _, _ in requests:
+                previous_pages = []
+                for key, _, start, _, _ in raw_requests:
                     owner = self._dspark_decode_owner(ledger, key)
+                    previous_pages.append(owner.pages)
                     max_advance = ledger._in_flight_max_advance(key)
                     upper_bound = max(
                         owner.length + max_advance,
@@ -1165,11 +1312,16 @@ class V41ModelRunner:
                              if min_anchor + DSPARK_SPECULATIVE_TOKENS < ledger.max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
                     ends.append(min(ledger.max_seq_len, start + 1 + count))
-                validate_page_tables(
+                validated_pages = validate_page_tables(
                     batch.block_ids_by_group, batch.cache_partitions,
                     ends,
                     self.bindings.cache_groups,
                     defer_ownership=True,
+                    previous_pages=previous_pages,
+                )
+                requests = tuple(
+                    (key, partition, start, token, pages)
+                    for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages)
                 )
                 ranks, rows, bound_args = self.resources.prepare_dspark_decode(
                     model=model, batch=batch, buffer_slot=buffer_slot, async_mode=True,
@@ -1177,7 +1329,7 @@ class V41ModelRunner:
                 return V41PreparedDecode(
                     buffer_slot=buffer_slot,
                     request_ids=tuple(batch.request_ids),
-                    requests=tuple(requests),
+                    requests=requests,
                     planned_drafts=MappingProxyType(planned_drafts),
                     request_ranks=ranks,
                     request_rows=rows,
@@ -1304,6 +1456,7 @@ class V41ModelRunner:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
             self._wait_for_in_flight_decodes()
             with self._lock:
+                self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 requests, planned_drafts = self._resolve_prepared_decode_plan(
                     ledger, prepared, optimistic=False,
@@ -1356,6 +1509,7 @@ class V41ModelRunner:
         with self._decode_cond:
             while self._in_flight_decodes:
                 self._decode_cond.wait()
+            self._flush_deferred_resets_locked()
             ledger = self._request_ledger()
             requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
             planned_drafts = {}
