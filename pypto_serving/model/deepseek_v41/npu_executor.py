@@ -162,10 +162,12 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
                  pypto_build_dir=None, bindings=None,
                  lm_head_tp_size: int | None = None,
                  dspark_lowering_provider: DSparkLoweringProvider | None = None,
-                 cache_offload_factory=None):
+                 cache_offload_factory=None, runner_extension_factory=None):
         super().__init__(kv_cache_manager)
         if platform != "a5":
             raise ValueError("V4.1 M0 currently requires the A5 platform")
+        if cache_offload_factory is not None and runner_extension_factory is not None:
+            raise ValueError("V4.1 PD and DDR offload cannot share an executor")
         self.device_ids = tuple(device_ids)
         self.bindings = bindings
         self.lm_head_tp_size = lm_head_tp_size
@@ -176,6 +178,8 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         self.dspark_lowering_provider = dspark_lowering_provider
         self.cache_offload_factory = cache_offload_factory
         self._cache_offload = None
+        self.runner_extension_factory = runner_extension_factory
+        self._pd_extensions = {}
 
     def register_model(self, model_id, record):
         if model_id in self.runners:
@@ -221,15 +225,26 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         )
         build_options = BuildOptions(self.platform, self.pypto_build_dir)
         if self.cache_offload_factory is not None:
-            from .cache_offload import HISTORY_BACKINGS
+            from .cache_pools import HISTORY_BACKINGS
 
             build_options = replace(build_options, exportable_cache_fields=frozenset(HISTORY_BACKINGS))
         runner = V41ModelRunner(
             plan, bindings, device_ids=self.device_ids, runtime=record.runtime, build_options=build_options,
         )
+        extension = None
         try:
+            if self.runner_extension_factory is not None:
+                extension = self.runner_extension_factory(runner=runner)
+                self._pd_extensions[model_id] = extension
+                runner.build_options = replace(
+                    build_options,
+                    exportable_cache_fields=extension.exportable_cache_fields,
+                    chip_service_factories=extension.chip_service_factories(),
+                )
             pages = runner.preflight()
-            if self.cache_offload_factory is not None:
+            if extension is not None:
+                extension.transfer.worker_ready()
+            elif self.cache_offload_factory is not None:
                 self._cache_offload = self.cache_offload_factory(runner=runner)
         except Exception:
             if not runner.closed:
@@ -243,7 +258,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return pages
 
     def runtime_extensions(self):
-        return () if self._cache_offload is None else (self._cache_offload,)
+        return tuple(self._pd_extensions.values()) if self._cache_offload is None else (self._cache_offload,)
 
     def lookup_embeddings(self, model, token_ids):
         return self.runners[model.config.model_id].lookup_embeddings(token_ids)
@@ -392,9 +407,12 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         sampled_token_ids,
         sampling_params=None,
     ) -> None:
-        self.runners[model.config.model_id].finalize_prefill(
-            request_ids, sampled_token_ids, sampling_params,
-        )
+        model_id = model.config.model_id
+        extension = self._pd_extensions.get(model_id)
+        if extension is not None:
+            extension.prefill_complete(request_ids)
+        else:
+            self.runners[model_id].finalize_prefill(request_ids, sampled_token_ids, sampling_params)
 
     def run_decode(self, model, batch):
         runner = self.runners[model.config.model_id]
@@ -403,6 +421,10 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         return runner.run_decode(model, batch)
 
     def release_finished_requests(self, request_ids):
+        if self._pd_extensions:
+            request_ids = tuple(request_ids)
+            for extension in self._pd_extensions.values():
+                extension.retire(request_ids)
         for runner in self.runners.values():
             runner.release_finished_requests(request_ids)
 
@@ -410,7 +432,10 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         if self._cache_offload is not None:
             self._cache_offload.close()
             self._cache_offload = None
+        for extension in self._pd_extensions.values():
+            extension.transfer.close()
         for runner in (*self.runners.values(), *self._failed_runners):
             runner.close()
+        self._pd_extensions.clear()
         self.runners.clear()
         self._failed_runners.clear()

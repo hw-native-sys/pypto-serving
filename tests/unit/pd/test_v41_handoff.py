@@ -1,0 +1,378 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+import ctypes as ct
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+import torch
+from msgspec.structs import replace as revise
+
+from pypto_serving.model.deepseek_v41.dspark_resources import (
+    DSPARK_DRAFT_WINDOW, DSparkResourceLayout, allocate_dspark_host_resources,
+)
+from pypto_serving.model.deepseek_v41.engram import HostEngram
+from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, plan_decode_cache_pools
+from pypto_serving.model.deepseek_v41.pd import V41Adapter, V41Extension, cache_regions
+from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkCache, V41ResidentResources
+from pypto_serving.model.deepseek_v41.task_args import RequestLedger, build_cache_groups
+from pypto_serving.pd import a5_fabric
+from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, NativeFabric
+from pypto_serving.pd.a5_owner import source_data_pids
+from pypto_serving.pd.integration import Chunk
+from pypto_serving.pd.planner import plan_chunk
+from pypto_serving.pd.protocol import Binding, Continuation, Copy, Node, Placement, Topology, digest
+from pypto_serving.pd.service import Service
+from pypto_serving.pd.transfer import Region, TransferError
+from pypto_serving.pd.worker import Services, WorkerSettings
+from pypto_serving.serving.memory.kv_cache import KvCacheManager
+
+
+@pytest.mark.parametrize("ranks,k,prefix,ddr,provider,error", [
+    (4, 0, False, 0, "fabric_v2", None),
+    (4, 3, False, 0, "fabric_v2", None),
+    (8, 3, False, 0, "fabric_v2", None),
+    (4, 5, False, 0, "fabric_v2", "K3"),
+    (4, 3, True, 0, "fabric_v2", "Prefix"),
+    (4, 3, False, 1, "fabric_v2", "offload"),
+    (4, 3, False, 0, "mooncake", "fabric_v2"),
+])
+def test_v41_pd_deployment(ranks, k, prefix, ddr, provider, error):
+    runtime = SimpleNamespace(num_speculative_tokens=k, kv_offload_bytes=ddr)
+    engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
+                             runtime_config=runtime, enable_prefix_cache=prefix)
+    for role in ("prefill", "decode"):
+        with pytest.raises(ValueError, match=error) if error else nullcontext():
+            assert V41Adapter.deployment(engine, SimpleNamespace(provider=provider), role) == (k, {})
+
+
+def test_prefill_only_publishes_terminal_state_and_drains_before_runner_close():
+    executor = DeepSeekV41PyptoExecutor(device_ids=range(4))
+    runner = executor.runners["m"] = Mock()
+    runner.plan.placement.dp_size = 4
+    runner.ledger.owners = {"r": SimpleNamespace(length=1024, prompt_length=1025, slot=2)}
+    settings = WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="prefill")
+    ext = executor._pd_extensions["m"] = V41Extension(settings=settings, runner=runner)
+    model = SimpleNamespace(config=SimpleNamespace(model_id="m"))
+    executor.finalize_prefill(model, ("r",), (7,))
+    with pytest.raises(ValueError, match="terminal"):
+        ext.source_state("r")
+    runner.ledger.owners["r"].length = 1025
+    executor.finalize_prefill(model, ("r",), (7,))
+    assert ext.source_state("r") == {"compressor": 2}
+    runner.finalize_prefill.assert_not_called()
+    ext.transfer.uncertain = True
+    with pytest.raises(RuntimeError, match="drained"):
+        executor.close()
+    runner.close.assert_not_called()
+    ext.transfer.uncertain = False
+    executor.close()
+    runner.close.assert_called_once()
+
+
+def geometry(slots):
+    modes = {3: "c2a_full", 9: "c2a_full", 15: "c2a_full", 21: "c1a_full"}
+    layers = tuple(SimpleNamespace(layer_id=i, mode=modes.get(i, "swa"),
+                                   kv_source=i if i in modes else -1,
+                                   index_source=i if i in modes else -1) for i in range(40))
+    groups = build_cache_groups(layers, 2048, dp_size=4, request_slots=slots)
+    abi = SimpleNamespace(EP_SIZE=4, N_LAYERS=40, KV_SOURCE_COUNT=4, C2A_SOURCE_COUNT=3,
+                          INDEX_SOURCE_COUNT=4, BLOCK_SIZE=128, WINDOW_CACHE_BYTES=528,
+                          COMPRESSED_CACHE_BYTES=512, HEAD_DIM=512, INDEX_DIM=128,
+                          INDEX_CACHE_GROUP=32, STATE_CAPACITY=2, STATE_WIDTH=1024,
+                          C2A_STORAGE_ROWS=64, C1A_STORAGE_ROWS=128, COMPRESSED_POOL_UNIT_ROWS=64)
+    plan = plan_decode_cache_pools(layers, groups, max_seq_len=2048, primary_num_blocks=3 * slots,
+                                   request_slots=slots, abi=abi)
+    return groups, cache_regions(plan, groups)
+
+
+@pytest.mark.parametrize("k3", (False, True))
+@pytest.mark.parametrize("length,window_pages", [(1025, 2), (1152, 1)])
+def test_v41_plans_cover_index_scale_and_terminal_state(k3, length, window_pages):
+    p_groups, p = geometry(1)
+    d_groups, d = geometry(2)
+    assert d["c1a_kv"].offset == p["c1a_kv"].offset * 33 // 17
+    assert (p["c2a_index"].geometry.rows, p["c1a_index"].geometry.rows) == (64, 128)
+    source, destination = region_geometry(p, k3, 2), region_geometry(d, k3, 3)
+    adapter, topology = V41Adapter(), Topology.for_tp(4, 1)
+    prefill, decode = (Node(name, role, name, adapter.contract("m", geo), name, topology, "fabric_v2")
+                       for name, role, geo in (("p", "prefill", source), ("d", "decode", destination)))
+    binding = Binding.create(prefill, decode, {})
+    request = binding.request
+    if k3:
+        assert not prefill.compatible(revise(decode, contract=adapter.contract("m", destination[:-1])))
+    cache = KvCacheManager(enable_prefix_cache=False)
+    cache.init_groups(d_groups, max_batch_size=8, primary_num_blocks=6)
+    config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=8, provider="fabric_v2")
+    core = SimpleNamespace(kv_cache_manager=cache, is_ready=lambda: True)
+    service = Service(config, SimpleNamespace(node_id="d"), "decode", adapter, core, None)
+    service.node, service.geometry = decode, destination
+    entry = service.register_http(binding, {})
+    entry.continuation = Continuation(tuple(range(length)), {"max_new_tokens": 3}, None, None)
+    entry.normalized_digest = digest(entry.continuation)
+    entry.prefix = adapter.prefix_spec(entry.continuation.tokens, cache)
+    entry.reservation = cache.reserve_group_cache(request, request, length + 3, prompt_token_count=length)
+    entry.state_slots = {"compressor": 1}
+    placement = Placement(request, 0, entry.reservation.partition,
+                          entry.reservation.block_ids_by_group, entry.state_slots)
+
+    def validate(plan):
+        service.validate_plan(entry, plan, source, 0, topology)
+
+    for number, start, end in ((0, 0, 1024), (1, 1024, length)):
+        final = end == length
+        pages = tuple(range((end + 127) // 128))
+        tables = {"window": (0, 1, 2), "c2a": pages, "c1a": pages}
+        chunk = Chunk(request, number, start, end, final, 7 if final else None, tables, 3, {"compressor": 0})
+        plan = plan_chunk(binding, chunk, placement, prefill.contract, p_groups, source, destination, 0,
+                          ((3, placement.partition),), entry.normalized_digest, {})
+        validate(plan)
+        expected = {"c1a_kv", "c1a_index", "c1a_scale"}
+        if end // 2 > start // 2:
+            expected.update(("c2a_kv", "c2a_index", "c2a_scale"))
+        if not final:
+            with pytest.raises(ValueError, match="cover"):
+                validate(revise(plan, copies=tuple(c for c in plan.copies if c.component != "c2a_scale")))
+        else:
+            expected.update(("window", "compressor"))
+            assert plan.valid_from == {"window": (length - 128) // 128 * 128}
+            size = sum(c.length for c in plan.copies if c.component == "window")
+            assert size == window_pages * 40 * p["window"].geometry.page_bytes
+        if final and k3:
+            expected.add(DSPARK_DRAFT_WINDOW)
+            draft = [c for c in plan.copies if c.component == DSPARK_DRAFT_WINDOW]
+            size = 198 * 1024
+            assert [(c.source_offset, c.destination_offset, c.length) for c in draft] == [
+                (i * 2 * size, (i * 3 + 1) * size, size) for i in range(3)]
+            first = draft[0]
+            for copies in (tuple(c for c in plan.copies if c is not first), plan.copies + (first,),
+                           tuple(revise(c, destination_offset=0) if c is first else c for c in plan.copies)):
+                with pytest.raises(ValueError):
+                    validate(revise(plan, copies=copies))
+        assert {c.component for c in plan.copies} == expected
+        entry.end, entry.chunk = end, number + 1
+
+
+def region_geometry(regions, k3, slots):
+    runner = Mock()
+    runner.plan.placement.dp_size = 4
+    runner.runtime.num_speculative_tokens = 3 if k3 else 0
+    runner.resources.dspark_cache.window_cache = Mock(shape=(4, 3, slots * 3, 128, 1, 528),
+                                                       shards=(Mock(dtype=torch.uint8),))
+    ext = V41Extension(settings=WorkerSettings("boot", "host", "fabric_v2", 8, 2), runner=runner)
+    ext.region_specs = regions
+    with ext.transfer.pool:
+        assert (DSPARK_DRAFT_WINDOW in ext.exportable_cache_fields) == k3
+        return ext.geometry()
+
+
+def test_v41_exported_draft_reset_covers_one_slot_per_layer():
+    cache = ResidentDSparkCache.__new__(ResidentDSparkCache)
+    cache.worker = Mock()
+    shard = SimpleNamespace(data_ptr=1024)
+    cache.window_cache = SimpleNamespace(shards=(None, shard), worker_ids=(4, 6))
+    zeros = torch.zeros((3, 128, 1, 528), dtype=torch.uint8)
+    cache.clear_slot(1, 2, zeros)
+    size = 198 * 1024
+    assert cache.worker.copy_to.call_args_list == [
+        call(shard.data_ptr, zeros.data_ptr(), size, dst_offset=(layer * 16 + 2) * size, worker_id=6)
+        for layer in range(3)
+    ]
+
+
+@pytest.fixture(params=[0, 3], ids=["K0", "K3"])
+def decoder(request):
+    k = request.param
+    plan = SimpleNamespace(placement=SimpleNamespace(dp_size=4, ep_size=4), layers=())
+    bindings = Mock(cache_groups=geometry(2)[0])
+    runtime = SimpleNamespace(num_speculative_tokens=k, chip_runtime="host_build_graph")
+    runner = V41ModelRunner(plan, bindings, device_ids=range(4), runtime=runtime)
+    runner.ledger = RequestLedger(max_requests=2, max_seq_len=2048, partitions=4, sliding_groups=("window",))
+    resources = runner.resources = V41ResidentResources.__new__(V41ResidentResources)
+    engram = HostEngram.__new__(HostEngram)
+    engram.history, engram.raw_history, engram.history_offsets = {}, {}, {}
+    engram.layout, engram.token_map = SimpleNamespace(max_ngram_size=4), torch.arange(2048, 0, -1)
+    resources.engram_host = Mock(host=engram)
+    runner.ledger.reserve_import("other", 3, 1)
+    if k:
+        layout = DSparkResourceLayout(dp_size=4, max_seq_len=2048, vocab_size=2048)
+        resources.dspark_host_resources = allocate_dspark_host_resources(layout)
+        resources.dspark_programs, resources.dspark_buffers = {"decode": object()}, None
+    settings = WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="decode")
+    ext = V41Extension(settings=settings, runner=runner)
+    yield ext
+    ext.transfer.close()
+
+
+def test_v41_import_reservation_and_reset(decoder):
+    runner = decoder.runner
+    ledger = runner.ledger
+    if decoder.use_dspark:
+        retired = ledger.reserve_import("retired", 3, 128)
+        runner._deferred_resets.extend(ledger.detach_for_deferred_reset(("retired",)))
+    host_only = Services((decoder,), None).is_host_only_command("reserve_state")
+    assert host_only == (runner.runtime.num_speculative_tokens == 0)
+    request = dict(request="r", partition=3, prompt_len=1025)
+    assert decoder.handle("reserve_state", request) == {"compressor": 1}
+    if decoder.use_dspark:
+        assert runner.bindings.reset_request.call_args_list == [
+            call(runner.resources, "retired", retired), call(runner.resources, "r", ledger.owners["r"])]
+    else:
+        runner.bindings.reset_request.assert_not_called()
+    with pytest.raises(ValueError, match="invalid V4.1 state reservation"):
+        decoder.handle("reserve_state", request)
+    assert decoder.handle("reserve_state", dict(request, request="next")) == {"capacity_exhausted": True}
+
+
+def test_v41_import_continues_from_the_received_slot(decoder):
+    runner = decoder.runner
+    ledger, engram = runner.ledger, runner.resources.engram_host.host
+    decoder.handle("reserve_state", dict(request="r", partition=3, prompt_len=1025))
+    owner = ledger.owners["r"]
+    pages = {"window": (1, 2, 3), "c2a": tuple(range(9)), "c1a": tuple(range(9))}
+    args = ("r", 3, 1025, 104, pages)
+    with pytest.raises(ValueError, match="completed prefill"):
+        ledger.begin_decode((args,))
+    with pytest.raises(ValueError, match="pending imported"):
+        ledger.begin_prefill((("r", 3, 0, (10,), 1025, pages),))
+    payload = dict(request="r", tokens=tuple(range(1025)), pages=pages, hit=0, first_token=104)
+    with pytest.raises(ValueError, match="invalid imported"):
+        decoder.handle("commit_state", dict(payload, hit=128))
+    assert not engram.history
+    decoder.handle("commit_state", payload)
+    assert engram.engram_history_row("r", 1025) == [1024, 1023, 1022]
+    assert engram.history["r"].tolist() == [1026, 1025, 1024]
+    if decoder.use_dspark:
+        assert runner._dspark_decode_owner(ledger, "r").anchor_token == 104
+        state = runner.resources.dspark_host_resources.state
+        assert state.tokens[3, 1, 0].item() == 104 and not state.tokens[3, 0].any()
+    for conflict in ({"window": (1,)}, {"window": (4,), "c1a": (8,)}):
+        with pytest.raises(ValueError, match="another live request"):
+            ledger.commit_import("other", (1,), conflict, 0)
+    step = ledger.begin_decode((args,))
+    assert step.positions == (1025,) and step.token_ids == (104,) and step.requests[0].state_slot == 1
+    ledger.commit(step)
+    decoder.handle("discard_state", "r")
+    ledger.commit_import("other", (1,), {"window": (1,), "c1a": (8,)}, 0)
+    new = ledger.reserve_import("next", 3, 129)
+    assert new.slot == owner.slot and new.generation > owner.generation
+
+
+def test_fabric_sender_pids_are_consistent_per_rank():
+    regions = (Region("p", 0, "kv", 512, {"data_pid": 100}),
+               Region("p", 1, "kv", 512, {"data_pid": 200}))
+    assert source_data_pids(regions) == (100, 200)
+    with pytest.raises(ValueError, match="inconsistent"):
+        source_data_pids((*regions, Region("p", 1, "state", 512, {"data_pid": 300})))
+
+
+def test_fabric_channel_gates_after_an_unknown_reply():
+    connection = Mock()
+    connection.poll.return_value = False
+    channel = FabricChannel(connection, 0, "Fabric")
+    with pytest.raises(TransferError, match="timed out") as error:
+        channel.call("write")
+    assert error.value.uncertain
+    with pytest.raises(TransferError, match="gated"):
+        channel.call("stop")
+    connection.send.assert_called_once_with(("write", {}))
+
+
+@pytest.mark.parametrize("allocate", [False, True], ids=["import", "allocate"])
+@pytest.mark.parametrize("incomplete", [False, True], ids=["retired", "incomplete"])
+def test_fabric_initialization_failure_retains_unconfirmed_mapping(monkeypatch, allocate, incomplete):
+    def fail(*args):
+        if incomplete:
+            ct.cast(args[-1], ct.POINTER(ct.c_void_p))[0] = 123
+        return 17
+
+    native = NativeFabric.__new__(NativeFabric)
+    native.descriptor_size, native.failed_mapping = 8, None
+    operation = Mock(side_effect=fail)
+    setattr(native, "allocate" if allocate else "map", operation)
+    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: native)
+    attempt, value = (FabricOwner().allocate, 64) if allocate else (native.import_region, bytes(8))
+    with pytest.raises(TransferError, match="returned 17") as error:
+        attempt(value)
+    assert error.value.uncertain == incomplete
+    if incomplete:
+        assert native.failed_mapping.value == 123
+        with pytest.raises(TransferError, match="rollback is unconfirmed"):
+            attempt(value)
+    operation.assert_called_once()
+
+
+@pytest.mark.parametrize("stop_error", [None, "finalize failed"])
+def test_fabric_data_retirement_retries_only_the_join(stop_error):
+    sender = a5_fabric.FabricDataProcess.__new__(a5_fabric.FabricDataProcess)
+    sender.channel = Mock(uncertain=False)
+    sender.stop_acknowledged, sender.stop_error = False, None
+    if stop_error:
+        sender.channel.call.side_effect = TransferError(stop_error, uncertain=True)
+    process = sender.process = Mock(pid=1, exitcode=0)
+    process.is_alive.side_effect = [True, False]
+    with pytest.raises(TransferError, match=stop_error or "did not retire") as error:
+        sender.close()
+    assert error.value.uncertain
+    with pytest.raises(TransferError, match=stop_error) if stop_error else nullcontext():
+        sender.close()
+    sender.channel.call.assert_called_once_with("stop")
+    process.close.assert_called_once()
+
+
+@pytest.fixture
+def acl(monkeypatch):
+    runtime = Mock()
+    runtime.aclInit.return_value = runtime.aclFinalize.return_value = 0
+    runtime.aclrtSetDevice.return_value = runtime.aclrtDeviceGetBareTgid.return_value = 0
+    runtime.fabric.unmap.return_value = 0
+    runtime.fabric.close.side_effect = lambda maps: NativeFabric.close(runtime.fabric, maps)
+    monkeypatch.setattr(a5_fabric.ct, "CDLL", lambda _: runtime)
+    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: runtime.fabric)
+    return runtime
+
+
+def test_fabric_acl_startup_failure_reports_cleanup(acl):
+    acl.aclrtSetDevice.return_value, acl.aclFinalize.return_value = 17, 31
+    with pytest.raises(TransferError, match="set Fabric device returned 17.*finalize Fabric ACL returned 31"):
+        FabricStore(0, 5)
+
+
+@pytest.mark.parametrize("status", [0, 17])
+def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(acl, status):
+    store = FabricStore(0, 5)
+    acl.fabric.import_region.side_effect = [(4096, 512, "source"), (8192, 512, "destination")]
+    acl.fabric.copy.return_value = status
+    store.prepare((Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32}),))
+    store.install((Region("d", 0, "kv", 256, {"fabric": b"d0", "offset": 0}),
+                   Region("d", 1, "kv", 256, {"fabric": b"d1", "offset": 64})))
+    for invalid in (Copy("kv", 1, 1, 0, 0, 64), Copy("kv", 0, 1, 0, 224, 64)):
+        with pytest.raises(ValueError):
+            store.write("d", (invalid,))
+    acl.fabric.copy.assert_not_called()
+    copies = (Copy("kv", 0, 1, 32, 0, 64),) * 2
+    if status:
+        with pytest.raises(TransferError, match="returned 17") as error:
+            store.write("d", copies)
+        assert error.value.uncertain and store.target_maps[b"d1"][2] == "destination"
+        with pytest.raises(TransferError, match="still holds target mappings"):
+            store.stop()
+        acl.fabric.unmap.assert_not_called()
+        acl.aclFinalize.assert_not_called()
+    else:
+        assert store.write("d", copies)["executor_device"] == 5
+        store.stop()
+        assert acl.fabric.unmap.call_args_list == [call("destination"), call("source")]
+        assert acl.mock_calls[-1] == call.aclFinalize()
+    assert acl.fabric.import_region.call_args_list == [call(b"p0"), call(b"d1")]
+    ranges, count = acl.fabric.copy.call_args.args
+    assert count == 2
+    assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
