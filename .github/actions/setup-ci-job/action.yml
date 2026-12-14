@@ -323,11 +323,17 @@ runs:
         pypto_commit="$PYPTO_REVISION"
         if [ "$PYPTO_REVISION" = HEAD ] || ! git -C "$PYPTO_SRC" cat-file -e "${PYPTO_REVISION}^{commit}" 2>/dev/null; then
           if ! retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION"; then
-            echo "Cached pypto fetch failed — reinitializing $PYPTO_SRC"
+            echo "Cached pypto fetch failed — retrying in a fresh staging checkout"
+            staging="${PYPTO_SRC}.staging.$$"
+            rm -rf "$staging"
+            git init -q "$staging"
+            git -C "$staging" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
+            if ! retry git -C "$staging" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION"; then
+              rm -rf "$staging"
+              exit 1
+            fi
             rm -rf "$PYPTO_SRC"
-            git init -q "$PYPTO_SRC"
-            git -C "$PYPTO_SRC" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
-            retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION" || exit 1
+            mv "$staging" "$PYPTO_SRC"
           fi
           pypto_commit=FETCH_HEAD
         fi
