@@ -315,11 +315,20 @@ runs:
           git init -q "$PYPTO_SRC"
           git -C "$PYPTO_SRC" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
         else
+          # Remove stale git lock files (e.g. shallow.lock, index.lock, config.lock)
+          # left behind if a previous job on this runner was cancelled mid-fetch.
+          find "$PYPTO_SRC/.git" -name '*.lock' -type f -delete
           git -C "$PYPTO_SRC" remote set-url origin "https://github.com/$PYPTO_REPOSITORY.git"
         fi
         pypto_commit="$PYPTO_REVISION"
         if [ "$PYPTO_REVISION" = HEAD ] || ! git -C "$PYPTO_SRC" cat-file -e "${PYPTO_REVISION}^{commit}" 2>/dev/null; then
-          retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION" || exit 1
+          if ! retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION"; then
+            echo "Cached pypto fetch failed — reinitializing $PYPTO_SRC"
+            rm -rf "$PYPTO_SRC"
+            git init -q "$PYPTO_SRC"
+            git -C "$PYPTO_SRC" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
+            retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION" || exit 1
+          fi
           pypto_commit=FETCH_HEAD
         fi
         git -C "$PYPTO_SRC" reset --hard "$pypto_commit"

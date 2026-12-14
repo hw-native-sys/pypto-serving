@@ -154,7 +154,7 @@ def precompile_dspark_programs(
         device_ids=device_ids,
         pypto_build_dir=None,
     )
-    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
+    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True, warmup=True)
     speculative = num_speculative_tokens > 0
     modules = load_dspark_kernel_modules(kernel_dir, layout, speculative=speculative)
     targets = _dspark_compile_targets(
