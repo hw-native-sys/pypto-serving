@@ -266,11 +266,18 @@ class DSparkHostResources:
 
     def __post_init__(self) -> None:
         if not self.decode_slots:
+            slot_workspace = dict(self.decode_workspace)
+            for name in _DSPARK_PER_STEP_WORKSPACE_KEYS:
+                if name in slot_workspace:
+                    slot_workspace[name] = slot_workspace[name].clone().share_memory_()
             slot0 = DSparkDecodeSlotBuffers(
-                slot_ids=self.state.slot_ids,
-                generations=self.state.generations,
-                workspace=self.decode_workspace,
-                cache_tables=self.cache_tables,
+                slot_ids=self.state.slot_ids.clone().share_memory_(),
+                generations=self.state.generations.clone().share_memory_(),
+                workspace=slot_workspace,
+                cache_tables={
+                    key: value.clone().share_memory_()
+                    for key, value in self.cache_tables.items()
+                },
             )
             self.decode_slots = (slot0,)
 
@@ -493,15 +500,8 @@ def allocate_dspark_host_resources(
         return tables
 
     cache_tables = _alloc_cache_tables()
-    decode_slots: list[DSparkDecodeSlotBuffers] = [
-        DSparkDecodeSlotBuffers(
-            slot_ids=state.slot_ids,
-            generations=state.generations,
-            workspace=decode,
-            cache_tables=cache_tables,
-        )
-    ]
-    for _slot_index in range(1, pipeline_slots):
+    decode_slots: list[DSparkDecodeSlotBuffers] = []
+    for _slot_index in range(pipeline_slots):
         slot_ids = _shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"])
         slot_ids.fill_(-1)
         generations = _shared(layout.state_shapes["generations"], layout.state_dtypes["generations"])
@@ -561,11 +561,34 @@ def validate_resource_mapping(resources: DSparkHostResources, phase: str = "deco
                 raise ValueError(f"DSpark {group} tensor {name!r} violates ABI shape/dtype/shared contract")
 
 
+def _owns_state(state: DSparkHostState, resources: DSparkHostResources) -> bool:
+    if state is resources.state:
+        return True
+    base = resources.state
+    if (state.tokens is not base.tokens
+            or state.meta is not base.meta
+            or state.mtp_token_ids_pool is not base.mtp_token_ids_pool
+            or state.mtp_confidence_pool is not base.mtp_confidence_pool
+            or state.mtp_logprobs_index_pool is not base.mtp_logprobs_index_pool
+            or state.mtp_logprobs_pool is not base.mtp_logprobs_pool):
+        return False
+    return any(
+        state.slot_ids is slot.slot_ids and state.generations is slot.generations
+        for slot in resources.decode_slots
+    )
+
+
+def _owns_workspace(workspace: Mapping[str, torch.Tensor], resources: DSparkHostResources) -> bool:
+    if workspace is resources.decode_workspace:
+        return True
+    return any(workspace is slot.workspace for slot in resources.decode_slots)
+
+
 def _validate_complete_lowered(lowered: DSparkLoweredInputs, resources: DSparkHostResources) -> None:
     lowered.validate(phase="decode")
-    if lowered.state is not resources.state:
+    if not _owns_state(lowered.state, resources):
         raise ValueError("DSpark lowered state must be owned by the resident resource allocator")
-    if lowered.workspace is not resources.decode_workspace:
+    if not _owns_workspace(lowered.workspace, resources):
         raise ValueError("DSpark lowered workspace must be owned by the resident resource allocator")
     required = ("target_model", "draft_model", "markov_model", "cache_tables", "rope_tables")
     missing = [name for name in required if not getattr(lowered, name)]

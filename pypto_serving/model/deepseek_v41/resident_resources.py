@@ -15,7 +15,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -1581,16 +1581,22 @@ class V41ResidentResources:
         markov = {name: heads.full(name) for name in _MARKOV_MODEL_KEYS
                   if name in heads.tensors}
         markov["lm_head_weight"] = self.final.head_weight
-        ranks, rows = self._stage_dspark_decode(resources, batch)
-        workspace = resources.decode_workspace
-        target = self._build_dspark_target_model(resources)
+        slot_buffers = resources.decode_slot(0)
+        ranks, rows = self._stage_dspark_decode(resources, batch, buffer_slot=0)
+        workspace = slot_buffers.workspace
+        target = self._build_dspark_target_model(resources, slot_buffers=slot_buffers)
         outputs = {name: workspace[name] for name in (
             "accepted_counts", "accepted_ids", "last_sampled", "active_widths")}
         outputs["request_rows"] = rows
+        state = replace(
+            resources.state,
+            slot_ids=slot_buffers.slot_ids,
+            generations=slot_buffers.generations,
+        )
         return DSparkLoweredInputs(
-            state=resources.state, workspace=workspace, target_model=target,
+            state=state, workspace=workspace, target_model=target,
             draft_model=draft, markov_model=markov,
-            cache_tables=resources.cache_tables, rope_tables=resources.rope_tables,
+            cache_tables=slot_buffers.cache_tables, rope_tables=resources.rope_tables,
             outputs=outputs, request_ranks=ranks,
         )
 
@@ -2021,11 +2027,18 @@ class V41ResidentResources:
                 self._validate_dspark_token_row(
                     ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
                 token_ids = [int(token) for token in ids[:count].tolist()]
+                vocab_size = self.dspark_host_resources.layout.vocab_size
+                if any(token < 0 or token >= vocab_size for token in token_ids):
+                    raise ValueError(
+                        f"DSpark accepted token for {request_id!r} is outside [0, {vocab_size})"
+                    )
                 sampled_token = int(self._dspark_output_row(
                     sampled_tensor, rank=rank, row=row, kind="last_sampled"))
                 state = self.ledger.owners[request_id]
-                if state.length + count < self.ledger.max_seq_len and sampled_token < 0:
-                    raise ValueError("DSpark sampled token must be nonnegative")
+                if state.length + count < self.ledger.max_seq_len and not 0 <= sampled_token < vocab_size:
+                    raise ValueError(
+                        f"DSpark sampled token {sampled_token} for {request_id!r} is outside [0, {vocab_size})"
+                    )
                 proposed_counts.append(width - 1)
                 if state.anchor_token is not None:
                     raw_updates.append((request_id, state.length, (state.anchor_token, *token_ids[:-1])))
@@ -2096,7 +2109,7 @@ class V41ResidentResources:
         with profile_span('v41.V41ResidentResources._read_dspark_output', cat='v41.host', level='verbose'):
             if name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                 if (self.dspark_buffers is None
-                        or lowered.workspace is not self.dspark_host_resources.decode_workspace):
+                        or lowered.workspace.get(name) is not self.dspark_host_resources.decode_workspace.get(name)):
                     raise MissingCompositeInterface(
                         f"V4.1 resident decode output {name!r} has an invalid workspace binding"
                     )
@@ -2225,11 +2238,30 @@ class V41ResidentResources:
                 self._validate_dspark_token_row(
                     ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
                 token_ids = [int(token) for token in ids[:count].tolist()]
+                vocab_size = (
+                    self.dspark_host_resources.layout.vocab_size
+                    if self.dspark_host_resources is not None else None
+                )
+                if any(
+                    token < 0 or (vocab_size is not None and token >= vocab_size)
+                    for token in token_ids
+                ):
+                    raise ValueError(
+                        f"DSpark accepted token for {request_id!r} is outside [0, {vocab_size})"
+                        if vocab_size is not None
+                        else f"DSpark accepted token for {request_id!r} must be nonnegative"
+                    )
                 sampled_token = int(self._dspark_output_row(
                     sampled_tensor, rank=rank, row=row, kind="last_sampled"))
                 owner = self.ledger.owners[request_id]
-                if owner.length + count < self.ledger.max_seq_len and sampled_token < 0:
-                    raise ValueError("DSpark returned a negative anchor token")
+                if owner.length + count < self.ledger.max_seq_len and (
+                    sampled_token < 0 or (vocab_size is not None and sampled_token >= vocab_size)
+                ):
+                    raise ValueError(
+                        f"DSpark sampled token {sampled_token} for {request_id!r} is outside [0, {vocab_size})"
+                        if vocab_size is not None
+                        else "DSpark returned a negative anchor token"
+                    )
                 proposed_counts.append(width - 1)
                 if owner.anchor_token is not None:
                     raw_updates.append((request_id, owner.length, (owner.anchor_token, *token_ids[:-1])))
@@ -2283,22 +2315,6 @@ class V41ResidentResources:
                     self.dspark_buffers.reset_slot(rank, slot, generation)
                 else:
                     self.dspark_host_resources.state.reset_slot(rank, slot, generation=generation)
-                host = self.dspark_host_resources
-                released = host.state.slot_ids[rank] == slot
-                host.state.slot_ids[rank, released] = -1
-                host.state.generations[rank, released] = 0
-                host.cache_tables["draft"][rank, :, released] = -1
-                cache = getattr(self, "_dspark_table_stage_cache", None)
-                if cache is not None:
-                    entry = cache.get(id(host.cache_tables))
-                    if entry is not None:
-                        draft_state_rank = entry["draft_state"][rank]
-                        np_draft = entry["np_draft"]
-                        for row_idx, was_released in enumerate(released.tolist()):
-                            if was_released or draft_state_rank[row_idx] == slot:
-                                if not was_released:
-                                    np_draft[rank, :, row_idx] = -1
-                                draft_state_rank[row_idx] = -1
                 # Slot-owned pages can be reused after this synchronous reset:
                 # prefill overwrites the visible draft window before decode
                 # activates the new generation, so stale KV rows stay unreachable.
