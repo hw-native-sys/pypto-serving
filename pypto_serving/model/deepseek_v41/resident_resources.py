@@ -65,16 +65,91 @@ from .topology import (
 )
 
 
-def make_segment_worker(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
+def _select_disable_pgo_programs(programs, prefill_program):
+    """Return V4.1 programs that should opt out of A5 Calendar PGO.
+
+    Dynamic serving hits frequent Calendar PGO cache misses and multi-second
+    phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
+    and risks cross-rank PGO ordering divergence (simpler#3567). Disable A5
+    Calendar PGO by default for all programs; allow opting decode PGO back in
+    via PYPTO_V41_ENABLE_DECODE_PGO=1 for fixed-shape A/B runs.
+    """
+    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
+        return (prefill_program,) if prefill_program is not None else ()
+    return tuple(programs)
+
+
+def make_segment_worker(
+    programs,
+    run_config,
+    inherited_host_tensors=(),
+    *,
+    window_sources=None,
+    disable_pgo_programs=(),
+):
     """Retain both programs' communication windows as in the V4 runner.
 
     Attention waits for (epoch - 1) * 2 before publishing the next phase.
     The runtime's default reset-on-reuse policy would erase that completion
     signal and stall the second layer. Each compiled program owns its windows.
     """
+    import inspect
+
     from pypto.runtime import DistributedWorker
 
+    disable_pgo_compiled = frozenset(
+        getattr(program, "compiled", program)
+        for program in disable_pgo_programs
+        if program is not None
+    )
+
     class SegmentWorker(DistributedWorker):
+        def _register_and_start_worker(self, loaded, config):
+            if not disable_pgo_compiled:
+                super()._register_and_start_worker(loaded, config)
+                return
+            w = self._w
+            try:
+                from simpler.worker import ChipCallable
+                has_disable_pgo = "disable_pgo" in inspect.signature(w.register).parameters
+            except (ImportError, TypeError, ValueError):
+                has_disable_pgo = False
+            cfg = getattr(w, "_config", {}) or {}
+            if not (
+                has_disable_pgo
+                and getattr(w, "level", None) in (2, 3)
+                and cfg.get("platform") in ("a5", "a5sim")
+                and cfg.get("runtime") == "host_build_graph"
+            ):
+                super()._register_and_start_worker(loaded, config)
+                return
+            disabled_ccs = {
+                id(cc): name
+                for prog, chip_callables, _ in loaded
+                if prog in disable_pgo_compiled
+                for name, cc in chip_callables.items()
+                if isinstance(cc, ChipCallable)
+            }
+            if not disabled_ccs:
+                super()._register_and_start_worker(loaded, config)
+                return
+            orig_register = w.register
+
+            def _register_with_pgo_policy(target, *args, **kwargs):
+                if id(target) in disabled_ccs and "disable_pgo" not in kwargs:
+                    _LOG.info(
+                        "V4.1 disabling A5 Calendar PGO for ChipCallable %s",
+                        disabled_ccs[id(target)],
+                    )
+                    return orig_register(target, *args, disable_pgo=True, **kwargs)
+                return orig_register(target, *args, **kwargs)
+
+            w.register = _register_with_pgo_policy
+            try:
+                super()._register_and_start_worker(loaded, config)
+            finally:
+                w.register = orig_register
+
         def _reset_persistent_domains(self, orch, domains, reset_buffers):
             # Preserve checkpoint-initialized host windows when resetting epochs.
             scratch = {name: domain for name, domain in domains.items() if not domain[0][-1]}
@@ -1030,6 +1105,10 @@ class V41ResidentResources:
             worker_kwargs = {}
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
+            if worker_factory is make_segment_worker:
+                disable_pgo_programs = _select_disable_pgo_programs(programs, prefill_program)
+                if disable_pgo_programs:
+                    worker_kwargs["disable_pgo_programs"] = disable_pgo_programs
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
         _LOG.info("V4.1 distributed worker startup %.2fs", time.perf_counter() - worker_started)
