@@ -282,9 +282,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # Pin PyPTO before #3745 (ef521d9e32), which rejects the dynamic-stride
-          # InCore slice in pypto-lib@850b29f4's dspark_drafter.py:565.
-          pypto-revision: ${{ inputs.pypto-revision || '90b8d557851f860f9aacf2345701e5d78f681aca' }}
+          # PyPTO e51eb8c (#3821) pins simpler@24b0cafb (native ELF alignment +
+          # disable_pgo); paired with pypto-lib >= e8c4273b (#2219, no .rodata).
+          pypto-revision: ${{ inputs.pypto-revision || 'e51eb8cce89bdc061647c8063cd7b7ce232d0fd3' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
