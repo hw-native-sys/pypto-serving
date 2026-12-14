@@ -197,7 +197,7 @@ jobs:
           printf -v cache_dir '%q' "$cache_dir_raw"
           # Precompile DSpark K=7 programs on CPU into the shared JIT cache
           # before acquiring 8 A2A3 cards so cold builds do not hold devices idle.
-          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
+          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout${PYTHONPATH:+:$PYTHONPATH}" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_dspark.precompile \
             --platform a2a3 --ep "$PYPTO_DSPARK_EP_SIZE" --tp 4 --num-speculative-tokens 7 \
@@ -205,7 +205,7 @@ jobs:
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
-          run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
+          run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout\${PYTHONPATH:+:\$PYTHONPATH}"
           run_cmd="$run_cmd PYPTO_DSV4_DSPARK_MODEL_DIR=$PYPTO_DSV4_DSPARK_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
           run_cmd="$run_cmd PYPTO_DSV4_STARTUP_TIMEOUT_SECONDS=$PYPTO_DSV4_STARTUP_TIMEOUT_SECONDS"
@@ -302,7 +302,7 @@ jobs:
           printf -v cache_dir '%q' "$cache_dir_raw"
           # Precompile V4.1 programs on CPU into the shared JIT cache before
           # acquiring 4 A5 NPU cards so cold builds do not hold devices idle.
-          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout" \
+          PYTHONPATH="$GITHUB_WORKSPACE/dist-checkout${PYTHONPATH:+:$PYTHONPATH}" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
             --platform a5 --dp 4 --max-num-batched-tokens 4096 --num-speculative-tokens 3 \
@@ -310,7 +310,7 @@ jobs:
           run_cmd="cd $GITHUB_WORKSPACE/dist-checkout"
           run_cmd="$run_cmd && source activate.sh"
           run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
-          run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout"
+          run_cmd="$run_cmd PYTHONPATH=$GITHUB_WORKSPACE/dist-checkout\${PYTHONPATH:+:\$PYTHONPATH}"
           run_cmd="$run_cmd PYPTO_DSV41_MODEL_DIR=$PYPTO_DSV41_MODEL_DIR"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
           printf -v diagnostics '%q' "$PYPTO_DSV41_DIAGNOSTICS_DIR"
