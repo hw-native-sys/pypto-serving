@@ -1115,6 +1115,54 @@ class V41ModelRunner:
                 step = ledger.begin_decode(requests, sampling_params=sampling)
                 return self._run_transaction(step, batch.hidden_states)
 
+    def can_defer_finished_release(self, finished_request_ids, batch) -> bool:
+        """Return whether finished requests share no conflicting KV pages with ``batch``."""
+        with self._lock:
+            ledger = self.ledger
+            if ledger is None:
+                return True
+            finished_set = set(finished_request_ids)
+            live_finished = [rid for rid in finished_set if rid in ledger.owners]
+            if not live_finished:
+                return True
+            if (
+                len(batch.cache_partitions) != len(batch.request_ids)
+                or len(batch.block_ids_by_group) != len(batch.request_ids)
+            ):
+                return False
+            finished_pages: set[tuple[int, str, int]] = set()
+            for rid in live_finished:
+                owner = ledger.owners[rid]
+                for group, pages in owner.pages.items():
+                    for page in pages:
+                        finished_pages.add((owner.partition, group, page))
+            for step in ledger._in_flight:
+                for req in step.requests:
+                    if req.request_id in finished_set:
+                        for group, pages in req.pages.items():
+                            for page in pages:
+                                finished_pages.add((req.partition, group, page))
+            if not finished_pages:
+                return True
+            sliding_groups = ledger.sliding_groups
+            for req_id, partition, group_pages in zip(
+                batch.request_ids, batch.cache_partitions, batch.block_ids_by_group
+            ):
+                if partition is None or not isinstance(group_pages, Mapping):
+                    return False
+                owner = ledger.owners.get(req_id)
+                latest_pages = None if owner is None else ledger._latest_pages(req_id, owner)
+                for group, pages in group_pages.items():
+                    if group in sliding_groups:
+                        check_pages = pages
+                    else:
+                        prev_len = 0 if latest_pages is None else len(latest_pages.get(group, ()))
+                        check_pages = pages[prev_len:]
+                    for page in check_pages:
+                        if (partition, group, page) in finished_pages:
+                            return False
+            return True
+
     def release_finished_requests(self, request_ids):
         self._wait_for_in_flight_prefills()
         with self._decode_cond:

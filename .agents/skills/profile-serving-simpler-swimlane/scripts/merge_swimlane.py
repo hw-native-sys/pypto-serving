@@ -22,10 +22,9 @@ def merge(serving, simpler):
         raise ValueError("Serving trace has no duration events")
     start = min(e["ts"] for e in durations)
     end = max(e["ts"] + e["dur"] for e in durations)
-    if simpler.get("unalignedDeviceSpans") or any(
-        (e.get("args") or {}).get("clk") == "dev" for e in simpler["traceEvents"]
-    ):
-        raise ValueError("Expected host-only Simpler trace; device clocks cannot be merged")
+    if any((e.get("args") or {}).get("clk") == "dev" for e in simpler["traceEvents"]):
+        raise ValueError("Expected host-clock Simpler traceEvents; device clocks cannot be merged")
+    unaligned_device_spans = simpler.get("unalignedDeviceSpans") or []
     selected = [copy.deepcopy(e) for e in simpler["traceEvents"]
                 if e.get("ph") != "M" and "ts" in e
                 and e["ts"] <= end and e["ts"] + e.get("dur", 0) >= start]
@@ -69,7 +68,10 @@ def merge(serving, simpler):
             args["name"] = "Simpler | " + args.get("name", str(original))
         if e.get("ph") != "M":
             e["cat"] = "strace." + (e.get("cat") or "host")
-    return {"traceEvents": events + metadata + selected, "displayTimeUnit": "ms"}
+    combined = {"traceEvents": events + metadata + selected, "displayTimeUnit": "ms"}
+    if unaligned_device_spans:
+        combined["unalignedDeviceSpans"] = copy.deepcopy(unaligned_device_spans)
+    return combined
 
 
 def main():
@@ -86,7 +88,9 @@ def main():
         combined = merge(serving, simpler)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(combined), encoding="utf-8")
-        print(f"Wrote {args.output}: {len(combined['traceEvents'])} events")
+        unaligned = len(combined.get("unalignedDeviceSpans", ()))
+        suffix = f" ({unaligned} unaligned device spans preserved)" if unaligned else ""
+        print(f"Wrote {args.output}: {len(combined['traceEvents'])} events{suffix}")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"Merge failed: {exc}\n")
 
