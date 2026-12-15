@@ -99,6 +99,59 @@ def test_all_shared_setup_callers_have_platform_coverage():
     assert CALLERS.keys() == EXPECTED.keys()
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_a2a3_rdma_headers_survive_runtime_build_cleanup(tmp_path, corrupt):
+    steps = ACTION["runs"]["steps"]
+    prep = next(step for step in steps if step.get("name") == "Prepare A2/A3 RDMA headers")
+    assert prep["if"] == "inputs.runtime-platform == 'a2a3'"
+    assert steps.index(prep) < steps.index(BUILD)
+
+    runtime = tmp_path / "runtime"
+    helper = runtime / "tools/ci/prepare_a2a3_rdma.sh"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("""
+        deps="$PYPTO_SRC/runtime/build/ci-rdma"
+        mkdir -p "$deps/hcomm/inc"
+        touch "$deps/hcomm/inc"/{hccp,hccp_common}.h
+        echo "export PTO_HCCP_INCLUDE_DIR=$deps/hcomm/inc" > "$deps/env.sh"
+    """)
+    revision = re.search(r"(?m)^revision=([0-9a-f]{40})$", prep["run"])[1]
+    source = tmp_path / f"rdma-core-{revision}"
+    for header in ("libibverbs/verbs.h", "libibverbs/verbs_api.h",
+                   "kernel-headers/rdma/ib_user_verbs.h", "kernel-headers/rdma/ib_user_ioctl_verbs.h"):
+        (source / header).parent.mkdir(parents=True, exist_ok=True)
+        (source / header).touch()
+    archive = tmp_path / "headers.tar.gz"
+    subprocess.run(["tar", "-czf", archive, source.name], cwd=tmp_path, check=True)
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if corrupt:
+        archive.write_bytes(b"corrupt")
+    # Replace the two network inputs, keeping checksum verification and extraction real.
+    script = 'git() { echo stub-hcomm; }\ncurl() { cp headers.tar.gz "${!#}"; }\n'
+    script += re.sub(r"(?m)^checksum=[0-9a-f]{64}$", f"checksum={checksum}", prep["run"])
+    exports = tmp_path / "exports"
+    result = subprocess.run(
+        ["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env={"PATH": os.defpath, "PYPTO_SRC": str(tmp_path), "RUNNER_TEMP": str(tmp_path),
+             "GITHUB_ENV": str(exports), "CMAKE_INCLUDE_PATH": "/previous"},
+    )
+    if corrupt:
+        assert result.returncode != 0
+        assert not exports.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    shutil.rmtree(runtime / "build")
+    env = dict(line.split("=", 1) for line in exports.read_text().splitlines())
+    for header in ("hccp.h", "hccp_common.h"):
+        assert (Path(env["PTO_HCCP_INCLUDE_DIR"]) / header).is_file()
+    include, previous = env["CMAKE_INCLUDE_PATH"].split(":")
+    assert previous == "/previous"
+    for header in ("infiniband/verbs.h", "infiniband/verbs_api.h",
+                   "infiniband/ib_user_ioctl_verbs.h", "rdma/ib_user_verbs.h"):
+        assert (Path(include) / header).is_file()
+    assert env["SIMPLER_RDMA_ID"] == hashlib.sha256(f"stub-hcomm-{checksum}".encode()).hexdigest()[:12]
+
+
 def test_cached_ptoas_wheel_wins_over_same_version_on_pythonpath(tmp_path):
     python = sys.executable if sys.version_info[:2] == (3, 10) else shutil.which("python3.10")
     if not python:
