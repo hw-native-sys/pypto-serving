@@ -581,8 +581,30 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                     for directory in (probe_dir, metrics_dir):
                         if directory.exists():
                             shutil.copytree(directory, target / directory.name, dirs_exist_ok=True)
+                server_log = log_path.read_text(encoding="utf-8", errors="replace")
+                startup_markers = (
+                    "V4.1 kernel preparation",
+                    "V4.1 distributed worker startup",
+                    "V4.1 PyPTO JIT cache stats",
+                    "V4.1 streamed backbone",
+                    "V4.1 engram host domain",
+                    "V4.1 cache and dspark setup",
+                    "V4.1 resident upload",
+                    "V4.1 weight sidecar",
+                    "Mapped prepacked V4.1",
+                    "Ignoring stale/legacy V4.1",
+                    "Persistent JIT cache bypass",
+                    "Worker model loaded and ready",
+                )
+                startup_lines = [
+                    line for line in server_log.splitlines()
+                    if any(marker in line for marker in startup_markers)
+                ]
+                if startup_lines:
+                    print("\n--- V4.1 startup summary ---", flush=True)
+                    print("\n".join(startup_lines), flush=True)
                 print("\n--- V4.1 server log (tail) ---", flush=True)
-                print(log_path.read_text(encoding="utf-8", errors="replace")[-20000:], flush=True)
+                print(server_log[-20000:], flush=True)
 
     if num_speculative_tokens:
         assert any(

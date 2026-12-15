@@ -132,9 +132,14 @@ def compile_a3_programs(
     include_dspark_context: bool = False,
     include_dspark_drafter: bool = False,
     canonicalize_devices: bool = True,
+    warmup: bool = False,
 ) -> dict[str, object]:
     """Compile the requested A3 phase and DSpark L3 entries through PyPTO's JIT cache."""
-    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=canonicalize_devices)
+    compiler = KernelCompiler(
+        run_config=run_config,
+        canonicalize_devices=canonicalize_devices,
+        warmup=warmup,
+    )
     compiled: dict[str, object] = {}
     if "prefill" in phases:
         compiled["prefill"] = compiler.compile("v41_a3_prefill_fwd", modules["prefill_fwd"].l3_prefill_fwd)

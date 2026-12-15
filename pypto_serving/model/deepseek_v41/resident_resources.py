@@ -1139,6 +1139,12 @@ class V41ResidentResources:
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
         _LOG.info("V4.1 distributed worker startup %.2fs", time.perf_counter() - worker_started)
+        try:
+            import pypto  # noqa: PLC0415
+
+            _LOG.info("V4.1 PyPTO JIT cache stats: %s", pypto.cache_stats())
+        except Exception:  # noqa: BLE001
+            pass
         self.run_config = run_config
         self.host_resources = (decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)

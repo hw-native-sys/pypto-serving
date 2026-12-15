@@ -67,6 +67,7 @@ def precompile_v41_a3_programs(
         include_dspark_context=include_context,
         include_dspark_drafter=include_drafter,
         canonicalize_devices=True,
+        warmup=True,
     )
 
 
