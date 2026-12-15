@@ -15,6 +15,7 @@ import threading
 
 import torch
 
+from pypto_serving.pd.adapter import MooncakeAdapter
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
@@ -53,9 +54,8 @@ DSPARK_COMPONENTS = (
 DSPARK_DRAFT_KV_ROWS = 3 * 384
 
 
-class DeepSeekV41A3:
+class DeepSeekV41A3(MooncakeAdapter):
     partial_pages = True
-    requires_speculative_pd = False
     needs_prompt_history = True
 
     def contract(self, model, geometry):
@@ -101,7 +101,7 @@ class DeepSeekV41A3:
         )
 
     @staticmethod
-    def drafter_capacity(geometry):
+    def state_slot_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "state")
 
     @staticmethod
@@ -115,12 +115,6 @@ class DeepSeekV41A3:
         cls._validate_topology(source)
         cls._validate_topology(destination)
         return rank_mapping(source, destination, source_partition, destination_partition)
-
-    def validate_mapping(self, source, destination, placement, mapping):
-        if not mapping or self.mapping(
-            source, destination, source.partition(mapping[0][0]), placement.partition
-        ) != mapping:
-            raise ValueError("incorrect A3 TP rank mapping")
 
     @staticmethod
     def state_ranges(groups, end):

@@ -130,7 +130,7 @@ def precompile_v41_programs(
         ),
         ring_dep_pool=(16384, 16384, 32764, 16384) if dp == 4 else None,
     )
-    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True)
+    compiler = KernelCompiler(run_config=run_config, canonicalize_devices=True, warmup=True)
     load_segment_modules(root, decode_topology)
 
     started = time.perf_counter()

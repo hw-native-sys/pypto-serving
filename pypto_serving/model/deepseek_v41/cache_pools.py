@@ -35,6 +35,12 @@ _CACHE_GEOMETRY = {
     "COMPRESSED_POOL_UNIT_ROWS": 64,
 }
 
+HISTORY_BACKINGS = {
+    "compressed_cache_pool": "compressed",
+    "index_cache_pool": "index",
+    "index_cache_scale_pool": "index",
+}
+
 
 def validate_lib_cache_abi(abi):
     """Reject incompatible cache geometry before compilation or device allocation.
@@ -95,6 +101,22 @@ class DecodeCachePlan:
             count = spec.shape[1] // self.physical_request_slots
             return ((self.physical_request_slots, *spec.shape[2:]),) * count
         raise ValueError(f"unknown V4.1 cache field: {name}")
+
+
+def packed_source_span(plan, spec, sources):
+    """Return the byte offset, per-producer shape and element size of a contiguous span."""
+    shapes = plan.source_shapes(spec.name)
+    if not sources:
+        raise ValueError("packed cache span requires at least one producer")
+    first = sources[0]
+    end = first + len(sources)
+    if first < 0 or end > len(shapes) or sources != tuple(range(first, end)):
+        raise ValueError("packed cache span requires consecutive producers")
+    shape = shapes[first]
+    if any(source_shape != shape for source_shape in shapes[first:end]):
+        raise ValueError("packed cache span requires a consistent producer layout")
+    item_bytes = torch.empty((), dtype=spec.dtype).element_size()
+    return sum(math.prod(item) for item in shapes[:first]) * item_bytes, shape, item_bytes
 
 
 def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,

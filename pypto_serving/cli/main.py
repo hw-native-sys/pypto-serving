@@ -250,6 +250,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--enable-dplb", action=argparse.BooleanOptionalAction, default=False,
+        help=(
+            "Balance grouped DP admission by request count and KV length (default: off). "
+            "In PD mode, consider reusable prefixes on Prefill and runnable pressure on Decode."
+        ),
+    )
+    parser.add_argument(
         "--enable-prefix-caching",
         action=argparse.BooleanOptionalAction,
         default=True,

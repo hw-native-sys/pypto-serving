@@ -88,10 +88,12 @@ class KernelCompiler:
         *,
         run_config: "RunConfig",
         canonicalize_devices: bool = False,
+        warmup: bool = False,
         **extra_configs: Any,
     ) -> None:
         self._run_config = run_config
         self._canonicalize_devices = canonicalize_devices
+        self._warmup = warmup
         self._extra_configs = extra_configs
 
     def compile(
@@ -105,6 +107,9 @@ class KernelCompiler:
         The compile ``RunConfig`` carries ``cache_config`` untouched: either
         the executor's explicit policy or ``None``, which PyPTO resolves
         through its own process and ``PYPTO_CACHE*`` environment handling.
+        When ``warmup=True`` was configured and the JIT callable exposes
+        ``warmup()``, device binaries are also assembled and published to the
+        persistent READY cache without initializing any NPU worker.
         """
         from pypto.ir.distributed_compiled_program import DistributedCompiledProgram  # noqa: PLC0415
 
@@ -132,17 +137,31 @@ class KernelCompiler:
         # keep matching: PyPTO itself decides compile vs. validated restore.
         logger.info("[kernel-compile] compiling %s through PyPTO JIT", name)
         with _runtime_compile_config(compile_run_config) as compile_config:
-            compiled = jit_fn.compile(config=compile_config, **compile_kwargs)
+            warmup_fn = getattr(jit_fn, "warmup", None) if self._warmup else None
+            if callable(warmup_fn):
+                compiled = warmup_fn(config=compile_config, **compile_kwargs)
+            else:
+                compiled = jit_fn.compile(config=compile_config, **compile_kwargs)
         if not isinstance(compiled, DistributedCompiledProgram):
             raise TypeError(
                 f"{name} did not compile to DistributedCompiledProgram; "
                 f"got {type(compiled).__name__}"
             )
         if needs_device_rebind:
+            # ``from_dir()`` builds a fresh handle without PyPTO's attached
+            # ``ArtifactRuntime``, which would otherwise bypass READY binary
+            # lookup/publication and fall back to writing runtime outputs into
+            # the immutable cache directory.
+            artifact_runtime = getattr(compiled, "__dict__", {}).get("_artifact_runtime")
             compiled = DistributedCompiledProgram.from_dir(
                 compiled.output_dir,
                 distributed_config=target_dc,
             )
+            if (
+                artifact_runtime is not None
+                and getattr(compiled, "__dict__", {}).get("_artifact_runtime") is None
+            ):
+                compiled._artifact_runtime = artifact_runtime
         spec = L3Callable(
             compiled=compiled,
             name=name,
