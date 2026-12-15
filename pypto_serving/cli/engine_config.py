@@ -57,6 +57,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
         max_requests_explicit=args.max_num_seqs is not None,
+        engram_storage=getattr(args, "engram_lookup", "host"),
     )
     model = selected.configure(options)
     first_group = model.parallel.replica_device_groups[0]

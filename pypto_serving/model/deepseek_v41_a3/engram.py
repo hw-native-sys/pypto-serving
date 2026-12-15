@@ -10,12 +10,146 @@
 
 from __future__ import annotations
 
+from array import array
+from contextlib import ExitStack, contextmanager
+import io
 import math
 
 import numpy as np
 import torch
 
-from .weights import V41_A3_DEFAULTS
+from pypto_serving.tools.profile import profile_span
+
+from .weights import ENGRAM_SHARD_ROWS, V41_A3_DEFAULTS
+
+
+class _EngramShardStream(io.RawIOBase):
+    """Expose rank-local INT8/FP32 Engram rows as one persistent byte stream."""
+
+    def __init__(self, spans, *, rank: int, shard_rows: int, row_bytes: int):
+        super().__init__()
+        self._files = ExitStack()
+        self._position = 0
+        self._layer_bytes = shard_rows * row_bytes
+        first_row = rank * shard_rows
+        try:
+            self._layers = []
+            for path, offset, shape, _dtype in spans:
+                rows = max(0, min(shard_rows, shape[0] - first_row))
+                file = self._files.enter_context(open(path, "rb", buffering=0)) if rows else None
+                self._layers.append((file, offset + first_row * row_bytes, rows * row_bytes))
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def _size(self) -> int:
+        return len(self._layers) * self._layer_bytes
+
+    def readable(self):
+        return not self.closed
+
+    def seekable(self):
+        return not self.closed
+
+    def tell(self):
+        if self.closed:
+            raise ValueError("Engram shard stream is closed")
+        return self._position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        position = self.tell()
+        if whence == io.SEEK_CUR:
+            offset += position
+        elif whence == io.SEEK_END:
+            offset += self._size
+        elif whence != io.SEEK_SET:
+            raise ValueError("invalid Engram shard seek origin")
+        if offset < 0:
+            raise ValueError("negative Engram shard offset")
+        self._position = offset
+        return offset
+
+    def readinto(self, buffer):
+        position = self.tell()
+        if position >= self._size or not len(buffer):
+            return 0
+        layer, offset = divmod(position, self._layer_bytes)
+        file, start, data_bytes = self._layers[layer]
+        with memoryview(buffer).cast("B") as target:
+            if offset < data_bytes:
+                file.seek(start + offset)
+                with target[:data_bytes - offset] as chunk:
+                    count = file.readinto(chunk)
+                if not count:
+                    raise EOFError("truncated Engram checkpoint shard")
+            else:
+                count = min(len(target), self._layer_bytes - offset)
+                target[:count] = bytes(count)
+        self._position += count
+        return count
+
+    def close(self):
+        self._files.close()
+        super().close()
+
+
+class EngramWindowSources:
+    """Bind checkpoint row spans to a device-side A3 Engram lookup domain."""
+
+    def __init__(self, checkpoint, *, ranks: int, compiled_rows: int):
+        self.ranks = ranks
+        self.num_layers = len(V41_A3_DEFAULTS.engram_layer_ids)
+        self.head_dim = V41_A3_DEFAULTS.engram_head_dim
+        self.shard_rows = ENGRAM_SHARD_ROWS
+        if compiled_rows != self.shard_rows * ranks:
+            raise ValueError("A3 Engram table shape must match the forward compilation")
+        self._bindings = {}
+        # Device Engram lookup decodes 1-byte E8M0 scales directly from a
+        # DataType.UINT8 window; reject wider scale formats up front.
+        scale_dtypes = (torch.float8_e8m0fnu, torch.uint8)
+        for key, field, columns, row_bytes, dtype in (
+            ("engram_payload", "weight", self.head_dim, self.head_dim, torch.int8),
+            ("engram_scales", "scale", self.head_dim // 32, None, scale_dtypes),
+        ):
+            spans = []
+            span_row_bytes = row_bytes
+            for layer, rows in zip(V41_A3_DEFAULTS.engram_layer_ids, V41_A3_DEFAULTS.engram_num_embeddings, strict=True):
+                name = f"layers.{layer}.engram.embed.{field}"
+                span = checkpoint.tensor_span(name)
+                expected = dtype if isinstance(dtype, tuple) else (dtype,)
+                if span[2] != (rows, columns) or span[3] not in expected:
+                    raise ValueError(f"unsupported A3 Engram checkpoint layout: {name}")
+                current_row_bytes = columns * torch.empty((), dtype=span[3]).element_size()
+                if span_row_bytes is None:
+                    span_row_bytes = current_row_bytes
+                elif span_row_bytes != current_row_bytes:
+                    raise ValueError("Engram tables must use one scale dtype across layers")
+                spans.append(span)
+            self._bindings[key] = (spans, int(span_row_bytes))
+
+    def domain_buffer_specs(self):
+        from pypto import DataType
+        from pypto.runtime import DomainBufferSpec
+
+        rows = self.num_layers * self.shard_rows
+        return (
+            DomainBufferSpec("engram_scales", (rows, self.head_dim // 32), DataType.UINT8),
+            DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
+        )
+
+    @contextmanager
+    def open(self):
+        with ExitStack() as files:
+            yield {
+                key: tuple(
+                    files.enter_context(_EngramShardStream(
+                        spans, rank=rank, shard_rows=self.shard_rows, row_bytes=row_bytes,
+                    ))
+                    for rank in range(self.ranks)
+                )
+                for key, (spans, row_bytes) in self._bindings.items()
+            }
 
 
 class HostEngram:
@@ -52,6 +186,9 @@ class HostEngram:
             raise ValueError(f"Engram compressed vocabulary has {len(keys)} entries")
         self.token_map = torch.tensor(token_map, dtype=torch.int64)
         self.pad_id = token_map[config.engram_pad_token_id]
+        # Keep the committed compressed stream mutable so decode hashing only
+        # materializes the short n-gram context, not the whole prompt prefix.
+        self._history_storage: dict[object, array] = {}
         self.history: dict[object, torch.Tensor] = {}
 
         primes: list[list[int]] = []
@@ -94,6 +231,56 @@ class HostEngram:
         ids = ids.long()
         if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
             raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+
+        storage = getattr(self, "_history_storage", None)
+        if storage is not None:
+            # Every hash only looks back max_ngram_size - 1 compressed tokens.
+            # Keep a compact mutable stream for continuation validation and
+            # truncate/append it in place when speculative work is committed.
+            history_values = storage.get(request_id)
+            if history_values is None:
+                history_values = array("q")
+            history_size = len(history_values)
+            if isinstance(start_pos, bool) or not isinstance(start_pos, int) or not 0 <= start_pos <= history_size:
+                raise ValueError("Engram continuation requires all preceding token history")
+            depth = self.config.engram_max_ngram_size
+            context_start = max(0, start_pos - depth + 1)
+            preceding = torch.tensor(
+                history_values[context_start:start_pos], dtype=torch.int64, device="cpu"
+            )
+            current = self.token_map[ids]
+
+            if self._engram_ops is not None and ids.numel():
+                recent = self._engram_ops.engram_token_windows(current, preceding, self.pad_id)
+                hashes = self._engram_ops.engram_hash_rows(recent, self.multipliers, self.primes)
+            else:
+                # `positions` are absolute so the pad condition remains
+                # identical to the full-prefix implementation.  `source` is
+                # translated into the short local context before gathering.
+                positions = torch.arange(start_pos, start_pos + current.numel(), dtype=torch.int64)
+                context = torch.cat((preceding, current))
+                local_positions = positions - context_start
+                lookback = []
+                for shift in range(depth):
+                    source = (local_positions - shift).clamp_min(0)
+                    values = context[source]
+                    lookback.append(torch.where(positions >= shift, values, self.pad_id))
+                tokens = torch.stack(lookback, dim=-1)
+                products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
+                rolling, parts = products[..., 0], []
+                for shift in range(1, depth):
+                    rolling = torch.bitwise_xor(rolling, products[..., shift])
+                    begin = (shift - 1) * self.config.engram_n_heads
+                    layer_primes = self.primes[:, begin : begin + self.config.engram_n_heads].unsqueeze(1)
+                    parts.append(rolling.unsqueeze(-1) % layer_primes)
+                hashes = torch.cat(parts, dim=-1) + self.offsets.unsqueeze(1)
+
+            if commit:
+                del history_values[start_pos:]
+                history_values.extend(current.tolist())
+                storage[request_id] = history_values
+            return hashes
+
         history = self.history.get(request_id, torch.empty(0, dtype=torch.int64))
         if isinstance(start_pos, bool) or not isinstance(start_pos, int) or not 0 <= start_pos <= history.numel():
             raise ValueError("Engram continuation requires all preceding token history")
@@ -127,7 +314,116 @@ class HostEngram:
 
     def hash_ids(self, token_ids, start_pos: int = 0, *, request_id: object = 0) -> torch.Tensor:
         """Return [layer, token, hash column] IDs and commit the current text history."""
-        return self._compute_hashes(token_ids, start_pos, request_id=request_id, commit=True)
+        with profile_span("a3.HostEngram.hash_ids", cat="a3.engram", level="verbose"):
+            return self._compute_hashes(token_ids, start_pos, request_id=request_id, commit=True)
+
+    def commit_tokens(self, token_ids, start_pos: int = 0, *, request_id: object = 0) -> None:
+        """Commit accepted tokens without recomputing hash rows."""
+        with profile_span("a3.HostEngram.commit_history", cat="a3.engram", level="verbose"):
+            ids = torch.as_tensor(token_ids, device="cpu")
+            if ids.numel() and ids.dtype not in (torch.int32, torch.int64):
+                raise ValueError("Engram token IDs must have an integer dtype")
+            ids = ids.long()
+            if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
+                raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+
+            storage = getattr(self, "_history_storage", None)
+            if storage is None:
+                self._compute_hashes(ids, start_pos, request_id=request_id, commit=True)
+                return
+            history = storage.get(request_id)
+            if history is None:
+                history = array("q")
+            if isinstance(start_pos, bool) or not isinstance(start_pos, int) or not 0 <= start_pos <= len(history):
+                raise ValueError("Engram continuation requires all preceding token history")
+            del history[start_pos:]
+            history.extend(self.token_map[ids].tolist())
+            storage[request_id] = history
+
+    def _hash_batch(self, token_ids, start_positions, request_ids, *, commit: bool = True):
+        if len(token_ids) != len(start_positions) or len(token_ids) != len(request_ids):
+            raise ValueError("Engram batch inputs must have matching request counts")
+        if not token_ids:
+            return []
+        with profile_span(
+            "a3.HostEngram.hash_batch",
+            cat="a3.engram",
+            level="verbose",
+            args={"requests": len(token_ids), "tokens": sum(len(ids) for ids in token_ids)},
+        ):
+            # Decode waves are normally one token per request.  Build their
+            # n-gram windows as one tensor so the hash arithmetic runs once for
+            # the whole DP wave instead of once per request.
+            storage = getattr(self, "_history_storage", None)
+            if storage is not None and all(len(ids) == 1 for ids in token_ids):
+                request_ids_unique = len(set(request_ids)) == len(request_ids)
+                if request_ids_unique:
+                    depth = self.config.engram_max_ngram_size
+                    rows = []
+                    compressed_ids = []
+                    for ids, start, request_id in zip(token_ids, start_positions, request_ids, strict=True):
+                        raw = torch.as_tensor(ids, device="cpu")
+                        if raw.ndim != 1 or raw.dtype not in (torch.int32, torch.int64):
+                            raise ValueError("Engram token IDs must have an integer dtype")
+                        raw = raw.long()
+                        if bool(((raw < 0) | (raw >= self.token_map.numel())).any()):
+                            raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+                        history = storage.get(request_id)
+                        if history is None:
+                            history = array("q")
+                        if isinstance(start, bool) or not isinstance(start, int) or not 0 <= start <= len(history):
+                            raise ValueError("Engram continuation requires all preceding token history")
+                        tail = history[max(0, start - depth + 1):start]
+                        compressed = int(self.token_map[raw[0]])
+                        compressed_ids.append(compressed)
+                        # Match current-token-first ordering expected by engram_hash_rows.
+                        rows.append(
+                            [compressed] + list(reversed(tail)) + [self.pad_id] * (depth - 1 - len(tail))
+                        )
+
+                    recent = torch.tensor(rows, dtype=torch.int64, device="cpu")
+                    if self._engram_ops is not None:
+                        hashes = self._engram_ops.engram_hash_rows(recent, self.multipliers, self.primes)
+                    else:
+                        products = recent.unsqueeze(0) * self.multipliers.unsqueeze(1)
+                        rolling, parts = products[..., 0], []
+                        for shift in range(1, depth):
+                            rolling = torch.bitwise_xor(rolling, products[..., shift])
+                            begin = (shift - 1) * self.config.engram_n_heads
+                            layer_primes = self.primes[:, begin : begin + self.config.engram_n_heads].unsqueeze(1)
+                            parts.append(rolling.unsqueeze(-1) % layer_primes)
+                        hashes = torch.cat(parts, dim=-1) + self.offsets.unsqueeze(1)
+                    if commit:
+                        for start, request_id, compressed in zip(
+                            start_positions, request_ids, compressed_ids, strict=True
+                        ):
+                            history = storage.get(request_id)
+                            if history is None:
+                                history = array("q")
+                                storage[request_id] = history
+                            del history[start:]
+                            history.append(compressed)
+                    return [hashes[:, index:index + 1, :] for index in range(len(token_ids))]
+            return [
+                self._compute_hashes(ids, start, request_id=request_id, commit=commit)
+                for ids, start, request_id in zip(token_ids, start_positions, request_ids, strict=True)
+            ]
+
+    def hash_batch(
+        self,
+        token_ids,
+        start_positions,
+        request_ids,
+        *,
+        commit: bool = True,
+    ) -> torch.Tensor:
+        """Hash a wave of request fragments and return them in token order."""
+        hashes = self._hash_batch(token_ids, start_positions, request_ids, commit=commit)
+        layers = len(self.config.engram_layer_ids)
+        columns = self.primes.shape[1]
+        if not hashes:
+            return torch.empty((layers, 0, columns), dtype=torch.int64)
+        return torch.cat(hashes, dim=1)
 
     def read_dequantized_rows(self, layer_id: int, row_ids: torch.Tensor) -> torch.Tensor:
         """Read and dequantize selected INT8/FP32 Engram rows for one Engram layer."""
@@ -137,12 +433,13 @@ class HostEngram:
         head_dim = self.config.engram_head_dim
         if rows.dtype != torch.int8 or rows.shape[-1] != head_dim:
             raise ValueError(f"unsupported native Engram table layout: {prefix}weight")
-        if scales.dtype != torch.float32 or scales.shape[-1] != head_dim // 32:
+        if scales.dtype not in (torch.float32, torch.float8_e8m0fnu) or scales.shape[-1] != head_dim // 32:
             raise ValueError(f"unsupported native Engram table scales: {prefix}scale")
+        scale_values = scales.float()
         if self._engram_ops is not None:
-            return self._engram_ops.dequantize_engram_rows(rows, scales)
+            return self._engram_ops.dequantize_engram_rows(rows, scale_values)
         groups = rows.unflatten(-1, (-1, 32))
-        return (groups * scales.unsqueeze(-1)).bfloat16().flatten(1)
+        return (groups * scale_values.unsqueeze(-1)).bfloat16().flatten(1)
 
     def lookup(
         self,
@@ -156,23 +453,74 @@ class HostEngram:
         """Read dense [2, capacity, 6144] BF16 Engram rows for Decode."""
         if len(token_ids) > capacity or capacity <= 0:
             raise ValueError("Engram rows must fit the current-token capacity")
-        hashes = self._compute_hashes(token_ids, start_pos, request_id=request_id, commit=commit)
+        active = self.lookup_batch(
+            (token_ids,),
+            (start_pos,),
+            (request_id,),
+            commit=commit,
+        )
         layers = len(self.config.engram_layer_ids)
         width = self.primes.shape[1] * self.config.engram_head_dim
         result = torch.zeros((layers, capacity, width), dtype=torch.bfloat16)
-        if not len(token_ids):
+        if active.numel():
+            result[:, : len(token_ids)].copy_(active)
+        return result
+
+    def lookup_batch(
+        self,
+        token_ids,
+        start_positions,
+        request_ids,
+        *,
+        commit: bool = True,
+    ) -> torch.Tensor:
+        """Read one contiguous Engram wave for several requests.
+
+        ``token_ids`` is a sequence of one-dimensional token sequences.  The
+        returned tensor has shape ``[layers, sum(tokens), lookup_width]`` in
+        request order.  Hash state is updated once per request, while table
+        rows are gathered in one call per Engram layer.  This is the hot path
+        used by A3 Decode where a DP wave contains many one-token requests.
+        """
+        if len(token_ids) != len(start_positions) or len(token_ids) != len(request_ids):
+            raise ValueError("Engram batch inputs must have matching request counts")
+        layers = len(self.config.engram_layer_ids)
+        width = self.primes.shape[1] * self.config.engram_head_dim
+        if not token_ids:
+            return torch.empty((layers, 0, width), dtype=torch.bfloat16)
+
+        hashes = self._hash_batch(token_ids, start_positions, request_ids, commit=commit)
+        counts = [int(value.shape[1]) for value in hashes]
+        total = sum(counts)
+        result = torch.zeros((layers, total, width), dtype=torch.bfloat16)
+        if total == 0:
             return result
-        for slot, layer in enumerate(self.config.engram_layer_ids):
-            row_ids = hashes[slot].flatten()
-            repeated = len(token_ids) > 1 and hashes[slot, :, 0].unique().numel() * 2 <= len(token_ids)
-            if repeated:
-                row_ids, restore = torch.unique(row_ids, return_inverse=True)
-            decoded = self.read_dequantized_rows(layer, row_ids)
-            dest = result[slot, : len(token_ids)].view(-1, self.config.engram_head_dim)
-            if repeated:
-                torch.index_select(decoded, 0, restore, out=dest)
-            else:
-                dest.copy_(decoded)
+
+        # A single mapped-file gather per layer is materially cheaper than
+        # opening and dequantizing rows once per request.  Small decode waves
+        # additionally deduplicate repeated rows below.
+        with profile_span(
+            "a3.HostEngram.table_batch",
+            cat="a3.engram",
+            level="verbose",
+            args={"layers": layers, "rows": total * self.primes.shape[1]},
+        ):
+            for slot, layer in enumerate(self.config.engram_layer_ids):
+                row_ids = torch.cat([value[slot].reshape(-1) for value in hashes])
+                # Decode waves are small enough that repeated token hashes are
+                # common.  Deduplicate only the bounded hot path; large
+                # prefill chunks avoid paying an O(n log n) sort just to read
+                # each row once.
+                restore = None
+                if row_ids.numel() <= 1024:
+                    unique, inverse = torch.unique(row_ids, sorted=True, return_inverse=True)
+                    if unique.numel() * 2 <= row_ids.numel():
+                        row_ids = unique
+                        restore = inverse
+                decoded = self.read_dequantized_rows(layer, row_ids)
+                if restore is not None:
+                    decoded = decoded.index_select(0, restore)
+                result[slot].view(total, width).copy_(decoded.view(total, width))
         return result
 
     def prepare_wave(
@@ -218,4 +566,7 @@ class HostEngram:
         return {"engram_lookup": lookup, "engram_inverse": torch.zeros(1, dtype=torch.int32)}
 
     def release(self, request_id: object) -> None:
+        storage = getattr(self, "_history_storage", None)
+        if storage is not None:
+            storage.pop(request_id, None)
         self.history.pop(request_id, None)

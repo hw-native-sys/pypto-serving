@@ -22,7 +22,7 @@ from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
 from .weights import AttentionFormat
 
-DEFAULT_A3_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 2 * 1024**3, 1024**3)
+DEFAULT_A3_RING_HEAP = (2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2)
 DEFAULT_A3_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 2 * 1024**3)
 DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
@@ -56,6 +56,8 @@ def load_w8a8_modules(
     phases: tuple[str, ...] = ("prefill", "decode"),
     include_dspark_context: bool = False,
     include_dspark_drafter: bool = False,
+    include_fused_dspark: bool = False,
+    engram_storage: str = "host",
     lib_root: str | Path | None = None,
 ) -> dict[str, ModuleType]:
     """Configure w8a8/config.py before importing the flat kernel modules."""
@@ -75,21 +77,27 @@ def load_w8a8_modules(
         request_slots=request_slots,
         decode_capacity=decode_capacity,
         capture_decode_taps=capture_decode_taps,
+        engram_storage=engram_storage,
     )
     loaded: dict[str, ModuleType] = {
         "config": cfg,
         "engram": importlib.import_module("engram"),
         "utils": importlib.import_module("utils"),
     }
+    if engram_storage == "device":
+        loaded["engram_device"] = importlib.import_module("engram_device")
     if "prefill" in phases:
         loaded["prefill_fwd"] = importlib.import_module("prefill_fwd")
     if "decode" in phases:
         loaded["decode_fwd"] = importlib.import_module("decode_fwd")
+        loaded["input_pack"] = importlib.import_module("input_pack")
     if include_dspark_context or include_dspark_drafter:
         loaded["dspark_context"] = importlib.import_module("dspark_context")
     if include_dspark_drafter:
         loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
         loaded["dspark_markov"] = importlib.import_module("dspark_markov")
+    if include_fused_dspark:
+        loaded["decode_fwd_dspark"] = importlib.import_module("decode_fwd_dspark")
     return loaded
 
 
@@ -131,15 +139,32 @@ def compile_a3_programs(
     tp_size: int = 4,
     include_dspark_context: bool = False,
     include_dspark_drafter: bool = False,
+    include_fused_dspark: bool = False,
     canonicalize_devices: bool = True,
 ) -> dict[str, object]:
     """Compile the requested A3 phase and DSpark L3 entries through PyPTO's JIT cache."""
     compiler = KernelCompiler(run_config=run_config, canonicalize_devices=canonicalize_devices)
     compiled: dict[str, object] = {}
     if "prefill" in phases:
-        compiled["prefill"] = compiler.compile("v41_a3_prefill_fwd", modules["prefill_fwd"].l3_prefill_fwd)
+        prefill_name = (
+            "v41_a3_prefill_fwd_device_engram"
+            if getattr(modules["config"], "ENGRAM_STORAGE", "host") == "device"
+            else "v41_a3_prefill_fwd"
+        )
+        compiled["prefill"] = compiler.compile(prefill_name, modules["prefill_fwd"].l3_prefill_fwd)
     if "decode" in phases:
         compiled["decode"] = compiler.compile("v41_a3_decode_fwd", modules["decode_fwd"].l3_decode_fwd)
+        if "input_pack" in modules:
+            compiled["input_pack"] = compiler.compile("v41_a3_input_pack", modules["input_pack"].l3_input_pack)
+    if "engram_device" in modules:
+        compiled["engram_device"] = compiler.compile(
+            "v41_a3_engram_device", modules["engram_device"].l3_device_lookup
+        )
+    if include_fused_dspark and "decode_fwd_dspark" in modules:
+        cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        compiled["decode_dspark"] = compiler.compile(
+            f"v41_a3_decode_fwd_dspark_cap{cap}", modules["decode_fwd_dspark"].l3_decode_fwd_dspark
+        )
     if include_dspark_context or include_dspark_drafter:
         from .dspark import build_l3_context_tp
 

@@ -15,7 +15,7 @@ import torch
 
 from pypto_serving.config.types import RuntimeConfig
 from pypto_serving.model.deepseek_v41_a3.cache_pools import A3CacheLayout, STATE_CAPACITY
-from pypto_serving.model.deepseek_v41_a3.engram import HostEngram
+from pypto_serving.model.deepseek_v41_a3.engram import HostEngram, _EngramShardStream
 from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir
 from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
 from pypto_serving.model.deepseek_v41_a3.npu_runner import (
@@ -199,6 +199,214 @@ def test_host_engram_prepare_wave_compact_and_idle():
     assert int(wave["engram_inverse"][0]) == 3  # active_count + 1 = 2 + 1
 
 
+def test_device_engram_window_stream_shards_rows_and_zero_pads(tmp_path):
+    path = tmp_path / "engram.bin"
+    path.write_bytes(bytes(range(32)))
+    stream = _EngramShardStream(
+        (
+            (path, 0, (5, 2), torch.int8),
+            (path, 10, (5, 2), torch.int8),
+        ),
+        rank=1,
+        shard_rows=3,
+        row_bytes=2,
+    )
+    try:
+        assert stream.read() == bytes((6, 7, 8, 9, 0, 0, 16, 17, 18, 19, 0, 0))
+        assert stream.tell() == 12
+    finally:
+        stream.close()
+
+    scale_path = tmp_path / "engram.scale"
+    scale_path.write_bytes(bytes(range(96)))
+    scale_stream = _EngramShardStream(
+        (
+            (scale_path, 0, (5, 2), torch.float32),
+            (scale_path, 40, (5, 2), torch.float32),
+        ),
+        rank=1,
+        shard_rows=3,
+        row_bytes=8,
+    )
+    try:
+        assert scale_stream.read() == (
+            bytes(range(24, 40)) + bytes(8) + bytes(range(64, 80)) + bytes(8)
+        )
+    finally:
+        scale_stream.close()
+
+
+def test_device_engram_window_sources_keep_scale_element_shape_and_byte_stride(tmp_path):
+    from pypto_serving.model.deepseek_v41_a3.engram import EngramWindowSources
+    from pypto_serving.model.deepseek_v41_a3.weights import ENGRAM_SHARD_ROWS
+
+    class E8M0Checkpoint:
+        def tensor_span(self, name):
+            rows = 384016682 if ".14." in name else 384006168
+            if name.endswith(".weight"):
+                return tmp_path / "weight", 0, (rows, 256), torch.int8
+            return tmp_path / "scale", 0, (rows, 8), torch.uint8
+
+    sources = EngramWindowSources(
+        E8M0Checkpoint(), ranks=16, compiled_rows=ENGRAM_SHARD_ROWS * 16,
+    )
+    assert sources._bindings["engram_payload"][1] == 256
+    assert sources._bindings["engram_scales"][1] == 8
+    assert sources.domain_buffer_specs()[0].shape == (2 * ENGRAM_SHARD_ROWS, 8)
+
+    class Float32ScaleCheckpoint:
+        def tensor_span(self, name):
+            rows = 384016682 if ".14." in name else 384006168
+            if name.endswith(".weight"):
+                return tmp_path / "weight", 0, (rows, 256), torch.int8
+            return tmp_path / "scale", 0, (rows, 8), torch.float32
+
+    with pytest.raises(ValueError, match="unsupported A3 Engram checkpoint layout"):
+        EngramWindowSources(
+            Float32ScaleCheckpoint(), ranks=16, compiled_rows=ENGRAM_SHARD_ROWS * 16,
+        )
+
+
+def test_host_engram_hash_batch_single_token_fast_path_matches_compute_hashes():
+    from array import array
+
+    engram = object.__new__(HostEngram)
+    engram.config = V41_A3_DEFAULTS
+    engram._engram_ops = None
+    engram.token_map = torch.arange(64, dtype=torch.int64)
+    engram.pad_id = 0
+    engram._history_storage = {
+        "req_a": array("q", [10, 20, 30]),
+        "req_b": array("q", [5]),
+    }
+    engram.history = {}
+    engram.primes = torch.arange(101, 101 + 48, dtype=torch.int64).reshape(2, 24)
+    engram.offsets = engram.primes.cumsum(-1) - engram.primes
+    engram.multipliers = torch.tensor([[3, 5, 7, 11], [13, 17, 19, 23]], dtype=torch.int64)
+
+    expected_a = engram._compute_hashes([40], start_pos=3, request_id="req_a", commit=False)
+    expected_b = engram._compute_hashes([41], start_pos=1, request_id="req_b", commit=False)
+    batched = engram.hash_batch([(40,), (41,)], [3, 1], ["req_a", "req_b"], commit=False)
+    torch.testing.assert_close(batched[:, 0:1, :], expected_a)
+    torch.testing.assert_close(batched[:, 1:2, :], expected_b)
+
+
+def test_host_engram_lookup_batch_reads_each_layer_once_and_matches_single_rows():
+    engram = object.__new__(HostEngram)
+    engram.config = V41_A3_DEFAULTS
+    engram._engram_ops = None
+    engram.token_map = torch.arange(64, dtype=torch.int64)
+    engram.pad_id = 0
+    engram.history = {"a": torch.arange(8, dtype=torch.int64)}
+    engram.primes = torch.full((2, 24), 97, dtype=torch.int64)
+    engram.offsets = engram.primes.cumsum(-1) - engram.primes
+    engram.multipliers = torch.ones((2, 4), dtype=torch.int64)
+    reads = []
+
+    def read_rows(layer, row_ids):
+        reads.append((layer, row_ids.clone()))
+        return (row_ids[:, None] + layer * 100).expand(-1, 256).to(torch.bfloat16)
+
+    engram.read_dequantized_rows = read_rows
+    batched = engram.lookup_batch(
+        ((9, 10), (11,)),
+        (2, 0),
+        ("a", "b"),
+    )
+    assert [layer for layer, _rows in reads] == [1, 14]
+    reads.clear()
+    engram.history["c"] = torch.arange(2, dtype=torch.int64)
+    expected = torch.cat((
+        engram.lookup((9, 10), 2, start_pos=2, request_id="c"),
+        engram.lookup((11,), 1, start_pos=0, request_id="d"),
+    ), dim=1)
+    assert batched.shape == (2, 3, 24 * 256)
+    torch.testing.assert_close(batched, expected)
+    assert [layer for layer, _rows in reads] == [1, 14, 1, 14]
+    assert engram.history["a"].tolist() == [0, 1, 9, 10]
+    assert engram.history["b"].tolist() == [11]
+
+
+def test_host_engram_short_history_window_matches_full_prefix_hashing():
+    def make_engram():
+        engram = object.__new__(HostEngram)
+        engram.config = V41_A3_DEFAULTS
+        engram._engram_ops = None
+        engram.token_map = torch.arange(512, dtype=torch.int64)
+        engram.pad_id = 0
+        engram.primes = torch.full((2, 24), 97, dtype=torch.int64)
+        engram.offsets = engram.primes.cumsum(-1) - engram.primes
+        engram.multipliers = torch.ones((2, 4), dtype=torch.int64)
+        return engram
+
+    fast = make_engram()
+    fast._history_storage = {"req": list(range(256))}
+    fast.history = {}
+    reference = make_engram()
+    reference.history = {"req": torch.arange(256, dtype=torch.int64)}
+
+    for start, tokens in ((256, (9,)), (257, (10,)), (258, (11, 12, 13))):
+        fast_hash = fast._compute_hashes(tokens, start, request_id="req")
+        reference_hash = reference._compute_hashes(tokens, start, request_id="req")
+        torch.testing.assert_close(fast_hash, reference_hash)
+    assert fast._history_storage["req"][-4:] == [9, 10, 11, 12, 13][-4:]
+
+
+def test_host_engram_lookup_batch_deduplicates_repeated_rows():
+    engram = object.__new__(HostEngram)
+    engram.config = V41_A3_DEFAULTS
+    engram._engram_ops = None
+    engram.token_map = torch.arange(64, dtype=torch.int64)
+    engram.pad_id = 0
+    engram.history = {}
+    engram.primes = torch.full((2, 24), 97, dtype=torch.int64)
+    engram.offsets = engram.primes.cumsum(-1) - engram.primes
+    engram.multipliers = torch.ones((2, 4), dtype=torch.int64)
+    reads = []
+
+    def read_rows(layer, row_ids):
+        reads.append(row_ids.numel())
+        return torch.zeros((row_ids.numel(), 256), dtype=torch.bfloat16)
+
+    engram.read_dequantized_rows = read_rows
+    result = engram.lookup_batch(((9,), (9,)), (0, 0), ("a", "b"))
+    assert result.shape == (2, 2, 24 * 256)
+    assert reads == [24, 24]
+
+
+def test_host_engram_commit_tokens_does_not_rehash_accepted_tokens():
+    engram = object.__new__(HostEngram)
+    engram.config = V41_A3_DEFAULTS
+    engram.token_map = torch.arange(64, dtype=torch.int64)
+    engram._history_storage = {"req": [1, 2, 3]}
+    engram.history = {}
+
+    def fail_rehash(*_args, **_kwargs):
+        raise AssertionError("rehash")
+
+    engram._compute_hashes = fail_rehash
+    engram.commit_tokens((4, 5), start_pos=3, request_id="req")
+    assert list(engram._history_storage["req"]) == [1, 2, 3, 4, 5]
+
+
+def test_a3_vectorized_page_metadata_matches_ring_contract():
+    tables = [(10, 11, 12), (20, 21)]
+    positions = [0, 127, 128, 255, 256, 383]
+    owners = [0, 0, 0, 1, 1, 1]
+    slots, indices = _window_slots_and_indices(positions, owners, tables)
+    assert slots.tolist() == [1280, 1407, 1408, 2815, 2560, 2687]
+    assert indices.shape == (len(positions), 128)
+    assert indices[0, 0].item() == 1280
+    assert indices[0, 1:].eq(-1).all()
+    assert indices[2, 0].item() == 1281
+    assert indices[2, -1].item() == 1408
+
+    ratio2 = _compressed_slots(
+        positions, owners, [(30, 31, 32), (40, 41)], ratio=2, publish_only_complete=True
+    )
+    assert ratio2.tolist() == [-1, 30 * 128 + 63, -1, 40 * 128 + 127, -1, 41 * 128 + 63]
+
+
 def test_executor_async_and_device_sampling_capabilities():
     mixed = DeepSeekV41A3PyptoExecutor(execution_role="mixed")
     assert mixed.supports_device_embedding is True
@@ -276,6 +484,20 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
 
     assert [n for n in prefill_params if n not in p_have] == []
     assert [n for n in decode_params if n not in d_have] == []
+
+
+def test_device_engram_aux_param_contract(monkeypatch):
+    import importlib
+    import inspect
+
+    monkeypatch.syspath_prepend(str(resolve_w8a8_dir()))
+    module = importlib.import_module("engram_device")
+    params = [
+        name
+        for name, param in inspect.signature(module.l3_device_lookup._func).parameters.items()
+        if param.default is inspect._empty
+    ]
+    assert params == ["ids", "table", "scales", "active_counts", "previous_counts", "output"]
 
 
 def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
@@ -454,11 +676,11 @@ def test_accept_verified_tokens_greedy_and_stochastic_and_engram_non_polluting()
     engram.multipliers = torch.ones((2, 4), dtype=torch.int64)
     engram.read_dequantized_rows = lambda layer, rows: torch.zeros((rows.numel(), 256), dtype=torch.bfloat16)
 
-    engram.hash_ids([1, 2, 3], start_pos=0, request_id="req1")
+    engram.commit_tokens([1, 2, 3], start_pos=0, request_id="req1")
     assert engram.history["req1"].tolist() == [1, 2, 3]
     engram.lookup([4, 5, 6, 7, 8, 9], 6, start_pos=3, request_id="req1", commit=False)
     assert engram.history["req1"].tolist() == [1, 2, 3]
-    engram.hash_ids([4, 5], start_pos=3, request_id="req1")
+    engram.commit_tokens([4, 5], start_pos=3, request_id="req1")
     assert engram.history["req1"].tolist() == [1, 2, 3, 4, 5]
 
 
@@ -651,6 +873,81 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     # Two replayed prefix chunks (0..8191, 8192..8447) + suffix chunk (8448..8547) all published tail taps.
     assert [entry[3][0] for entry in published_ctx] == [8064, 8320, 8448]
     assert [len(entry[3]) for entry in published_ctx] == [128, 128, 100]
+
+
+def test_decode_dispatch_batches_embedding_and_engram_across_dp_partitions():
+    """A TP1/DP16-style wave must not repeat host gathers once per partition."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        A3ModelRunner,
+        PreparedDecodeSlot,
+        RequestState,
+    )
+
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 2
+    runner.tp_size = 1
+    runner.ep_size = 2
+    runner.request_slots = 2
+    runner.decode_capacity = 16
+    runner.c2a_table_pages = 2
+    runner.c1a_table_pages = 2
+    runner.vocab_size = 8
+    runner.device_engram_forward = False
+    runner.extension = None
+    runner._lock = threading.RLock()
+    runner._in_flight_decode = {}
+    runner.run_config = None
+    runner._requests = {
+        "r0": RequestState("r0", dp=0, state_slot=0, prompt_len=8, committed=4),
+        "r1": RequestState("r1", dp=1, state_slot=0, prompt_len=8, committed=6),
+    }
+    runner._decode_host_slots = [runner._alloc_decode_host_slot()]
+    runner._decode_bound_args = [(0,)]
+    runner.programs = {"decode": SimpleNamespace(compiled="decode")}
+    runner.worker = SimpleNamespace(submit=lambda *_args, **_kwargs: SimpleNamespace(result=lambda: None))
+
+    embedding_reads = Mock(side_effect=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.float32))
+    engram_reads = Mock(
+        side_effect=lambda ids, starts, request_ids: torch.zeros(
+            (2, sum(len(value) for value in ids), 6144), dtype=torch.bfloat16
+        )
+    )
+    runner.weights = SimpleNamespace(lookup_rows=embedding_reads)
+    runner.engram = SimpleNamespace(lookup_batch=engram_reads)
+
+    batch = DecodeBatch(
+        request_ids=["r0", "r1"],
+        token_ids=torch.tensor([[10], [11]]),
+        hidden_states=None,
+        seq_lens=torch.tensor([5, 7]),
+        block_ids_by_group=[
+            {"window": [0], "c2a": [0], "c1a": [0]},
+            {"window": [0], "c2a": [0], "c1a": [0]},
+        ],
+        cache_partitions=[0, 1],
+    )
+    prepared = PreparedDecodeSlot(
+        buffer_slot=0,
+        rows=(
+            ("r0", 0, 4, 0, 0),
+            ("r1", 1, 6, 1, 0),
+        ),
+        dp_token_positions={
+            0: [("r0", 0, 4)],
+            1: [("r1", 0, 6)],
+        },
+    )
+
+    runner.dispatch_prepared_decode(batch, prepared)
+    assert embedding_reads.call_count == 1
+    assert embedding_reads.call_args.args[0].tolist() == [10, 11]
+    assert engram_reads.call_count == 1
+    assert engram_reads.call_args.args[2] == ["r0", "r1"]
 
 
 def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_capacity: int = 256):
@@ -957,4 +1254,739 @@ def test_prefix_replay_uses_dedicated_slot_without_clobbering_prepared_peer_slot
     # Guard against accidentally targeting either ping-pong slot for replay.
     with pytest.raises(ValueError, match="dedicated host slot"):
         runner._replay_prefix_chunks("req_a", 0, (7,) * 16, tables_a, replay_slot=1)
+
+
+def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engram_counts():
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillBatch
+
+    # Verify host mode prefill does not allocate a multi-GiB host engram_lookup tensor.
+    host_runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
+    assert "engram_lookup" not in host_runner._prefill_host_slots[0]
+
+    # Verify device mode prefill writes state_block_table AND carries previous_counts across
+    # alternating host slots sharing one device engram_lookup buffer.
+    runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
+    runner.device_engram_forward = True
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._engram_device_bound_args = {"prefill": [(0,), (1,), (2,)], "decode": []}
+    runner.programs["engram_device"] = SimpleNamespace(compiled="engram_prog")
+
+    class ImmediateHandle:
+        def result(self):
+            return None
+
+    recorded_counts: list[tuple[int, list[int], list[int], list[int]]] = []
+
+    def fake_submit(prog, slot_id, *, config):
+        if prog == "engram_prog":
+            bufs = runner._prefill_host_slots[slot_id]
+            recorded_counts.append((
+                slot_id,
+                bufs["engram_previous_counts"][:4].tolist(),
+                bufs["engram_active_counts"][:4].tolist(),
+                bufs["state_block_table"][0, :, 0].tolist(),
+            ))
+        return ImmediateHandle()
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    tables = {"window": (0, 1), "c2a": (0,), "c1a": (0, 1)}
+
+    # Step 1 on slot 0: DP 0 runs 12 tokens -> state slot 0, prev=0, active=12.
+    b1 = PrefillBatch(
+        request_ids=["r1"],
+        token_ids=torch.arange(12, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[12],
+        chunk_starts=[0],
+        chunk_lens=[12],
+        chunk_offsets=[0],
+        prompt_lens=[12],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    p1 = runner.dispatch_prepared_prefill(b1, runner.prepare_prefill(b1, buffer_slot=0))
+    runner.reclaim_prepared_prefill(p1)
+
+    # Step 2 on slot 1: DP 0 runs 4 tokens -> must see previous_counts=12 from slot 0!
+    b2 = PrefillBatch(
+        request_ids=["r2"],
+        token_ids=torch.arange(4, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[4],
+        chunk_starts=[0],
+        chunk_lens=[4],
+        chunk_offsets=[0],
+        prompt_lens=[4],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    p2 = runner.dispatch_prepared_prefill(b2, runner.prepare_prefill(b2, buffer_slot=1))
+    runner.reclaim_prepared_prefill(p2)
+
+    # Step 3 on slot 0: DP 1 runs 6 tokens (DP 0 idle) -> DP 0 must see previous_counts=4, active=0!
+    b3 = PrefillBatch(
+        request_ids=["r3"],
+        token_ids=torch.arange(6, dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[6],
+        chunk_starts=[0],
+        chunk_lens=[6],
+        chunk_offsets=[0],
+        prompt_lens=[6],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+        allow_device_greedy_sampling=True,
+    )
+    p3 = runner.dispatch_prepared_prefill(b3, runner.prepare_prefill(b3, buffer_slot=0))
+    runner.reclaim_prepared_prefill(p3)
+
+    assert recorded_counts[0] == (0, [0, 0, 0, 0], [12, 12, 0, 0], [0, -1, -1, -1])
+    assert recorded_counts[1] == (1, [12, 12, 0, 0], [4, 4, 0, 0], [1, -1, -1, -1])
+    assert recorded_counts[2] == (0, [4, 4, 0, 0], [0, 0, 6, 6], [-1, -1, -1, -1])
+
+
+def test_serving_config_async_gating_for_dspark_host_vs_device():
+    from dataclasses import replace
+
+    base_dev = _options(pd_role="decode", tp=1, dp=16, max_batch_size=32)
+    opts_dev = replace(
+        base_dev,
+        runtime=replace(base_dev.runtime, num_speculative_tokens=5),
+        engram_storage="device",
+    )
+    cfg_dev = configure(opts_dev)
+    assert cfg_dev.supports_async_scheduling is True
+    assert cfg_dev.executor_kwargs["engram_storage"] == "device"
+    assert cfg_dev.runtime.num_speculative_tokens == 5
+
+    opts_host = replace(opts_dev, engram_storage="host")
+    cfg_host = configure(opts_host)
+    assert cfg_host.supports_async_scheduling is False
+
+    base_tp4 = _options(pd_role="decode", tp=4, dp=4, max_batch_size=16)
+    opts_tp4 = replace(
+        base_tp4,
+        runtime=replace(base_tp4.runtime, num_speculative_tokens=5),
+        engram_storage="device",
+    )
+    cfg_tp4 = configure(opts_tp4)
+    assert cfg_tp4.supports_async_scheduling is False
+
+
+def test_prefill_device_embedding_writes_raw_token_ids_and_skips_host_slab():
+    from pypto_serving.config.types import PrefillBatch
+
+    runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
+    runner.device_embedding = True
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    assert "embedding" not in runner._prefill_host_slots[0]
+
+    def fail_lookup(_ids):
+        raise AssertionError("weights.lookup_rows must not be called when device_embedding=True")
+
+    runner.weights.lookup_rows = fail_lookup
+
+    tables = {"window": (0, 1), "c2a": (0,), "c1a": (0, 1)}
+    batch = PrefillBatch(
+        request_ids=["req_dev_emb"],
+        token_ids=torch.tensor([101, 202, 303, 404], dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[4],
+        chunk_starts=[0],
+        chunk_lens=[4],
+        chunk_offsets=[0],
+        prompt_lens=[4],
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    runner.prepare_prefill(batch, buffer_slot=0)
+    assert runner._prefill_host_slots[0]["embedding_ids"][0, :4].tolist() == [101, 202, 303, 404]
+    assert runner._prefill_host_slots[0]["embedding_ids"][1, :4].tolist() == [101, 202, 303, 404]
+
+
+def test_fused_dspark_2slot_async_pipeline_handoff_fallback_quarantine_and_timing(tmp_path):
+    import json
+    import threading
+    from types import SimpleNamespace
+    from pypto_serving.config.types import DecodeBatch, DecodeResult, SamplingParams
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        A3ModelRunner,
+        PreparedFallbackSpeculativeSlot,
+        PreparedFusedDSparkSlot,
+    )
+    from pypto_serving.model.deepseek_v41_a3.timing import A3StepTimingTracker
+
+    runner = object.__new__(A3ModelRunner)
+    runner.tp_size = 1
+    runner.dp_size = 2
+    runner.ep_size = 2
+    runner.vocab_size = 64
+    runner.request_slots = 4
+    runner.decode_capacity = 32
+    runner.fused_dspark = True
+    runner.fused_dspark_max_reqs = 4
+    runner.speculative = True
+    runner.has_draft_cache = True
+    runner.device_engram_forward = True
+    runner.device_embedding = True
+    runner.context_capacity = 1024
+    runner.window_table_pages = 4
+    runner.c2a_table_pages = 4
+    runner.c1a_table_pages = 4
+    runner._lock = threading.RLock()
+    runner._requests = {}
+    runner._free_slots = [list(range(4)) for _ in range(2)]
+    runner._slot_generations = [[1] * 4 for _ in range(2)]
+    runner._quarantined_slots = []
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner.run_config = None
+    runner.extension = None
+    runner.dspark = SimpleNamespace()
+    runner.programs = {"decode_dspark": SimpleNamespace(compiled="fused_prog")}
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot() for _ in range(2)]
+    runner._fused_dspark_bound_args = [(0,), (1,)]
+
+    copies: list[tuple[int, int, int, int]] = []
+    state_resets: list[tuple[int, int]] = []
+    draft_resets: list[tuple[int, int]] = []
+    committed_engram: list[tuple[tuple[int, ...], int, str]] = []
+    submitted_slots: list[int] = []
+    waited_handles: list[int] = []
+
+    class FakeHandle:
+        def __init__(self, slot_id: int):
+            self.slot_id = slot_id
+
+        def result(self):
+            waited_handles.append(self.slot_id)
+
+    def fake_copy_to(dst_ptr, _src_ptr, nbytes, *, worker_id, dst_offset):
+        copies.append((worker_id, dst_ptr, dst_offset, nbytes))
+
+    def fake_submit(prog, slot_id, *, config):
+        assert prog == "fused_prog"
+        submitted_slots.append(slot_id)
+        return FakeHandle(slot_id)
+
+    runner.worker = SimpleNamespace(copy_to=fake_copy_to, submit=fake_submit)
+    runner._state_tokens_shards = [SimpleNamespace(data_ptr=1000 + r) for r in range(2)]
+    runner._state_meta_shards = [SimpleNamespace(data_ptr=2000 + r) for r in range(2)]
+    runner.cache_pools = SimpleNamespace(
+        reset_state_slot=lambda dp, slot, tp_size: state_resets.append((dp, slot)),
+        reset_draft_slot=lambda dp, slot, tp_size: draft_resets.append((dp, slot)),
+    )
+    runner.engram = SimpleNamespace(
+        commit_tokens=lambda toks, start_pos, request_id: committed_engram.append(
+            (tuple(toks), start_pos, request_id)
+        ),
+        hash_ids=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hash_ids must not be called on handoff")),
+        release=lambda rid: None,
+    )
+
+    timing_file = tmp_path / "timing.jsonl"
+    runner._timing = A3StepTimingTracker(role="decode", log_path=str(timing_file))
+
+    executor = object.__new__(DeepSeekV41A3PyptoExecutor)
+    executor.runner = runner
+    executor._supports_async_decode = True
+
+    # 1. PD handoff seeds device state without CPU re-hashing.
+    st_a = runner.reserve_request("req_a", dp=0, prompt_len=4)
+    st_b = runner.reserve_request("req_b", dp=1, prompt_len=4)
+    assert st_a is not None and st_b is not None
+    runner.seed_handoff_request("req_a", [10, 11, 12, 13], first_token=20)
+    runner.seed_handoff_request("req_b", [30, 31, 32, 33], first_token=40)
+    assert st_a.device_seeded is True
+    assert st_a.engram_tail == (13, 12, 11)
+    assert len(copies) == 0  # In-graph dspark_apply_seeds avoids out-of-band worker.copy_to
+    assert committed_engram == [((10, 11, 12, 13), 0, "req_a"), ((30, 31, 32, 33), 0, "req_b")]
+
+    tables = {"window": (0, 1), "c2a": (0,), "c1a": (0, 1)}
+    batch0 = DecodeBatch(
+        request_ids=["req_a", "req_b"],
+        token_ids=torch.tensor([20, 40], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5, 5], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[tables, tables],
+        cache_partitions=[0, 1],
+        allow_device_greedy_sampling=True,
+    )
+    batch1 = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([0], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([7], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+        allow_device_greedy_sampling=True,
+    )
+
+    # 2. Prepare & dispatch 2 slots simultaneously (true async 2-slot overlap).
+    prep0 = runner.prepare_decode(batch0, buffer_slot=0)
+    assert isinstance(prep0, PreparedFusedDSparkSlot)
+    assert executor.prepared_decode_requires_token(prep0) is False
+    pend0 = runner.dispatch_prepared_decode(batch0, prep0)
+    assert runner._fused_dspark_host_slots[0]["seed_payload"][0, 0, :8].tolist() == [
+        1, 20, 1, 4, 1024, 13, 12, 11
+    ]
+    assert runner._fused_dspark_host_slots[0]["seed_payload"][1, 0, :8].tolist() == [
+        1, 40, 1, 4, 1024, 33, 32, 31
+    ]
+
+    prep1 = runner.prepare_decode(batch1, buffer_slot=1)
+    assert isinstance(prep1, PreparedFusedDSparkSlot)
+    assert executor.prepared_decode_requires_token(prep1) is False
+    pend1 = runner.dispatch_prepared_decode(batch1, prep1)
+    assert int(runner._fused_dspark_host_slots[1]["seed_payload"][1, 0, 0]) == 0
+
+    assert submitted_slots == [0, 1]
+    assert waited_handles == []
+    assert set(runner._in_flight_decode.keys()) == {0, 1}
+
+    # 3. Populate fake device outputs for slot 0 and reclaim.
+    buf0 = runner._fused_dspark_host_slots[0]
+    buf0["active_widths"][0, 0] = 6
+    buf0["accepted_counts"][0, 0] = 3
+    buf0["accepted_ids"][0, 0, :3] = torch.tensor([21, 22, 23], dtype=torch.int32)
+    buf0["active_widths"][1, 0] = 6
+    buf0["accepted_counts"][1, 0] = 2
+    buf0["accepted_ids"][1, 0, :2] = torch.tensor([41, 42], dtype=torch.int32)
+
+    res0 = runner.reclaim_prepared_decode(pend0)
+    assert res0.accepted_token_ids == [[21, 22, 23], [41, 42]]
+    assert res0.num_draft_tokens == [5, 5]
+    assert st_a.committed == 7
+    assert st_a.last_anchor_token == 23
+    assert st_a.engram_tail == (22, 21, 20)
+
+    # 4. Release req_a while req_b (slot 1) is still in flight -> quarantined without waiting on slot 1!
+    waited_before = list(waited_handles)
+    runner.release(["req_a"])
+    assert waited_handles == waited_before  # Did NOT stall on slot 1!
+    assert runner._quarantined_slots == [(0, 0)]
+    assert runner._slot_generations[0][0] == 2
+    assert 0 not in runner._free_slots[0]
+
+    # Finish slot 1 -> quarantine flushes automatically and returns slot 0 to free pool.
+    buf1 = runner._fused_dspark_host_slots[1]
+    buf1["active_widths"][1, 0] = 6
+    buf1["accepted_counts"][1, 0] = 1
+    buf1["accepted_ids"][1, 0, 0] = 43
+    res1 = runner.reclaim_prepared_decode(pend1)
+    assert res1.accepted_token_ids == [[43]]
+    assert runner._quarantined_slots == []
+    assert 0 in runner._free_slots[0]
+    assert state_resets == [(0, 0)]
+    assert draft_resets == [(0, 0)]
+
+    # 5. Stochastic batch falls back cleanly and invalidates device_seeded.
+    fallback_called: list[str] = []
+    runner.run_speculative_decode = lambda b: (
+        fallback_called.extend(b.request_ids)
+        or DecodeResult(hidden_states=None, logits=None, accepted_token_ids=[[44]], num_draft_tokens=[5])
+    )
+    stoch_batch = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([43], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([8], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+        sampling_params=[SamplingParams(temperature=0.6, top_p=0.9)],
+        allow_device_greedy_sampling=False,
+    )
+    prep_stoch = runner.prepare_decode(stoch_batch, buffer_slot=0)
+    assert isinstance(prep_stoch, PreparedFallbackSpeculativeSlot)
+    assert executor.prepared_decode_requires_token(prep_stoch) is True
+    res_stoch = runner.reclaim_prepared_decode(runner.dispatch_prepared_decode(stoch_batch, prep_stoch))
+    assert fallback_called == ["req_b"]
+    assert res_stoch.accepted_token_ids == [[44]]
+    assert st_b.device_seeded is False
+
+    # 6. Verify timing JSONL captured structured Host vs Device metrics.
+    log_path = runner._timing.path
+    runner._timing.close()
+    assert log_path is not None and log_path.exists()
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 2
+    assert records[0]["phase"] == "decode_fused"
+    assert records[0]["accepted_tokens"] == 5
+    assert records[0]["draft_tokens_proposed"] == 10
+    assert "host_prepare_ms" in records[0] and "device_wait_ms" in records[0] and "host_reclaim_post_ms" in records[0]
+
+
+def test_device_control_drains_in_flight_decode_before_copy_to():
+    """Out-of-band PD reserve_state / slot-seed copy_to must drain active async runs first."""
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
+
+    events: list[str] = []
+
+    class FakeHandle:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def result(self):
+            events.append(f"drain:{self.tag}")
+
+    runner = object.__new__(A3ModelRunner)
+    runner._lock = threading.RLock()
+    runner._device_io_lock = threading.RLock()
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {
+        0: SimpleNamespace(handle=FakeHandle("slot0"), producer_handle=None, embed_handle=None, batch=SimpleNamespace(request_ids=["r0"])),
+        1: SimpleNamespace(handle=FakeHandle("slot1"), producer_handle=None, embed_handle=None, batch=SimpleNamespace(request_ids=["r0"])),
+    }
+    runner.fused_dspark = True
+    runner.tp_size = 1
+    runner.context_capacity = 2048
+    runner._state_tokens_shards = [SimpleNamespace(data_ptr=0x1000)]
+    runner._state_meta_shards = [SimpleNamespace(data_ptr=0x2000)]
+
+    def fake_copy_to(dst, src, nbytes, *, worker_id, dst_offset=0):
+        assert not runner._in_flight_decode, "worker.copy_to called while decode runs still in flight"
+        events.append(f"copy_to:{dst:#x}")
+
+    runner.worker = SimpleNamespace(copy_to=fake_copy_to)
+    state = RequestState(request_id="r1", dp=0, state_slot=0, prompt_len=10, committed=10, generation=1)
+    runner._seed_device_slot(state, 99, 10, (7, 8, 9))
+    assert events == ["drain:slot0", "drain:slot1", "copy_to:0x1000", "copy_to:0x2000"]
+    assert runner._in_flight_decode == {}
+
+
+def test_stochastic_fallback_accepts_optimistic_async_seq_lens():
+    """Fused async scheduler's optimistic seq_lens must not break stochastic run_speculative_decode."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
+
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 2
+    runner.tp_size = 1
+    runner.ep_size = 2
+    runner.request_slots = 4
+    runner.decode_capacity = 16
+    runner.c2a_table_pages = 4
+    runner.c1a_table_pages = 4
+    runner.vocab_size = 16
+    runner.device_engram_forward = False
+    runner._decode_device_embed = False
+    runner.fused_dspark = True
+    runner.has_draft_cache = True
+    runner.speculative = True
+    runner.context_capacity = 2048
+    runner.run_config = None
+    runner.extension = None
+    runner._lock = threading.RLock()
+    runner._device_io_lock = threading.RLock()
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner._quarantined_slots = []
+    runner._timing = None
+    runner._decode_tap_rows = 16
+    runner._decode_tap_slots = 2
+    runner._decode_target_hidden_shards = [SimpleNamespace(data_ptr=0x100), SimpleNamespace(data_ptr=0x200)]
+    runner._decode_host_slots = [
+        {
+            "x_hc": torch.zeros((2, 16, 4, 5120), dtype=torch.float32),
+            "pre_mix": torch.zeros((2, 16, 4), dtype=torch.float32),
+            "engram_lookup": torch.zeros((2, 2, 16, 6144), dtype=torch.bfloat16),
+            "window_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "window_indices": torch.full((2, 16, 128), -1, dtype=torch.int32),
+            "c2a_compressed_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "c1a_compressed_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "token_to_req_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "position_ids": torch.full((2, 16), -1, dtype=torch.int32),
+            "query_start_loc": torch.zeros((2, 5), dtype=torch.int32),
+            "c2a_index_block_table": torch.full((2, 4, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((2, 4, 4), -1, dtype=torch.int32),
+            "state_block_table": torch.full((2, 4, 1), -1, dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "logit_row_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "tap_row_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "logits": torch.zeros((2, 16, 16), dtype=torch.float32),
+            "sampled_ids": torch.zeros((2, 16, 8), dtype=torch.int32),
+        }
+    ]
+    runner._decode_bound_args = [(0,)]
+    runner.programs = {"decode": SimpleNamespace(compiled="decode_prog")}
+    runner._requests = {
+        "req_stoch": RequestState(
+            request_id="req_stoch", dp=1, state_slot=0, prompt_len=12, committed=15, optimistic_committed=21
+        )
+    }
+    runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
+    runner.engram = SimpleNamespace(
+        lookup=lambda toks, cap, start_pos=0, request_id=0, commit=True: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+        hash_ids=lambda toks, start_pos=0, request_id=0: torch.zeros((2, len(toks), 24), dtype=torch.int64),
+        release=Mock(),
+    )
+    runner.dspark = SimpleNamespace(
+        propose_wave=lambda wave: {rid: [1, 2, 3, 4, 5] for _dp, (rid, _s, _a, _p) in wave.items()},
+        publish_context_wave=lambda wave, shards, window_rows=8: None,
+    )
+
+    class FakeHandle:
+        def result(self):
+            return None
+
+    def fake_submit(prog, slot_id, *, config):
+        # Make logits peak strongly on token 3 at row 0 so stochastic sample picks 3.
+        runner._decode_host_slots[0]["logits"][1, :, :] = -20.0
+        runner._decode_host_slots[0]["logits"][1, 0, 3] = 20.0
+        runner._decode_host_slots[0]["logits"][1, 1, 4] = 20.0
+        return FakeHandle()
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    tables = {"window": (0, 1, 2), "c2a": (0, 1), "c1a": (0, 1, 2)}
+    # Scheduler sent optimistic seq_len=21 (pos_hint=20) while real committed=15.
+    batch = DecodeBatch(
+        request_ids=["req_stoch"],
+        token_ids=torch.tensor([[7]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([21], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+        sampling_params=[SamplingParams(temperature=0.6, top_p=0.9, seed=42)],
+        allow_device_greedy_sampling=False,
+    )
+    res = runner.run_speculative_decode(batch)
+    assert len(res.accepted_token_ids) == 1 and len(res.accepted_token_ids[0]) >= 1
+    assert runner._requests["req_stoch"].committed == 15 + len(res.accepted_token_ids[0])
+    assert runner._requests["req_stoch"].optimistic_committed == runner._requests["req_stoch"].committed
+
+    # Truly out-of-range seq_len (behind committed) must still raise ValueError.
+    bad_batch = DecodeBatch(
+        request_ids=["req_stoch"],
+        token_ids=torch.tensor([[7]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[1],
+        sampling_params=[SamplingParams(temperature=0.6, top_p=0.9, seed=42)],
+        allow_device_greedy_sampling=False,
+    )
+    with pytest.raises(ValueError, match="position or partition differs"):
+        runner.run_speculative_decode(bad_batch)
+
+
+def test_resident_weights_upload_all_broadcasts_shared_once():
+    """upload_all must read/pack shared TP-lane weights once per lane while copying to all DP ranks."""
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat, ResidentWeights, V41_A3_DEFAULTS
+
+    read_counts: dict[str, int] = {}
+
+    class FakeCheckpoint:
+        dims = V41_A3_DEFAULTS
+        attention_format = AttentionFormat(input_dtype="I8")
+        weight_map = {}
+
+        def rotation_blocks(self):
+            read_counts["engram_rotation"] = read_counts.get("engram_rotation", 0) + 1
+            return torch.zeros((160, 32, 32), dtype=torch.float32)
+
+        def tensor(self, name: str):
+            read_counts[name] = read_counts.get(name, 0) + 1
+            if name == "norm.weight":
+                return torch.ones((5120,), dtype=torch.bfloat16)
+            if name.endswith("wkv.weight"):
+                return torch.zeros((512, 5120), dtype=torch.bfloat16)
+            if name.endswith("wgate.weight"):
+                return torch.zeros((512, 5120), dtype=torch.bfloat16)
+            if name.endswith("compressor.norm.weight"):
+                return torch.ones((512,), dtype=torch.bfloat16)
+            if name.endswith("indexer.wq_b.weight"):
+                return torch.zeros((2048, 512), dtype=torch.int8)
+            if name.endswith("indexer.wq_b.weight_scale"):
+                return torch.ones((2048, 1), dtype=torch.float32)
+            if name.endswith("indexer.wq_b.weight_offset"):
+                return torch.zeros((2048, 1), dtype=torch.float32)
+            if name.endswith("indexer.wk.weight"):
+                return torch.zeros((64, 512), dtype=torch.bfloat16)
+            if name.endswith("indexer.k_norm.weight"):
+                return torch.ones((64,), dtype=torch.bfloat16)
+            if name.endswith("indexer.weights_proj.weight"):
+                return torch.zeros((32, 5120), dtype=torch.bfloat16)
+            if name.endswith("engram.wkv.weight"):
+                return torch.zeros((1024, 6144), dtype=torch.bfloat16)
+            if name.endswith("engram.q_weight") or name.endswith("engram.k_weight"):
+                return torch.ones((4, 5120), dtype=torch.float32)
+            raise KeyError(name)
+
+        def tensor_rows(self, name: str, rows: torch.Tensor):
+            read_counts[name] = read_counts.get(name, 0) + 1
+            return torch.zeros((int(rows.numel()), 5120), dtype=torch.bfloat16)
+
+    weights = ResidentWeights(FakeCheckpoint(), tp_size=1, ep_size=16, packed_routed_weights=True)
+    copied: list[tuple[int, int]] = []
+
+    class FakeRuntime:
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            copied.append((worker_id, dst_ptr))
+
+    per_rank_handles = [
+        {"engram_rotation": SimpleNamespace(data_ptr=100 + r), "final_norm_weight": SimpleNamespace(data_ptr=200 + r)}
+        for r in range(16)
+    ]
+    weights.upload_all(FakeRuntime(), per_rank_handles, layers=[])
+    # Shared weights read ONCE even across all 16 DP ranks, yet copied to all 16 ranks!
+    assert read_counts["engram_rotation"] == 1
+    assert read_counts["norm.weight"] == 1
+    assert read_counts["head.weight"] == 1
+    assert sorted(w for w, ptr in copied if ptr < 200) == list(range(16))
+    assert sorted(w for w, ptr in copied if ptr >= 200) == list(range(16))
+
+
+def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
+    import threading
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
+
+    # 1. Verify A3Extension.restore_prefix_partial falls back to nearest earlier checkpoint
+    # and _publish_checkpoints_batch skips intermediate chunks far from prompt end.
+    saved_images: list[tuple[int, int, int, bool]] = []
+    committed_engram: list[tuple[tuple[int, ...], int, str]] = []
+
+    ext = A3Extension.__new__(A3Extension)
+    ext.ranks = 16
+    ext.tp = 4
+    ext.cache_prefix = True
+    ext.checkpoints = OrderedDict()
+    ext._checkpoint_pool = None
+    ext.runner = SimpleNamespace(
+        prefix_alignment=256,
+        prefill_capacity=8192,
+        request_slots=16,
+        _commit_engram_history=lambda toks, start, rid: committed_engram.append((tuple(toks), start, rid)),
+    )
+
+    def fake_ckpt_images(dp_rank, state_slot, window_block, images=None):
+        saved_images.append((dp_rank, state_slot, window_block, images is None))
+        return {"dp": dp_rank, "window_block": window_block} if images is None else images
+
+    ext._checkpoint_images = fake_ckpt_images
+    tables = {
+        "window": tuple(range(16)),
+        "c2a": tuple(range(64)),
+        "c1a": tuple(range(128)),
+    }
+
+    # Multi-chunk prompt of length 17000: chunk1 (0->8192) is >= 8192 away from end -> skipped;
+    # chunk2 (8192->16384) is 616 < 8192 away from end -> saved!
+    ext._publish_checkpoints_batch([(0, 0, tables, 0, 8192, 17000)])
+    assert len(ext.checkpoints) == 0
+    ext._publish_checkpoints_batch([(0, 0, tables, 8192, 16384, 17000)])
+    assert (0, tables["c1a"][16384 // 128 - 1]) in ext.checkpoints
+    assert ext._checkpoint_limit() >= 512
+
+    # Next turn hits p_hit = 16896 (divisible by 256, not 8192): restores 16384, NOT 0!
+    restored = ext.restore_prefix_partial("req_turn2", 0, 1, tuple(range(16896)), tables)
+    assert restored == 16384
+    assert len(committed_engram) == 1
+    assert len(committed_engram[0][0]) == 16384
+    assert committed_engram[0][2] == "req_turn2"
+
+    # 2. Verify runner.dispatch_prepared_prefill only replays [restored .. p_hit) and saves p_hit checkpoint.
+    runner = A3ModelRunner.__new__(A3ModelRunner)
+    runner.dp_size = 1
+    runner.tp_size = 1
+    runner.ep_size = 1
+    runner.request_slots = 4
+    runner.prefill_capacity = 1024
+    runner.prefix_alignment = 256
+    runner.vocab_size = 64
+    runner.c2a_table_pages = 16
+    runner.c1a_table_pages = 32
+    runner.device_embedding = True
+    runner.device_engram_forward = False
+    runner.has_draft_cache = False
+    runner._requests = {}
+    runner._free_slots = {0: [0, 1, 2, 3]}
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner._lock = threading.RLock()
+    runner._device_io_lock = threading.RLock()
+    runner._prefill_replay_slot = 2
+    runner.run_config = None
+    runner.programs = {"prefill": SimpleNamespace(compiled=object())}
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._prefill_bound_args = [() for _ in range(3)]
+    runner.engram = SimpleNamespace(
+        hash_batch=lambda toks, starts, rids, commit=True: torch.zeros((2, sum(len(t) for t in toks), 16), dtype=torch.int64),
+        prepare_wave=lambda hashes, cap: {"engram_inverse": torch.zeros((cap,), dtype=torch.int32)},
+    )
+
+    replayed_ranges: list[tuple[int, int]] = []
+    saved_ckpts: list[tuple[int, int, int]] = []
+
+    class FakeHandle:
+        def result(self):
+            return None
+
+    def fake_submit(_compiled, *_args, **_kwargs):
+        return FakeHandle()
+
+    orig_prepare = runner.prepare_prefill
+
+    def spy_prepare(batch, *, buffer_slot):
+        if buffer_slot == 2:
+            replayed_ranges.append((batch.chunk_starts[0], batch.seq_lens[0]))
+        return orig_prepare(batch, buffer_slot=buffer_slot)
+
+    runner.prepare_prefill = spy_prepare
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    runner.extension = SimpleNamespace(
+        restore_prefix_partial=lambda rid, dp, slot, toks, tbl: 1024,
+        save_prefix_checkpoint=lambda dp, slot, tbl, end: saved_ckpts.append((dp, slot, end)),
+        publish=lambda batch: None,
+    )
+
+    small_tables = {"window": tuple(range(8)), "c2a": tuple(range(16)), "c1a": tuple(range(32))}
+    prefix = tuple(range(1536))  # p_hit=1536, nearest cached checkpoint=1024 -> replay only 1024..1536!
+    batch = PrefillBatch(
+        request_ids=["req_t2"],
+        token_ids=torch.tensor([5, 6, 7, 8], dtype=torch.int64),
+        input_embeddings=None,
+        seq_lens=[1540],
+        chunk_starts=[1536],
+        chunk_lens=[4],
+        chunk_offsets=[0],
+        prompt_lens=[1540],
+        block_ids=[],
+        block_ids_by_group=[small_tables],
+        cache_partitions=[0],
+        prefix_token_ids={"req_t2": list(prefix)},
+    )
+    prepared = runner.prepare_prefill(batch, buffer_slot=0)
+    pending = runner.dispatch_prepared_prefill(batch, prepared)
+    assert replayed_ranges == [(1024, 1536)]
+    assert saved_ckpts == [(0, 0, 1536)]
+    assert runner._requests["req_t2"].committed == 1536
+    assert pending.buffer_slot == 0
+
+
+
 
