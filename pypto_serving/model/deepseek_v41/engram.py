@@ -486,3 +486,93 @@ class HostEngram:
                                   args={"layer": layer, "tokens": len(token_ids)}):
                     result[slot, :len(token_ids)] = values.flatten(1).to(torch.bfloat16)
             return result
+
+    def preview_hash_ids(
+        self,
+        token_ids,
+        tail_compressed: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute n-gram hash IDs for one chunk without mutating request history."""
+        with profile_span("v41.HostEngram.preview_hash_ids", cat="v41.engram", level="verbose"):
+            ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
+            vocab_limit = self.token_map.numel()
+            count = ids.numel()
+            if ids.ndim != 1 or (count > 0 and (int(ids.min()) < 0 or int(ids.max()) >= vocab_limit)):
+                raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+            compressed_chunk = self.token_map[ids]
+            if count == 0:
+                return (
+                    torch.empty((len(self.layout.layer_ids), 0, self.layout.hash_columns), dtype=torch.int64),
+                    compressed_chunk,
+                )
+            max_ngram = self.layout.max_ngram_size
+            if tail_compressed is not None and tail_compressed.numel() > 0:
+                tail = tail_compressed[-(max_ngram - 1):]
+                window = torch.cat((tail, compressed_chunk))
+                local_start = tail.numel()
+            else:
+                window = compressed_chunk
+                local_start = 0
+            new_len = local_start + count
+            lookback = []
+            for shift in range(max_ngram):
+                if local_start >= shift:
+                    lookback.append(window[local_start - shift : new_len - shift])
+                else:
+                    pad_count = min(count, shift - local_start)
+                    col = torch.empty(count, dtype=torch.int64)
+                    col[:pad_count].fill_(self.pad_id)
+                    if pad_count < count:
+                        col[pad_count:].copy_(window[: count - pad_count])
+                    lookback.append(col)
+            tokens = torch.stack(lookback, dim=-1)
+            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
+            rolling, hashes = products[..., 0], []
+            for shift in range(1, max_ngram):
+                rolling = torch.bitwise_xor(rolling, products[..., shift])
+                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
+            return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1), compressed_chunk
+
+    def commit_pre_hashed(
+        self,
+        request_id,
+        start_pos: int,
+        token_ids,
+        compressed_chunk: torch.Tensor,
+        *,
+        shared_prefix_tokens: int = 0,
+    ) -> None:
+        """Append pre-computed compressed tokens into request history on the device lane."""
+        if shared_prefix_tokens and request_id not in self.history:
+            self.begin_replay(request_id, max(0, shared_prefix_tokens - 128))
+        history = self.history.get(request_id)
+        hist_len = 0 if history is None else history.numel()
+        offset = self.history_offsets.get(request_id, 0)
+        if type(start_pos) is not int or not offset <= start_pos <= offset + hist_len:
+            raise ValueError("Engram continuation requires all preceding token history")
+        local_start = start_pos - offset
+        count = compressed_chunk.numel()
+        new_len = local_start + count
+        history_bufs = self._history_bufs()
+        buf = history_bufs.get(request_id)
+        if buf is None or new_len > buf.numel():
+            cur = 0 if buf is None else buf.numel()
+            cap = max(new_len, 1024 if cur == 0 else cur + min(cur, 131072))
+            new_buf = torch.empty(cap, dtype=torch.int64)
+            if local_start > 0 and history is not None:
+                new_buf[:local_start].copy_(history[:local_start])
+            buf = new_buf
+            history_bufs[request_id] = buf
+        if count > 0:
+            buf[local_start:new_len].copy_(compressed_chunk)
+        self.history[request_id] = buf[:new_len]
+        raw = self.raw_history.get(request_id)
+        if raw is None:
+            raw = []
+            self.raw_history[request_id] = raw
+        elif local_start < len(raw):
+            del raw[local_start:]
+        if isinstance(token_ids, (list, tuple)):
+            raw.extend(int(t) for t in token_ids)
+        else:
+            raw.extend(torch.as_tensor(token_ids, dtype=torch.int64, device="cpu").tolist())

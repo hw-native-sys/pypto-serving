@@ -408,6 +408,69 @@ class HostEngramResources:
                 staged_rows.pop(cache_key, None)
                 raise
 
+    def stage_ids_preview(self, target, step, topology, tails_by_req, *, row_stride=None):
+        """Stage Engram hash IDs into ``target`` off the device lane without mutating history."""
+        with profile_span("v41.HostEngramResources.stage_ids_preview", cat="v41.engram", level="verbose"):
+            ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
+            cache_key = (id(target), target.data_ptr(), tuple(target.shape))
+            staged_rows = getattr(self, "_staged_rows", None)
+            if staged_rows is None:
+                staged_rows = {}
+                self._staged_rows = staged_rows
+            prev_rows = staged_rows.get(cache_key)
+            if prev_rows is None or len(prev_rows) != topology.dp:
+                prev_rows = None
+            offsets = [0] * topology.dp
+            commits = []
+            try:
+                for request in step.requests:
+                    start = offsets[request.partition]
+                    count = len(request.token_ids)
+                    if start + count > topology.capacity:
+                        raise ValueError("Engram rows must fit the current-token capacity")
+                    if row_stride is not None and count > row_stride:
+                        raise ValueError("Engram active rows exceed the request stride")
+                    values, compressed_chunk = self.host.preview_hash_ids(
+                        request.token_ids,
+                        tails_by_req.get(request.request_id),
+                    )
+                    for tp_rank in range(topology.tp):
+                        rank = request.partition * topology.tp + tp_rank
+                        ids[rank, :, start:start + count].copy_(values)
+                        if row_stride is not None and count < row_stride:
+                            ids[rank, :, start + count:start + row_stride].fill_(-1)
+                    offsets[request.partition] += count if row_stride is None else row_stride
+                    commits.append((
+                        request.request_id,
+                        request.start,
+                        request.token_ids,
+                        compressed_chunk,
+                        request.shared_prefix_tokens,
+                    ))
+                for dp_rank, written in enumerate(offsets):
+                    clear_end = topology.capacity if prev_rows is None else prev_rows[dp_rank]
+                    if written < clear_end:
+                        for tp_rank in range(topology.tp):
+                            rank = dp_rank * topology.tp + tp_rank
+                            ids[rank, :, written:clear_end].fill_(-1)
+                staged_rows[cache_key] = offsets
+            except BaseException:
+                staged_rows.pop(cache_key, None)
+                raise
+            return tuple(commits)
+
+    def commit_staged_ids(self, commits) -> None:
+        """Commit pre-staged Engram chunk histories onto the device lane."""
+        with profile_span("v41.HostEngramResources.commit_staged_ids", cat="v41.engram", level="verbose"):
+            for request_id, start, token_ids, compressed_chunk, shared in commits:
+                self.host.commit_pre_hashed(
+                    request_id,
+                    start,
+                    token_ids,
+                    compressed_chunk,
+                    shared_prefix_tokens=shared,
+                )
+
 
 class ResidentEngramWeights:
     def __init__(self, worker, host, *, external_domain=False):
