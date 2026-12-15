@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from typing import Any, Literal
@@ -28,6 +29,7 @@ from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, TokenOutput
 from pypto_serving.serving.reasoning import OutputParserSpec, ToolCallDelta, supports_tool_calls
+from pypto_serving.serving.sampling.capabilities import sampling_capabilities
 from pypto_serving.tools.profile import (
     get_profiler,
     merge_profile,
@@ -53,6 +55,52 @@ except ImportError as e:
 
 
 _V41_STR_EFFORTS = frozenset({"none", "low", "high", "max"})
+_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_JSON_SCHEMA_RF_KEYS = frozenset({"name", "schema", "description", "strict"})
+
+
+def _validate_response_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate OpenAI response_format; return None for unconstrained text."""
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict) or not isinstance(response_format.get("type"), str):
+        raise ValueError("response_format must be an object with a string 'type' field")
+    rf_type = response_format["type"]
+    if rf_type == "text":
+        if set(response_format) != {"type"}:
+            raise ValueError("response_format type 'text' does not accept extra fields")
+        return None
+    if rf_type == "json_object":
+        if set(response_format) != {"type"}:
+            raise ValueError("response_format type 'json_object' does not accept extra fields")
+        return {"type": "json_object"}
+    if rf_type == "json_schema":
+        if set(response_format) != {"type", "json_schema"}:
+            raise ValueError("response_format type 'json_schema' requires only 'type' and 'json_schema'")
+        js = response_format["json_schema"]
+        if not isinstance(js, dict):
+            raise ValueError("response_format.json_schema must be an object")
+        unknown = set(js) - _JSON_SCHEMA_RF_KEYS
+        if unknown:
+            raise ValueError(f"unsupported response_format.json_schema fields: {sorted(unknown)}")
+        name = js.get("name")
+        if not isinstance(name, str) or _SCHEMA_NAME_RE.fullmatch(name) is None:
+            raise ValueError("response_format.json_schema.name must match ^[A-Za-z0-9_-]{1,64}$")
+        schema = js.get("schema")
+        if not isinstance(schema, dict) or not schema:
+            raise ValueError("response_format.json_schema.schema must be a non-empty JSON schema object")
+        try:
+            json.dumps(schema, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid response_format.json_schema.schema: {exc}") from exc
+        if "description" in js and js["description"] is not None and not isinstance(js["description"], str):
+            raise ValueError("response_format.json_schema.description must be a string")
+        if "strict" in js and js["strict"] is not None and type(js["strict"]) is not bool:
+            raise ValueError("response_format.json_schema.strict must be a boolean")
+        return {"type": "json_schema", "json_schema": dict(js)}
+    raise ValueError(
+        f"unsupported response_format type {rf_type!r}; supported types are text, json_object, json_schema"
+    )
 
 
 _NON_BOOL_NUMERIC_FIELDS = (
@@ -351,12 +399,7 @@ class ChatCompletionRequest(BaseModel):
             if isinstance(self.reasoning_effort, int) and not (1 <= self.reasoning_effort <= 100):
                 raise ValueError("numeric reasoning_effort must be an integer in [1, 100]")
         if self.response_format is not None:
-            if not isinstance(self.response_format, dict) or not isinstance(
-                self.response_format.get("type"), str
-            ):
-                raise ValueError("response_format must be an object with a string 'type' field")
-            if self.response_format.get("type") != "text" or set(self.response_format) != {"type"}:
-                raise ValueError("response_format is not yet supported")
+            _validate_response_format(self.response_format)
         return self
 
 
@@ -652,6 +695,7 @@ class ServingServer:
             reasoning_effort=request.reasoning_effort,
             thinking=request.thinking,
             tools=request.tools,
+            response_format=request.response_format,
         )
         config = self._resolve_generate_config(request)
 
@@ -918,6 +962,7 @@ class ServingServer:
         reasoning_effort: str | int | None = None,
         thinking: bool | dict[str, Any] | None = None,
         tools: list[ChatTool] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> str:
         """Apply the model's official chat template, forwarding chat_template_kwargs.
 
@@ -949,6 +994,10 @@ class ServingServer:
         kwargs.update(resolved_kwargs)
         if tools:
             kwargs["tools"] = [tool.model_dump(exclude_none=True) for tool in tools]
+        parser_id = getattr(self.engine.tokenizer, "output_parser_id", None)
+        normalized_rf = _validate_response_format(response_format)
+        if normalized_rf is not None and parser_id == "deepseek_v41":
+            kwargs["response_format"] = normalized_rf
         kwargs["tokenize"] = False
         kwargs["add_generation_prompt"] = True
         return self.engine.tokenizer.apply_chat_template(hf_messages, **kwargs)
@@ -1092,6 +1141,8 @@ class ServingServer:
             raise ValueError("messages must not be empty")
         if "tools" in (request.chat_template_kwargs or {}):
             raise ValueError("tools must be supplied as a top-level request field")
+        if "response_format" in (request.chat_template_kwargs or {}):
+            raise ValueError("response_format must be supplied as a top-level request field")
         choice = request.tool_choice
         if choice is None:
             choice = "auto" if request.tools else "none"
@@ -1112,6 +1163,9 @@ class ServingServer:
             raise ValueError("enabled tool_choice requires non-empty tools")
         if len(set(names)) != len(names):
             raise ValueError("tool function names must be unique")
+        normalized_rf = _validate_response_format(request.response_format)
+        if normalized_rf is not None and choice != "none":
+            raise ValueError("response_format cannot be combined with enabled tools")
         for message in request.messages:
             if message.audio is not None:
                 raise ValueError("message audio is not supported")
@@ -1148,22 +1202,51 @@ class ServingServer:
     def _constraint_spec(
         self, request: ChatCompletionRequest, parser_spec: OutputParserSpec | None,
     ) -> ConstraintSpec | None:
-        """Enable structural generation only for vLLM-compatible tool-choice cases."""
+        """Enable structural generation for constrained tools and response_format."""
         choice = self._validate_chat_request(request)
-        if choice == "none" or (
-            choice == "auto" and not any(tool.function.strict for tool in request.tools or ())
-        ):
+        response_format = _validate_response_format(request.response_format)
+        parser_id = parser_spec.parser_id if parser_spec is not None else None
+        needs_tool_constraint = choice != "none" and (
+            choice != "auto"
+            or any(tool.function.strict for tool in request.tools or ())
+            or (parser_id == "deepseek_v41" and not request.parallel_tool_calls)
+        )
+        if response_format is None and not needs_tool_constraint:
             return None
-        if parser_spec is None or parser_spec.parser_id != "deepseek_v4":
+
+        if parser_spec is None or parser_id not in ("deepseek_v4", "deepseek_v41"):
             raise ValueError("the model has no DeepSeek V4 structural-tool format")
+
         engine_config = getattr(self.engine, "config", None)
-        if getattr(engine_config, "executor_cls", None) != "PyptoDeepSeekV4DSparkExecutor":
+        executor_cls = getattr(engine_config, "executor_cls", None)
+        runtime_cfg = getattr(engine_config, "runtime_config", None)
+        num_spec = getattr(runtime_cfg, "num_speculative_tokens", 0) or 0
+
+        if parser_id == "deepseek_v41":
+            if executor_cls != "PyptoDeepSeekV41Executor":
+                raise ValueError("constrained generation on DeepSeek V4.1 requires PyptoDeepSeekV41Executor")
+            caps = sampling_capabilities(executor_cls, num_spec)
+            if caps.constraint_mode == "none":
+                raise ValueError(
+                    "constrained generation on DeepSeek V4.1 currently requires K0 "
+                    "(num_speculative_tokens=0); K5 device grammar_mask is not yet available"
+                )
+        elif executor_cls != "PyptoDeepSeekV4DSparkExecutor":
             raise ValueError("constrained tool generation currently requires DeepSeek V4 DSpark")
+
         if importlib.util.find_spec("xgrammar") is None:
-            raise ValueError("xgrammar is required for constrained tool generation")
+            raise ValueError("xgrammar is required for constrained generation")
+
+        if response_format is not None:
+            return ConstraintSpec(
+                provider_id="xgrammar",
+                format_id=str(parser_id),
+                reasoning=parser_spec.initial_state == "reasoning",
+                response_format=response_format,
+            )
         return ConstraintSpec(
             provider_id="xgrammar",
-            format_id="deepseek_v4",
+            format_id=str(parser_id),
             tools=tuple(tool.model_dump(mode="json", exclude_none=True) for tool in request.tools or ()),
             tool_choice=choice,
             reasoning=parser_spec.initial_state == "reasoning",
@@ -1176,11 +1259,18 @@ class ServingServer:
             try:
                 await asyncio.to_thread(self._compile_constraint_for_preflight, spec, initial_tokens)
             except (RuntimeError, ValueError) as exc:
-                raise ValueError(f"invalid tool constraint: {exc}") from exc
+                label = "response_format" if spec.response_format is not None else "tool"
+                raise ValueError(f"invalid {label} constraint: {exc}") from exc
 
     def _compile_constraint_for_preflight(self, spec: ConstraintSpec, initial_tokens=()) -> None:
         if self._constraint_preflight_provider is None:
-            model_vocab_size = int(read_model_config(self.engine.config.model_dir)["vocab_size"])
+            raw_config = read_model_config(self.engine.config.model_dir)
+            vocab = raw_config.get("vocab_size")
+            if vocab is None and isinstance(raw_config.get("text_config"), dict):
+                vocab = raw_config["text_config"].get("vocab_size")
+            if vocab is None:
+                raise ValueError("model config does not define vocab_size")
+            model_vocab_size = int(vocab)
             self._constraint_preflight_provider = XGrammarProvider(
                 self.engine.tokenizer, model_vocab_size
             )

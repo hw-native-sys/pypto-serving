@@ -105,10 +105,15 @@ _ALLOWED_MESSAGE_FIELDS = frozenset({
     "tool_calls",
     "tool_call_id",
     "tools",
+    "response_format",
     "wo_eos",
     "name",
 })
 _ALLOWED_ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "latest_reminder"})
+
+_RESPONSE_FORMAT_TEMPLATE = (
+    "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
+)
 
 _TOOLS_TEMPLATE = """## Tools
 
@@ -264,9 +269,26 @@ def _encode_tool_calls(tool_calls: Sequence[Mapping[str, object]]) -> str:
     )
 
 
+def _render_response_format(response_format: Mapping[str, object]) -> str:
+    rf_type = response_format.get("type")
+    if rf_type == "json_object":
+        schema: object = {"type": "object"}
+    elif rf_type == "json_schema":
+        json_schema = response_format.get("json_schema")
+        if not isinstance(json_schema, Mapping) or not isinstance(json_schema.get("schema"), Mapping):
+            raise ValueError("V4.1 response_format json_schema requires an object schema")
+        schema = dict(json_schema["schema"])
+    else:
+        schema = dict(response_format)
+    return _RESPONSE_FORMAT_TEMPLATE.format(
+        schema=json.dumps(schema, ensure_ascii=False, allow_nan=False),
+    )
+
+
 def _normalize_and_merge_messages(
     messages: Sequence[Mapping[str, object]],
     tools: Sequence[Mapping[str, object]] | None,
+    response_format: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], ...]:
     merged: list[dict[str, object]] = []
     call_order: dict[str, int] = {}
@@ -299,6 +321,9 @@ def _normalize_and_merge_messages(
         msg_tools = message.get("tools")
         if msg_tools is not None and raw_role not in ("system", "developer"):
             raise ValueError("tools may only be attached to a system or developer message")
+        msg_response_format = message.get("response_format")
+        if msg_response_format is not None and raw_role not in ("system", "developer"):
+            raise ValueError("response_format may only be attached to a system or developer message")
 
         role = "system" if raw_role == "developer" else str(raw_role)
         reasoning = _extract_reasoning(message, role)
@@ -367,6 +392,8 @@ def _normalize_and_merge_messages(
             record["tool_calls"] = tool_calls
         if msg_tools:
             record["tools"] = tuple(msg_tools)
+        if msg_response_format:
+            record["response_format"] = dict(msg_response_format)
         merged.append(record)
 
     flush_tool_results()
@@ -378,6 +405,21 @@ def _normalize_and_merge_messages(
         else:
             merged.insert(0, {"role": "system", "content": "", "tools": tuple(tools), "wo_eos": False})
 
+    if response_format is not None and response_format.get("type") != "text":
+        if merged and merged[0]["role"] == "system":
+            merged[0] = dict(merged[0])
+            merged[0]["response_format"] = dict(response_format)
+        else:
+            merged.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": "",
+                    "response_format": dict(response_format),
+                    "wo_eos": False,
+                },
+            )
+
     return tuple(merged)
 
 
@@ -387,6 +429,7 @@ def encode_messages(
     thinking_mode: str = "chat",
     reasoning_effort: str | int | None = None,
     tools: Sequence[Mapping[str, object]] | None = None,
+    response_format: Mapping[str, object] | None = None,
     drop_thinking: bool = True,
 ) -> str:
     """Render supported text and tool-calling chats byte-for-byte like the V4.1 reference."""
@@ -396,7 +439,7 @@ def encode_messages(
     if not messages:
         raise ValueError("V4.1 chat requires at least one message")
 
-    records = _normalize_and_merge_messages(messages, tools)
+    records = _normalize_and_merge_messages(messages, tools, response_format)
     # Match the official V4.1 reference: keep reasoning history while tools are active.
     effective_drop_thinking = False if any(message.get("tools") for message in records) else drop_thinking
 
@@ -426,6 +469,8 @@ def encode_messages(
             parts.append(content)
             if message.get("tools"):
                 parts.extend(("\n\n", _render_tools(message["tools"])))
+            if message.get("response_format"):
+                parts.extend(("\n\n", _render_response_format(message["response_format"])))
         elif role == "user":
             parts.extend((USER_TOKEN, content))
         elif role == "latest_reminder":
@@ -478,6 +523,7 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
             "reasoning_effort",
             "drop_thinking",
             "tools",
+            "response_format",
             "tokenize",
             "add_generation_prompt",
         }
@@ -524,6 +570,7 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
             thinking_mode=mode,
             reasoning_effort=effort,
             tools=kwargs.get("tools"),
+            response_format=kwargs.get("response_format"),
             drop_thinking=kwargs.get("drop_thinking", True),
         )
         return self.encode(prompt) if kwargs.get("tokenize", False) else prompt
