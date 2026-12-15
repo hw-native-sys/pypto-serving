@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Daily DSpark HTTP benchmark; run inside a task-submit allocation."""
+"""Daily DSpark HTTP benchmark; run once inside a 16-device task-submit allocation."""
 
 from __future__ import annotations
 
@@ -15,9 +15,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
-import importlib.metadata
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -32,38 +30,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-ROOT = Path(__file__).resolve().parents[1]
+from _daily_perf_common import ROOT, percentile, revision, task_devices  # noqa: E402
+
+
 MANIFEST = Path(__file__).with_name("daily_serving_perf_cases.json")
 MODEL_ID = "dsv4-flash-dspark-w8a8"
-V41_PROFILE = "v41-a5"
 WORDS = (" and", " the", " a", " to", " in", " of", " for", " with", " from", " on", " at", " is")
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def v41_case() -> tuple[dict, dict]:
-    manifest = json.loads(MANIFEST.with_name("daily_v41_perf_cases.json").read_text(encoding="utf-8"))
-    cases = manifest.get("cases", [])
-    if len(cases) != 1:
-        raise ValueError("daily V4.1 manifest must contain exactly one case")
-    case = cases[0]
-    prompts = manifest.get("prompts", [])
-    if len(prompts) != case.get("requests"):
-        raise ValueError(
-            f"case {case.get('id')!r} requests={case.get('requests')} but prompts={len(prompts)}"
-        )
-    return manifest, case
-
-
-def task_devices(counts: tuple[int, ...] = (16,)) -> tuple[int, ...]:
-    raw = os.environ.get("TASK_DEVICE", "")
-    try:
-        devices = tuple(int(item) for item in raw.split(","))
-    except ValueError as exc:
-        raise ValueError(f"TASK_DEVICE must contain device IDs, got {raw!r}") from exc
-    if len(devices) not in counts or len(set(devices)) != len(devices) or any(device < 0 for device in devices):
-        raise ValueError(f"TASK_DEVICE requires a distinct device count in {counts}, got {raw!r}")
-    return devices
 
 
 def free_port() -> int:
@@ -72,27 +49,7 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def server_command(
-    model: Path, devices: tuple[int, ...], port: int, *, v41_a5: bool = False, case: dict | None = None
-) -> list[str]:
-    if v41_a5:
-        if case is None:
-            _, case = v41_case()
-        max_model_len = case["input_tokens"] + case["output_tokens"]
-        max_num_seqs = case["requests"]
-        max_num_batched_tokens = case.get("max_num_batched_tokens", 4096)
-        return [
-            sys.executable, "-m", "pypto_serving.cli", "--model", str(model),
-            "--served-model-name", case["model"], "--backend", "npu", "--platform", "a5",
-            "--devices", ",".join(map(str, devices)), "--tp", "1", "--dp", str(len(devices)),
-            "--ep", str(len(devices)), "--block-size", "128", "--max-model-len", str(max_model_len),
-            "--max-num-seqs", str(max_num_seqs), "--max-num-batched-tokens", str(max_num_batched_tokens),
-            "--enable-chunked-prefill", "--long-prefill-token-threshold", str(max_num_batched_tokens),
-            "--no-enable-prefix-caching", "--speculative-config",
-            '{"method":"dspark","num_speculative_tokens":3}',
-            "--generate-config", '{"temperature":0,"top_p":1,"seed":123}',
-            "--host", "127.0.0.1", "--port", str(port),
-        ]
+def server_command(model: Path, devices: tuple[int, ...], port: int) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -173,19 +130,19 @@ def stop_server(process: subprocess.Popen) -> None:
         pass
 
 
-def build_prompt(tokenizer, target: int, seed: int, *, suffix: str = "") -> str:
+def build_prompt(tokenizer, target: int, seed: int) -> str:
     words = tuple(word for word in WORDS if len(tokenizer.encode(word)) == 1)
     if not words:
         raise ValueError("no single-token prompt words available")
     prefix = f"Benchmark request {seed}:"
     rng = random.Random(seed)
     pieces: list[str] = []
-    count = target - len(tokenizer.encode(prefix + suffix))
+    count = target - len(tokenizer.encode(prefix))
     for _ in range(12):
         if count < 0:
             raise ValueError(f"prompt prefix exceeds target of {target} tokens")
         pieces.extend(rng.choice(words) for _ in range(max(0, count - len(pieces))))
-        prompt = prefix + "".join(pieces[:count]) + suffix
+        prompt = prefix + "".join(pieces[:count])
         actual = len(tokenizer.encode(prompt))
         if actual == target:
             return prompt
@@ -195,7 +152,6 @@ def build_prompt(tokenizer, target: int, seed: int, *, suffix: str = "") -> str:
 
 def read_stream(response, request_start: float) -> dict:
     first_token = None
-    last_token = None
     usage = None
     finish_reason = None
     done = False
@@ -219,10 +175,8 @@ def read_stream(response, request_start: float) -> dict:
         if chunk.get("usage") is not None:
             usage = chunk["usage"]
         for choice in chunk.get("choices", []):
-            if choice.get("text"):
-                last_token = time.monotonic() - request_start
-                if first_token is None:
-                    first_token = last_token
+            if first_token is None and choice.get("text"):
+                first_token = time.monotonic() - request_start
             if choice.get("finish_reason") is not None:
                 finish_reason = choice["finish_reason"]
     if not done or usage is None or first_token is None:
@@ -230,18 +184,16 @@ def read_stream(response, request_start: float) -> dict:
     return {
         "ttft_s": first_token,
         "latency_s": time.monotonic() - request_start,
-        "last_token_s": last_token,
         "usage": usage,
         "finish_reason": finish_reason,
     }
 
 
 def request_one(
-    url: str, prompt: str, output_tokens: int, input_tokens: int, gate: threading.Barrier, timeout: int,
-    model_id: str = MODEL_ID,
+    url: str, prompt: str, output_tokens: int, input_tokens: int, gate: threading.Barrier, timeout: int
 ) -> dict:
     body = json.dumps(
-        {"model": model_id, "prompt": prompt, "max_tokens": output_tokens, "temperature": 0, "stream": True}
+        {"model": MODEL_ID, "prompt": prompt, "max_tokens": output_tokens, "temperature": 0, "stream": True}
     ).encode("utf-8")
     request = urllib.request.Request(url, body, {"Content-Type": "application/json"})
     gate.wait(timeout=120)
@@ -259,11 +211,6 @@ def request_one(
     if result["finish_reason"] != "length":
         raise ValueError(f"unexpected finish reason: {result['finish_reason']}")
     return result
-
-
-def percentile(values: list[float], percent: float) -> float:
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * percent) - 1)]
 
 
 def speculation_counters(url: str) -> dict:
@@ -290,8 +237,7 @@ def run_round(url: str, prompts: list[str], case: dict, timeout: int) -> dict:
     with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
         futures = {
             pool.submit(
-                request_one, url, prompt, case["output_tokens"], case["input_tokens"], gate, timeout,
-                case.get("model", MODEL_ID),
+                request_one, url, prompt, case["output_tokens"], case["input_tokens"], gate, timeout
             ): i
             for i, prompt in enumerate(prompts)
         }
@@ -327,23 +273,27 @@ def run_round(url: str, prompts: list[str], case: dict, timeout: int) -> dict:
         "accepted_tokens": accepted_tokens,
     }
     if results and not errors:
+        tpot_p50_ms = (
+            statistics.median(
+                1000 * (item["latency_s"] - item["ttft_s"]) / (case["output_tokens"] - 1)
+                for item in results
+            )
+            if case["output_tokens"] > 1
+            else None
+        )
         result.update(
             {
                 "ttft_p50_s": statistics.median(item["ttft_s"] for item in results),
                 "ttft_p95_s": percentile([item["ttft_s"] for item in results], 0.95),
                 "latency_p50_s": statistics.median(item["latency_s"] for item in results),
                 "latency_p95_s": percentile([item["latency_s"] for item in results], 0.95),
+                "tpot_p50_ms": tpot_p50_ms,
                 "output_tokens_per_s": sum(item["usage"]["completion_tokens"] for item in results) / wall_s,
                 "total_tokens_per_s": sum(
                     item["usage"]["prompt_tokens"] + item["usage"]["completion_tokens"] for item in results
                 ) / wall_s,
                 "acceptance_rate": accepted_tokens / draft_tokens if draft_tokens else None,
             }
-        )
-        end_key = "last_token_s" if case.get("token_event_tpot", False) else "latency_s"
-        result["tpot_p50_ms"] = statistics.median(
-            1000 * (item[end_key] - item["ttft_s"]) / max(1, item["usage"]["completion_tokens"] - 1)
-            for item in results
         )
     return result
 
@@ -359,18 +309,8 @@ def render_report(results: dict) -> str:
         "| Case | Round | Status | Requests | TTFT p50/p95 (s) | E2E p50/p95 (s) | TPOT p50 (ms) | Output tok/s | Total tok/s | Acceptance (%) |",
         "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    if results.get("profile") == "v41-a5":
-        workload = results["workload"]
-        lines[2] = (
-            f"A5 V4.1 K3, {workload['requests']} concurrent requests, {workload['input_tokens']} input tokens, "
-            f"{workload['output_tokens']} output tokens (completion API). "
-            f"max-num-seqs={workload['requests']}. max-num-batched-tokens={workload['max_num_batched_tokens']}. "
-            "Prefix caching disabled. "
-            "One complete warmup round precedes two measured rounds. TTFT includes bootstrap. "
-            "TPOT uses first/last nonempty output events and actual output tokens minus one."
-        )
     for item in results["rounds"]:
-        fmt = lambda key: f"{item[key]:.2f}" if key in item else "-"
+        fmt = lambda key: f"{item[key]:.2f}" if item.get(key) is not None else "-"
         acceptance = item.get("acceptance_rate")
         acceptance_text = f"{100 * acceptance:.2f}" if acceptance is not None else "-"
         lines.append(
@@ -390,22 +330,12 @@ def render_report(results: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def revision(path: Path) -> str:
-    return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-
-
 def run(args: argparse.Namespace) -> int:
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    v41_a5 = args.profile == "v41-a5"
-    manifest_path = MANIFEST.with_name("daily_v41_perf_cases.json") if v41_a5 else MANIFEST
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    v41_workload = None
-    if v41_a5:
-        manifest, v41_workload = v41_case()
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     results = {
-        "model": v41_workload["model"] if v41_a5 else MODEL_ID,
-        "profile": args.profile,
+        "model": MODEL_ID,
         "model_dir": str(args.model),
         "prefix_caching": False,
         "seed": manifest["seed"],
@@ -414,8 +344,6 @@ def run(args: argparse.Namespace) -> int:
         "pypto_lib_commit": "unavailable",
         "pypto_commit": "unavailable",
         "rounds": [],
-        "warmups": [],
-        "workload": dict(v41_workload) if v41_a5 else {},
     }
 
     def publish() -> None:
@@ -425,74 +353,29 @@ def run(args: argparse.Namespace) -> int:
     publish()
     process = None
     try:
-        devices = task_devices((4, 8) if v41_a5 else (16,))
-        results["devices"] = devices
-        if args.expected_device_count is not None and len(devices) != args.expected_device_count:
-            raise ValueError(f"Expected {args.expected_device_count} devices, got {len(devices)} from TASK_DEVICE")
-
         from pypto_serving.model.tokenizer import load_tokenizer
 
+        devices = task_devices((16,))
+        results["devices"] = devices
         results["serving_commit"] = revision(ROOT)
         results["pypto_lib_commit"] = revision(ROOT / "pypto-lib")
         results["pypto_commit"] = revision(Path(os.environ["PYPTO_SRC"]))
         if not args.model.is_dir():
             raise FileNotFoundError(f"model directory does not exist: {args.model}")
         tokenizer = load_tokenizer(args.model)
-        fixture = manifest.get("prompts", [])
-        if v41_a5 and len(fixture) != v41_workload["requests"]:
-            raise ValueError(f"case {v41_workload['id']!r} prompt count does not match requests")
-        prompts = {}
-        for case in manifest["cases"]:
-            prompts[case["id"]] = [
-                build_prompt(tokenizer, case["input_tokens"], manifest["seed"] + i,
-                             suffix="\n\n" + fixture[i] if fixture else "")
+        prompts = {
+            case["id"]: [
+                build_prompt(tokenizer, case["input_tokens"], manifest["seed"] + i)
                 for i in range(case["requests"])
             ]
+            for case in manifest["cases"]
+        }
         results["prompt_sha256"] = {
             name: [hashlib.sha256(prompt.encode()).hexdigest() for prompt in items]
             for name, items in prompts.items()
         }
-        if v41_a5:
-            results["python_version"] = sys.version
-            results["package_versions"] = {}
-            for package in ("torch", "pypto", "simpler", "ptoas"):
-                try:
-                    results["package_versions"][package] = importlib.metadata.version(package)
-                except importlib.metadata.PackageNotFoundError:
-                    results["package_versions"][package] = "unavailable"
-            cann_root = os.environ.get("CANN_ROOT")
-            results["cann_root"] = cann_root or "unavailable"
-            if cann_root:
-                for path in (Path(cann_root) / "version.info", Path(cann_root).parent / "version.info"):
-                    if path.is_file():
-                        results["cann_version_info"] = path.read_text(encoding="utf-8")
-                        break
-            results["model_asset_sha256"] = {
-                name: hashlib.sha256((args.model / name).read_bytes()).hexdigest()
-                for name in ("config.json", "tokenizer.json", "tokenizer_config.json")
-                if (args.model / name).is_file()
-            }
-            inputs = {
-                name: [{"prompt": prompt, "input_ids": tokenizer.encode(prompt)} for prompt in items]
-                for name, items in prompts.items()
-            }
-            encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            (output / "inputs.json").write_bytes(encoded)
-            results["inputs_sha256"] = hashlib.sha256(encoded).hexdigest()
-            results["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
         port = free_port()
-        results["server_command"] = server_command(
-            args.model, devices, port, v41_a5=v41_a5, case=v41_workload
-        )
-        server_env = os.environ.copy()
-        if v41_a5:
-            server_env["PYPTO_DSV41_DP_SIZE"] = str(len(devices))
-            # A runner's ordinary smoke-test sidecar may be packed for DP4.
-            dp_sidecar = os.environ.get(f"PYPTO_V41_DAILY_DP{len(devices)}_PREPACKED_WEIGHTS")
-            if dp_sidecar:
-                server_env["PYPTO_V41_PREPACKED_WEIGHTS"] = dp_sidecar
-            elif os.environ.get("PYPTO_V41_PREPACKED_WEIGHTS"):
-                server_env["PYPTO_V41_PREPACKED_WEIGHTS"] = os.environ["PYPTO_V41_PREPACKED_WEIGHTS"]
+        results["server_command"] = server_command(args.model, devices, port)
         with (output / "server.log").open("w", encoding="utf-8") as log:
             startup_start = time.monotonic()
             process = subprocess.Popen(
@@ -501,19 +384,12 @@ def run(args: argparse.Namespace) -> int:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=server_env,
             )
             try:
                 wait_for_health(process, port, args.startup_timeout)
                 results["startup_wait_s"] = time.monotonic() - startup_start
                 url = f"http://127.0.0.1:{port}/v1/completions"
                 for case in manifest["cases"]:
-                    for _ in range(manifest.get("warmup_rounds", 0)):
-                        warmup = run_round(url, prompts[case["id"]], case, args.request_timeout)
-                        results["warmups"].append(warmup)
-                        publish()
-                        if warmup["status"] != "pass":
-                            raise RuntimeError(f"warmup failed for {case['id']}: {warmup['errors']}")
                     for round_number in range(1, manifest["rounds"] + 1):
                         if process.poll() is not None:
                             raise RuntimeError(f"server exited before {case['id']} round {round_number}")
@@ -546,8 +422,6 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--startup-timeout", type=int, default=3600)
     parser.add_argument("--request-timeout", type=int, default=3600)
-    parser.add_argument("--profile", choices=("dspark", "v41-a5"), default="dspark")
-    parser.add_argument("--expected-device-count", type=int, choices=(4, 8, 16))
     return run(parser.parse_args())
 
 
