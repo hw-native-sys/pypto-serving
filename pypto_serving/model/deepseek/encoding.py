@@ -123,7 +123,10 @@ def encode_messages(
             parts.extend((LATEST_REMINDER_TOKEN, content))
         elif role == "assistant":
             if thinking and (not drop_thinking or index > last_user_index):
-                parts.extend((message.get("reasoning") or "", THINKING_END_TOKEN))
+                reasoning = message.get("reasoning")
+                if reasoning is None:
+                    reasoning = message.get("reasoning_content")
+                parts.extend((reasoning or "", THINKING_END_TOKEN))
             parts.append(content)
             if tool_calls:
                 parts.append(_encode_tool_calls(tool_calls))
