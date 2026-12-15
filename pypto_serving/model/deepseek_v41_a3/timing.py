@@ -60,9 +60,11 @@ class A3StepTimingTracker:
                 "phase": phase,
                 **fields,
             }
+            line = json.dumps(entry, separators=(",", ":")) + "\n"
             try:
-                self._file.write(json.dumps(entry, separators=(",", ":")) + "\n")
-                self._file.flush()
+                # Buffer writes to avoid per-step flush I/O overhead on the serving hot path;
+                # close() flushes remaining buffered records cleanly.
+                self._file.write(line)
             except OSError as exc:
                 logger.warning("Disabling A3 timing sink %s after I/O error: %s", self.path, exc)
                 try:
@@ -75,6 +77,7 @@ class A3StepTimingTracker:
         with self._lock:
             if self._file is not None:
                 try:
+                    self._file.flush()
                     self._file.close()
                 except OSError as exc:
                     logger.warning("Ignoring A3 timing sink close error for %s: %s", self.path, exc)

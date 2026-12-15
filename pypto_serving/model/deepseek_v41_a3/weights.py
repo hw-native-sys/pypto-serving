@@ -65,7 +65,8 @@ ENGRAM_K = (
     * V41_A3_DEFAULTS.engram_head_dim
 )
 KV_OUT = (V41_A3_DEFAULTS.hc_mult + 1) * V41_A3_DEFAULTS.hidden_size
-ENGRAM_SHARD_ROWS = (max(V41_A3_DEFAULTS.engram_num_embeddings) + 15) // 16
+A3_EP_SIZE = 16  # DeepSeek-V4.1 A3 W8A8 currently supports EP=16 topologies (TP1/2/4).
+ENGRAM_SHARD_ROWS = (max(V41_A3_DEFAULTS.engram_num_embeddings) + A3_EP_SIZE - 1) // A3_EP_SIZE
 _DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16, "I8": torch.int8, "F8_E8M0": torch.uint8}
 
 

@@ -21,18 +21,12 @@ from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
+from .cache_pools import BLOCK_SIZE
+from .device_views import await_all_results
 
-def _await_all_futures(futures) -> None:
-    """Wait for every submitted future before surfacing the first failure."""
-    first_error: BaseException | None = None
-    for fut in futures:
-        try:
-            fut.result()
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-    if first_error is not None:
-        raise first_error
+_MIN_PREFIX_CHECKPOINTS = 512
+_PREFIX_CHECKPOINTS_PER_SLOT = 8
+_C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 
 
 # Native w8a8 buffers: window_cache/window_scales hold all 40 layers; compressed/index
@@ -167,6 +161,7 @@ class A3Extension:
 
     ranks = 16
     tp = 4
+    _checkpoint_pool: ThreadPoolExecutor | None = None
 
     def __init__(self, *, runner, settings, progress_channel=None):
         self.runner = runner
@@ -244,24 +239,21 @@ class A3Extension:
                                 ptr, image[layer].data_ptr(), page_bytes, worker_id=rank, dst_offset=offset
                             )
 
-            if self.tp <= 1:
+            if self.tp <= 1 or self._checkpoint_pool is None:
                 for rank in ranks:
                     _transfer_rank(rank)
             else:
-                pool = getattr(self, "_checkpoint_pool", None)
-                if pool is not None:
-                    futures = [pool.submit(_transfer_rank, rank) for rank in ranks]
-                    _await_all_futures(futures)
-                else:
-                    with ThreadPoolExecutor(max_workers=self.tp) as tmp_pool:
-                        futures = [tmp_pool.submit(_transfer_rank, rank) for rank in ranks]
-                        _await_all_futures(futures)
+                futures = [self._checkpoint_pool.submit(_transfer_rank, rank) for rank in ranks]
+                await_all_results(futures)
         return images
 
     def _checkpoint_limit(self) -> int:
         # Hold enough rolling checkpoints for high-concurrency multi-turn sessions
         # (~17 MiB each on host RAM; 512 entries ~= 8.7 GiB).
-        return max(512, self.runner.request_slots * (self.ranks // self.tp) * 8)
+        return max(
+            _MIN_PREFIX_CHECKPOINTS,
+            self.runner.request_slots * (self.ranks // self.tp) * _PREFIX_CHECKPOINTS_PER_SLOT,
+        )
 
     def restore_prefix_partial(
         self, request_id: str, dp_rank: int, state_slot: int, tokens, tables
@@ -289,11 +281,7 @@ class A3Extension:
             self.checkpoints.move_to_end(key)
             window_block = window_table[page % len(window_table)]
             self._checkpoint_images(dp_rank, state_slot, window_block, images)
-            commit_history = getattr(self.runner, "_commit_engram_history", None)
-            if callable(commit_history):
-                commit_history(tokens[:pos], 0, request_id)
-            else:
-                self.runner.engram.hash_ids(tokens[:pos], request_id=request_id)
+            self.runner._commit_engram_history(tokens[:pos], 0, request_id)
             return pos
         return 0
 
@@ -303,19 +291,15 @@ class A3Extension:
         alignment = self.runner.prefix_alignment
         if not boundary or boundary % alignment:
             raise ValueError(f"A3 prefix must end at a multiple of {alignment} tokens")
-        key = dp_rank, tables["c1a"][boundary // 128 - 1]
+        key = dp_rank, tables["c1a"][boundary // BLOCK_SIZE - 1]
         images = self.checkpoints.get(key)
         if images is None:
             return False
         self.checkpoints.move_to_end(key)
         window_table = tables["window"]
-        window_block = window_table[(boundary // 128 - 1) % len(window_table)]
+        window_block = window_table[(boundary // BLOCK_SIZE - 1) % len(window_table)]
         self._checkpoint_images(dp_rank, state_slot, window_block, images)
-        commit_history = getattr(self.runner, "_commit_engram_history", None)
-        if callable(commit_history):
-            commit_history(tokens, 0, request_id)
-        else:
-            self.runner.engram.hash_ids(tokens, request_id=request_id)
+        self.runner._commit_engram_history(tokens, 0, request_id)
         return True
 
     def save_prefix_checkpoint(self, dp_rank: int, state_slot: int, tables, end: int) -> None:
@@ -360,15 +344,15 @@ class A3Extension:
         if not items:
             return
         alignment = self.runner.prefix_alignment
-        chunk_cap = int(getattr(self.runner, "prefill_capacity", 8192))
+        chunk_cap = int(self.runner.prefill_capacity)
         to_save: list[tuple[int, int, int, tuple[int, int]]] = []
         for dp_rank, state_slot, tables, start, end, length in items:
-            for page in range(start // 128, (end + 127) // 128):
+            for page in range(start // BLOCK_SIZE, (end + BLOCK_SIZE - 1) // BLOCK_SIZE):
                 self.checkpoints.pop((dp_rank, tables["c1a"][page]), None)
             if end % alignment == 0 and end > 0 and (length - end) < chunk_cap:
                 window_table = tables["window"]
-                window_block = window_table[(end // 128 - 1) % len(window_table)]
-                key = (dp_rank, tables["c1a"][end // 128 - 1])
+                window_block = window_table[(end // BLOCK_SIZE - 1) % len(window_table)]
+                key = (dp_rank, tables["c1a"][end // BLOCK_SIZE - 1])
                 to_save.append((dp_rank, state_slot, window_block, key))
         if not to_save:
             return
@@ -422,7 +406,7 @@ class A3Extension:
                 pool = getattr(self, "_checkpoint_pool", None)
                 if pool is not None and len(rank_jobs) > 1:
                     futures = [pool.submit(_copy_rank, rank) for rank in rank_jobs]
-                    _await_all_futures(futures)
+                    await_all_results(futures)
                 else:
                     for rank in rank_jobs:
                         _copy_rank(rank)
@@ -474,7 +458,7 @@ class A3Extension:
                 group, tensor_name = DSPARK_POOLS[g.name]
                 if group in ("state", "draft_kv"):
                     continue
-                token_capacity = 256 if group == "c2a" else 128
+                token_capacity = _C2A_BLOCK_TOKENS if group == "c2a" else BLOCK_SIZE
                 tail = length % token_capacity
                 if not tail:
                     continue
@@ -539,12 +523,7 @@ class A3Extension:
             if rid not in handoffs:
                 raise ValueError("A3 Decode requires a committed initial handoff")
             tokens = self.pending.pop(rid)
-            seed_handoff = getattr(self.runner, "seed_handoff_request", None)
-            if callable(seed_handoff):
-                seed_handoff(rid, tokens, first_token=handoffs[rid])
-            else:
-                self.runner.engram.hash_ids(tokens, request_id=rid)
-                self.runner.mark_committed(rid, len(tokens))
+            self.runner.seed_handoff_request(rid, tokens, first_token=handoffs[rid])
 
     def release_request(self, request_id: str) -> None:
         with self._state_lock:

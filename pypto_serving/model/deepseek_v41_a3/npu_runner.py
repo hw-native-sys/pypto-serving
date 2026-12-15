@@ -31,7 +31,7 @@ from pypto_serving.config.types import (
 from pypto_serving.tools.profile import profile_span
 
 from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
-from .device_views import resident_graph_argument, slice_device_tensor
+from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
 from .dspark import (
     A3DSparkEngine,
     DSPARK_CONTEXT_ROWS,
@@ -43,7 +43,7 @@ from .dspark import (
 from .engram import EngramWindowSources, HostEngram
 from .lib_loader import build_a3_run_config, compile_a3_programs, load_w8a8_modules
 from .timing import A3StepTimingTracker
-from .weights import ENGRAM_K, ENGRAM_SHARD_ROWS, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
+from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ MAX_LOGIT_ROWS = 16
 SAMPLED_IDS_PAD = 8
 PREFILL_CAPACITY = 8192
 PREFILL_MOE_TOKENS = 2048
+C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 INDEX_TOPK = 512
 CANDIDATE_TOPK_BLOCKS = 2048
 TAP_WIDTH = 15360
@@ -77,6 +78,62 @@ class RequestState:
     in_flight_max_advance: int = 0
     pending_device_seed: tuple[int, int, tuple[int, ...]] | None = None
     pending_partial_reset: tuple[int, dict[str, int]] | None = None
+
+    def sync_optimistic_committed(self) -> None:
+        if self.in_flight_steps == 0:
+            self.in_flight_max_advance = 0
+            self.optimistic_committed = self.committed
+        else:
+            self.optimistic_committed = self.committed + self.in_flight_max_advance
+
+    def mark_seeded(self, anchor_token: int, engram_tail: tuple[int, ...]) -> None:
+        self.pending_device_seed = None
+        self.pending_partial_reset = None
+        self.device_seeded = True
+        self.last_anchor_token = int(anchor_token)
+        self.engram_tail = tuple(int(t) for t in engram_tail[:3])
+
+    def stage_handoff_seed(self, anchor_token: int, anchor_pos: int, engram_tail: tuple[int, ...]) -> None:
+        tail = tuple(int(t) for t in engram_tail[:3])
+        self.last_anchor_token = int(anchor_token)
+        self.engram_tail = tail
+        self.pending_device_seed = (int(anchor_token), int(anchor_pos), tail)
+        self.device_seeded = True
+
+    def invalidate_device_seed(self) -> None:
+        self.device_seeded = False
+        self.pending_device_seed = None
+
+    def record_in_flight(self, advance: int) -> None:
+        self.in_flight_steps += 1
+        self.in_flight_max_advance += advance
+        self.optimistic_committed = self.committed + self.in_flight_max_advance
+
+    def complete_in_flight(self, accepted: int, scheduled_advance: int) -> int:
+        old_committed = self.committed
+        self.committed = old_committed + accepted
+        self.in_flight_steps = max(0, self.in_flight_steps - 1)
+        self.in_flight_max_advance = (
+            0 if self.in_flight_steps == 0 else max(0, self.in_flight_max_advance - scheduled_advance)
+        )
+        self.optimistic_committed = self.committed + self.in_flight_max_advance
+        return old_committed
+
+    def assert_fused_dispatch_invariants(self) -> None:
+        if self.state_slot < 0 or self.generation < 1:
+            raise AssertionError(
+                f"Invalid slot state for {self.request_id!r}: slot={self.state_slot} gen={self.generation}"
+            )
+        if self.committed < 0 or self.in_flight_steps < 0 or self.in_flight_max_advance < 0:
+            raise AssertionError(
+                f"Negative progress counters for {self.request_id!r}: "
+                f"committed={self.committed} in_flight={self.in_flight_steps}/{self.in_flight_max_advance}"
+            )
+        if self.optimistic_committed < self.committed:
+            raise AssertionError(
+                f"optimistic_committed={self.optimistic_committed} behind committed={self.committed} "
+                f"for {self.request_id!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -185,17 +242,7 @@ class PendingFallbackSpeculative:
 
 def _wait_ordered_handles(primary: object | None, *aux_handles: object | None) -> None:
     """Wait for a phase graph and all auxiliary handles, preserving error precedence."""
-    first_error: BaseException | None = None
-    for handle in (primary, *aux_handles):
-        if handle is None:
-            continue
-        try:
-            handle.result()
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-    if first_error is not None:
-        raise first_error
+    await_all_results((primary, *aux_handles))
 
 
 def _window_slots_and_indices(
@@ -478,14 +525,16 @@ class A3ModelRunner:
             native_tokenizer,
             engram_ops=self._modules["engram"],
         )
-        self.engram_window_sources = (
-            EngramWindowSources(
+        if self.device_engram_forward:
+            engram_device_mod = self._modules["engram_device"]
+            compiled_engram_rows = int(engram_device_mod.ENGRAM_SHARD_ROWS) * int(engram_device_mod.EP_SIZE)
+            self.engram_window_sources = EngramWindowSources(
                 self.checkpoint,
                 ranks=self.ep_size,
-                compiled_rows=ENGRAM_SHARD_ROWS * self.ep_size,
+                compiled_rows=compiled_engram_rows,
             )
-            if self.device_engram_forward else None
-        )
+        else:
+            self.engram_window_sources = None
 
         # Cache layout & block table widths.
         self.cache_layout = A3CacheLayout.from_groups(
@@ -1214,11 +1263,7 @@ class A3ModelRunner:
         with self._lock:
             state = self._requests[request_id]
             state.committed = committed
-            if state.in_flight_steps == 0:
-                state.in_flight_max_advance = 0
-                state.optimistic_committed = committed
-            else:
-                state.optimistic_committed = committed + state.in_flight_max_advance
+            state.sync_optimistic_committed()
 
     @contextmanager
     def device_control(self):
@@ -1269,9 +1314,7 @@ class A3ModelRunner:
                 worker_id=rank,
                 dst_offset=state.state_slot * meta_row.nbytes,
             )
-        state.device_seeded = True
-        state.last_anchor_token = int(anchor_token)
-        state.engram_tail = tuple(int(t) for t in engram_tail[:3])
+        state.mark_seeded(anchor_token, engram_tail)
 
     def record_pending_partial_reset(
         self, request_id: str, prompt_len: int, tail_blocks: dict[str, int]
@@ -1299,10 +1342,10 @@ class A3ModelRunner:
             state.optimistic_committed = len(prompt_tokens)
             state.engram_tail = tail
             if first_token is not None:
-                state.last_anchor_token = int(first_token)
                 if getattr(self, "fused_dspark", False):
-                    state.pending_device_seed = (int(first_token), len(prompt_tokens), tail)
-                    state.device_seeded = True
+                    state.stage_handoff_seed(first_token, len(prompt_tokens), tail)
+                else:
+                    state.last_anchor_token = int(first_token)
 
     def finalize_prefill(self, request_ids, token_ids) -> None:
         """Seed completed prefill requests on device for single-node mixed fused DSpark."""
@@ -1710,13 +1753,9 @@ class A3ModelRunner:
                     continue
                 restored_tokens = 0
                 if self.extension is not None:
-                    restore_partial = getattr(self.extension, "restore_prefix_partial", None)
-                    if callable(restore_partial):
-                        restored_tokens = int(
-                            restore_partial(rid, dp, state.state_slot, prefix_tokens, tables)
-                        )
-                    elif self.extension.restore_prefix(rid, dp, state.state_slot, prefix_tokens, tables):
-                        restored_tokens = len(prefix_tokens)
+                    restored_tokens = int(
+                        self.extension.restore_prefix_partial(rid, dp, state.state_slot, prefix_tokens, tables)
+                    )
                 if restored_tokens > 0:
                     state.committed = restored_tokens
                     tail = tuple(
@@ -1908,10 +1947,8 @@ class A3ModelRunner:
                 pending.scratch_released.set()
         self.mark_committed(request_id, total)
         if self.extension is not None:
-            save_ckpt = getattr(self.extension, "save_prefix_checkpoint", None)
-            if callable(save_ckpt):
-                state = self._requests[request_id]
-                save_ckpt(dp, state.state_slot, tables, total)
+            state = self._requests[request_id]
+            self.extension.save_prefix_checkpoint(dp, state.state_slot, tables, total)
 
     def reclaim_prepared_prefill(self, pending: PendingPrefill) -> PrefillResult:
         """Wait for prefill completion, project DSpark tail taps, extract outputs, and publish PD metadata."""
@@ -2271,6 +2308,7 @@ class A3ModelRunner:
             with self._lock:
                 for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
                     state = self._requests[rid]
+                    state.assert_fused_dispatch_invariants()
                     seed_info = state.pending_device_seed
                     if seed_info is None and not state.device_seeded:
                         if tokens_by_rid is None or rid in prepared.assumed_seeded_rids:
@@ -2297,31 +2335,29 @@ class A3ModelRunner:
                     for idx in range(3):
                         row[5 + idx] = int(engram_tail[idx]) if idx < len(engram_tail) else -1
                     row[8] = -1
-                    row[9] = 128
+                    row[9] = BLOCK_SIZE
                     row[10] = -1
-                    row[11] = 128
+                    row[11] = BLOCK_SIZE
                     row[12] = -1
-                    row[13] = 128
+                    row[13] = BLOCK_SIZE
                     partial = state.pending_partial_reset
                     if partial is not None:
                         p_len, tail_blocks = partial
-                        win_tail = p_len % 128
+                        win_tail = p_len % BLOCK_SIZE
                         if win_tail and "window" in tail_blocks:
                             row[8] = int(tail_blocks["window"])
                             row[9] = int(win_tail)
-                        c2a_tail = p_len % 256
+                        c2a_tail = p_len % C2A_BLOCK_TOKENS
                         if c2a_tail and "c2a" in tail_blocks:
                             row[10] = int(tail_blocks["c2a"])
                             row[11] = int(c2a_tail // 2)
-                        c1a_tail = p_len % 128
+                        c1a_tail = p_len % BLOCK_SIZE
                         if c1a_tail and "c1a" in tail_blocks:
                             row[12] = int(tail_blocks["c1a"])
                             row[13] = int(c1a_tail)
                     in_graph_seeded.append((state, int(anchor_tok), tuple(int(t) for t in engram_tail[:3])))
                 else:
                     self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
-                    with self._lock:
-                        state.pending_device_seed = None
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
@@ -2345,17 +2381,11 @@ class A3ModelRunner:
                 # Commit in-graph seed consumption and optimistic advance only after submit succeeds.
                 with self._lock:
                     for state, anchor_tok, tail_tuple in in_graph_seeded:
-                        state.pending_device_seed = None
-                        state.pending_partial_reset = None
-                        state.device_seeded = True
-                        state.last_anchor_token = anchor_tok
-                        state.engram_tail = tail_tuple
+                        state.mark_seeded(anchor_tok, tail_tuple)
                     for _row_idx, rid, _dp, _req_idx, spec_requested in prepared.row_map:
                         state = self._requests[rid]
                         advance = DSPARK_VERIFY_ROWS if spec_requested else 1
-                        state.in_flight_steps += 1
-                        state.in_flight_max_advance += advance
-                        state.optimistic_committed = state.committed + state.in_flight_max_advance
+                        state.record_in_flight(advance)
                     self._in_flight_decode[prepared.buffer_slot] = pending
             return pending
 
@@ -2382,8 +2412,7 @@ class A3ModelRunner:
                 for rid in batch.request_ids:
                     state = self._requests.get(rid)
                     if state is not None:
-                        state.device_seeded = False
-                        state.pending_device_seed = None
+                        state.invalidate_device_seed()
             return PendingFallbackSpeculative(buffer_slot=prepared.buffer_slot, batch=batch, result=result)
 
         with profile_span("a3.dispatch_decode", args={"slot": prepared.buffer_slot}):
@@ -2601,17 +2630,9 @@ class A3ModelRunner:
                 with self._lock:
                     state = self._requests.get(rid)
                     if state is not None and acc_count > 0:
-                        old_committed = state.committed
                         prev_anchor = state.last_anchor_token
-                        state.committed = old_committed + acc_count
                         advance = DSPARK_VERIFY_ROWS if spec_requested else 1
-                        state.in_flight_steps = max(0, state.in_flight_steps - 1)
-                        state.in_flight_max_advance = (
-                            0
-                            if state.in_flight_steps == 0
-                            else max(0, state.in_flight_max_advance - advance)
-                        )
-                        state.optimistic_committed = state.committed + state.in_flight_max_advance
+                        old_committed = state.complete_in_flight(acc_count, advance)
                         committed_inputs = [prev_anchor, *emitted[:-1]] if prev_anchor is not None else []
                         self._commit_decoded_engram_state(
                             state,

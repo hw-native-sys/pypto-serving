@@ -208,9 +208,13 @@ def test_first_decode_restores_prompt_history_once_zero_copy():
     ext = object.__new__(A3Extension)
     tokens = (11, 23, 71)
     committed = []
+    engram = Mock()
     ext.runner = SimpleNamespace(
-        engram=Mock(),
-        mark_committed=lambda rid, length: committed.append((rid, length)),
+        engram=engram,
+        seed_handoff_request=lambda rid, toks, first_token=None: (
+            engram.hash_ids(toks, request_id=rid),
+            committed.append((rid, len(toks))),
+        ),
     )
     ext.pending = {"rid": tokens}
     batch = SimpleNamespace(request_ids=["rid"], prefill_first_tokens=(), block_ids_by_group=[{}])
@@ -297,10 +301,12 @@ def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
         prefill_shards={k: [SimpleNamespace(data_ptr=v.data_ptr())] for k, v in native.items()},
         reset_templates={k: torch.zeros((2,), dtype=torch.uint8) for k in native},
     )
+    engram = Mock()
     ext.runner = SimpleNamespace(
         worker=SimpleNamespace(copy_from=read, copy_to=write),
         cache_pools=pools,
-        engram=Mock(),
+        engram=engram,
+        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
         prefix_alignment=256,
         request_slots=1,
     )
@@ -516,11 +522,13 @@ def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
         k: [SimpleNamespace(data_ptr=1000 * (idx + 1) + r) for r in range(16)]
         for idx, k in enumerate(specs)
     }
+    engram = SimpleNamespace(hash_ids=Mock())
     ext.runner = SimpleNamespace(
         has_draft_cache=True,
         prefix_alignment=256,
         request_slots=4,
-        engram=SimpleNamespace(hash_ids=Mock()),
+        engram=engram,
+        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
         cache_pools=SimpleNamespace(
             layout=SimpleNamespace(prefill_specs=lambda: specs),
             reset_templates=templates,

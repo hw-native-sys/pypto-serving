@@ -1046,6 +1046,8 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     runner.dspark = SimpleNamespace(publish_context_wave=delayed_publish_wave)
     runner.extension = SimpleNamespace(
         restore_prefix=lambda *a, **kw: False,
+        restore_prefix_partial=lambda *a, **kw: 0,
+        save_prefix_checkpoint=lambda *a, **kw: None,
         publish=lambda batch: events.append(f"ext_publish_{batch.chunk_starts[0]}"),
     )
 
@@ -1179,6 +1181,8 @@ def test_prefix_replay_uses_dedicated_slot_without_clobbering_prepared_peer_slot
     runner.dspark = SimpleNamespace(publish_context_wave=fake_publish_wave)
     runner.extension = SimpleNamespace(
         restore_prefix=lambda *a, **kw: False,
+        restore_prefix_partial=lambda *a, **kw: 0,
+        save_prefix_checkpoint=lambda *a, **kw: None,
         publish=lambda batch: None,
     )
 
@@ -2269,7 +2273,7 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
         RequestState,
         _wait_ordered_handles,
     )
-    from pypto_serving.model.deepseek_v41_a3.pd_adapter import _await_all_futures
+    from pypto_serving.model.deepseek_v41_a3.device_views import await_all_results
     from pypto_serving.model.deepseek_v41_a3.timing import A3StepTimingTracker
 
     # 1. reserve_request must not hold _lock while calling _flush_quarantined_slots -> device_control().
@@ -2432,16 +2436,17 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
     tracker.close()
     assert tracker._file is None
 
-    # 7. _await_all_futures drains every future before surfacing the first failure.
+    # 7. await_all_results drains every future before surfacing the first failure.
     done_flags = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_fail = pool.submit(lambda: (_ for _ in ()).throw(RuntimeError("rank0 fail")))
         f_ok = pool.submit(lambda: done_flags.append("rank1_done"))
         with pytest.raises(RuntimeError, match="rank0 fail"):
-            _await_all_futures([f_fail, f_ok])
+            await_all_results([f_fail, f_ok])
     assert done_flags == ["rank1_done"]
 
-    # 8. Engram checks tolerate missing torch.float8_e8m0fnu (PyTorch 2.6 compatibility).
+    # 8. Engram checks tolerate missing torch.float8_e8m0fnu (PyTorch 2.6 compatibility)
+    #    and reject mismatched compiled_rows from the kernel module.
     monkeypatch.delattr(engram_mod.torch, "float8_e8m0fnu", raising=False)
     fake_ckpt = SimpleNamespace(
         tensor_span=lambda name: (
@@ -2455,6 +2460,223 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
     )
     ws = engram_mod.EngramWindowSources(fake_ckpt, ranks=16, compiled_rows=engram_mod.ENGRAM_SHARD_ROWS * 16)
     assert "engram_scales" in ws._bindings
+    with pytest.raises(ValueError, match="must match the forward compilation"):
+        engram_mod.EngramWindowSources(fake_ckpt, ranks=16, compiled_rows=engram_mod.ENGRAM_SHARD_ROWS * 8)
+
+
+def _make_stub_a3_runner(**overrides):
+    """Build a complete stub A3ModelRunner covering every attribute assigned in __init__."""
+    from pathlib import Path
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY, PREFILL_REPLAY_SLOT
+
+    runner = object.__new__(A3ModelRunner)
+    defaults = {
+        "model_dir": Path("."),
+        "model_path": Path("."),
+        "device_ids": (0,),
+        "runtime": None,
+        "runtime_config": None,
+        "vocab_size": 32,
+        "execution_role": "decode",
+        "tp_size": 1,
+        "dp_size": 1,
+        "ep_size": 1,
+        "engram_storage": "device",
+        "device_engram_forward": True,
+        "device_embedding": True,
+        "phases": ("decode",),
+        "num_speculative_tokens": 5,
+        "speculative": True,
+        "has_draft_cache": True,
+        "fused_dspark": True,
+        "fused_dspark_max_reqs": 2,
+        "capture_decode_taps": True,
+        "capture_prefill_tail": False,
+        "prefill_capacity": PREFILL_CAPACITY,
+        "decode_capacity": 16,
+        "request_slots": 2,
+        "packed_routed_weights": False,
+        "_decode_device_embed": False,
+        "context_capacity": 2048,
+        "prefix_alignment": 256,
+        "checkpoint": None,
+        "attention_format": None,
+        "groups": {},
+        "_modules": {},
+        "programs": {},
+        "run_config": None,
+        "weights": None,
+        "engram": SimpleNamespace(
+            commit_tokens=lambda *a, **kw: None,
+            hash_ids=lambda *a, **kw: torch.zeros((2, 1, 24), dtype=torch.int64),
+            release=lambda *a, **kw: None,
+        ),
+        "engram_window_sources": None,
+        "cache_layout": None,
+        "window_table_pages": 4,
+        "c2a_table_pages": 4,
+        "c1a_table_pages": 4,
+        "_prefill_tap_rows": 128,
+        "_decode_tap_rows": 16,
+        "_decode_tap_slots": 2,
+        "_prefill_engram_last_counts": torch.zeros((1,), dtype=torch.int32),
+        "_prefill_host_slots": [],
+        "_prefill_replay_slot": PREFILL_REPLAY_SLOT,
+        "_decode_host_slots": [],
+        "_fused_dspark_host_slots": [],
+        "dspark": SimpleNamespace(),
+        "_engram_domain": None,
+        "_engram_payload": None,
+        "_engram_scales": None,
+        "worker": None,
+        "cache_pools": None,
+        "_resident_args": {},
+        "_prefill_scratch_args": {},
+        "_decode_scratch_args": {},
+        "_prefill_target_hidden_shards": [],
+        "_decode_target_hidden_shards": [],
+        "_prefill_engram_device_shards": [],
+        "_decode_engram_device_shards": [],
+        "_decode_engram_device_slots": [],
+        "_target_embedding_shards": [],
+        "_target_embedding_arg": None,
+        "_draft_embedding_shards": [],
+        "_draft_embedding_arg": None,
+        "_decode_x_hc_device_slots": [],
+        "_decode_pre_mix_device_slots": [],
+        "_state_tokens_shards": [],
+        "_state_meta_shards": [],
+        "_fused_device_args": {},
+        "_prefill_bound_args": [],
+        "_decode_bound_args": [],
+        "_input_pack_bound_args": [],
+        "_fused_dspark_bound_args": [],
+        "_engram_device_bound_args": {"prefill": [], "decode": []},
+        "_lock": threading.RLock(),
+        "_device_io_lock": threading.RLock(),
+        "_requests": {},
+        "_free_slots": [[0, 1]],
+        "_slot_generations": [[1, 1]],
+        "_quarantined_slots": [],
+        "_in_flight_prefill": None,
+        "_in_flight_decode": {},
+        "_timing": None,
+        "extension": None,
+    }
+    defaults.update(overrides)
+    for key, val in defaults.items():
+        setattr(runner, key, val)
+    return runner
+
+
+def test_stub_a3_runner_covers_init_attributes():
+    """Guard against drift between A3ModelRunner.__init__ attributes and unit-test stubs."""
+    import ast
+    import inspect
+    import textwrap
+
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(A3ModelRunner.__init__)))
+    init_attrs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    init_attrs.add(target.attr)
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            ):
+                init_attrs.add(target.attr)
+
+    stub = _make_stub_a3_runner()
+    missing = sorted(attr for attr in init_attrs if not hasattr(stub, attr))
+    assert missing == [], f"Stub A3ModelRunner is missing __init__ attributes: {missing}"
+
+
+def test_pd_decode_direct_recycled_slot_requires_seed_before_reuse():
+    """Directly recycled PD decode slots must bump generation and block unseeded fused reuse."""
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams, StaleDecodeMetadata
+
+    runner = _make_stub_a3_runner(
+        phases=("decode",),
+        extension=SimpleNamespace(
+            pending={},
+            restore=lambda _batch: None,
+            release_request=lambda _rid: None,
+        ),
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")},
+        _fused_dspark_bound_args=[(0,)],
+        _fused_dspark_host_slots=[
+            {
+                "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+                "generations": torch.zeros((1, 2), dtype=torch.int32),
+                "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+                "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+                "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+                "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+                "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+                "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+                "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+                "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+                "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+            }
+        ],
+        worker=SimpleNamespace(submit=lambda *_a, **_kw: SimpleNamespace(result=lambda: None)),
+    )
+    # Reserve slot 0 for req1, mark it seeded, then release via PD direct-recycle path.
+    st1 = runner.reserve_request("req1", 0, 16)
+    assert st1 is not None and st1.state_slot == 0 and st1.generation == 1
+    st1.mark_seeded(5, (3, 2, 1))
+    runner.release(("req1",))
+    assert runner._free_slots == [[0, 1]]
+    assert runner._slot_generations == [[2, 1]]
+
+    # Reuse slot 0 for req2 without calling seed_handoff_request() or providing a host token:
+    # fused dispatch MUST reject it via StaleDecodeMetadata rather than running stale hardware state.
+    st2 = runner.reserve_request("req2", 0, 16)
+    assert st2 is not None and st2.state_slot == 0 and st2.generation == 2
+    assert st2.device_seeded is False
+    tables = {"window": (0, 1, 2), "c2a": (0, 1), "c1a": (0, 1, 2)}
+    unseeded_batch = DecodeBatch(
+        request_ids=["req2"],
+        token_ids=torch.zeros((1, 1), dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([17], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        allow_device_greedy_sampling=True,
+        token_ids_from_predecessor=True,
+    )
+    prep_unseeded = runner.prepare_decode(unseeded_batch, buffer_slot=0)
+    assert prep_unseeded.requires_host_token is True
+    with pytest.raises(StaleDecodeMetadata, match="req2"):
+        runner.dispatch_prepared_decode(unseeded_batch, prep_unseeded)
+
+    # Once seeded via seed_handoff_request(), dispatch writes seed_payload with bumped generation=2.
+    runner.seed_handoff_request("req2", [10, 11, 12], first_token=13)
+    runner.dispatch_prepared_decode(unseeded_batch, prep_unseeded)
+    seed_row = runner._fused_dspark_host_slots[0]["seed_payload"][0, 0]
+    assert int(seed_row[0].item()) == 1
+    assert int(seed_row[1].item()) == 13
+    assert int(seed_row[2].item()) == 2
+    assert int(seed_row[3].item()) == 3
+    assert seed_row[5:8].tolist() == [12, 11, 10]
+
 
 
 

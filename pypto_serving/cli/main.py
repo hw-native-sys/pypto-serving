@@ -106,8 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dtype", default="bfloat16", help="Weight data type (default: bfloat16).")
     parser.add_argument("--kv-cache-dtype", default="bfloat16", help="KV cache data type. 'auto' follows --dtype (default: bfloat16).")
     parser.add_argument(
-        "--engram-storage", "--engram-lookup",
-        dest="engram_lookup",
+        "--engram-storage",
+        dest="engram_storage",
         choices=("host", "device"),
         default="host",
         help="Engram table lookup placement for DeepSeek V4.1 A3 (default: host).",
