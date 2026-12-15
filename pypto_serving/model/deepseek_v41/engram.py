@@ -331,9 +331,23 @@ class HostEngram:
 
     def append_raw_tokens(self, request_id, start_pos: int, token_ids) -> None:
         """Append raw accepted token IDs for device-side Engram hashing."""
-        ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
-        if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
-            raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+        vocab_limit = self.token_map.numel()
+        values = None
+        if isinstance(token_ids, (list, tuple)):
+            all_ints = True
+            for tok in token_ids:
+                if type(tok) is not int:
+                    all_ints = False
+                    break
+                if tok < 0 or tok >= vocab_limit:
+                    raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+            if all_ints:
+                values = token_ids
+        if values is None:
+            ids = torch.as_tensor(token_ids, dtype=torch.int64, device="cpu")
+            if ids.ndim != 1 or bool(((ids < 0) | (ids >= vocab_limit)).any()):
+                raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+            values = ids.tolist()
         raw = self.raw_history.get(request_id)
         offset = self.history_offsets.get(request_id, 0)
         length = 0 if raw is None else len(raw)
@@ -345,7 +359,7 @@ class HostEngram:
             self.raw_history[request_id] = raw
         elif local_start < len(raw):
             del raw[local_start:]
-        raw.extend(ids.tolist())
+        raw.extend(values)
 
     def engram_history_row(self, request_id, anchor_pos: int) -> list[int]:
         """Return the raw tokens immediately preceding ``anchor_pos``, newest first."""

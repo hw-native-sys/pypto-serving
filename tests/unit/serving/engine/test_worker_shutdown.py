@@ -107,6 +107,7 @@ def test_worker_startup_surfaces_initialization_error_and_reaps_process():
     output_queue.put("RuntimeError: Qwen3.8 cannot fit on NPU 7")
     ready = Event()
     ready.set()
+    core._async_scheduling = False
     core._init_timeout = 1
     core._worker_factory = lambda config: (
         process, input_queue, output_queue, None, ready, [WORKER_INIT_FAILED],

@@ -75,12 +75,14 @@ class PrefillCore(ReplicaEngineCore):
             self.scheduler.prepare_after_dispatch()
         return dispatched
 
-    def _process_step_output(self, output, tokens, drafts=None):
+    def _process_step_output(self, output, tokens, drafts=None, *, defer_publish=False):
         # Transfer the dispatch snapshot before generic reconciliation releases
         # it: a later chunk may already have rebound the live rolling pages.
         try:
             with self.publish(output, tokens):
-                super()._process_step_output(output, tokens, drafts)
+                super()._process_step_output(
+                    output, tokens, drafts, defer_publish=defer_publish
+                )
         except BaseException:
             for scheduled in output.scheduled_requests:
                 self.scheduler.discard_scheduled_request(scheduled)
