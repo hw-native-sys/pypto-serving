@@ -2120,16 +2120,31 @@ class V41ResidentResources:
             accepted_tensor = workspace["accepted_ids"]
             sampled_tensor = workspace["last_sampled"]
             widths_tensor = workspace["active_widths"]
+            owners = self.ledger.owners
+            max_seq_len = self.ledger.max_seq_len
+            vocab_size = self.dspark_host_resources.layout.vocab_size
+            fast_outputs = self._dspark_fast_host_lists(
+                counts_tensor, widths_tensor, sampled_tensor, accepted_tensor
+            )
             accepted, counts, sampled, proposed_counts, raw_updates = [], [], [], [], []
             for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
-                count = int(self._dspark_output_row(
-                    counts_tensor, rank=rank, row=row, kind="accepted_counts"))
+                if fast_outputs is not None:
+                    counts_fast, widths_fast, sampled_fast, accepted_fast = fast_outputs
+                    count = int(self._dspark_fast_row(
+                        counts_fast, rank=rank, row=row, kind="accepted_counts"))
+                else:
+                    count = int(self._dspark_output_row(
+                        counts_tensor, rank=rank, row=row, kind="accepted_counts"))
                 if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
                     raise ValueError(
                         f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
                     )
-                width = int(self._dspark_output_row(
-                    widths_tensor, rank=rank, row=row, kind="active_widths"))
+                if fast_outputs is not None:
+                    width = int(self._dspark_fast_row(
+                        widths_fast, rank=rank, row=row, kind="active_widths"))
+                else:
+                    width = int(self._dspark_output_row(
+                        widths_tensor, rank=rank, row=row, kind="active_widths"))
                 if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
                     raise ValueError(
                         f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
@@ -2138,20 +2153,28 @@ class V41ResidentResources:
                     raise ValueError(
                         f"DSpark accepted count {count} exceeds active width {width} for {request_id!r}"
                     )
-                ids = self._dspark_output_row(
-                    accepted_tensor, rank=rank, row=row, kind="accepted_ids")
-                self._validate_dspark_token_row(
-                    ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
-                token_ids = [int(token) for token in ids[:count].tolist()]
-                vocab_size = self.dspark_host_resources.layout.vocab_size
+                if fast_outputs is not None:
+                    token_row = self._dspark_fast_row(
+                        accepted_fast, rank=rank, row=row, kind="accepted_ids")
+                    token_ids = [int(token) for token in token_row[:count]]
+                else:
+                    ids = self._dspark_output_row(
+                        accepted_tensor, rank=rank, row=row, kind="accepted_ids")
+                    self._validate_dspark_token_row(
+                        ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
+                    token_ids = [int(token) for token in ids[:count].tolist()]
                 if any(token < 0 or token >= vocab_size for token in token_ids):
                     raise ValueError(
                         f"DSpark accepted token for {request_id!r} is outside [0, {vocab_size})"
                     )
-                sampled_token = int(self._dspark_output_row(
-                    sampled_tensor, rank=rank, row=row, kind="last_sampled"))
-                state = self.ledger.owners[request_id]
-                if state.length + count < self.ledger.max_seq_len and not 0 <= sampled_token < vocab_size:
+                if fast_outputs is not None:
+                    sampled_token = int(self._dspark_fast_row(
+                        sampled_fast, rank=rank, row=row, kind="last_sampled"))
+                else:
+                    sampled_token = int(self._dspark_output_row(
+                        sampled_tensor, rank=rank, row=row, kind="last_sampled"))
+                state = owners[request_id]
+                if state.length + count < max_seq_len and not 0 <= sampled_token < vocab_size:
                     raise ValueError(
                         f"DSpark sampled token {sampled_token} for {request_id!r} is outside [0, {vocab_size})"
                     )
@@ -2258,6 +2281,39 @@ class V41ResidentResources:
                     src_offset=0, worker_id=value.worker_ids[rank],
                 )
             return result
+
+    @staticmethod
+    def _dspark_fast_host_lists(
+        counts_tensor,
+        widths_tensor,
+        sampled_tensor,
+        accepted_tensor,
+    ):
+        """Materialize standard CPU DSpark output tensors to nested lists in one shot."""
+        tensors = (counts_tensor, widths_tensor, sampled_tensor, accepted_tensor)
+        if not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in tensors):
+            return None
+        if (
+            counts_tensor.ndim != 2
+            or widths_tensor.ndim != 2
+            or sampled_tensor.ndim != 2
+            or accepted_tensor.ndim != 3
+            or accepted_tensor.shape[2] < DSPARK_ROWS_PER_REQUEST
+        ):
+            return None
+        return (
+            (counts_tensor.shape, counts_tensor.tolist()),
+            (widths_tensor.shape, widths_tensor.tolist()),
+            (sampled_tensor.shape, sampled_tensor.tolist()),
+            (accepted_tensor.shape, accepted_tensor.tolist()),
+        )
+
+    @staticmethod
+    def _dspark_fast_row(shape_and_list, *, rank: int, row: int, kind: str):
+        shape, values = shape_and_list
+        if rank >= shape[0] or row >= shape[1]:
+            raise ValueError(f"DSpark {kind} rank/row is outside the output")
+        return values[rank][row]
 
     @staticmethod
     def _dspark_output_row(value, *, rank, row, kind):
