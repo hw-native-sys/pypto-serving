@@ -57,6 +57,7 @@ class DetokTokenItem:
     output_count: int
     finished: bool
     finish_reason: str
+    new_token_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -128,12 +129,24 @@ class DetokenizerEngine:
         self.tokenizer = tokenizer
         self._states: dict[str, _DetokRequestState] = {}
 
-    def process_batch(self, batch: DetokStepBatch) -> DetokBatchResult:
+    def release(self, request_id: str) -> None:
+        """Drop detokenization state for a cancelled or finished request."""
+        self._states.pop(request_id, None)
+
+    def process_batch(
+        self,
+        batch: DetokStepBatch,
+        *,
+        local_parsers: dict[str, object] | None = None,
+    ) -> DetokBatchResult:
         for req_id in batch.released_ids:
             self._states.pop(req_id, None)
 
         for reg in batch.registrations:
-            parser = create_output_parser(reg.output_parser_spec, self.tokenizer)
+            if local_parsers is not None and reg.request_id in local_parsers:
+                parser = local_parsers[reg.request_id]
+            else:
+                parser = create_output_parser(reg.output_parser_spec, self.tokenizer)
             self._states[reg.request_id] = _DetokRequestState(
                 request_id=reg.request_id,
                 stream=reg.stream,
@@ -151,7 +164,9 @@ class DetokenizerEngine:
             if state is None or state.terminated:
                 continue
 
-            if item.new_token_id is not None:
+            if item.new_token_ids:
+                state.output_token_ids.extend(item.new_token_ids)
+            elif item.new_token_id is not None:
                 state.output_token_ids.append(item.new_token_id)
 
             output_count = min(item.output_count, len(state.output_token_ids))

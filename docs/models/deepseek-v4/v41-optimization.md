@@ -35,10 +35,15 @@ dispatch.
 
 ### First principles
 
-Six principles guide the end-to-end decode host optimizations across both
-steady-state and dynamic arrival/exit serving:
+Eight principles guide the end-to-end serving host and decode critical-path
+optimizations across both steady-state and dynamic arrival/exit serving:
 
-1. **End-to-end pipeline-hiding inequality (`T_host(step N+1) <= T_npu(step N)`).**
+1. **Strict layer separation: token-ID engine vs. text and protocol layer.**
+   The scheduling and execution engine should operate strictly on integer
+   `token_id`s, KV blocks, and step metadata; string detokenization, chat
+   templating, reasoning/tool-call parsing, and HTTP/SSE protocol formatting
+   belong outside the engine hot path behind a narrow token-ID contract.
+2. **End-to-end pipeline-hiding inequality (`T_host(step N+1) <= T_npu(step N)`).**
    Asynchronous scheduling eliminates NPU dispatch bubbles only when the entire
    host critical path — spanning worker completion (`consume_dspark_decode_outputs`),
    worker-to-engine result IPC, scheduler update and next-step scheduling,
@@ -47,7 +52,7 @@ steady-state and dynamic arrival/exit serving:
    synchronization. When `T_host` exceeds `T_npu`, ping-pong slots slip out of
    phase (for example overlapping only one of two slots or re-serializing
    `chip.run.bind` completely).
-2. **Isolate non-critical output publishing from the scheduling critical path and GIL.**
+3. **Isolate non-critical output publishing from the scheduling critical path and GIL.**
    Incremental detokenization, `stop_strings` checks, reasoning/tool-call
    parsing, and step-level observability updates do not affect the next step's
    batch composition or KV cache allocations (only `scheduler.update_from_output`
@@ -59,13 +64,21 @@ steady-state and dynamic arrival/exit serving:
    `QueueFeederThread`. Keeping `input_queue` as a standard non-blocking
    `multiprocessing.Queue` preserves timeout/abort responsiveness under large
    payloads or stalled workers while allowing step commands to flush promptly.
-   Within each speculative step batch (`K=3`), coalescing a request's burst into
-   a single emitted output item (while still checking `stop_strings` and feeding
-   the output parser token-by-token internally) cuts main-process delivery and
-   SSE chunk fan-out by roughly `3x`, and skipping redundant plain
-   detokenization when an output parser is active without `stop_strings` avoids
-   decoding each token twice.
-3. **Incremental maintenance over full recomputation.**
+   Longer term, moving detokenization and semantic parsing into a GIL-releasing
+   native extension removes both the extra Python process hop and CPython GIL
+   pressure in one step.
+4. **Architecture-level subtraction before micro-optimization.**
+   Before adding local caches, heuristics, or extra branch state in place, first
+   eliminate work that does not belong on the hot path at all: coalesce each
+   request's speculative burst (`K=3`) into one emitted output item per step
+   (while still checking `stop_strings` and feeding the output parser
+   token-by-token internally) to cut main-process delivery and SSE fan-out by
+   roughly `3x`, skip redundant plain detokenization when an output parser is
+   active without `stop_strings`, and recognize where tokenizer semantics permit
+   structural simplification (for example, byte-level BPE models encode leading
+   spaces inside each token and only need a single-pass incomplete-UTF-8 buffer
+   rather than SentencePiece-style two-pass prefix-window diffing).
+5. **Incremental maintenance over full recomputation.**
    Across consecutive decode steps, most metadata over `B` active requests and
    `L` historical KV pages stays unchanged: each request appends at most one new
    page per step, rotates at most a fixed sliding window, and only occasionally
@@ -74,7 +87,7 @@ steady-state and dynamic arrival/exit serving:
    full-history scans and full-table copies on every step (while remaining
    linear copies such as scheduler page-list snapshots and continuation prefix
    checks stay lightweight).
-4. **Lifetime-matched synchronization, accounting, and host-crossing granularity.**
+6. **Lifetime-matched synchronization, accounting, and host-crossing granularity.**
    Synchronization, tracing, and Python-to-C++ crossings should match the
    mutation scope of the underlying resource:
    - Sliding-window KV cache groups rotate or copy-on-write per step and keep
@@ -89,7 +102,7 @@ steady-state and dynamic arrival/exit serving:
      instead of indexing per request, and `HostEngram.append_raw_tokens`
      validates 1D Python `int` sequences directly without allocating a CPU
      PyTorch tensor per request.
-5. **Decouple logical ownership reclamation from device state reset.**
+7. **Decouple logical ownership reclamation and align housekeeping deterministically.**
    When a request finishes or aborts while unrelated decode steps are still in
    flight, two resources have different reuse deadlines: CPU logical ownership
    (KV page ownership in the ledger, Engram host history, and in-flight upper
@@ -97,14 +110,21 @@ steady-state and dynamic arrival/exit serving:
    to drain so surviving requests can reuse freed KV blocks, whereas device
    hardware state slots only need to be cleared before a subsequent prefill
    reallocates that slot. Deferring the hardware reset removes global pipeline
-   drains on dynamic exits.
-6. **Single source of truth and strict failure boundaries.**
-   Avoid redundant validation across layers, keep shadow staging caches strictly
-   consistent with physical device/host buffers across every mutation and error
-   path (including slot-0 buffer aliasing and partial-write failures), clone
-   caller-owned mappings before storing them, enforce exact `int` page types,
-   preserve per-token `stop_strings` and parser-error delivery ordering across
-   the detokenizer process boundary, and propagate permanent device wait/reset
+   drains on dynamic exits. More broadly, in multi-rank DP/EP serving where step
+   latency is bounded by the slowest rank, housekeeping work such as garbage
+   collection and deferred cleanup should stay aligned with deterministic
+   synchronization boundaries rather than independent per-rank heuristics.
+8. **Single source of truth and strict failure boundaries.**
+   Avoid duplicating business logic or validation across execution modes: route
+   both offloaded child-process publishing and in-process sync/PD/fallback
+   publishing through the same `DetokenizerEngine`, `_build_detok_batch`, and
+   `_apply_detok_batch_result` contract so stop-string truncation, burst
+   coalescing, and parser behavior cannot drift. Keep shadow staging caches
+   strictly consistent with physical device/host buffers across every mutation
+   and error path (including slot-0 buffer aliasing and partial-write failures),
+   clone caller-owned mappings before storing them, enforce exact `int` page
+   types, preserve per-token `stop_strings` and parser-error delivery ordering
+   across the detokenizer boundary, and propagate permanent device wait/reset
    failures immediately as `ExecutorFatalError`.
 
 ### Implementation summary
@@ -117,7 +137,7 @@ steady-state and dynamic arrival/exit serving:
 | Per-slot incremental DSpark table staging | `pypto_serving/model/deepseek_v41/resident_resources.py` (`V41ResidentResources._stage_dspark_tables`, `_stage_dspark_decode`, `reset_request`, `close`) | Cache per-`buffer_slot` staged table slices using zero-copy NumPy views and precomputed `draft_rows`. Dynamic row shifts and vacated slots automatically rewrite changed entries and clear trailing rows with `-1`; partial write errors invalidate the cache entry; `reset_request` clears both physical draft rows and shadow cache entries (including `decode_slots[0]` aliasing); scalar decode metadata is staged via NumPy views with greedy sampling no-op avoidance. |
 | Deferred hardware slot reset on dynamic exits | `pypto_serving/model/deepseek_v41/npu_runner.py` (`V41ModelRunner.release_finished_requests`, `_flush_deferred_resets_locked`), `task_args.py` (`detach_for_deferred_reset`, `finish_deferred_reset`) | When unrelated decode steps are in flight, detach finished requests' KV page ownership and Engram host state immediately and quarantine their hardware slots in `_deferred_resets`. Completing an in-flight decode decrements the in-flight count and notifies waiters without flushing; quarantined slots remain unavailable until a later entrypoint flushes `_deferred_resets` (prefill flushes before allocating slots, and idle release/close paths flush with a single `bindings.wait`), re-checking state after waiting and propagating failures as `ExecutorFatalError`. |
 | Batched DSpark output consumption and Engram host fast path | `pypto_serving/model/deepseek_v41/resident_resources.py` (`V41ResidentResources.consume_dspark_decode_outputs`), `pypto_serving/model/deepseek_v41/engram.py` (`HostEngram.append_raw_tokens`) | Materialize compact CPU DSpark output tensors once per step with `.tolist()` instead of indexing tensors per request, and validate 1D Python `int` lists/tuples directly in `append_raw_tokens` (falling back to tensor conversion for other inputs) without per-request CPU tensor allocations. |
-| Dedicated detokenizer child process, coalescing, and deferred step metrics | `pypto_serving/serving/engine/detokenizer.py` (`DetokenizerEngine`, `DetokenizerClient`), `pypto_serving/serving/engine/async_engine.py` (`ReplicaEngineCore._process_step_output`, `_flush_deferred_publish`, `_detok_delivery_loop`) | Defer output publishing and step-level `stat_logger.record_iteration` / `_record_scheduler_stats()` until after `_try_dispatch_step` queues the next step. Offload incremental detokenization, `stop_strings` truncation, and reasoning/tool-call parsing to a spawned child process while keeping `input_queue` as non-blocking `mp.Queue`, coalesce speculative bursts to one emitted item per request per step, skip redundant plain detokenization when an output parser runs without `stop_strings`, and fall back to in-process publishing when no external detokenizer is active. |
+| Unified detokenizer engine, child-process offload, coalescing, and deferred step metrics | `pypto_serving/serving/engine/detokenizer.py` (`DetokenizerEngine`, `DetokenizerClient`), `pypto_serving/serving/engine/async_engine.py` (`ReplicaEngineCore._process_step_output`, `_flush_deferred_publish`, `_build_detok_batch`, `_apply_detok_batch_result`, `_detok_delivery_loop`) | Defer output publishing and step-level `stat_logger.record_iteration` / `_record_scheduler_stats()` until after `_try_dispatch_step` queues the next step. Offload incremental detokenization, `stop_strings` truncation, and reasoning/tool-call parsing to a spawned child process while keeping `input_queue` as non-blocking `mp.Queue`, coalesce speculative bursts to one emitted item per request per step, skip redundant plain detokenization when an output parser runs without `stop_strings`, and reuse the same `DetokenizerEngine` in-process for sync/PD/fallback paths without duplicating publishing logic in `async_engine.py`. |
 
 ### Measured impact
 

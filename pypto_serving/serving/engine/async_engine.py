@@ -32,10 +32,11 @@ from pypto_serving.serving.engine.detokenizer import (
     DetokStepBatch,
     DetokTokenItem,
     DetokenizerClient,
+    DetokenizerEngine,
 )
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.reasoning import (
-    OutputParserSpec, ParsedToolCall, ToolCallDelta, create_output_parser,
+    OutputParserSpec, ParsedToolCall, ToolCallDelta,
 )
 from pypto_serving.serving.sampling.capabilities import SamplingCapabilities, sampling_capabilities
 from pypto_serving.serving.utils.env import (
@@ -238,21 +239,10 @@ class _RequestContext:
     # request instead of one per token. Stop-string detection still runs every
     # step; only publishing is deferred (cf. vLLM's FINAL_ONLY output kind).
     stream: bool = True
-    # Incremental-detokenization state (avoids re-decoding the full output each
-    # step, which would be O(N^2) over a generation). detok_text is the running
-    # cumulative text; the offsets bound the per-step decode window.
-    detok_text: str = ""
-    detok_prefix_offset: int = 0
-    detok_read_offset: int = 0
     output_parser: object | None = None
     output_parser_spec: OutputParserSpec | None = None
     use_external_detokenizer: bool = True
-    parser_detok_parts: list[str] = field(default_factory=list)
-    parser_detok_prefix_offset: int = 0
-    parser_detok_read_offset: int = 0
-    parser_token_offset: int = 0
-    parser_reasoning_parts: list[str] = field(default_factory=list)
-    parser_content_parts: list[str] = field(default_factory=list)
+    detok_synced_tokens: int = 0
 
 
 @dataclass
@@ -409,6 +399,10 @@ class ReplicaEngineCore:
         self._detok_registered_req_ids: set[str] = set()
         self._detok_pending_releases: list[str] = []
         self._detok_pending_batches: int = 0
+        # In-process fallback / sync / PD detokenizer sharing the exact same
+        # DetokenizerEngine implementation as the child process.
+        self._local_detokenizer: DetokenizerEngine | None = None
+        self._local_detok_registered_req_ids: set[str] = set()
         # Worker timeouts are env-driven and process-level; resolve once at
         # construction rather than re-reading os.environ every pipelined step.
         self._init_timeout = worker_init_timeout_seconds()
@@ -757,7 +751,6 @@ class ReplicaEngineCore:
             ctx = _RequestContext(
                 request=request,
                 stream=getattr(config, "stream", True),
-                output_parser=create_output_parser(output_parser_spec, self.tokenizer),
                 output_parser_spec=output_parser_spec,
             )
             self._request_contexts[request_id] = ctx
@@ -897,7 +890,6 @@ class ReplicaEngineCore:
         """Continue from an initialized cache lease using normal output delivery."""
         if getattr(self, "_executor_fatal_error", None) is not None:
             raise RuntimeError(self._executor_fatal_error)
-        parser = create_output_parser(output_parser_spec, self.tokenizer)
         request, first_output = self.scheduler.admit_prefilled(
             reservation_id=reservation_id,
             request_id=request_id,
@@ -917,14 +909,13 @@ class ReplicaEngineCore:
         ctx = _RequestContext(
             request=request,
             stream=stream,
-            output_parser=parser,
             output_parser_spec=output_parser_spec,
             use_external_detokenizer=False,
             worker_release_ack=worker_release_ack,
         )
         self._request_contexts[request_id] = ctx
         self._publish_outputs([first_output], release_worker=False)
-        if first_output.finished:
+        if first_output.finished or ctx.terminal_output_queued:
             # Publication can also finish the first token through a stop
             # string. No Decode execution was scheduled; externally reserved
             # state still needs its owner's explicit release, not a fake ACK.
@@ -1440,12 +1431,102 @@ class ReplicaEngineCore:
                 self.scheduler.abort_request(request_id)
         self._record_scheduler_stats()
 
+    def _get_local_detokenizer(self) -> DetokenizerEngine:
+        """Return the lazily created in-process DetokenizerEngine."""
+        detok = getattr(self, "_local_detokenizer", None)
+        if detok is None:
+            detok = DetokenizerEngine(self.tokenizer)
+            self._local_detokenizer = detok
+        return detok
+
+    def _get_local_detok_registered_req_ids(self) -> set[str]:
+        """Return the set of request IDs registered in the local detokenizer."""
+        registered = getattr(self, "_local_detok_registered_req_ids", None)
+        if registered is None:
+            registered = set()
+            self._local_detok_registered_req_ids = registered
+        return registered
+
     def _schedule_detok_release(self, request_id: str) -> None:
-        """Schedule state cleanup for an aborted request in the detokenizer child."""
+        """Schedule state cleanup for an aborted request in external or local detokenizer."""
         registered = getattr(self, "_detok_registered_req_ids", None)
         if registered is not None and request_id in registered:
             registered.discard(request_id)
             self._detok_pending_releases.append(request_id)
+        local_registered = getattr(self, "_local_detok_registered_req_ids", None)
+        if local_registered is not None and request_id in local_registered:
+            local_registered.discard(request_id)
+            local_detok = getattr(self, "_local_detokenizer", None)
+            if local_detok is not None:
+                local_detok.release(request_id)
+
+    def _build_detok_batch(
+        self,
+        request_outputs,
+        *,
+        registered: set[str],
+        released_ids: tuple[str, ...] = (),
+        pre_freed_ids: set[str] | None = None,
+        include_local_parsers: bool = False,
+    ) -> tuple[DetokStepBatch, dict[str, object] | None]:
+        """Convert scheduler RequestOutputs into a DetokStepBatch for DetokenizerEngine."""
+        registrations: list[DetokRegistration] = []
+        items: list[DetokTokenItem] = []
+        local_parsers: dict[str, object] | None = {} if include_local_parsers else None
+        for req_output in request_outputs:
+            if req_output.prefill_finished:
+                continue
+            ctx = self._request_contexts.get(req_output.request_id)
+            if ctx is None or ctx.terminal_output_queued:
+                continue
+            req_id = req_output.request_id
+            synced = getattr(ctx, "detok_synced_tokens", 0)
+            if req_id not in registered:
+                registered.add(req_id)
+                registrations.append(
+                    DetokRegistration(
+                        request_id=req_id,
+                        stream=ctx.stream,
+                        stop_strings=ctx.request.stop_strings,
+                        min_tokens=ctx.request.min_tokens,
+                        prompt_tokens=ctx.request.num_prompt_tokens,
+                        output_parser_spec=getattr(ctx, "output_parser_spec", None),
+                        initial_token_ids=(
+                            tuple(ctx.request.output_token_ids[:synced])
+                            if synced > 0
+                            else ()
+                        ),
+                    )
+                )
+                if local_parsers is not None and ctx.output_parser is not None:
+                    local_parsers[req_id] = ctx.output_parser
+            output_count = (
+                req_output.num_output_tokens
+                if req_output.num_output_tokens is not None
+                else len(ctx.request.output_token_ids)
+            )
+            if output_count > synced:
+                new_token_ids = tuple(ctx.request.output_token_ids[synced:output_count])
+                ctx.detok_synced_tokens = output_count
+            else:
+                new_token_ids = ()
+            items.append(
+                DetokTokenItem(
+                    request_id=req_id,
+                    new_token_id=req_output.new_token_id,
+                    output_count=output_count,
+                    finished=req_output.finished,
+                    finish_reason=req_output.finish_reason,
+                    new_token_ids=new_token_ids,
+                )
+            )
+        batch = DetokStepBatch(
+            registrations=tuple(registrations),
+            items=tuple(items),
+            released_ids=released_ids,
+            pre_freed_ids=frozenset(pre_freed_ids) if pre_freed_ids else frozenset(),
+        )
+        return batch, (local_parsers or None)
 
     async def _shutdown_detokenizer(self) -> None:
         """Stop the detokenizer delivery loop and child process cleanly."""
@@ -1477,63 +1558,38 @@ class ReplicaEngineCore:
         self._record_scheduler_stats()
         detok = getattr(self, "_detokenizer", None)
         if detok is not None and detok.is_alive():
+            external_outputs = []
             local_outputs = []
-            registrations: list[DetokRegistration] = []
-            items: list[DetokTokenItem] = []
-            registered = self._detok_registered_req_ids
             for req_output in request_outputs:
                 if req_output.prefill_finished:
                     continue
                 ctx = self._request_contexts.get(req_output.request_id)
                 if ctx is None or ctx.terminal_output_queued:
                     continue
-                if not getattr(ctx, "use_external_detokenizer", True):
+                has_unpicklable_parser = (
+                    ctx.output_parser is not None
+                    and getattr(ctx, "output_parser_spec", None) is None
+                )
+                if not getattr(ctx, "use_external_detokenizer", True) or has_unpicklable_parser:
                     local_outputs.append(req_output)
-                    continue
-                req_id = req_output.request_id
-                if req_id not in registered:
-                    registered.add(req_id)
-                    registrations.append(
-                        DetokRegistration(
-                            request_id=req_id,
-                            stream=ctx.stream,
-                            stop_strings=ctx.request.stop_strings,
-                            min_tokens=ctx.request.min_tokens,
-                            prompt_tokens=ctx.request.num_prompt_tokens,
-                            output_parser_spec=getattr(ctx, "output_parser_spec", None),
-                        )
-                    )
-                output_count = (
-                    req_output.num_output_tokens
-                    if req_output.num_output_tokens is not None
-                    else len(ctx.request.output_token_ids)
-                )
-                items.append(
-                    DetokTokenItem(
-                        request_id=req_id,
-                        new_token_id=req_output.new_token_id,
-                        output_count=output_count,
-                        finished=req_output.finished,
-                        finish_reason=req_output.finish_reason,
-                    )
-                )
+                else:
+                    external_outputs.append(req_output)
             released = tuple(self._detok_pending_releases)
             if released:
                 self._detok_pending_releases.clear()
-            if items or released:
+            batch, _ = self._build_detok_batch(
+                external_outputs,
+                registered=self._detok_registered_req_ids,
+                released_ids=released,
+                pre_freed_ids=pre_freed_ids,
+            )
+            if batch.items or batch.released_ids:
                 with profile_span(
                     "scheduler.offload_publish",
                     cat="scheduler",
-                    args={"outputs": len(items)},
+                    args={"outputs": len(batch.items)},
                 ):
-                    detok.submit_batch(
-                        DetokStepBatch(
-                            registrations=tuple(registrations),
-                            items=tuple(items),
-                            released_ids=released,
-                            pre_freed_ids=frozenset(pre_freed_ids),
-                        )
-                    )
+                    detok.submit_batch(batch)
                     self._detok_pending_batches += 1
             if local_outputs:
                 with profile_span(
@@ -1580,12 +1636,19 @@ class ReplicaEngineCore:
             ):
                 self._apply_detok_batch_result(result)
 
-    def _apply_detok_batch_result(self, result: DetokBatchResult) -> None:
+    def _apply_detok_batch_result(
+        self,
+        result: DetokBatchResult,
+        *,
+        registered: set[str] | None = None,
+        release_worker: bool = True,
+    ) -> None:
         """Deliver one detokenized batch onto request queues and apply stop/error updates."""
         stat_logger = getattr(self, "_stat_logger", None)
         engine_index = getattr(self, "_engine_index", 0)
         pre_freed_ids = result.pre_freed_ids
-        registered = getattr(self, "_detok_registered_req_ids", None)
+        if registered is None:
+            registered = getattr(self, "_detok_registered_req_ids", None)
         for item in result.outputs:
             ctx = self._request_contexts.get(item.request_id)
             if ctx is None or ctx.terminal_output_queued:
@@ -1606,7 +1669,7 @@ class ReplicaEngineCore:
                 self._request_contexts.pop(item.request_id, None)
                 ctx.queue.put_nowait(ValueError(item.parser_error))
                 self.scheduler.abort_request(item.request_id)
-                if item.request_id not in pre_freed_ids:
+                if release_worker and item.request_id not in pre_freed_ids:
                     self._schedule_worker_free(item.request_id)
                 if stat_logger is not None:
                     stat_logger.finish_request(engine_index, item.request_id, "error")
@@ -1628,7 +1691,7 @@ class ReplicaEngineCore:
             if item.finished:
                 if registered is not None:
                     registered.discard(item.request_id)
-                if item.request_id not in pre_freed_ids:
+                if release_worker and item.request_id not in pre_freed_ids:
                     self._schedule_worker_free(item.request_id)
                 if stat_logger is not None:
                     stat_logger.finish_request(
@@ -1722,310 +1785,24 @@ class ReplicaEngineCore:
         *,
         release_worker: bool = True,
         pre_freed_ids: set[str] | None = None,
-    ):
-        stat_logger = getattr(self, "_stat_logger", None)
-        engine_index = getattr(self, "_engine_index", 0)
-        for req_output in request_outputs:
-            if req_output.prefill_finished:
-                continue
-            ctx = self._request_contexts.get(req_output.request_id)
-            if ctx is None or ctx.terminal_output_queued:
-                continue
-
-            if req_output.num_output_tokens is not None:
-                output_count = req_output.num_output_tokens
-            else:
-                output_count = len(ctx.request.output_token_ids)
-            needs_plain_detok = (
-                bool(ctx.request.stop_strings)
-                or ctx.output_parser is None
-            )
-            if needs_plain_detok:
-                previous_text = ctx.detok_text
-                text = self._detokenize_incrementally(ctx, end_offset=output_count)
-                text_delta = (
-                    text[len(previous_text) :]
-                    if text.startswith(previous_text)
-                    else ""
-                )
-            else:
-                text = ""
-                text_delta = ""
-
-            if (req_output.new_token_id is not None
-                    and (not req_output.finished or req_output.finish_reason == "FINISHED_LENGTH")
-                    and ctx.request.stop_strings
-                    and output_count > ctx.request.min_tokens):
-                for stop in ctx.request.stop_strings:
-                    if stop and text.endswith(stop):
-                        del ctx.request.output_token_ids[output_count:]
-                        req_output.finished = True
-                        req_output.finish_reason = "FINISHED_STOP"
-                        self.scheduler.finish_request(
-                            req_output.request_id, RequestStatus.FINISHED_STOP
-                        )
-                        self._record_scheduler_stats()
-                        break
-
-            if stat_logger is not None and req_output.new_token_id is not None:
-                stat_logger.record_output(
-                    engine_index,
-                    req_output.request_id,
-                    completion_tokens=output_count,
-                )
-
-            if req_output.finished:
-                # Flush the authoritative full decode: if generation ends while a
-                # multi-token character is incomplete (or a token legitimately
-                # decodes to U+FFFD), the incremental path withholds that tail
-                # forever. A one-shot full decode at finish guarantees the final
-                # text matches the offline baseline instead of being truncated.
-                text = self._finalize_detokenization(ctx)
-                if release_worker and (
-                    pre_freed_ids is None or req_output.request_id not in pre_freed_ids
-                ):
-                    self._schedule_worker_free(req_output.request_id)
-
-            # Stop detection above operates on the original generated text.
-            # Semantic parsing only changes the public presentation channels.
-            reasoning = ""
-            reasoning_delta = ""
-            tool_call_deltas: tuple[ToolCallDelta, ...] = ()
-            tool_calls: tuple[ParsedToolCall, ...] = ()
-            if ctx.output_parser is not None:
-                try:
-                    truncated = req_output.finish_reason in ("FINISHED_LENGTH", "FINISHED_ABORTED")
-                    if ctx.stream:
-                        parser_text_delta = self._detokenize_parser_incrementally(ctx, end_offset=output_count)
-                        token_ids = ctx.request.output_token_ids
-                        delta_token_ids = token_ids[ctx.parser_token_offset : output_count]
-                        ctx.parser_token_offset = output_count
-                        parsed = ctx.output_parser.feed(
-                            parser_text_delta,
-                            delta_token_ids,
-                        )
-                        reasoning_delta = parsed.reasoning
-                        text_delta = parsed.content
-                        tool_call_deltas = parsed.tool_call_deltas
-
-                        if req_output.finished:
-                            final_parser_text = self._finalize_parser_detokenization(ctx)
-                            if final_parser_text:
-                                tail = ctx.output_parser.feed(final_parser_text, ())
-                                reasoning_delta += tail.reasoning
-                                text_delta += tail.content
-                                tool_call_deltas += tail.tool_call_deltas
-                            tail = ctx.output_parser.finish(truncated=truncated)
-                            reasoning_delta += tail.reasoning
-                            text_delta += tail.content
-                            tool_call_deltas += tail.tool_call_deltas
-                            tool_calls = tail.tool_calls
-
-                        if reasoning_delta:
-                            ctx.parser_reasoning_parts.append(reasoning_delta)
-                        if text_delta:
-                            ctx.parser_content_parts.append(text_delta)
-                        if req_output.finished:
-                            reasoning = "".join(ctx.parser_reasoning_parts)
-                            text = "".join(ctx.parser_content_parts)
-                        else:
-                            reasoning = ""
-                            text = ""
-                    elif req_output.finished:
-                        raw_text = self.tokenizer.decode(
-                            ctx.request.output_token_ids,
-                            skip_special_tokens=False,
-                        )
-                        parsed = ctx.output_parser.parse_complete(
-                            raw_text,
-                            ctx.request.output_token_ids,
-                            truncated=truncated,
-                        )
-                        text = parsed.content
-                        reasoning = parsed.reasoning
-                        text_delta = text
-                        reasoning_delta = reasoning
-                        tool_calls = parsed.tool_calls
-                except ValueError as exc:
-                    # Parser failures are request-local presentation errors.
-                    # Remove ownership before waking the consumer so its
-                    # add_request() finally block cannot schedule a duplicate
-                    # worker free while this loop explicitly releases state.
-                    self._request_contexts.pop(req_output.request_id, None)
-                    ctx.queue.put_nowait(exc)
-                    self.scheduler.abort_request(req_output.request_id)
-                    if release_worker and (
-                        pre_freed_ids is None or req_output.request_id not in pre_freed_ids
-                    ):
-                        self._schedule_worker_free(req_output.request_id)
-                    if stat_logger is not None:
-                        stat_logger.finish_request(engine_index, req_output.request_id, "error")
-                    self._record_scheduler_stats()
-                    logger.exception(
-                        "request %s output parser failed",
-                        req_output.request_id,
-                    )
-                    continue
-
-            if req_output.finished and stat_logger is not None:
-                stat_logger.finish_request(
-                    engine_index, req_output.request_id, req_output.finish_reason,
-                )
-
-            # Non-streaming requests only need the final output: suppress
-            # intermediate ones to save a queue push and HTTP-coroutine wake-up
-            # per token. Detok + stop detection above still ran this step, so the
-            # final text is complete.
-            if not ctx.stream and not req_output.finished:
-                continue
-
-            token_output = TokenOutput(
-                token_id=req_output.new_token_id,
-                text=text,
-                reasoning=reasoning,
-                text_delta=text_delta,
-                reasoning_delta=reasoning_delta,
-                tool_call_deltas=tool_call_deltas,
-                tool_calls=tool_calls,
-                finished=req_output.finished,
-                finish_reason=req_output.finish_reason,
-                prompt_tokens=ctx.request.num_prompt_tokens,
-                completion_tokens=output_count,
-                token_ids=(
-                    tuple(ctx.request.output_token_ids)
-                    if req_output.finished
-                    else ()
-                ),
-            )
-            if req_output.finished:
-                # Keep the context until the worker acknowledges its release;
-                # otherwise the terminal consumer cannot observe the barrier.
-                ctx.terminal_output_queued = True
-            ctx.queue.put_nowait(token_output)
-
-    def _detokenize_incrementally(
-        self, ctx: _RequestContext, *, end_offset: int | None = None
-    ) -> str:
-        """Decode only the newly-completed text and append it to the running text.
-
-        O(1) amortized per step (bounded decode window) instead of re-decoding
-        the full output_token_ids every step (O(N^2) over a generation).
-        Returns the cumulative decoded text so far.
-        """
-        (
-            ctx.detok_text,
-            ctx.detok_prefix_offset,
-            ctx.detok_read_offset,
-            _,
-        ) = self._advance_detokenization(
-            ctx.request.output_token_ids,
-            text=ctx.detok_text,
-            prefix_offset=ctx.detok_prefix_offset,
-            read_offset=ctx.detok_read_offset,
-            skip_special_tokens=True,
-            end_offset=end_offset,
+    ) -> None:
+        """Detokenize, parse, and publish outputs in-process via DetokenizerEngine."""
+        local_detok = self._get_local_detokenizer()
+        registered = self._get_local_detok_registered_req_ids()
+        batch, local_parsers = self._build_detok_batch(
+            request_outputs,
+            registered=registered,
+            pre_freed_ids=pre_freed_ids,
+            include_local_parsers=True,
         )
-        return ctx.detok_text
-
-    def _detokenize_parser_incrementally(
-        self, ctx: _RequestContext, *, end_offset: int | None = None
-    ) -> str:
-        """Return newly released raw text for one stateful output parser."""
-        (
-            _,
-            ctx.parser_detok_prefix_offset,
-            ctx.parser_detok_read_offset,
-            delta,
-        ) = self._advance_detokenization(
-            ctx.request.output_token_ids,
-            text="",
-            prefix_offset=ctx.parser_detok_prefix_offset,
-            read_offset=ctx.parser_detok_read_offset,
-            skip_special_tokens=False,
-            end_offset=end_offset,
+        if not batch.items and not batch.released_ids:
+            return
+        result = local_detok.process_batch(batch, local_parsers=local_parsers)
+        self._apply_detok_batch_result(
+            result,
+            registered=registered,
+            release_worker=release_worker,
         )
-        if delta:
-            ctx.parser_detok_parts.append(delta)
-        return delta
-
-    def _advance_detokenization(
-        self,
-        output_ids: Sequence[int],
-        *,
-        text: str,
-        prefix_offset: int,
-        read_offset: int,
-        skip_special_tokens: bool,
-        end_offset: int | None = None,
-    ) -> tuple[str, int, int, str]:
-        """Advance one bounded-context detokenizer and return its text delta."""
-        if not output_ids:
-            return text, prefix_offset, read_offset, ""
-
-        if end_offset is None:
-            end_offset = len(output_ids)
-        prefix_ids = output_ids[prefix_offset:read_offset]
-        new_ids = output_ids[prefix_offset:end_offset]
-
-        def decode(token_ids: Sequence[int]) -> str:
-            if skip_special_tokens:
-                return self.tokenizer.decode(token_ids)
-            return self.tokenizer.decode(
-                token_ids,
-                skip_special_tokens=False,
-            )
-
-        prefix_text = decode(prefix_ids) if prefix_ids else ""
-        new_text = decode(new_ids)
-        if len(new_text) <= len(prefix_text) or new_text.endswith("�"):
-            return text, prefix_offset, read_offset, ""
-
-        delta = new_text[len(prefix_text) :]
-        text += delta
-        read_offset = end_offset
-        prefix_offset = max(0, read_offset - 3)
-        return text, prefix_offset, read_offset, delta
-
-    def _finalize_detokenization(self, ctx: _RequestContext) -> str:
-        """Return the authoritative final text for a finished request.
-
-        The incremental path withholds a trailing U+FFFD (an incomplete
-        multi-token character) waiting for a token that never arrives once
-        generation stops. A single full decode of the whole output at finish
-        matches the offline baseline; O(N) once per request is negligible.
-        """
-        output_ids = ctx.request.output_token_ids
-        if not output_ids:
-            return ctx.detok_text
-        final_text = self.tokenizer.decode(output_ids)
-        ctx.detok_text = final_text
-        ctx.detok_read_offset = len(output_ids)
-        ctx.detok_prefix_offset = max(0, ctx.detok_read_offset - 3)
-        return final_text
-
-    def _finalize_parser_detokenization(self, ctx: _RequestContext) -> str:
-        """Flush raw parser text without changing an already streamed prefix."""
-        output_ids = ctx.request.output_token_ids
-        if not output_ids:
-            return ""
-        final_text = self.tokenizer.decode(
-            output_ids,
-            skip_special_tokens=False,
-        )
-        streamed_text = "".join(ctx.parser_detok_parts)
-        if not final_text.startswith(streamed_text):
-            raise ValueError(
-                "final parser detokenization changed an already emitted prefix"
-            )
-        delta = final_text[len(streamed_text) :]
-        if delta:
-            ctx.parser_detok_parts.append(delta)
-        ctx.parser_detok_read_offset = len(output_ids)
-        ctx.parser_detok_prefix_offset = max(
-            0,
-            ctx.parser_detok_read_offset - 3,
-        )
-        return delta
 
     def _shutdown_worker(self, *, timeout: float) -> bool:
         """Stop the worker and reap it. Returns whether it is really gone.
