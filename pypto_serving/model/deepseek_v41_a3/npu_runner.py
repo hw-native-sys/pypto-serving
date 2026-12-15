@@ -20,7 +20,14 @@ import time
 
 import torch
 
-from pypto_serving.config.types import DecodeBatch, DecodeResult, PrefillBatch, PrefillResult, RuntimeConfig
+from pypto_serving.config.types import (
+    DecodeBatch,
+    DecodeResult,
+    PrefillBatch,
+    PrefillResult,
+    RuntimeConfig,
+    StaleDecodeMetadata,
+)
 from pypto_serving.tools.profile import profile_span
 
 from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
@@ -104,6 +111,7 @@ class PreparedFusedDSparkSlot:
     buffer_slot: int
     row_map: tuple[tuple[int, str, int, int, bool], ...]  # (row_idx, rid, dp, req_idx, spec_requested)
     requires_host_token: bool = False
+    assumed_seeded_rids: frozenset[str] = frozenset()
     host_prepare_ms: float = 0.0
 
 
@@ -175,21 +183,19 @@ class PendingFallbackSpeculative:
     handle: object = None
 
 
-def _wait_ordered_handles(primary: object, producer: object | None = None) -> None:
-    """Wait for a phase graph and surface an earlier asynchronous producer failure."""
-    primary_error: BaseException | None = None
-    try:
-        primary.result()
-    except BaseException as exc:  # Preserve the main graph error when both fail.
-        primary_error = exc
-    try:
-        if producer is not None:
-            producer.result()
-    except BaseException:
-        if primary_error is None:
-            raise
-    if primary_error is not None:
-        raise primary_error
+def _wait_ordered_handles(primary: object | None, *aux_handles: object | None) -> None:
+    """Wait for a phase graph and all auxiliary handles, preserving error precedence."""
+    first_error: BaseException | None = None
+    for handle in (primary, *aux_handles):
+        if handle is None:
+            continue
+        try:
+            handle.result()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def _window_slots_and_indices(
@@ -558,86 +564,97 @@ class A3ModelRunner:
                     )
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
-        except BaseException:
-            if worker is not None:
-                worker.close()
-            raise
-        self.worker._reset_persistent_windows = False
+            self.worker._reset_persistent_windows = False
 
-        # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
-        self.cache_pools = A3CachePools(
-            self.worker,
-            self.cache_layout,
-            ranks=self.ep_size,
-            exportable=True,
-        )
+            # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
+            self.cache_pools = A3CachePools(
+                self.worker,
+                self.cache_layout,
+                ranks=self.ep_size,
+                exportable=True,
+            )
 
-        # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
-        self._resident_args: dict[str, object] = {}
-        self._prefill_scratch_args: dict[str, object] = {}
-        self._decode_scratch_args: dict[str, object] = {}
-        self._prefill_target_hidden_shards: list = []
-        self._decode_target_hidden_shards: list = []
-        self._prefill_engram_device_shards: list = []
-        self._decode_engram_device_shards: list[list] = []
-        self._decode_engram_device_slots: list[object] = []
-        self._target_embedding_shards: list = []
-        self._target_embedding_arg: object = None
-        self._draft_embedding_shards: list = []
-        self._draft_embedding_arg: object = None
-        self._decode_x_hc_device_slots: list[object] = []
-        self._decode_pre_mix_device_slots: list[object] = []
-        self._state_tokens_shards: list = []
-        self._state_meta_shards: list = []
-        self._fused_device_args: dict[str, object] = {}
-        self._init_device_resources()
+            # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
+            self._resident_args: dict[str, object] = {}
+            self._prefill_scratch_args: dict[str, object] = {}
+            self._decode_scratch_args: dict[str, object] = {}
+            self._prefill_target_hidden_shards: list = []
+            self._decode_target_hidden_shards: list = []
+            self._prefill_engram_device_shards: list = []
+            self._decode_engram_device_shards: list[list] = []
+            self._decode_engram_device_slots: list[object] = []
+            self._target_embedding_shards: list = []
+            self._target_embedding_arg: object = None
+            self._draft_embedding_shards: list = []
+            self._draft_embedding_arg: object = None
+            self._decode_x_hc_device_slots: list[object] = []
+            self._decode_pre_mix_device_slots: list[object] = []
+            self._state_tokens_shards: list = []
+            self._state_meta_shards: list = []
+            self._fused_device_args: dict[str, object] = {}
+            self._init_device_resources()
 
-        # Pre-bind per-slot L3 argument tuples.
-        self._prefill_bound_args: list[tuple[object, ...]] = []
-        self._decode_bound_args: list[tuple[object, ...]] = []
-        self._input_pack_bound_args: list[tuple[object, ...]] = []
-        self._fused_dspark_bound_args: list[tuple[object, ...]] = []
-        self._engram_device_bound_args: dict[str, list[tuple[object, ...]]] = {
-            "prefill": [], "decode": [],
-        }
-        if "prefill" in self.phases:
-            for slot in range(len(self._prefill_host_slots)):
-                bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
-                self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
-                if self.device_engram_forward:
-                    self._engram_device_bound_args["prefill"].append(
-                        self._build_engram_device_args("prefill", self._prefill_host_slots[slot])
-                    )
-        if "decode" in self.phases:
-            for slot in range(PIPELINE_SLOTS):
-                bindings = self._build_phase_bindings("decode", self._decode_host_slots[slot])
-                if self.device_engram_forward:
-                    bindings["engram_lookup"] = self._decode_engram_device_slots[slot]
-                if self._decode_device_embed:
-                    bindings["x_hc"] = self._decode_x_hc_device_slots[slot]
-                    bindings["pre_mix"] = self._decode_pre_mix_device_slots[slot]
-                    self._input_pack_bound_args.append(
-                        _bind_program_args(
-                            self.programs["input_pack"],
-                            {
-                                "input_ids": self._decode_host_slots[slot]["token_ids"],
-                                "embed_weight": self._target_embedding_arg,
-                                "x_hc": self._decode_x_hc_device_slots[slot],
-                                "pre_mix": self._decode_pre_mix_device_slots[slot],
-                            },
+            # Pre-bind per-slot L3 argument tuples.
+            self._prefill_bound_args: list[tuple[object, ...]] = []
+            self._decode_bound_args: list[tuple[object, ...]] = []
+            self._input_pack_bound_args: list[tuple[object, ...]] = []
+            self._fused_dspark_bound_args: list[tuple[object, ...]] = []
+            self._engram_device_bound_args: dict[str, list[tuple[object, ...]]] = {
+                "prefill": [], "decode": [],
+            }
+            if "prefill" in self.phases:
+                for slot in range(len(self._prefill_host_slots)):
+                    bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
+                    self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
+                    if self.device_engram_forward:
+                        self._engram_device_bound_args["prefill"].append(
+                            self._build_engram_device_args("prefill", self._prefill_host_slots[slot])
                         )
-                    )
-                self._decode_bound_args.append(_bind_program_args(self.programs["decode"], bindings))
-                if self.device_engram_forward:
-                    self._engram_device_bound_args["decode"].append(
-                        self._build_engram_device_args("decode", self._decode_host_slots[slot], slot)
-                    )
-            if self.fused_dspark:
+            if "decode" in self.phases:
                 for slot in range(PIPELINE_SLOTS):
-                    fused_bindings = self._build_fused_dspark_bindings(self._fused_dspark_host_slots[slot])
-                    self._fused_dspark_bound_args.append(
-                        _bind_program_args(self.programs["decode_dspark"], fused_bindings)
-                    )
+                    bindings = self._build_phase_bindings("decode", self._decode_host_slots[slot])
+                    if self.device_engram_forward:
+                        bindings["engram_lookup"] = self._decode_engram_device_slots[slot]
+                    if self._decode_device_embed:
+                        bindings["x_hc"] = self._decode_x_hc_device_slots[slot]
+                        bindings["pre_mix"] = self._decode_pre_mix_device_slots[slot]
+                        self._input_pack_bound_args.append(
+                            _bind_program_args(
+                                self.programs["input_pack"],
+                                {
+                                    "input_ids": self._decode_host_slots[slot]["token_ids"],
+                                    "embed_weight": self._target_embedding_arg,
+                                    "x_hc": self._decode_x_hc_device_slots[slot],
+                                    "pre_mix": self._decode_pre_mix_device_slots[slot],
+                                },
+                            )
+                        )
+                    self._decode_bound_args.append(_bind_program_args(self.programs["decode"], bindings))
+                    if self.device_engram_forward:
+                        self._engram_device_bound_args["decode"].append(
+                            self._build_engram_device_args("decode", self._decode_host_slots[slot], slot)
+                        )
+                if self.fused_dspark:
+                    for slot in range(PIPELINE_SLOTS):
+                        fused_bindings = self._build_fused_dspark_bindings(self._fused_dspark_host_slots[slot])
+                        self._fused_dspark_bound_args.append(
+                            _bind_program_args(self.programs["decode_dspark"], fused_bindings)
+                        )
+        except BaseException:
+            engram_domain = getattr(self, "_engram_domain", None)
+            if engram_domain is not None:
+                try:
+                    engram_domain.release()
+                except BaseException:
+                    logger.warning("Ignoring Engram domain release error during startup cleanup", exc_info=True)
+                finally:
+                    self._engram_domain = None
+            if worker is not None:
+                try:
+                    worker.close()
+                except BaseException:
+                    logger.warning("Ignoring worker close error during startup cleanup", exc_info=True)
+            raise
 
         # Request slot tracking, deferred quarantine, and Host vs Model timing.
         self._lock = threading.RLock()
@@ -1153,27 +1170,33 @@ class A3ModelRunner:
 
     def reserve_request(self, request_id: str, dp: int, prompt_len: int) -> RequestState | None:
         """Reserve a state slot in one DP partition (returns None when full)."""
-        with self._lock:
-            existing = self._requests.get(request_id)
-            if existing is not None:
-                return existing
-            if not self._free_slots[dp] and getattr(self, "_quarantined_slots", None):
-                if any(q_dp == dp for q_dp, _ in self._quarantined_slots):
-                    self._flush_quarantined_slots(drain_if_needed=True)
-            if not self._free_slots[dp]:
+        for attempt in range(2):
+            need_flush = False
+            with self._lock:
+                existing = self._requests.get(request_id)
+                if existing is not None:
+                    return existing
+                if self._free_slots[dp]:
+                    slot = self._free_slots[dp].pop(0)
+                    gens = getattr(self, "_slot_generations", None)
+                    gen = gens[dp][slot] if gens is not None else 1
+                    state = RequestState(
+                        request_id=request_id,
+                        dp=dp,
+                        state_slot=slot,
+                        prompt_len=prompt_len,
+                        generation=gen,
+                    )
+                    self._requests[request_id] = state
+                    return state
+                quarantined = getattr(self, "_quarantined_slots", None)
+                if attempt == 0 and quarantined and any(q_dp == dp for q_dp, _ in quarantined):
+                    need_flush = True
+            if not need_flush:
                 return None
-            slot = self._free_slots[dp].pop(0)
-            gens = getattr(self, "_slot_generations", None)
-            gen = gens[dp][slot] if gens is not None else 1
-            state = RequestState(
-                request_id=request_id,
-                dp=dp,
-                state_slot=slot,
-                prompt_len=prompt_len,
-                generation=gen,
-            )
-            self._requests[request_id] = state
-            return state
+            # Flush outside self._lock so lock acquisition order remains strictly _device_io_lock -> _lock.
+            self._flush_quarantined_slots(drain_if_needed=True)
+        return None
 
     def _admit_or_get(self, request_id: str, dp: int | None, prompt_len: int) -> RequestState:
         with self._lock:
@@ -1182,10 +1205,10 @@ class A3ModelRunner:
                 return existing
             if dp is None:
                 dp = max(range(self.dp_size), key=lambda p: len(self._free_slots[p]))
-            state = self.reserve_request(request_id, dp, prompt_len)
-            if state is None:
-                raise RuntimeError(f"A3 DP partition {dp} has no free state slots for {request_id!r}")
-            return state
+        state = self.reserve_request(request_id, dp, prompt_len)
+        if state is None:
+            raise RuntimeError(f"A3 DP partition {dp} has no free state slots for {request_id!r}")
+        return state
 
     def mark_committed(self, request_id: str, committed: int) -> None:
         with self._lock:
@@ -1292,12 +1315,29 @@ class A3ModelRunner:
                 continue
             self._seed_device_slot(state, int(tok), state.committed, state.engram_tail)
 
+    def _reset_slot_hardware(self, dp: int, slot: int, zero_meta: torch.Tensor) -> None:
+        """Reset per-slot state/draft caches and fused metadata header on device."""
+        self.cache_pools.reset_state_slot(dp, slot, tp_size=self.tp_size)
+        if getattr(self, "has_draft_cache", False):
+            self.cache_pools.reset_draft_slot(dp, slot, tp_size=self.tp_size)
+        if getattr(self, "fused_dspark", False) and getattr(self, "_state_meta_shards", None):
+            rank = dp * self.tp_size
+            self.worker.copy_to(
+                self._state_meta_shards[rank].data_ptr,
+                zero_meta.data_ptr(),
+                zero_meta.nbytes,
+                worker_id=rank,
+                dst_offset=slot * zero_meta.nbytes,
+            )
+
     def _flush_quarantined_slots(self, *, drain_if_needed: bool = False) -> None:
         """Reset quarantined hardware slots once no in-flight decode touches the NPU."""
         quarantined = getattr(self, "_quarantined_slots", None)
         if not quarantined:
             return
-        if self._in_flight_decode:
+        with self._lock:
+            has_in_flight = bool(self._in_flight_decode)
+        if has_in_flight:
             if not drain_if_needed:
                 return
             self._drain_in_flight_decode()
@@ -1308,19 +1348,13 @@ class A3ModelRunner:
                 pending_resets = list(self._quarantined_slots)
                 self._quarantined_slots.clear()
             zero_meta = torch.zeros((16,), dtype=torch.int32)
-            for dp, slot in pending_resets:
-                self.cache_pools.reset_state_slot(dp, slot, tp_size=self.tp_size)
-                if getattr(self, "has_draft_cache", False):
-                    self.cache_pools.reset_draft_slot(dp, slot, tp_size=self.tp_size)
-                if getattr(self, "fused_dspark", False) and getattr(self, "_state_meta_shards", None):
-                    rank = dp * self.tp_size
-                    self.worker.copy_to(
-                        self._state_meta_shards[rank].data_ptr,
-                        zero_meta.data_ptr(),
-                        zero_meta.nbytes,
-                        worker_id=rank,
-                        dst_offset=slot * zero_meta.nbytes,
-                    )
+            for idx, (dp, slot) in enumerate(pending_resets):
+                try:
+                    self._reset_slot_hardware(dp, slot, zero_meta)
+                except BaseException:
+                    with self._lock:
+                        self._quarantined_slots[:0] = pending_resets[idx:]
+                    raise
                 with self._lock:
                     self._free_slots[dp].append(slot)
                     self._free_slots[dp].sort()
@@ -1379,11 +1413,8 @@ class A3ModelRunner:
         for slot, pending in pending_decodes:
             if request_ids is not None and not any(rid in pending.batch.request_ids for rid in request_ids):
                 continue
-            if pending.handle is not None:
-                _wait_ordered_handles(pending.handle, pending.producer_handle)
             embed_handle = getattr(pending, "embed_handle", None)
-            if embed_handle is not None:
-                embed_handle.result()
+            _wait_ordered_handles(pending.handle, pending.producer_handle, embed_handle)
             with self._lock:
                 if self._in_flight_decode.get(slot) is pending:
                     self._in_flight_decode.pop(slot, None)
@@ -1446,19 +1477,14 @@ class A3ModelRunner:
         if released_slots:
             with self.device_control():
                 zero_meta = torch.zeros((16,), dtype=torch.int32)
-                for dp, slot in released_slots:
-                    self.cache_pools.reset_state_slot(dp, slot, tp_size=self.tp_size)
-                    if getattr(self, "has_draft_cache", False):
-                        self.cache_pools.reset_draft_slot(dp, slot, tp_size=self.tp_size)
-                    if getattr(self, "fused_dspark", False) and getattr(self, "_state_meta_shards", None):
-                        rank = dp * self.tp_size
-                        self.worker.copy_to(
-                            self._state_meta_shards[rank].data_ptr,
-                            zero_meta.data_ptr(),
-                            zero_meta.nbytes,
-                            worker_id=rank,
-                            dst_offset=slot * zero_meta.nbytes,
-                        )
+                for idx, (dp, slot) in enumerate(released_slots):
+                    try:
+                        self._reset_slot_hardware(dp, slot, zero_meta)
+                    except BaseException:
+                        with self._lock:
+                            if hasattr(self, "_quarantined_slots"):
+                                self._quarantined_slots.extend(released_slots[idx:])
+                        raise
                     with self._lock:
                         self._free_slots[dp].append(slot)
                         self._free_slots[dp].sort()
@@ -1785,7 +1811,14 @@ class A3ModelRunner:
             with io_lock if io_lock is not None else nullcontext():
                 producer_handle = self._run_device_engram("prefill", prepared.buffer_slot)
                 args = self._prefill_bound_args[prepared.buffer_slot]
-                handle = self.worker.submit(self.programs["prefill"].compiled, *args, config=self.run_config)
+                try:
+                    handle = self.worker.submit(self.programs["prefill"].compiled, *args, config=self.run_config)
+                except BaseException:
+                    try:
+                        _wait_ordered_handles(producer_handle)
+                    except BaseException:
+                        pass
+                    raise
                 host_submit_ms = (time.perf_counter() - t_sub0) * 1000.0
                 pending = PendingPrefill(
                     buffer_slot=prepared.buffer_slot,
@@ -1989,28 +2022,33 @@ class A3ModelRunner:
             dp: [] for dp in range(self.dp_size)
         }
         all_seeded = True
-        for row_idx, (rid, raw_tables, dp) in enumerate(
-            zip(batch.request_ids, batch.block_ids_by_group, partitions, strict=True)
-        ):
-            state = self._requests.get(rid)
-            if state is None:
-                return PreparedFallbackSpeculativeSlot(
-                    buffer_slot=buffer_slot,
-                    requires_host_token=True,
-                    host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
-                )
-            if dp is None:
-                dp = state.dp
-            if not state.device_seeded and rid not in handoffs:
-                all_seeded = False
-            tables = {k: tuple(v) for k, v in raw_tables.items()}
-            dp_groups[dp].append((row_idx, rid, state, tables))
-            if len(dp_groups[dp]) > self.fused_dspark_max_reqs:
-                return PreparedFallbackSpeculativeSlot(
-                    buffer_slot=buffer_slot,
-                    requires_host_token=True,
-                    host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
-                )
+        assumed_seeded: set[str] = set()
+        with self._lock:
+            for row_idx, (rid, raw_tables, dp) in enumerate(
+                zip(batch.request_ids, batch.block_ids_by_group, partitions, strict=True)
+            ):
+                state = self._requests.get(rid)
+                if state is None:
+                    return PreparedFallbackSpeculativeSlot(
+                        buffer_slot=buffer_slot,
+                        requires_host_token=True,
+                        host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
+                    )
+                if dp is None:
+                    dp = state.dp
+                if rid not in handoffs:
+                    if state.device_seeded:
+                        assumed_seeded.add(rid)
+                    else:
+                        all_seeded = False
+                tables = {k: tuple(v) for k, v in raw_tables.items()}
+                dp_groups[dp].append((row_idx, rid, state, tables))
+                if len(dp_groups[dp]) > self.fused_dspark_max_reqs:
+                    return PreparedFallbackSpeculativeSlot(
+                        buffer_slot=buffer_slot,
+                        requires_host_token=True,
+                        host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
+                    )
 
         bufs = self._fused_dspark_host_slots[buffer_slot]
         row_map: list[tuple[int, str, int, int, bool]] = []
@@ -2071,6 +2109,7 @@ class A3ModelRunner:
             buffer_slot=buffer_slot,
             row_map=tuple(row_map),
             requires_host_token=not all_seeded,
+            assumed_seeded_rids=frozenset(assumed_seeded),
             host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
         )
 
@@ -2205,69 +2244,77 @@ class A3ModelRunner:
             # Stage any in-graph slot seeding and partial-page trailing resets into this slot's host buffer.
             bufs = self._fused_dspark_host_slots[prepared.buffer_slot]
             seed_buf = bufs.get("seed_payload")
-            if seed_buf is not None:
-                seed_buf.zero_()
+            has_host_tokens = (
+                bool(batch.request_ids)
+                and batch.token_ids is not None
+                and batch.token_ids.numel() == len(batch.request_ids)
+                and not bool(getattr(batch, "token_ids_from_predecessor", False))
+            )
             tokens_by_rid = (
                 {
                     rid: int(tok)
                     for rid, tok in zip(batch.request_ids, batch.token_ids.view(-1).tolist(), strict=True)
                 }
-                if (prepared.requires_host_token and batch.request_ids)
+                if (prepared.requires_host_token and has_host_tokens)
                 else None
             )
-            for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
-                state = self._requests[rid]
-                seed_info = state.pending_device_seed
-                if seed_info is None and not state.device_seeded and tokens_by_rid is not None:
-                    seed_info = (tokens_by_rid[rid], state.committed, state.engram_tail)
-                if seed_info is not None:
-                    anchor_tok, anchor_pos, engram_tail = seed_info
-                    if seed_buf is not None:
-                        row = seed_buf[dp, req_idx]
-                        row[0] = 1
-                        row[1] = int(anchor_tok)
-                        row[2] = int(state.generation)
-                        row[3] = int(anchor_pos)
-                        row[4] = int(self.context_capacity)
-                        for idx in range(3):
-                            row[5 + idx] = int(engram_tail[idx]) if idx < len(engram_tail) else -1
-                        row[8] = -1
-                        row[9] = 128
-                        row[10] = -1
-                        row[11] = 128
-                        row[12] = -1
-                        row[13] = 128
-                        partial = state.pending_partial_reset
-                        if partial is not None:
-                            p_len, tail_blocks = partial
-                            win_tail = p_len % 128
-                            if win_tail and "window" in tail_blocks:
-                                row[8] = int(tail_blocks["window"])
-                                row[9] = int(win_tail)
-                            c2a_tail = p_len % 256
-                            if c2a_tail and "c2a" in tail_blocks:
-                                row[10] = int(tail_blocks["c2a"])
-                                row[11] = int(c2a_tail // 2)
-                            c1a_tail = p_len % 128
-                            if c1a_tail and "c1a" in tail_blocks:
-                                row[12] = int(tail_blocks["c1a"])
-                                row[13] = int(c1a_tail)
-                        state.pending_device_seed = None
-                        state.pending_partial_reset = None
-                        state.device_seeded = True
-                        state.last_anchor_token = int(anchor_tok)
-                        state.engram_tail = tuple(int(t) for t in engram_tail[:3])
-                    else:
-                        self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
-                        state.pending_device_seed = None
-
+            # Validate all rows before mutating any state or seed buffer so StaleDecodeMetadata
+            # retries cleanly via ServingWorker's re-bind + re-prepare path.
+            seeds_to_stage: list[tuple[int, int, RequestState, tuple[int, int, tuple[int, ...]]]] = []
             with self._lock:
-                for _row_idx, rid, _dp, _req_idx, spec_requested in prepared.row_map:
+                for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
                     state = self._requests[rid]
-                    advance = DSPARK_VERIFY_ROWS if spec_requested else 1
-                    state.in_flight_steps += 1
-                    state.in_flight_max_advance += advance
-                    state.optimistic_committed = state.committed + state.in_flight_max_advance
+                    seed_info = state.pending_device_seed
+                    if seed_info is None and not state.device_seeded:
+                        if tokens_by_rid is None or rid in prepared.assumed_seeded_rids:
+                            raise StaleDecodeMetadata(
+                                f"Fused DSpark decode slot {prepared.buffer_slot} prepared stale "
+                                f"device_seeded state for request {rid!r}; re-prepare with host token."
+                            )
+                        seed_info = (tokens_by_rid[rid], state.committed, state.engram_tail)
+                    if seed_info is not None:
+                        seeds_to_stage.append((dp, req_idx, state, seed_info))
+
+            if seed_buf is not None:
+                seed_buf.zero_()
+            in_graph_seeded: list[tuple[RequestState, int, tuple[int, ...]]] = []
+            for dp, req_idx, state, seed_info in seeds_to_stage:
+                anchor_tok, anchor_pos, engram_tail = seed_info
+                if seed_buf is not None:
+                    row = seed_buf[dp, req_idx]
+                    row[0] = 1
+                    row[1] = int(anchor_tok)
+                    row[2] = int(state.generation)
+                    row[3] = int(anchor_pos)
+                    row[4] = int(self.context_capacity)
+                    for idx in range(3):
+                        row[5 + idx] = int(engram_tail[idx]) if idx < len(engram_tail) else -1
+                    row[8] = -1
+                    row[9] = 128
+                    row[10] = -1
+                    row[11] = 128
+                    row[12] = -1
+                    row[13] = 128
+                    partial = state.pending_partial_reset
+                    if partial is not None:
+                        p_len, tail_blocks = partial
+                        win_tail = p_len % 128
+                        if win_tail and "window" in tail_blocks:
+                            row[8] = int(tail_blocks["window"])
+                            row[9] = int(win_tail)
+                        c2a_tail = p_len % 256
+                        if c2a_tail and "c2a" in tail_blocks:
+                            row[10] = int(tail_blocks["c2a"])
+                            row[11] = int(c2a_tail // 2)
+                        c1a_tail = p_len % 128
+                        if c1a_tail and "c1a" in tail_blocks:
+                            row[12] = int(tail_blocks["c1a"])
+                            row[13] = int(c1a_tail)
+                    in_graph_seeded.append((state, int(anchor_tok), tuple(int(t) for t in engram_tail[:3])))
+                else:
+                    self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
+                    with self._lock:
+                        state.pending_device_seed = None
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
@@ -2275,22 +2322,7 @@ class A3ModelRunner:
             submit_ts_ms = timing.now_ms() if timing is not None else 0.0
             args = self._fused_dspark_bound_args[prepared.buffer_slot]
             io_lock = getattr(self, "_device_io_lock", None)
-            if io_lock is not None:
-                with io_lock:
-                    handle = self.worker.submit(self.programs["decode_dspark"].compiled, *args, config=self.run_config)
-                    host_submit_ms = (time.perf_counter() - t_sub0) * 1000.0
-                    pending = PendingFusedDSpark(
-                        buffer_slot=prepared.buffer_slot,
-                        handle=handle,
-                        batch=batch,
-                        prepared=prepared,
-                        host_prev_slot_wait_ms=prev_slot_wait_ms,
-                        host_dispatch_ms=host_dispatch_ms,
-                        host_submit_ms=host_submit_ms,
-                        submit_ts_ms=submit_ts_ms,
-                    )
-                    self._in_flight_decode[prepared.buffer_slot] = pending
-            else:
+            with io_lock if io_lock is not None else nullcontext():
                 handle = self.worker.submit(self.programs["decode_dspark"].compiled, *args, config=self.run_config)
                 host_submit_ms = (time.perf_counter() - t_sub0) * 1000.0
                 pending = PendingFusedDSpark(
@@ -2303,7 +2335,21 @@ class A3ModelRunner:
                     host_submit_ms=host_submit_ms,
                     submit_ts_ms=submit_ts_ms,
                 )
-                self._in_flight_decode[prepared.buffer_slot] = pending
+                # Commit in-graph seed consumption and optimistic advance only after submit succeeds.
+                with self._lock:
+                    for state, anchor_tok, tail_tuple in in_graph_seeded:
+                        state.pending_device_seed = None
+                        state.pending_partial_reset = None
+                        state.device_seeded = True
+                        state.last_anchor_token = anchor_tok
+                        state.engram_tail = tail_tuple
+                    for _row_idx, rid, _dp, _req_idx, spec_requested in prepared.row_map:
+                        state = self._requests[rid]
+                        advance = DSPARK_VERIFY_ROWS if spec_requested else 1
+                        state.in_flight_steps += 1
+                        state.in_flight_max_advance += advance
+                        state.optimistic_committed = state.committed + state.in_flight_max_advance
+                    self._in_flight_decode[prepared.buffer_slot] = pending
             return pending
 
     def dispatch_prepared_decode(
@@ -2464,14 +2510,22 @@ class A3ModelRunner:
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 embed_handle = None
-                if use_device_embed:
-                    embed_args = self._input_pack_bound_args[prepared.buffer_slot]
-                    embed_handle = self.worker.submit(
-                        self.programs["input_pack"].compiled, *embed_args, config=self.run_config
-                    )
-                producer_handle = self._run_device_engram("decode", prepared.buffer_slot)
-                args = self._decode_bound_args[prepared.buffer_slot]
-                handle = self.worker.submit(self.programs["decode"].compiled, *args, config=self.run_config)
+                producer_handle = None
+                try:
+                    if use_device_embed:
+                        embed_args = self._input_pack_bound_args[prepared.buffer_slot]
+                        embed_handle = self.worker.submit(
+                            self.programs["input_pack"].compiled, *embed_args, config=self.run_config
+                        )
+                    producer_handle = self._run_device_engram("decode", prepared.buffer_slot)
+                    args = self._decode_bound_args[prepared.buffer_slot]
+                    handle = self.worker.submit(self.programs["decode"].compiled, *args, config=self.run_config)
+                except BaseException:
+                    try:
+                        _wait_ordered_handles(producer_handle, embed_handle)
+                    except BaseException:
+                        pass
+                    raise
                 host_submit_ms = (time.perf_counter() - t_sub0) * 1000.0
                 for rid, _dp, pos, _owner, _slot_idx in prepared.rows:
                     self.mark_committed(rid, pos + 1)
@@ -2490,6 +2544,22 @@ class A3ModelRunner:
                 )
                 self._in_flight_decode[prepared.buffer_slot] = pending
             return pending
+
+    def _commit_decoded_engram_state(
+        self,
+        state: RequestState,
+        committed_inputs: list[int],
+        start_pos: int,
+        *,
+        next_anchor_token: int | None = None,
+    ) -> None:
+        """Commit host Engram history and keep device re-seed tail/anchor synchronized."""
+        if committed_inputs:
+            tail_update = tuple(reversed(tuple(int(t) for t in committed_inputs[-3:])))
+            state.engram_tail = (tail_update + state.engram_tail)[:3]
+            self._commit_engram_history(committed_inputs, start_pos, state.request_id)
+        if next_anchor_token is not None:
+            state.last_anchor_token = int(next_anchor_token)
 
     def _reclaim_fused_dspark_decode(self, pending: PendingFusedDSpark) -> DecodeResult:
         """Wait for fused DSpark step completion and extract accepted token prefixes."""
@@ -2535,12 +2605,13 @@ class A3ModelRunner:
                             else max(0, state.in_flight_max_advance - advance)
                         )
                         state.optimistic_committed = state.committed + state.in_flight_max_advance
-                        if prev_anchor is not None:
-                            committed_inputs = [prev_anchor, *emitted[:-1]]
-                            tail_update = tuple(reversed(committed_inputs[-3:]))
-                            state.engram_tail = (tail_update + state.engram_tail)[:3]
-                            self._commit_engram_history(committed_inputs, old_committed, rid)
-                        state.last_anchor_token = emitted[-1]
+                        committed_inputs = [prev_anchor, *emitted[:-1]] if prev_anchor is not None else []
+                        self._commit_decoded_engram_state(
+                            state,
+                            committed_inputs,
+                            old_committed,
+                            next_anchor_token=emitted[-1],
+                        )
 
             self._flush_quarantined_slots(drain_if_needed=False)
             t_done = time.perf_counter()
@@ -2582,9 +2653,7 @@ class A3ModelRunner:
             timing = getattr(self, "_timing", None)
             t_wait0 = time.perf_counter()
             with profile_span("a3.decode.device_wait", args={"slot": pending.buffer_slot}):
-                _wait_ordered_handles(pending.handle, pending.producer_handle)
-                if pending.embed_handle is not None:
-                    pending.embed_handle.result()
+                _wait_ordered_handles(pending.handle, pending.producer_handle, pending.embed_handle)
             t_wait_done = time.perf_counter()
             wait_done_ts_ms = timing.now_ms() if timing is not None else 0.0
             self._in_flight_decode.pop(pending.buffer_slot, None)
@@ -2995,21 +3064,27 @@ class A3ModelRunner:
                             bufs["logit_row_indices"][rank].fill_(-1)
 
                 embed_handle = None
-                if use_device_embed:
-                    embed_handle = self.worker.submit(
-                        self.programs["input_pack"].compiled,
-                        *self._input_pack_bound_args[0],
-                        config=self.run_config,
+                producer_handle = None
+                try:
+                    if use_device_embed:
+                        embed_handle = self.worker.submit(
+                            self.programs["input_pack"].compiled,
+                            *self._input_pack_bound_args[0],
+                            config=self.run_config,
+                        )
+                    producer_handle = self._run_device_engram("decode", 0)
+                    # Execute target verify forward for this sub-wave.
+                    args = self._decode_bound_args[0]
+                    target_handle = self.worker.submit(
+                        self.programs["decode"].compiled, *args, config=self.run_config
                     )
-                producer_handle = self._run_device_engram("decode", 0)
-                # Execute target verify forward for this sub-wave.
-                args = self._decode_bound_args[0]
-                target_handle = self.worker.submit(
-                    self.programs["decode"].compiled, *args, config=self.run_config
-                )
-                _wait_ordered_handles(target_handle, producer_handle)
-                if embed_handle is not None:
-                    embed_handle.result()
+                except BaseException:
+                    try:
+                        _wait_ordered_handles(producer_handle, embed_handle)
+                    except BaseException:
+                        pass
+                    raise
+                _wait_ordered_handles(target_handle, producer_handle, embed_handle)
 
                 # Stage 3: Accept verified tokens, commit Engram history, and publish taps in parallel waves.
                 ctx_by_dp: dict[int, list[tuple[int, int, list[int]]]] = {}
@@ -3035,7 +3110,14 @@ class A3ModelRunner:
                     draft_counts_by_row[row_idx] = len(drafts)
 
                     committed_tokens = [anchor_id, *drafts[: acc.matched_drafts]]
-                    self._commit_engram_history(committed_tokens, anchor_pos, rid)
+                    next_anchor = int(acc.emitted_ids[-1]) if acc.emitted_ids else None
+                    with self._lock:
+                        self._commit_decoded_engram_state(
+                            state,
+                            committed_tokens,
+                            anchor_pos,
+                            next_anchor_token=next_anchor,
+                        )
                     ctx_by_dp.setdefault(dp, []).append(
                         (
                             state.state_slot,
@@ -3044,7 +3126,8 @@ class A3ModelRunner:
                         )
                     )
                     self.mark_committed(rid, anchor_pos + acc.committed_rows)
-                    state.optimistic_committed = state.committed
+                    with self._lock:
+                        state.optimistic_committed = state.committed
 
                 max_ctx_waves = max((len(items) for items in ctx_by_dp.values()), default=0)
                 for ctx_wave_idx in range(max_ctx_waves):
@@ -3074,17 +3157,31 @@ class A3ModelRunner:
         }
 
     def close(self) -> None:
-        self._drain_in_flight(release_prefill=True)
-        self._flush_quarantined_slots(drain_if_needed=False)
+        first_error: BaseException | None = None
+
+        def _run_cleanup(fn) -> None:
+            nonlocal first_error
+            try:
+                fn()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+
+        _run_cleanup(lambda: self._drain_in_flight(release_prefill=True))
+        _run_cleanup(lambda: self._flush_quarantined_slots(drain_if_needed=False))
         timing = getattr(self, "_timing", None)
         if timing is not None:
-            timing.close()
+            _run_cleanup(timing.close)
         if getattr(self, "extension", None) is not None:
-            self.extension.transfer.close()
+            _run_cleanup(self.extension.transfer.close)
         engram_domain = getattr(self, "_engram_domain", None)
-        try:
-            if engram_domain is not None:
-                engram_domain.release()
+        if engram_domain is not None:
+            try:
+                _run_cleanup(engram_domain.release)
+            finally:
                 self._engram_domain = None
-        finally:
-            self.worker.close()
+        worker = getattr(self, "worker", None)
+        if worker is not None:
+            _run_cleanup(worker.close)
+        if first_error is not None:
+            raise first_error

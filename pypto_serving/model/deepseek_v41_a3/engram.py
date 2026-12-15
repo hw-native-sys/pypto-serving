@@ -107,7 +107,8 @@ class EngramWindowSources:
         self._bindings = {}
         # Device Engram lookup decodes 1-byte E8M0 scales directly from a
         # DataType.UINT8 window; reject wider scale formats up front.
-        scale_dtypes = (torch.float8_e8m0fnu, torch.uint8)
+        fp8_e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        scale_dtypes = (fp8_e8m0, torch.uint8) if fp8_e8m0 is not None else (torch.uint8,)
         for key, field, columns, row_bytes, dtype in (
             ("engram_payload", "weight", self.head_dim, self.head_dim, torch.int8),
             ("engram_scales", "scale", self.head_dim // 32, None, scale_dtypes),
@@ -433,7 +434,9 @@ class HostEngram:
         head_dim = self.config.engram_head_dim
         if rows.dtype != torch.int8 or rows.shape[-1] != head_dim:
             raise ValueError(f"unsupported native Engram table layout: {prefix}weight")
-        if scales.dtype not in (torch.float32, torch.float8_e8m0fnu) or scales.shape[-1] != head_dim // 32:
+        fp8_e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        valid_scale_dtypes = (torch.float32, fp8_e8m0) if fp8_e8m0 is not None else (torch.float32,)
+        if scales.dtype not in valid_scale_dtypes or scales.shape[-1] != head_dim // 32:
             raise ValueError(f"unsupported native Engram table scales: {prefix}scale")
         scale_values = scales.float()
         if self._engram_ops is not None:

@@ -1988,5 +1988,467 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
     assert pending.buffer_slot == 0
 
 
+def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
+    """Fallback decode updates engram_tail/anchor and async stale device_seeded triggers StaleDecodeMetadata."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams, StaleDecodeMetadata
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        A3ModelRunner,
+        PreparedFallbackSpeculativeSlot,
+        PreparedFusedDSparkSlot,
+        RequestState,
+    )
+
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 2
+    runner.tp_size = 1
+    runner.ep_size = 2
+    runner.request_slots = 4
+    runner.decode_capacity = 16
+    runner.fused_dspark_max_reqs = 2
+    runner.c2a_table_pages = 4
+    runner.c1a_table_pages = 4
+    runner.vocab_size = 32
+    runner.device_engram_forward = False
+    runner._decode_device_embed = False
+    runner.fused_dspark = True
+    runner.has_draft_cache = True
+    runner.speculative = True
+    runner.context_capacity = 2048
+    runner.run_config = None
+    runner.extension = None
+    runner._lock = threading.RLock()
+    runner._device_io_lock = threading.RLock()
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner._quarantined_slots = []
+    runner._timing = None
+    runner._decode_tap_rows = 16
+    runner._decode_tap_slots = 2
+    runner._decode_target_hidden_shards = [SimpleNamespace(data_ptr=0x100), SimpleNamespace(data_ptr=0x200)]
+    runner._decode_host_slots = [
+        {
+            "x_hc": torch.zeros((2, 16, 4, 5120), dtype=torch.float32),
+            "pre_mix": torch.zeros((2, 16, 4), dtype=torch.float32),
+            "engram_lookup": torch.zeros((2, 2, 16, 6144), dtype=torch.bfloat16),
+            "window_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "window_indices": torch.full((2, 16, 128), -1, dtype=torch.int32),
+            "c2a_compressed_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "c1a_compressed_slots": torch.full((2, 16), -1, dtype=torch.int64),
+            "token_to_req_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "position_ids": torch.full((2, 16), -1, dtype=torch.int32),
+            "query_start_loc": torch.zeros((2, 5), dtype=torch.int32),
+            "c2a_index_block_table": torch.full((2, 4, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((2, 4, 4), -1, dtype=torch.int32),
+            "state_block_table": torch.full((2, 4, 1), -1, dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "logit_row_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "tap_row_indices": torch.full((2, 16), -1, dtype=torch.int32),
+            "logits": torch.zeros((2, 16, 32), dtype=torch.float32),
+            "sampled_ids": torch.zeros((2, 16, 8), dtype=torch.int32),
+        }
+    ]
+    runner._fused_dspark_host_slots = [
+        {
+            "slot_ids": torch.full((2, 2), -1, dtype=torch.int32),
+            "generations": torch.zeros((2, 2), dtype=torch.int32),
+            "can_speculate": torch.zeros((2, 2), dtype=torch.int32),
+            "window_ring_lens": torch.zeros((2, 2), dtype=torch.int32),
+            "window_table": torch.full((2, 2, 16), -1, dtype=torch.int32),
+            "c2a_index_block_table": torch.full((2, 2, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((2, 2, 4), -1, dtype=torch.int32),
+            "propose_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((2,), dtype=torch.int32),
+            "seed_payload": torch.zeros((2, 2, 16), dtype=torch.int64),
+            "accepted_ids": torch.full((2, 2, 6), -1, dtype=torch.int32),
+            "accepted_counts": torch.zeros((2, 2), dtype=torch.int32),
+            "active_widths": torch.zeros((2, 2), dtype=torch.int32),
+        }
+        for _ in range(2)
+    ]
+    runner._decode_bound_args = [(0,)]
+    runner._fused_dspark_bound_args = [(0,), (1,)]
+    runner.programs = {
+        "decode": SimpleNamespace(compiled="decode_prog"),
+        "decode_dspark": SimpleNamespace(compiled="fused_prog"),
+    }
+    runner._requests = {
+        "req_greedy": RequestState(
+            request_id="req_greedy",
+            dp=0,
+            state_slot=0,
+            prompt_len=12,
+            committed=15,
+            optimistic_committed=15,
+            device_seeded=True,
+            engram_tail=(13, 12, 11),
+            last_anchor_token=7,
+        ),
+        "req_stoch": RequestState(
+            request_id="req_stoch",
+            dp=1,
+            state_slot=0,
+            prompt_len=12,
+            committed=15,
+            optimistic_committed=15,
+            device_seeded=False,
+            engram_tail=(23, 22, 21),
+            last_anchor_token=17,
+        ),
+    }
+    runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
+    committed_engram: list[tuple[str, int, list[int]]] = []
+    runner.engram = SimpleNamespace(
+        lookup=lambda toks, cap, start_pos=0, request_id=0, commit=True: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+        hash_ids=lambda toks, start_pos=0, request_id=0: (
+            committed_engram.append((request_id, start_pos, list(toks))),
+            torch.zeros((2, len(toks), 24), dtype=torch.int64),
+        )[1],
+        release=Mock(),
+    )
+    runner.dspark = SimpleNamespace(
+        propose_wave=lambda wave: {rid: [1, 2, 3, 4, 5] for _dp, (rid, _s, _a, _p) in wave.items()},
+        publish_context_wave=lambda wave, shards, window_rows=8: None,
+    )
+
+    class FakeHandle:
+        def result(self):
+            return None
+
+    fused_submits: list[int] = []
+
+    def fake_submit(prog, slot_id, *, config):
+        if prog == "decode_prog":
+            # req_greedy (dp=0): diverges immediately -> samples 9, consuming anchor 7 only.
+            runner._decode_host_slots[0]["sampled_ids"][0, 0:6, 0] = torch.tensor([9, 2, 3, 4, 5, 6], dtype=torch.int32)
+            # req_stoch (dp=1): logits peak on draft 1, draft 2, then bonus 14 -> consumes [17, 1, 2].
+            runner._decode_host_slots[0]["logits"][1, :, :] = -20.0
+            runner._decode_host_slots[0]["logits"][1, 0, 1] = 20.0
+            runner._decode_host_slots[0]["logits"][1, 1, 2] = 20.0
+            runner._decode_host_slots[0]["logits"][1, 2, 14] = 20.0
+        elif prog == "fused_prog":
+            fused_submits.append(slot_id)
+        return FakeHandle()
+
+    runner.worker = SimpleNamespace(submit=fake_submit)
+    tables = {"window": (0, 1, 2), "c2a": (0, 1), "c1a": (0, 1, 2)}
+
+    # Step N: mixed greedy + stochastic batch -> routed to fallback slot 0.
+    step_n_batch = DecodeBatch(
+        request_ids=["req_greedy", "req_stoch"],
+        token_ids=torch.tensor([[7], [17]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([16, 16], dtype=torch.int64),
+        block_ids_by_group=[tables, tables],
+        cache_partitions=[0, 1],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0), SamplingParams(temperature=0.6, top_p=0.9, seed=7)],
+        allow_device_greedy_sampling=False,
+    )
+    prep_n = runner.prepare_decode(step_n_batch, buffer_slot=0)
+    assert isinstance(prep_n, PreparedFallbackSpeculativeSlot)
+
+    # Step N+1 (pure greedy) prepares EARLY in slot 1 BEFORE Step N dispatches fallback -> sees device_seeded=True.
+    step_n1_early = DecodeBatch(
+        request_ids=["req_greedy"],
+        token_ids=torch.zeros((1, 1), dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([17], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        allow_device_greedy_sampling=True,
+        token_ids_from_predecessor=True,
+    )
+    prep_n1 = runner.prepare_decode(step_n1_early, buffer_slot=1)
+    assert isinstance(prep_n1, PreparedFusedDSparkSlot)
+    assert prep_n1.requires_host_token is False
+    assert "req_greedy" in prep_n1.assumed_seeded_rids
+
+    # Step N now runs fallback: updates engram_tail/last_anchor_token and clears device_seeded=False.
+    pending_n = runner.dispatch_prepared_decode(step_n_batch, prep_n)
+    res_n = runner.reclaim_prepared_decode(pending_n)
+    assert res_n.accepted_token_ids[0] == [9]
+    assert runner._requests["req_greedy"].device_seeded is False
+    assert runner._requests["req_greedy"].committed == 16
+    assert runner._requests["req_greedy"].engram_tail == (7, 13, 12)
+    assert runner._requests["req_greedy"].last_anchor_token == 9
+    assert runner._requests["req_stoch"].engram_tail == (2, 1, 17)
+    assert runner._requests["req_stoch"].last_anchor_token == 14
+
+    # Step N+1 dispatches with stale prepare metadata -> must raise StaleDecodeMetadata, never submit stale state.
+    with pytest.raises(StaleDecodeMetadata, match="device_seeded"):
+        runner.dispatch_prepared_decode(step_n1_early, prep_n1)
+    assert fused_submits == []
+    assert runner._requests["req_greedy"].device_seeded is False
+
+    # ServingWorker retry path: bind host token [9], re-prepare slot 1, and re-dispatch -> seeds with (7, 13, 12)!
+    step_n1_rebound = DecodeBatch(
+        request_ids=["req_greedy"],
+        token_ids=torch.tensor([[9]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([17], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        allow_device_greedy_sampling=True,
+        token_ids_from_predecessor=False,
+    )
+    prep_n1_fresh = runner.prepare_decode(step_n1_rebound, buffer_slot=1)
+    assert isinstance(prep_n1_fresh, PreparedFusedDSparkSlot)
+    assert prep_n1_fresh.requires_host_token is True
+    assert "req_greedy" not in prep_n1_fresh.assumed_seeded_rids
+
+    runner.dispatch_prepared_decode(step_n1_rebound, prep_n1_fresh)
+    assert fused_submits == [1]
+    seed_row = runner._fused_dspark_host_slots[1]["seed_payload"][0, 0]
+    assert int(seed_row[0].item()) == 1
+    assert int(seed_row[1].item()) == 9
+    assert int(seed_row[3].item()) == 16
+    assert seed_row[5:8].tolist() == [7, 13, 12]
+    assert runner._requests["req_greedy"].device_seeded is True
+
+    # Mixed-batch stale check: req_greedy was assumed seeded at prepare time while req_new was unseeded
+    # (so requires_host_token=True), then req_greedy flips to device_seeded=False before dispatch ->
+    # must STILL raise StaleDecodeMetadata without mutating req_new.
+    runner._requests["req_new"] = RequestState(
+        request_id="req_new",
+        dp=1,
+        state_slot=1,
+        prompt_len=8,
+        committed=8,
+        optimistic_committed=8,
+        device_seeded=False,
+        engram_tail=(31, 30, 29),
+    )
+    mixed_batch = DecodeBatch(
+        request_ids=["req_new", "req_greedy"],
+        token_ids=torch.tensor([[4], [9]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([9, 17], dtype=torch.int64),
+        block_ids_by_group=[tables, tables],
+        cache_partitions=[1, 0],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0), SamplingParams(temperature=0.0, top_p=1.0)],
+        allow_device_greedy_sampling=True,
+        token_ids_from_predecessor=False,
+    )
+    prep_mixed = runner.prepare_decode(mixed_batch, buffer_slot=0)
+    assert prep_mixed.requires_host_token is True
+    assert prep_mixed.assumed_seeded_rids == frozenset({"req_greedy"})
+    runner._requests["req_greedy"].device_seeded = False
+    with pytest.raises(StaleDecodeMetadata, match="req_greedy"):
+        runner.dispatch_prepared_decode(mixed_batch, prep_mixed)
+    assert runner._requests["req_new"].device_seeded is False
+    assert fused_submits == [1]
+
+
+def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and_cleanup(tmp_path, monkeypatch):
+    """Cover lock-order deadlock avoidance, reset retention, submit failure rollback, timing OSError, and cleanup."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41_a3 import engram as engram_mod
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        A3ModelRunner,
+        RequestState,
+        _wait_ordered_handles,
+    )
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import _await_all_futures
+    from pypto_serving.model.deepseek_v41_a3.timing import A3StepTimingTracker
+
+    # 1. reserve_request must not hold _lock while calling _flush_quarantined_slots -> device_control().
+    runner = object.__new__(A3ModelRunner)
+    runner.dp_size = 1
+    runner.tp_size = 1
+    runner.ep_size = 1
+    runner.request_slots = 1
+    runner.fused_dspark = True
+    runner.fused_dspark_max_reqs = 2
+    runner.speculative = True
+    runner.dspark = SimpleNamespace()
+    runner.has_draft_cache = False
+    runner.context_capacity = 2048
+    runner.run_config = None
+    runner.extension = None
+    runner._lock = threading.RLock()
+    runner._device_io_lock = threading.RLock()
+    runner._requests = {}
+    runner._free_slots = [[]]
+    runner._slot_generations = [[1]]
+    runner._quarantined_slots = [(0, 0)]
+    runner._in_flight_prefill = None
+    runner._in_flight_decode = {}
+    runner._state_meta_shards = []
+    runner.cache_pools = SimpleNamespace(reset_state_slot=Mock())
+
+    io_acquired = threading.Event()
+    allow_io_release = threading.Event()
+    reserve_result: list[RequestState | None] = []
+
+    def holder():
+        with runner.device_control():
+            io_acquired.set()
+            # Acquire _lock while holding _device_io_lock: would deadlock if reserve_request held _lock!
+            allow_io_release.wait(timeout=2.0)
+            with runner._lock:
+                pass
+
+    t_holder = threading.Thread(target=holder)
+    t_holder.start()
+    assert io_acquired.wait(timeout=2.0)
+
+    def reserver():
+        reserve_result.append(runner.reserve_request("req_after_q", 0, 16))
+
+    t_res = threading.Thread(target=reserver)
+    t_res.start()
+    allow_io_release.set()
+    t_holder.join(timeout=2.0)
+    t_res.join(timeout=2.0)
+    assert not t_holder.is_alive() and not t_res.is_alive()
+    assert reserve_result and reserve_result[0] is not None and reserve_result[0].state_slot == 0
+
+    # 2. Failed quarantine reset retains failed + remaining slots for retry instead of dropping them.
+    runner._free_slots = [[]]
+    runner._quarantined_slots = [(0, 0), (0, 1)]
+    calls = {"n": 0}
+
+    def flaky_reset(dp, slot, *, tp_size):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient reset error")
+
+    runner.cache_pools = SimpleNamespace(reset_state_slot=flaky_reset)
+    with pytest.raises(RuntimeError, match="transient reset error"):
+        runner._flush_quarantined_slots(drain_if_needed=False)
+    assert runner._quarantined_slots == [(0, 0), (0, 1)]
+    assert runner._free_slots == [[]]
+    runner._flush_quarantined_slots(drain_if_needed=False)
+    assert runner._quarantined_slots == []
+    assert runner._free_slots == [[0, 1]]
+
+    # 3. Fused worker.submit() failure preserves pending_device_seed, pending_partial_reset, and in_flight_steps.
+    runner.c2a_table_pages = 4
+    runner.c1a_table_pages = 4
+    runner._timing = None
+    runner._fused_dspark_host_slots = [
+        {
+            "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+            "generations": torch.zeros((1, 2), dtype=torch.int32),
+            "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+            "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+            "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+            "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+        }
+    ]
+    runner._fused_dspark_bound_args = [(0,)]
+    runner.programs = {"decode_dspark": SimpleNamespace(compiled="fused")}
+    runner._requests = {
+        "r_fail": RequestState(
+            request_id="r_fail",
+            dp=0,
+            state_slot=0,
+            prompt_len=8,
+            committed=8,
+            optimistic_committed=8,
+            device_seeded=False,
+            pending_device_seed=(42, 8, (3, 2, 1)),
+            pending_partial_reset=(8, {"window": 0}),
+        )
+    }
+    runner.worker = SimpleNamespace(submit=Mock(side_effect=RuntimeError("submit boom")))
+    tables = {"window": (0, 1, 2), "c2a": (0, 1), "c1a": (0, 1, 2)}
+    batch = DecodeBatch(
+        request_ids=["r_fail"],
+        token_ids=torch.tensor([[42]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([9], dtype=torch.int64),
+        block_ids_by_group=[tables],
+        cache_partitions=[0],
+        sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
+        allow_device_greedy_sampling=True,
+    )
+    prep = runner.prepare_decode(batch, buffer_slot=0)
+    with pytest.raises(RuntimeError, match="submit boom"):
+        runner.dispatch_prepared_decode(batch, prep)
+    st = runner._requests["r_fail"]
+    assert st.device_seeded is False
+    assert st.pending_device_seed == (42, 8, (3, 2, 1))
+    assert st.pending_partial_reset == (8, {"window": 0})
+    assert st.in_flight_steps == 0
+
+    # 4. _wait_ordered_handles awaits all handles even when primary fails, preserving primary error.
+    awaited: list[str] = []
+    h_primary = SimpleNamespace(result=lambda: (awaited.append("primary"), (_ for _ in ()).throw(RuntimeError("p")))[1])
+    h_prod = SimpleNamespace(result=lambda: awaited.append("prod"))
+    h_embed = SimpleNamespace(result=lambda: (awaited.append("embed"), (_ for _ in ()).throw(RuntimeError("e")))[1])
+    with pytest.raises(RuntimeError, match="^p$"):
+        _wait_ordered_handles(h_primary, h_prod, h_embed)
+    assert awaited == ["primary", "prod", "embed"]
+
+    # 5. close() still releases _engram_domain and closes worker even if _drain_in_flight fails.
+    released = []
+    runner._drain_in_flight = Mock(side_effect=RuntimeError("drain boom"))
+    runner._engram_domain = SimpleNamespace(release=lambda: released.append("domain"))
+    runner.worker = SimpleNamespace(close=lambda: released.append("worker"))
+    with pytest.raises(RuntimeError, match="drain boom"):
+        runner.close()
+    assert released == ["domain", "worker"]
+    assert runner._engram_domain is None
+
+    # 6. A3StepTimingTracker catches OSError in record() and close() without failing inference.
+    tracker = A3StepTimingTracker(role="decode", log_path=tmp_path / "timing.jsonl")
+    broken_file = SimpleNamespace(
+        write=Mock(side_effect=OSError("disk full")),
+        flush=Mock(),
+        close=Mock(side_effect=OSError("close boom")),
+    )
+    tracker._file.close()
+    tracker._file = broken_file
+    tracker.record("decode_fused", batch_size=1)
+    assert tracker._file is None
+    tracker._file = broken_file
+    tracker.close()
+    assert tracker._file is None
+
+    # 7. _await_all_futures drains every future before surfacing the first failure.
+    done_flags = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_fail = pool.submit(lambda: (_ for _ in ()).throw(RuntimeError("rank0 fail")))
+        f_ok = pool.submit(lambda: done_flags.append("rank1_done"))
+        with pytest.raises(RuntimeError, match="rank0 fail"):
+            _await_all_futures([f_fail, f_ok])
+    assert done_flags == ["rank1_done"]
+
+    # 8. Engram checks tolerate missing torch.float8_e8m0fnu (PyTorch 2.6 compatibility).
+    monkeypatch.delattr(engram_mod.torch, "float8_e8m0fnu", raising=False)
+    fake_ckpt = SimpleNamespace(
+        tensor_span=lambda name: (
+            "shard.safetensors",
+            0,
+            (engram_mod.V41_A3_DEFAULTS.engram_num_embeddings[0 if "layers.1." in name else 1],
+             engram_mod.V41_A3_DEFAULTS.engram_head_dim if name.endswith(".weight")
+             else engram_mod.V41_A3_DEFAULTS.engram_head_dim // 32),
+            torch.int8 if name.endswith(".weight") else torch.uint8,
+        )
+    )
+    ws = engram_mod.EngramWindowSources(fake_ckpt, ranks=16, compiled_rows=engram_mod.ENGRAM_SHARD_ROWS * 16)
+    assert "engram_scales" in ws._bindings
+
+
+
+
 
 

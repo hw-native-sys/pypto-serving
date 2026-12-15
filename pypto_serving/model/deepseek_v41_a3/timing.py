@@ -11,11 +11,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class A3StepTimingTracker:
@@ -47,6 +50,8 @@ class A3StepTimingTracker:
         if self._file is None:
             return
         with self._lock:
+            if self._file is None:
+                return
             self._step_id += 1
             entry = {
                 "step_id": self._step_id,
@@ -55,13 +60,23 @@ class A3StepTimingTracker:
                 "phase": phase,
                 **fields,
             }
-            self._file.write(json.dumps(entry, separators=(",", ":")) + "\n")
-            self._file.flush()
+            try:
+                self._file.write(json.dumps(entry, separators=(",", ":")) + "\n")
+                self._file.flush()
+            except OSError as exc:
+                logger.warning("Disabling A3 timing sink %s after I/O error: %s", self.path, exc)
+                try:
+                    self._file.close()
+                except OSError:
+                    pass
+                self._file = None
 
     def close(self) -> None:
         with self._lock:
             if self._file is not None:
                 try:
                     self._file.close()
+                except OSError as exc:
+                    logger.warning("Ignoring A3 timing sink close error for %s: %s", self.path, exc)
                 finally:
                     self._file = None

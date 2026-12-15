@@ -22,6 +22,19 @@ from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, dig
 from pypto_serving.pd.worker import WorkerRuntime
 
 
+def _await_all_futures(futures) -> None:
+    """Wait for every submitted future before surfacing the first failure."""
+    first_error: BaseException | None = None
+    for fut in futures:
+        try:
+            fut.result()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 # Native w8a8 buffers: window_cache/window_scales hold all 40 layers; compressed/index
 # buffers pack 3 C2A sources + 1 C1A source into one exportable allocation per tensor
 # and expose zero-copy sub-regions via byte_offset; state_cache holds 3 C2A sources.
@@ -238,13 +251,11 @@ class A3Extension:
                 pool = getattr(self, "_checkpoint_pool", None)
                 if pool is not None:
                     futures = [pool.submit(_transfer_rank, rank) for rank in ranks]
-                    for fut in futures:
-                        fut.result()
+                    _await_all_futures(futures)
                 else:
                     with ThreadPoolExecutor(max_workers=self.tp) as tmp_pool:
                         futures = [tmp_pool.submit(_transfer_rank, rank) for rank in ranks]
-                        for fut in futures:
-                            fut.result()
+                        _await_all_futures(futures)
         return images
 
     def _checkpoint_limit(self) -> int:
@@ -411,8 +422,7 @@ class A3Extension:
                 pool = getattr(self, "_checkpoint_pool", None)
                 if pool is not None and len(rank_jobs) > 1:
                     futures = [pool.submit(_copy_rank, rank) for rank in rank_jobs]
-                    for fut in futures:
-                        fut.result()
+                    _await_all_futures(futures)
                 else:
                     for rank in rank_jobs:
                         _copy_rank(rank)
