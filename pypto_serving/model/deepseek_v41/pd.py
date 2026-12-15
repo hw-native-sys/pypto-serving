@@ -141,6 +141,8 @@ class V41Extension:
         return self.runner.resources.worker
 
     def model_ready(self):
+        if self.cache_offload is None:
+            raise RuntimeError("V4.1 PD cache offload is not configured")
         self.cache_offload.model_ready()
 
     def chip_service_factories(self):

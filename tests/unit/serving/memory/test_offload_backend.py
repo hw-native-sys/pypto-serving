@@ -133,18 +133,38 @@ def test_v41_ddr_holds_fabric_lease_until_copy_owner_retires():
     worker._w.release_service_buffer.assert_called_once_with("ddr")
 
 
-def test_ddr_fabric_mapping(monkeypatch):
+@pytest.fixture
+def fabric_copy(monkeypatch):
     from pypto_serving.serving.memory.tiering.simpler import NativeCopy
 
     monkeypatch.setattr(ctypes, "CDLL", Mock())
     monkeypatch.setattr(NativeCopy, "_call", Mock())
     copy = NativeCopy(0)
     copy.fabric = Mock()
-    copy.fabric.import_region.return_value = (4096, 96, "mapping")
-    copy.register("kv", dict(fabric=b"handle", offset=32), 64)
-    assert copy.regions["kv"][1:3] == (4128, 64)
-    copy.close()
-    copy.fabric.close_mapping.assert_called_once_with("mapping")
+    return copy
+
+
+@pytest.mark.parametrize("extent", [64, 65])
+def test_ddr_fabric_mapping(fabric_copy, extent):
+    fabric_copy.fabric.import_region.return_value = (4096, 96, "mapping")
+    descriptor = dict(fabric=b"handle", offset=32)
+    if extent == 64:
+        fabric_copy.register("kv", descriptor, extent)
+        assert fabric_copy.regions["kv"][1:3] == (4128, 64)
+    else:
+        with pytest.raises(ValueError, match="exceeds"):
+            fabric_copy.register("kv", descriptor, extent)
+    fabric_copy.close()
+    fabric_copy.fabric.close_mapping.assert_called_once_with("mapping")
+
+
+def test_uncertain_fabric_import_poisons_copy(fabric_copy):
+    from pypto_serving.pd.transfer import TransferError
+
+    fabric_copy.fabric.import_region.side_effect = TransferError("rollback failed", uncertain=True)
+    with pytest.raises(TransferError):
+        fabric_copy.register("kv", dict(fabric=b"handle", offset=0), 64)
+    assert fabric_copy.poisoned
 
 
 @pytest.mark.parametrize("platform,windows,batch_copy",

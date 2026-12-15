@@ -37,18 +37,19 @@ from pypto_serving.pd.worker import Services, WorkerSettings
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 
 
-@pytest.mark.parametrize("ranks,k,prefix,ddr,provider,error", [
-    (4, 0, False, 0, "fabric_v2", None),
-    (4, 3, False, 0, "fabric_v2", None),
-    (8, 3, False, 0, "fabric_v2", None),
-    (4, 5, False, 0, "fabric_v2", "K3"),
-    (4, 3, True, 0, "fabric_v2", None),
-    (4, 3, True, 4096, "fabric_v2", None),
-    (4, 3, False, 1, "fabric_v2", "offload"),
-    (4, 3, False, 0, "mooncake", "fabric_v2"),
+@pytest.mark.parametrize("ranks,k,prefix,ddr,ssd,provider,error", [
+    (4, 0, False, 0, 0, "fabric_v2", None),
+    (4, 3, False, 0, 0, "fabric_v2", None),
+    (8, 3, False, 0, 0, "fabric_v2", None),
+    (4, 5, False, 0, 0, "fabric_v2", "K3"),
+    (4, 3, True, 0, 0, "fabric_v2", None),
+    (4, 3, True, 4096, 0, "fabric_v2", None),
+    (4, 3, True, 4096, 4096, "fabric_v2", "SSD offload"),
+    (4, 3, False, 1, 0, "fabric_v2", "offload"),
+    (4, 3, False, 0, 0, "mooncake", "fabric_v2"),
 ])
-def test_v41_pd_deployment(ranks, k, prefix, ddr, provider, error):
-    runtime = SimpleNamespace(num_speculative_tokens=k, kv_offload_bytes=ddr, kv_ssd_bytes=0)
+def test_v41_pd_deployment(ranks, k, prefix, ddr, ssd, provider, error):
+    runtime = SimpleNamespace(num_speculative_tokens=k, kv_offload_bytes=ddr, kv_ssd_bytes=ssd)
     engine = SimpleNamespace(platform="a5", worker_device_ids=lambda: range(ranks),
                              runtime_config=runtime, enable_prefix_cache=prefix)
     for role in ("prefill", "decode"):
@@ -67,6 +68,8 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
     runner.ledger.owners = {"r": SimpleNamespace(length=1024, prompt_length=1025, slot=2)}
     settings = WorkerSettings("boot", "host", "fabric_v2", 8, 2, role="prefill")
     ext = V41Extension(settings=settings, runner=runner)
+    with pytest.raises(RuntimeError, match="offload is not configured"):
+        ext.model_ready()
     ext.chip_service_factories = Mock(return_value={})
     ext.transfer.worker_ready = Mock()
     ext.transfer.owners = (Mock(retained={}),)

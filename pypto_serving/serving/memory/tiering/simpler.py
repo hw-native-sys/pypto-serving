@@ -239,6 +239,8 @@ class NativeCopy:
         if self.pool is not None:
             self.registry.unregister(self.pool.identity)
             self.pool = None
+        # Fabric unmap preserves partial progress. Keep a failed mapping so Endpoint.stop()
+        # can retry cleanup once in _STOP_ONLY while new copies remain blocked.
         for name, (close, _, _, _) in tuple(self.regions.items()):
             close()
             del self.regions[name]
