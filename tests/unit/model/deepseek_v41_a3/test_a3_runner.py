@@ -2153,6 +2153,13 @@ def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
     assert isinstance(prep_n, PreparedFallbackSpeculativeSlot)
 
     # Step N+1 (pure greedy) prepares EARLY in slot 1 BEFORE Step N dispatches fallback -> sees device_seeded=True.
+    # Include prefill_first_tokens (persisted on PD Decode after initial restore) with empty extension.pending
+    # to verify re-prepare still requires a fresh host token after fallback clears device_seeded.
+    runner.extension = SimpleNamespace(
+        pending={},
+        restore=lambda _batch: None,
+        reset_partial_pages=lambda *_args, **_kwargs: None,
+    )
     step_n1_early = DecodeBatch(
         request_ids=["req_greedy"],
         token_ids=torch.zeros((1, 1), dtype=torch.int64),
@@ -2163,6 +2170,7 @@ def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
         sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
         allow_device_greedy_sampling=True,
         token_ids_from_predecessor=True,
+        prefill_first_tokens=(("req_greedy", 7),),
     )
     prep_n1 = runner.prepare_decode(step_n1_early, buffer_slot=1)
     assert isinstance(prep_n1, PreparedFusedDSparkSlot)
@@ -2197,6 +2205,7 @@ def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
         sampling_params=[SamplingParams(temperature=0.0, top_p=1.0)],
         allow_device_greedy_sampling=True,
         token_ids_from_predecessor=False,
+        prefill_first_tokens=(("req_greedy", 7),),
     )
     prep_n1_fresh = runner.prepare_decode(step_n1_rebound, buffer_slot=1)
     assert isinstance(prep_n1_fresh, PreparedFusedDSparkSlot)

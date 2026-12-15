@@ -2023,6 +2023,7 @@ class A3ModelRunner:
         }
         all_seeded = True
         assumed_seeded: set[str] = set()
+        pending_handoffs = getattr(self.extension, "pending", None) or ()
         with self._lock:
             for row_idx, (rid, raw_tables, dp) in enumerate(
                 zip(batch.request_ids, batch.block_ids_by_group, partitions, strict=True)
@@ -2036,7 +2037,13 @@ class A3ModelRunner:
                     )
                 if dp is None:
                     dp = state.dp
-                if rid not in handoffs:
+                # prefill_first_tokens can persist across decode steps on PD Decode; only treat a
+                # handoff as self-seeding while extension.restore() still has it pending (or already
+                # staged pending_device_seed).
+                will_handoff_seed = (
+                    rid in handoffs and (state.pending_device_seed is not None or rid in pending_handoffs)
+                )
+                if not will_handoff_seed:
                     if state.device_seeded:
                         assumed_seeded.add(rid)
                     else:
@@ -2255,7 +2262,7 @@ class A3ModelRunner:
                     rid: int(tok)
                     for rid, tok in zip(batch.request_ids, batch.token_ids.view(-1).tolist(), strict=True)
                 }
-                if (prepared.requires_host_token and has_host_tokens)
+                if has_host_tokens
                 else None
             )
             # Validate all rows before mutating any state or seed buffer so StaleDecodeMetadata
