@@ -243,6 +243,7 @@ class _RequestContext:
     output_parser_spec: OutputParserSpec | None = None
     use_external_detokenizer: bool = True
     detok_synced_tokens: int = 0
+    detok_generation: int = 0
 
 
 @dataclass
@@ -476,57 +477,58 @@ class ReplicaEngineCore:
                         f"Worker failed to initialize within {self._init_timeout:g}s timeout; "
                         "set PYPTO_WORKER_INIT_TIMEOUT to allow more time for large checkpoints"
                     )
+                logger.info("Worker ready")
+
+                # Synchronise block metadata with the actual device-side KV cache
+                # size. Grouped runners report the first group's rank-local block
+                # count; generic runners report their single-pool page count.
+                reported_num_blocks = cache_capacity[0]
+                group_sizes = {group.name: cache_capacity[index]
+                               for index, group in enumerate(self._runtime.kv_cache_groups, 1)}
+                async_cap_index = 1 + len(self._runtime.kv_cache_groups)
+                if (
+                    self._async_scheduling
+                    and self._runtime.num_speculative_tokens > 0
+                    and len(cache_capacity) > async_cap_index
+                    and not cache_capacity[async_cap_index]
+                ):
+                    logger.info(
+                        "Speculative executor does not support async decode prepare; "
+                        "disabling async scheduling"
+                    )
+                    self._async_scheduling = False
+                    self._max_in_flight = 1
+                    self.scheduler.config.async_scheduling = False
+                self.kv_cache_manager.initialize(
+                    self._runtime,
+                    num_blocks=reported_num_blocks,
+                    group_num_blocks=group_sizes if any(group_sizes.values()) else None,
+                )
+                if self.kv_cache_manager.has_groups:
+                    logger.info(
+                        "Grouped KV cache pools initialised: %s",
+                        ", ".join(
+                            f"{name}={self.kv_cache_manager.group_num_blocks(name)}"
+                            for name in self.kv_cache_manager.group_names
+                        ),
+                    )
+                else:
+                    logger.info(
+                        "KV cache block pool initialised: num_blocks=%d, block_size=%d",
+                        reported_num_blocks,
+                        self._runtime.page_size,
+                    )
             except BaseException:
                 if detok_client is not None:
                     await asyncio.to_thread(detok_client.close)
                 await asyncio.to_thread(self._shutdown_worker, timeout=5)
                 raise
-            logger.info("Worker ready")
-
-            # Synchronise block metadata with the actual device-side KV cache
-            # size. Grouped runners report the first group's rank-local block
-            # count; generic runners report their single-pool page count.
-            reported_num_blocks = cache_capacity[0]
-            group_sizes = {group.name: cache_capacity[index]
-                           for index, group in enumerate(self._runtime.kv_cache_groups, 1)}
-            async_cap_index = 1 + len(self._runtime.kv_cache_groups)
-            if (
-                self._async_scheduling
-                and self._runtime.num_speculative_tokens > 0
-                and len(cache_capacity) > async_cap_index
-                and not cache_capacity[async_cap_index]
-            ):
-                logger.info(
-                    "Speculative executor does not support async decode prepare; "
-                    "disabling async scheduling"
-                )
-                self._async_scheduling = False
-                self._max_in_flight = 1
-                self.scheduler.config.async_scheduling = False
-            self.kv_cache_manager.initialize(
-                self._runtime,
-                num_blocks=reported_num_blocks,
-                group_num_blocks=group_sizes if any(group_sizes.values()) else None,
-            )
-            if self.kv_cache_manager.has_groups:
-                logger.info(
-                    "Grouped KV cache pools initialised: %s",
-                    ", ".join(
-                        f"{name}={self.kv_cache_manager.group_num_blocks(name)}"
-                        for name in self.kv_cache_manager.group_names
-                    ),
-                )
-            else:
-                logger.info(
-                    "KV cache block pool initialised: num_blocks=%d, block_size=%d",
-                    reported_num_blocks,
-                    self._runtime.page_size,
-                )
 
         if detok_client is not None:
             if self._async_scheduling:
                 try:
                     await asyncio.to_thread(detok_client.wait_ready, timeout=60.0)
+                    self._detok_external_broken = False
                     self._detokenizer = detok_client
                     logger.info("Detokenizer child process ready")
                 except Exception:
@@ -535,6 +537,9 @@ class ReplicaEngineCore:
                         exc_info=True,
                     )
                     await asyncio.to_thread(detok_client.close)
+                except BaseException:
+                    await asyncio.to_thread(detok_client.close)
+                    raise
             else:
                 await asyncio.to_thread(detok_client.close)
 
@@ -1483,6 +1488,11 @@ class ReplicaEngineCore:
             synced = getattr(ctx, "detok_synced_tokens", 0)
             if req_id not in registered:
                 registered.add(req_id)
+                generation = getattr(ctx, "detok_generation", 0)
+                if generation == 0:
+                    generation = getattr(self, "_detok_generation_counter", 0) + 1
+                    self._detok_generation_counter = generation
+                    ctx.detok_generation = generation
                 registrations.append(
                     DetokRegistration(
                         request_id=req_id,
@@ -1496,6 +1506,7 @@ class ReplicaEngineCore:
                             if synced > 0
                             else ()
                         ),
+                        generation=generation,
                     )
                 )
                 if local_parsers is not None and ctx.output_parser is not None:
@@ -1532,21 +1543,67 @@ class ReplicaEngineCore:
         """Stop the detokenizer delivery loop and child process cleanly."""
         detok_task = getattr(self, "_detok_task", None)
         self._detok_task = None
-        detok = getattr(self, "_detokenizer", None)
-        self._detokenizer = None
         if detok_task is not None and not detok_task.done():
             done, _ = await asyncio.wait({detok_task}, timeout=2.0)
             if detok_task not in done:
                 detok_task.cancel()
                 with contextlib.suppress(BaseException):
                     await detok_task
+        detok = getattr(self, "_detokenizer", None)
+        self._detokenizer = None
         if detok is not None:
             await asyncio.to_thread(detok.close)
+
+    def _detok_external_ready(self) -> DetokenizerClient | None:
+        """Return the external detokenizer client when both child and delivery loop are alive."""
+        if getattr(self, "_detok_external_broken", False):
+            return None
+        detok = getattr(self, "_detokenizer", None)
+        if detok is None or not detok.is_alive():
+            return None
+        detok_task = getattr(self, "_detok_task", None)
+        if detok_task is not None and detok_task.done():
+            return None
+        return detok
+
+    def _fail_external_detok_requests(self, reason: str) -> None:
+        """Fail all requests owned by a dead or errored external detokenizer child."""
+        self._detok_external_broken = True
+        self._detok_pending_batches = 0
+        pending_releases = getattr(self, "_detok_pending_releases", None)
+        if pending_releases is not None:
+            pending_releases.clear()
+        registered = getattr(self, "_detok_registered_req_ids", None)
+        if not registered:
+            return
+        affected = tuple(registered)
+        registered.clear()
+        stat_logger = getattr(self, "_stat_logger", None)
+        engine_index = getattr(self, "_engine_index", 0)
+        for req_id in affected:
+            ctx = self._request_contexts.pop(req_id, None)
+            if ctx is not None and not ctx.terminal_output_queued:
+                ctx.terminal_output_queued = True
+                ctx.queue.put_nowait(RuntimeError(reason))
+            self.scheduler.abort_request(req_id)
+            self._schedule_worker_free(req_id)
+            if stat_logger is not None:
+                stat_logger.finish_request(engine_index, req_id, "error")
+        self._record_scheduler_stats()
 
     def _flush_deferred_publish(self) -> None:
         """Publish outputs and deferred step metrics from the previous async step."""
         pending = getattr(self, "_deferred_publish", None)
         if pending is None:
+            detok = self._detok_external_ready()
+            pending_releases = getattr(self, "_detok_pending_releases", None)
+            if detok is not None and pending_releases:
+                released = tuple(pending_releases)
+                pending_releases.clear()
+                detok.submit_batch(
+                    DetokStepBatch(registrations=(), items=(), released_ids=released)
+                )
+                self._detok_pending_batches += 1
             return
         self._deferred_publish = None
         request_outputs, pre_freed_ids, deferred_iteration = pending
@@ -1556,8 +1613,8 @@ class ReplicaEngineCore:
                 getattr(self, "_engine_index", 0), deferred_iteration
             )
         self._record_scheduler_stats()
-        detok = getattr(self, "_detokenizer", None)
-        if detok is not None and detok.is_alive():
+        detok = self._detok_external_ready()
+        if detok is not None:
             external_outputs = []
             local_outputs = []
             for req_output in request_outputs:
@@ -1600,6 +1657,14 @@ class ReplicaEngineCore:
                     self._publish_outputs(local_outputs, pre_freed_ids=pre_freed_ids)
             return
 
+        if getattr(self, "_detok_registered_req_ids", None):
+            # Requests with prior child-delivered text cannot safely replay
+            # locally from offset zero without duplicating deltas; fail them
+            # cleanly and let brand-new requests continue on the local engine.
+            self._fail_external_detok_requests(
+                "Detokenizer child process is unavailable"
+            )
+
         with profile_span(
             "scheduler.publish_outputs",
             cat="scheduler",
@@ -1619,16 +1684,25 @@ class ReplicaEngineCore:
                 if not detok.is_alive():
                     if self._running:
                         logger.error("Detokenizer child process exited unexpectedly")
+                    self._fail_external_detok_requests(
+                        "Detokenizer child process exited unexpectedly"
+                    )
                     return
                 continue
-            except Exception:
+            except Exception as exc:
                 if self._running:
                     logger.exception("Detokenizer delivery loop failed")
+                self._fail_external_detok_requests(
+                    f"Detokenizer delivery loop failed: {exc}"
+                )
                 return
             self._detok_pending_batches = max(0, self._detok_pending_batches - 1)
             if isinstance(result, BaseException):
                 logger.error("Detokenizer child returned error: %s", result)
-                continue
+                self._fail_external_detok_requests(
+                    f"Detokenizer child batch failed: {result}"
+                )
+                return
             with profile_span(
                 "detok.deliver_outputs",
                 cat="scheduler",
@@ -1651,8 +1725,16 @@ class ReplicaEngineCore:
             registered = getattr(self, "_detok_registered_req_ids", None)
         for item in result.outputs:
             ctx = self._request_contexts.get(item.request_id)
-            if ctx is None or ctx.terminal_output_queued:
-                if registered is not None and (item.finished or item.parser_error is not None):
+            if (
+                ctx is None
+                or ctx.terminal_output_queued
+                or (item.generation and getattr(ctx, "detok_generation", 0) != item.generation)
+            ):
+                if (
+                    registered is not None
+                    and ctx is None
+                    and (item.finished or item.parser_error is not None)
+                ):
                     registered.discard(item.request_id)
                 continue
 

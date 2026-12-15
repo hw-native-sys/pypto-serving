@@ -21,6 +21,7 @@ import contextlib
 import logging
 import multiprocessing as mp
 import queue
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -46,6 +47,7 @@ class DetokRegistration:
     prompt_tokens: int
     output_parser_spec: OutputParserSpec | None = None
     initial_token_ids: tuple[int, ...] = ()
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,7 @@ class DetokOutputItem:
     hit_stop_string: bool = False
     stop_output_count: int | None = None
     parser_error: str | None = None
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,7 @@ class _DetokRequestState:
     parser_token_offset: int = 0
     parser_reasoning_parts: list[str] = field(default_factory=list)
     parser_content_parts: list[str] = field(default_factory=list)
+    generation: int = 0
     terminated: bool = False
 
 
@@ -142,11 +146,29 @@ class DetokenizerEngine:
         for req_id in batch.released_ids:
             self._states.pop(req_id, None)
 
+        results: list[DetokOutputItem] = []
+        result_index_by_req: dict[str, int] = {}
+        failed_registrations: set[str] = set()
         for reg in batch.registrations:
             if local_parsers is not None and reg.request_id in local_parsers:
                 parser = local_parsers[reg.request_id]
             else:
-                parser = create_output_parser(reg.output_parser_spec, self.tokenizer)
+                try:
+                    parser = create_output_parser(reg.output_parser_spec, self.tokenizer)
+                except Exception as exc:
+                    self._states.pop(reg.request_id, None)
+                    failed_registrations.add(reg.request_id)
+                    results.append(
+                        DetokOutputItem(
+                            request_id=reg.request_id,
+                            new_token_id=None,
+                            completion_tokens=len(reg.initial_token_ids),
+                            emit=False,
+                            parser_error=str(exc),
+                            generation=reg.generation,
+                        )
+                    )
+                    continue
             self._states[reg.request_id] = _DetokRequestState(
                 request_id=reg.request_id,
                 stream=reg.stream,
@@ -155,11 +177,12 @@ class DetokenizerEngine:
                 prompt_tokens=reg.prompt_tokens,
                 output_token_ids=list(reg.initial_token_ids),
                 output_parser=parser,
+                generation=reg.generation,
             )
 
-        results: list[DetokOutputItem] = []
-        result_index_by_req: dict[str, int] = {}
         for item in batch.items:
+            if item.request_id in failed_registrations:
+                continue
             state = self._states.get(item.request_id)
             if state is None or state.terminated:
                 continue
@@ -280,6 +303,7 @@ class DetokenizerEngine:
                             hit_stop_string=hit_stop_string,
                             stop_output_count=stop_output_count,
                             parser_error=str(exc),
+                            generation=state.generation,
                         )
                     )
                     continue
@@ -310,6 +334,7 @@ class DetokenizerEngine:
                 token_ids=token_ids,
                 hit_stop_string=hit_stop_string,
                 stop_output_count=stop_output_count,
+                generation=state.generation,
             )
             prev_idx = result_index_by_req.get(item.request_id)
             if prev_idx is None:
@@ -355,6 +380,7 @@ class DetokenizerEngine:
                 token_ids=curr.token_ids,
                 hit_stop_string=hit_stop_string,
                 stop_output_count=stop_output_count,
+                generation=curr.generation,
             )
         return DetokOutputItem(
             request_id=curr.request_id,
@@ -373,6 +399,7 @@ class DetokenizerEngine:
             token_ids=curr.token_ids,
             hit_stop_string=hit_stop_string,
             stop_output_count=stop_output_count,
+            generation=curr.generation,
         )
 
     def _detokenize_incrementally(
@@ -478,8 +505,7 @@ def _detokenizer_process_entry(
     model_dir: str,
     input_queue: mp.Queue,
     output_queue: mp.Queue,
-    ready_event,
-    error_queue: mp.Queue,
+    status_queue: mp.Queue,
 ) -> None:
     """Entry point for the dedicated detokenizer child process."""
     try:
@@ -489,11 +515,14 @@ def _detokenizer_process_entry(
         engine = DetokenizerEngine(tokenizer)
     except Exception as exc:
         with contextlib.suppress(Exception):
-            error_queue.put(str(exc))
-        ready_event.set()
+            status_queue.put(("error", str(exc)))
         return
 
-    ready_event.set()
+    try:
+        status_queue.put(("ok", None))
+    except Exception:
+        return
+
     while True:
         try:
             batch = input_queue.get()
@@ -518,16 +547,14 @@ class DetokenizerClient:
         ctx = mp.get_context("spawn")
         self._input_queue: mp.Queue = ctx.Queue()
         self._output_queue: mp.Queue = ctx.Queue()
-        self._error_queue: mp.Queue = ctx.Queue()
-        self._ready_event = ctx.Event()
+        self._status_queue: mp.Queue = ctx.Queue()
         self._process = ctx.Process(
             target=_detokenizer_process_entry,
             args=(
                 model_dir,
                 self._input_queue,
                 self._output_queue,
-                self._ready_event,
-                self._error_queue,
+                self._status_queue,
             ),
             name="pypto-detokenizer",
             daemon=True,
@@ -535,17 +562,29 @@ class DetokenizerClient:
         self._process.start()
 
     def wait_ready(self, timeout: float = 60.0) -> None:
-        if not self._ready_event.wait(timeout=timeout):
+        deadline = time.monotonic() + timeout
+        status = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise RuntimeError(f"Detokenizer process failed to initialize within {timeout:g}s")
+            try:
+                status = self._status_queue.get(timeout=min(0.1, remaining))
+                break
+            except queue.Empty:
+                if not self.is_alive():
+                    # Drain once in case the child queued an error right before exiting.
+                    with contextlib.suppress(queue.Empty):
+                        status = self._status_queue.get_nowait()
+                        break
+                    self.close()
+                    raise RuntimeError("Detokenizer process exited during initialization")
+        kind, payload = status
+        if kind != "ok":
             self.close()
-            raise RuntimeError(f"Detokenizer process failed to initialize within {timeout:g}s")
-        try:
-            init_error = self._error_queue.get_nowait()
-        except queue.Empty:
-            init_error = None
-        if init_error is not None:
-            self.close()
-            raise RuntimeError(f"Detokenizer process failed to load tokenizer: {init_error}")
-        if not self._process.is_alive():
+            raise RuntimeError(f"Detokenizer process failed to load tokenizer: {payload}")
+        if not self.is_alive():
             self.close()
             raise RuntimeError("Detokenizer process exited during initialization")
 
@@ -573,7 +612,7 @@ class DetokenizerClient:
                 with contextlib.suppress(Exception):
                     proc.kill()
                 proc.join(timeout=1.0)
-        for q in (self._input_queue, self._output_queue, self._error_queue):
+        for q in (self._input_queue, self._output_queue, self._status_queue):
             with contextlib.suppress(Exception):
                 q.cancel_join_thread()
             with contextlib.suppress(Exception):
