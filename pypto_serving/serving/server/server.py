@@ -1223,8 +1223,11 @@ class ServingServer:
         num_spec = getattr(runtime_cfg, "num_speculative_tokens", 0) or 0
 
         if parser_id == "deepseek_v41":
-            if executor_cls != "PyptoDeepSeekV41Executor":
-                raise ValueError("constrained generation on DeepSeek V4.1 requires PyptoDeepSeekV41Executor")
+            if executor_cls not in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
+                raise ValueError(
+                    "constrained generation on DeepSeek V4.1 requires "
+                    "PyptoDeepSeekV41Executor or PyptoDeepSeekV41A3Executor"
+                )
             caps = sampling_capabilities(executor_cls, num_spec)
             if caps.constraint_mode == "none":
                 raise ValueError(
