@@ -79,7 +79,9 @@ def _v41_parameter_format(name: str, prop_schema: dict[str, Any]) -> dict[str, A
                 "elements": [{"type": "const_string", "value": value} for value in enum_values],
             }
         elif "pattern" in prop_schema:
-            content = {"type": "regex", "pattern": str(prop_schema["pattern"])}
+            if not isinstance(prop_schema["pattern"], str):
+                raise ValueError(f"parameter {name!r} string pattern must be a string")
+            content = {"type": "regex", "pattern": prop_schema["pattern"]}
         else:
             content = {"type": "any_text", "excludes": [_V41_PARAM_END]}
         return {
@@ -99,7 +101,8 @@ def _v41_parameter_format(name: str, prop_schema: dict[str, Any]) -> dict[str, A
 def _v41_invoke_format(tool: dict[str, Any]) -> dict[str, Any]:
     fn = tool["function"]
     name = fn["name"]
-    params = fn.get("parameters") or {"type": "object", "properties": {}}
+    raw_params = fn.get("parameters")
+    params = {"type": "object", "properties": {}} if raw_params is None else raw_params
     if not isinstance(params, dict) or params.get("type", "object") != "object":
         raise ValueError(f"tool {name!r} parameters schema must have type 'object'")
     if any(key in params for key in _UNSUPPORTED_FALLBACK_KEYWORDS):
@@ -107,10 +110,21 @@ def _v41_invoke_format(tool: dict[str, Any]) -> dict[str, Any]:
             f"tool {name!r} uses top-level schema keywords unsupported by fallback V4.1 DSML builder; "
             "upgrade xgrammar to a version with built-in deepseek_v4_1 support"
         )
-    properties = params.get("properties") or {}
+    raw_properties = params.get("properties")
+    properties = {} if raw_properties is None else raw_properties
     if not isinstance(properties, dict):
         raise ValueError(f"tool {name!r} parameters.properties must be an object")
-    required = set(params.get("required") or ())
+    raw_required = params.get("required")
+    if raw_required is None:
+        raw_required = []
+    if not isinstance(raw_required, list) or not all(isinstance(item, str) for item in raw_required):
+        raise ValueError(f"tool {name!r} parameters.required must be a list of strings")
+    required = set(raw_required)
+    unknown_required = sorted(required - set(properties))
+    if unknown_required:
+        raise ValueError(
+            f"tool {name!r} parameters.required references unknown properties: {unknown_required}"
+        )
     elements: list[dict[str, Any]] = []
     for prop_name, prop_schema in properties.items():
         param_tag = _v41_parameter_format(prop_name, prop_schema)

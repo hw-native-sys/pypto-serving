@@ -1258,7 +1258,7 @@ class ServingServer:
         async with self._constraint_preflight_lock:
             try:
                 await asyncio.to_thread(self._compile_constraint_for_preflight, spec, initial_tokens)
-            except (RuntimeError, ValueError) as exc:
+            except (RuntimeError, ValueError, TypeError) as exc:
                 label = "response_format" if spec.response_format is not None else "tool"
                 raise ValueError(f"invalid {label} constraint: {exc}") from exc
 

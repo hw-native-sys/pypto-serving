@@ -493,3 +493,68 @@ def test_v41_fallback_builder_rejects_unsupported_schema_keywords(parameters):
     )
     with pytest.raises(ValueError, match="unsupported by fallback V4.1 DSML builder"):
         build_v41_tool_structural_tag_payload(spec)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "match"),
+    [
+        (
+            {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["temperature"]},
+            "unknown properties",
+        ),
+        (
+            {"type": "object", "properties": {}, "required": [{}]},
+            "parameters.required must be a list of strings",
+        ),
+        (
+            {"type": "object", "properties": {"city": {"type": "string"}}, "required": "city"},
+            "parameters.required must be a list of strings",
+        ),
+        (
+            {"type": "object", "properties": {"city": {"type": "string"}}, "required": [123]},
+            "parameters.required must be a list of strings",
+        ),
+        (
+            {"type": "object", "properties": []},
+            "parameters.properties must be an object",
+        ),
+    ],
+)
+def test_v41_fallback_builder_rejects_malformed_or_unknown_required(parameters, match):
+    spec = ConstraintSpec(
+        provider_id="xgrammar",
+        format_id="deepseek_v41",
+        tools=({"type": "function", "function": {"name": "lookup", "parameters": parameters}},),
+        tool_choice="required",
+    )
+    with pytest.raises(ValueError, match=match):
+        build_v41_tool_structural_tag_payload(spec)
+
+
+def test_v41_preflight_normalizes_type_error_to_http_400(monkeypatch):
+    server = _v41_server()
+    server.engine.config.executor_cls = "PyptoDeepSeekV41Executor"
+    server.engine.config.runtime_config = RuntimeConfig(num_speculative_tokens=0)
+    monkeypatch.setattr(
+        "pypto_serving.serving.server.server.importlib.util.find_spec",
+        lambda name: object() if name == "xgrammar" else None,
+    )
+
+    def _raise_type_error(spec, initial_tokens=()):
+        raise TypeError("unhashable type: 'dict'")
+
+    monkeypatch.setattr(server, "_compile_constraint_for_preflight", _raise_type_error)
+    with TestClient(server.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {}, "required": [{}]},
+                },
+            }],
+            "tool_choice": "required",
+        })
+    assert response.status_code == 400
+    assert "invalid tool constraint" in response.text
