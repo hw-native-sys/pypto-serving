@@ -21,6 +21,7 @@ def replace_once(source, before, after):
     return source.replace(before, after)
 
 
+# TODO: Drop this shim once PyPTO pins the updated Simpler and exposes its A5 Fabric V2 buffer APIs.
 def patch_pypto(source):
     source = replace_once(source,
         "    startup_timeout_s: float | None = None,\n) -> Any:",
@@ -38,6 +39,8 @@ def patch_pypto(source):
         "                chip_service_factories=chip_service_factories,\n            )\n            from .tensor_arg")
 
 
+# TODO: After hw-native-sys/simpler#3482 lands, replace these hooks when Simpler supports
+# A5 Fabric V2 exportable buffers with cross-host import, access grants and lifetime management.
 def patch_simpler(source):
     # The opt-in uses the normal DEVICE_MALLOC provenance and free control path.
     source = replace_once(source, '_CHIP_SERVICE_ALLOC_REQUEST = struct.Struct("<QQI")',

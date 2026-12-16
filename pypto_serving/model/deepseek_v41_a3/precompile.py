@@ -30,6 +30,7 @@ def precompile_v41_a3_programs(
     phases: tuple[str, ...] = ("prefill", "decode"),
     dspark: bool = False,
     capture_prefill_tail: bool = False,
+    engram_storage: str = "host",
     lib_root: str | Path | None = None,
     pypto_build_dir: str | None = None,
 ) -> dict[str, object]:
@@ -41,7 +42,11 @@ def precompile_v41_a3_programs(
     )
     include_context = bool(dspark or capture_prefill_tail)
     include_drafter = bool(dspark and "decode" in phases)
-    effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
+    include_fused_dspark = bool(include_drafter and tp_size == 1 and engram_storage == "device")
+    if include_fused_dspark:
+        effective_decode_cap = 16 if request_slots <= 2 else 32
+    else:
+        effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
     modules = load_w8a8_modules(
         attention_format=attention_format,
         tp_size=tp_size,
@@ -53,6 +58,8 @@ def precompile_v41_a3_programs(
         phases=phases,
         include_dspark_context=include_context,
         include_dspark_drafter=include_drafter,
+        include_fused_dspark=include_fused_dspark,
+        engram_storage=engram_storage,
         lib_root=lib_root,
     )
     run_config = build_a3_run_config(
@@ -66,6 +73,7 @@ def precompile_v41_a3_programs(
         tp_size=tp_size,
         include_dspark_context=include_context,
         include_dspark_drafter=include_drafter,
+        include_fused_dspark=include_fused_dspark,
         canonicalize_devices=True,
         warmup=True,
     )
@@ -83,6 +91,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--decode-capacity", type=int, choices=[16, 32, 80], default=16)
     parser.add_argument("--phase", choices=["all", "prefill", "decode"], default="all")
     parser.add_argument("--dspark", action="store_true", help="Compile DSpark K=5 speculative programs")
+    parser.add_argument(
+        "--engram-storage",
+        choices=("host", "device"),
+        default="host",
+        help="Engram table lookup placement for A3 (default: host).",
+    )
     parser.add_argument(
         "--capture-prefill-tail",
         action="store_true",
@@ -104,6 +118,7 @@ def main(argv: list[str] | None = None) -> None:
         phases=phases,
         dspark=args.dspark,
         capture_prefill_tail=args.capture_prefill_tail,
+        engram_storage=args.engram_storage,
         lib_root=args.lib_root,
         pypto_build_dir=args.build_dir,
     )

@@ -2,9 +2,12 @@
 
 DeepSeek V4 DSpark can retain immutable prefix-cache pages and their matching
 compression state in host DDR in ordinary serving and PD. DeepSeek V4.1 Flash on
-A5 supports DDR offload in ordinary serving for complete C1A and C2A history
-pages, including KV, index and scale. The existing 128-token replay rebuilds
-its sliding-window cache and compressor state. Offload is disabled by default.
+A5 supports DDR offload in both modes for complete C1A and C2A history pages,
+including KV, index and scale. Prefill replays from up to 128 tokens before the
+hit boundary to rebuild the sliding-window cache and compressor state. In PD,
+Decode restores reusable history from its own DDR pool and receives
+request-local state over Fabric.
+Offload is disabled by default.
 The DDR pool lasts for the lifetime of the model process.
 
 Add these options when starting each model process:

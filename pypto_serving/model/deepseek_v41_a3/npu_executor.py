@@ -120,6 +120,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         runner_extension_factory=None,
         num_speculative_tokens: int = 0,
         capture_prefill_tail: bool = False,
+        engram_storage: str = "host",
         prefill_prefix_cache: bool = False,
         tp_size: int = 4,
         dp_size: int = 4,
@@ -141,6 +142,9 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self.execution_role = execution_role
         self.num_speculative_tokens = num_speculative_tokens
         self.capture_prefill_tail = bool(capture_prefill_tail)
+        if engram_storage not in ("host", "device"):
+            raise ValueError("engram_storage must be 'host' or 'device'")
+        self.engram_storage = engram_storage
         self.requires_prefill_prefix_tokens = execution_role in ("prefill", "mixed") and prefill_prefix_cache
         self._extension_factory = runner_extension_factory
         self.device_ids = tuple(device_ids)
@@ -162,6 +166,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             execution_role=self.execution_role,
             num_speculative_tokens=self.num_speculative_tokens,
             capture_prefill_tail=self.capture_prefill_tail,
+            engram_storage=self.engram_storage,
             tp_size=self.tp_size,
             dp_size=self.dp_size,
             ep_size=self.ep_size,
@@ -198,9 +203,9 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
     @property
     def max_prefill_tokens(self) -> int:
         if not self._runners:
-            return PREFILL_CAPACITY
+            return self.dp_size * PREFILL_CAPACITY
         runner = next(iter(self._runners.values()))
-        return min(PREFILL_CAPACITY, runner.runtime_config.max_num_batched_tokens)
+        return min(runner.dp_size * PREFILL_CAPACITY, runner.runtime_config.max_num_batched_tokens)
 
     @property
     def max_prefill_requests_per_partition(self) -> int:
@@ -210,7 +215,13 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
 
     @property
     def max_prefill_tokens_per_partition(self) -> int:
-        return self.max_prefill_tokens
+        if not self._runners:
+            return PREFILL_CAPACITY
+        runner = next(iter(self._runners.values()))
+        per_partition = runner.runtime_config.max_num_batched_tokens_per_partition
+        if per_partition is None:
+            per_partition = runner.runtime_config.max_num_batched_tokens
+        return min(PREFILL_CAPACITY, per_partition)
 
     @property
     def supports_async_prefill_reclaim(self) -> bool:
@@ -218,11 +229,25 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
 
     @property
     def supports_async_decode_prepare(self) -> bool:
-        return self.execution_role in ("decode", "mixed") and self.num_speculative_tokens == 0
+        if self.execution_role not in ("decode", "mixed"):
+            return False
+        if self.num_speculative_tokens == 0:
+            return True
+        return self.tp_size == 1 and self.engram_storage == "device"
 
     @property
     def supports_async_decode_reclaim(self) -> bool:
         return self.supports_async_decode_prepare
+
+    def prepared_decode_requires_token(self, prepared) -> bool:
+        if prepared is None:
+            return True
+        return bool(getattr(prepared, "requires_host_token", True))
+
+    def finalize_prefill(self, model, request_ids, token_ids, sampling_params=None) -> None:
+        runner = self._runners.get(model.config.model_id)
+        if runner is not None:
+            runner.finalize_prefill(request_ids, token_ids)
 
     def prepare_prefill(self, model, batch: PrefillBatch, *, buffer_slot: int):
         return self._runners[model.config.model_id].prepare_prefill(batch, buffer_slot=buffer_slot)
@@ -266,6 +291,8 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             raise RuntimeError("Prefill node received a Decode batch")
         runner = self._runners[model.config.model_id]
         if self.num_speculative_tokens > 0:
+            if getattr(runner, "fused_dspark", False):
+                return runner.run_prepared_decode(batch, buffer_slot=0)
             return runner.run_speculative_decode(batch)
         return runner.run_prepared_decode(batch, buffer_slot=0)
 

@@ -39,6 +39,7 @@ class ServingOptions:
     enable_prefix_caching: bool
     eplb: EplbConfig | None
     max_requests_explicit: bool = True
+    engram_storage: str = "host"
 
     def parallel_config(self, placement_mode: str, *, model_local_attention: bool = False) -> ParallelConfig:
         # DSpark and V4.1 manage attention DP/TP inside one EP-wide worker.

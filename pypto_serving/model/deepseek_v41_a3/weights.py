@@ -65,6 +65,8 @@ ENGRAM_K = (
     * V41_A3_DEFAULTS.engram_head_dim
 )
 KV_OUT = (V41_A3_DEFAULTS.hc_mult + 1) * V41_A3_DEFAULTS.hidden_size
+A3_EP_SIZE = 16  # DeepSeek-V4.1 A3 W8A8 currently supports EP=16 topologies (TP1/2/4).
+ENGRAM_SHARD_ROWS = (max(V41_A3_DEFAULTS.engram_num_embeddings) + A3_EP_SIZE - 1) // A3_EP_SIZE
 _DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16, "I8": torch.int8, "F8_E8M0": torch.uint8}
 
 
@@ -245,6 +247,86 @@ class Checkpoint:
         if len(payload) != expected_bytes:
             raise ValueError(f"truncated safetensors payload for {name}")
         return _decode_storage(torch.frombuffer(payload, dtype=dtype).reshape(shape), entry["dtype"])
+
+    def tensor_span(self, name: str) -> tuple[Path, int, tuple[int, ...], torch.dtype]:
+        """Return a validated payload span without mapping or copying its bytes.
+
+        Device-side Engram lookup exposes the checkpoint as a persistent host
+        communication window.  The window stream needs the file path and the
+        absolute payload offset, while ``tensor()`` would eagerly allocate the
+        full 384M-row table.
+        """
+        shard = self.weight_map[name]
+        path = self._path(shard)
+        descriptor = self.descriptor(name)
+        dtype = _DTYPES[descriptor["dtype"]]
+        shape = tuple(int(value) for value in descriptor["shape"])
+        start, end = descriptor["data_offsets"]
+        item_bytes = torch.empty((), dtype=dtype).element_size()
+        expected_bytes = math.prod(shape) * item_bytes
+        with path.open("rb") as file:
+            header_size = struct.unpack("<Q", file.read(8))[0]
+        file_size = path.stat().st_size
+        if (
+            start < 0
+            or end - start != expected_bytes
+            or 8 + header_size + end > file_size
+        ):
+            raise ValueError(f"invalid safetensors range for {name}")
+        return path, 8 + header_size + start, shape, dtype
+
+    def stream_upload_table(
+        self,
+        runtime,
+        name: str,
+        shards: list,
+        *,
+        chunk_rows: int = 2048,
+        expected_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        """Stream a 2D embedding table from safetensors to all ranks in bounded-RSS chunks."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        path, base_offset, shape, dtype = self.tensor_span(name)
+        if len(shape) != 2 or dtype != expected_dtype:
+            raise ValueError(f"unsupported embedding tensor layout for {name}: shape={shape} dtype={dtype}")
+        total_rows, cols = shape
+        row_bytes = cols * torch.empty((), dtype=dtype).element_size()
+        total_bytes = total_rows * row_bytes
+        for rank, shard in enumerate(shards):
+            if getattr(shard, "nbytes", total_bytes) != total_bytes:
+                raise ValueError(
+                    f"embedding shard {name}[{rank}] byte mismatch: dev={shard.nbytes} file={total_bytes}"
+                )
+        chunk_bytes = chunk_rows * row_bytes
+        buf = bytearray(min(chunk_bytes, total_bytes))
+        with path.open("rb") as file, ThreadPoolExecutor(
+            max_workers=min(len(shards), 16), thread_name_prefix="a3-embed-upload"
+        ) as pool:
+            file.seek(base_offset)
+            written = 0
+            while written < total_bytes:
+                to_read = min(len(buf), total_bytes - written)
+                view = memoryview(buf)[:to_read]
+                got = file.readinto(view)
+                if not got:
+                    raise ValueError(f"truncated safetensors payload for {name}")
+                chunk_tensor = torch.frombuffer(buf, dtype=torch.uint8, count=got)
+                dst_offset = written
+                futs = [
+                    pool.submit(
+                        runtime.copy_to,
+                        shard.data_ptr,
+                        chunk_tensor.data_ptr(),
+                        got,
+                        worker_id=rank,
+                        dst_offset=dst_offset,
+                    )
+                    for rank, shard in enumerate(shards)
+                ]
+                for fut in futs:
+                    fut.result()
+                written += got
 
     def tensor_rows(self, name: str, rows: torch.Tensor) -> torch.Tensor:
         """Read selected table rows via mmap without loading the full table."""
@@ -627,6 +709,273 @@ class ResidentWeights:
         vocab = dims.vocab_size // self.tp_size
         rows = torch.arange(lane * vocab, (lane + 1) * vocab)
         copy("lm_head_weight", checkpoint.tensor_rows("head.weight", rows))
+
+    def upload_all(
+        self,
+        runtime,
+        per_rank_handles: list[dict],
+        *,
+        layers=None,
+        max_workers: int = 16,
+    ) -> None:
+        """Upload all ranks reading and NZ-packing shared/TP-lane weights only once per lane."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if len(per_rank_handles) != self.ranks:
+            raise ValueError(f"expected {self.ranks} rank handle dicts, got {len(per_rank_handles)}")
+        checkpoint = self.checkpoint
+        dims = self.dims
+        total_layers = dims.num_hidden_layers
+        selected_layers = range(total_layers) if layers is None else sorted(set(layers))
+        if any(layer not in range(total_layers) for layer in selected_layers):
+            raise ValueError("resident weight layers must be in [0, 40)")
+        heads = dims.num_attention_heads // self.tp_size
+        groups = dims.o_groups // self.tp_size
+        all_ranks = list(range(self.ranks))
+        lane_ranks = {
+            lane: [rank for rank in all_ranks if rank % self.tp_size == lane]
+            for lane in range(self.tp_size)
+        }
+
+        with ThreadPoolExecutor(
+            max_workers=min(self.ranks, 16), thread_name_prefix="a3-weight-bcast"
+        ) as copy_pool:
+
+            def broadcast(
+                target: str,
+                data: torch.Tensor,
+                ranks: list[int],
+                slot: int = 0,
+                slots: int = 1,
+            ) -> None:
+                active = [rank for rank in ranks if target in per_rank_handles[rank]]
+                if not active:
+                    return
+                shape, dtype = self.tensor_layouts[target]
+                elements = math.prod(shape) // slots
+                if data.dtype != dtype:
+                    raise ValueError(
+                        f"checkpoint dtype mismatch for {target}: {data.dtype}, expected {dtype}"
+                    )
+                contiguous = data.contiguous()
+                if contiguous.numel() != elements:
+                    raise ValueError(
+                        f"checkpoint shape mismatch for {target}: {contiguous.shape}, expected {elements} elements"
+                    )
+                nbytes = contiguous.numel() * contiguous.element_size()
+                dst_offset = slot * elements * contiguous.element_size()
+                src_ptr = contiguous.data_ptr()
+                if len(active) == 1:
+                    rank = active[0]
+                    runtime.copy_to(
+                        per_rank_handles[rank][target].data_ptr,
+                        src_ptr,
+                        nbytes,
+                        dst_offset=dst_offset,
+                        worker_id=rank,
+                    )
+                    return
+                futures = [
+                    copy_pool.submit(
+                        runtime.copy_to,
+                        per_rank_handles[rank][target].data_ptr,
+                        src_ptr,
+                        nbytes,
+                        dst_offset=dst_offset,
+                        worker_id=rank,
+                    )
+                    for rank in active
+                ]
+                for fut in futures:
+                    fut.result()
+
+            def copy_one(rank: int, target: str, data: torch.Tensor, slot: int = 0, slots: int = 1) -> None:
+                if target not in per_rank_handles[rank]:
+                    return
+                shape, dtype = self.tensor_layouts[target]
+                elements = math.prod(shape) // slots
+                if data.dtype != dtype:
+                    raise ValueError(
+                        f"checkpoint dtype mismatch for {target}: {data.dtype}, expected {dtype}"
+                    )
+                contiguous = data.contiguous()
+                if contiguous.numel() != elements:
+                    raise ValueError(
+                        f"checkpoint shape mismatch for {target}: {contiguous.shape}, expected {elements} elements"
+                    )
+                runtime.copy_to(
+                    per_rank_handles[rank][target].data_ptr,
+                    contiguous.data_ptr(),
+                    contiguous.numel() * contiguous.element_size(),
+                    dst_offset=slot * elements * contiguous.element_size(),
+                    worker_id=rank,
+                )
+
+            # 1. Replicated global and per-TP-lane weights (read & pack once per lane).
+            broadcast("engram_rotation", checkpoint.rotation_blocks(), all_ranks)
+
+            def _upload_shared_layer(layer: int) -> None:
+                for target, suffix in self.input_projections:
+                    if target == "wq_b":
+                        for lane, ranks in lane_ranks.items():
+                            output_slice = slice(lane * heads * dims.head_dim, (lane + 1) * heads * dims.head_dim)
+                            weight, scale = self.projection(
+                                f"layers.{layer}.{suffix}", output_slice=output_slice
+                            )
+                            if scale is None:
+                                broadcast(target, pack_bf16_nz(weight), ranks, layer, total_layers)
+                            else:
+                                broadcast(target, pack_projection_int8_nz(weight), ranks, layer, total_layers)
+                                broadcast(target + "_scale", scale, ranks, layer, total_layers)
+                    else:
+                        weight, scale = self.projection(f"layers.{layer}.{suffix}")
+                        if scale is None:
+                            broadcast(target, pack_bf16_nz(weight), all_ranks, layer, total_layers)
+                        else:
+                            broadcast(target, pack_projection_int8_nz(weight), all_ranks, layer, total_layers)
+                            broadcast(target + "_scale", scale, all_ranks, layer, total_layers)
+                shared = f"layers.{layer}.ffn.shared_experts"
+                gate, gate_scale = self.projection(shared + ".w1", output_major=True)
+                up, up_scale = self.projection(shared + ".w3", output_major=True)
+                broadcast("shared_w13", pack_shared_gate_up(gate, up, dims), all_ranks, layer, total_layers)
+                broadcast("shared_w1_scale", gate_scale, all_ranks, layer, total_layers)
+                broadcast("shared_w3_scale", up_scale, all_ranks, layer, total_layers)
+                for target, suffix in self.layer_projections:
+                    value = checkpoint.tensor(f"layers.{layer}.{suffix}")
+                    if target in ("attn_sink", "correction_bias", "gate_weight") and value.dtype in (
+                        torch.bfloat16,
+                        torch.float32,
+                    ):
+                        value = value.float()
+                    if target == "attn_sink":
+                        for lane, ranks in lane_ranks.items():
+                            broadcast(
+                                target, value[lane * heads : (lane + 1) * heads], ranks, layer, total_layers
+                            )
+                    else:
+                        broadcast(target, value, all_ranks, layer, total_layers)
+                wo_a_full = checkpoint.tensor(f"layers.{layer}.attn.wo_a.weight").reshape(
+                    dims.o_groups, dims.o_lora_rank, -1
+                )
+                wo_b_full = checkpoint.tensor(f"layers.{layer}.attn.wo_b.weight")
+                width = groups * dims.o_lora_rank
+                for lane, ranks in lane_ranks.items():
+                    wo_a = wo_a_full[lane * groups : (lane + 1) * groups].transpose(-1, -2)
+                    broadcast("wo_a", pack_bf16_nz(wo_a), ranks, layer, total_layers)
+                    wo_b = wo_b_full[:, lane * width : (lane + 1) * width].t()
+                    broadcast("wo_b", pack_bf16_nz(wo_b), ranks, layer, total_layers)
+                    if layer < dims.swa_layer_count:
+                        broadcast("swa_wo_a", wo_a, ranks, layer, dims.swa_layer_count)
+                        broadcast("swa_wo_b", wo_b, ranks, layer, dims.swa_layer_count)
+
+            with ThreadPoolExecutor(
+                max_workers=min(4, max(1, len(selected_layers))), thread_name_prefix="a3-shared-layer"
+            ) as layer_pool:
+                for fut in [layer_pool.submit(_upload_shared_layer, layer) for layer in selected_layers]:
+                    fut.result()
+
+            for slot, layer in enumerate(dims.kv_source_layer_ids):
+                broadcast(
+                    "compressor_norm_weight",
+                    checkpoint.tensor(f"layers.{layer}.attn.compressor.norm.weight"),
+                    all_ranks,
+                    slot,
+                    len(dims.kv_source_layer_ids),
+                )
+            c2a = [source for source in dims.kv_source_layer_ids if dims.compress_ratios[source] == 2]
+            for slot, layer in enumerate(c2a):
+                for name in ("wkv", "wgate"):
+                    broadcast(
+                        "c2a_compressor_" + name,
+                        checkpoint.tensor(f"layers.{layer}.attn.compressor.{name}.weight").t(),
+                        all_ranks,
+                        slot,
+                        len(c2a),
+                    )
+            c1a_source = next(source for source in dims.kv_source_layer_ids if dims.compress_ratios[source] == 1)
+            broadcast(
+                "c1a_compressor_wkv",
+                checkpoint.tensor(f"layers.{c1a_source}.attn.compressor.wkv.weight").t(),
+                all_ranks,
+            )
+            for slot, layer in enumerate(dims.index_source_layer_ids):
+                prefix = f"layers.{layer}.attn.indexer."
+                weight, scale = self.projection(prefix + "wq_b")
+                broadcast("index_wq_b", weight, all_ranks, slot, len(dims.index_source_layer_ids))
+                broadcast("index_wq_b_scale", scale, all_ranks, slot, len(dims.index_source_layer_ids))
+                for target, suffix in (
+                    ("index_wk", "wk.weight"),
+                    ("index_norm_weight", "k_norm.weight"),
+                    ("index_weights_proj", "weights_proj.weight"),
+                ):
+                    name = prefix + suffix
+                    shape, dtype = self.tensor_layouts[target]
+                    if name not in checkpoint.weight_map and layer not in dims.kv_source_layer_ids:
+                        value = torch.zeros(math.prod(shape) // len(dims.index_source_layer_ids), dtype=dtype)
+                    else:
+                        value = checkpoint.tensor(name)
+                        if target in ("index_wk", "index_weights_proj"):
+                            value = value.t().contiguous()
+                    broadcast(target, value, all_ranks, slot, len(dims.index_source_layer_ids))
+            for slot, layer in enumerate(dims.engram_layer_ids):
+                prefix = f"layers.{layer}.engram."
+                engram_wkv = checkpoint.tensor(prefix + "wkv.weight").t()
+                broadcast("engram_wkv", pack_bf16_nz(engram_wkv), all_ranks, slot, 2)
+                gate = (
+                    checkpoint.tensor(prefix + "q_weight").float()
+                    * checkpoint.tensor(prefix + "k_weight").float()
+                )
+                broadcast("engram_weight", gate, all_ranks, slot, 2)
+            broadcast("final_norm_weight", checkpoint.tensor("norm.weight"), all_ranks)
+            vocab = dims.vocab_size // self.tp_size
+            for lane, ranks in lane_ranks.items():
+                rows = torch.arange(lane * vocab, (lane + 1) * vocab)
+                broadcast("lm_head_weight", checkpoint.tensor_rows("head.weight", rows), ranks)
+
+            # 2. EP-sharded routed experts (distinct per rank, uploaded concurrently).
+            def _upload_routed_rank(rank: int) -> None:
+                for layer in selected_layers:
+                    for local in range(self.local_experts):
+                        expert = rank * self.local_experts + local
+                        slot = layer * self.local_experts + local
+                        for projection in ("w1", "w2", "w3"):
+                            weight, scale = self.projection(
+                                f"layers.{layer}.ffn.experts.{expert}.{projection}",
+                                output_major=not self.packed_routed_weights,
+                            )
+                            if self.packed_routed_weights:
+                                weight = pack_projection_int8_nz(weight)
+                            copy_one(
+                                rank,
+                                "routed_" + projection,
+                                weight,
+                                slot,
+                                total_layers * self.local_experts,
+                            )
+                            copy_one(
+                                rank,
+                                "routed_" + projection + "_scale",
+                                scale,
+                                slot,
+                                total_layers * self.local_experts,
+                            )
+
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, self.ranks), thread_name_prefix="a3-routed-upload"
+            ) as routed_pool:
+                for fut in [routed_pool.submit(_upload_routed_rank, rank) for rank in all_ranks]:
+                    fut.result()
+
+    def upload_embedding(
+        self,
+        runtime,
+        shards: list,
+        *,
+        name: str = "embed.weight",
+        chunk_rows: int = 2048,
+    ) -> None:
+        """Stream-upload a replicated BF16 embedding table to all EP ranks."""
+        self.checkpoint.stream_upload_table(runtime, name, shards, chunk_rows=chunk_rows)
 
     def lookup_rows(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Read rotated BF16 checkpoint embedding rows."""
