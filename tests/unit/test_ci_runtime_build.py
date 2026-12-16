@@ -33,6 +33,7 @@ EXPECTED = {
     ("ci.yml", "unit-tests"): "a2a3",
     ("ci.yml", "v41-a5-smoke"): "a5",
     ("daily_ci.yml", "dspark-performance"): "a2a3",
+    ("daily_ci.yml", "qwen-performance"): "a2a3",
     ("daily_v41_a5.yml", "v41-performance"): "a5",
 }
 CALLERS = {
@@ -246,6 +247,37 @@ def test_qwen_diagnostics_preserve_test_exit_status(tmp_path, test_status, snaps
     assert f"--junitxml={diagnostics}/results.xml" in args
     assert (diagnostics / "pytest.log").is_file()
     assert (diagnostics / "ascend").is_dir()
+
+
+@pytest.mark.parametrize("limits,status", [("", 0), ('{"TMR": 44, "HBG": 45}', 17)])
+def test_daily_qwen_task_forwards_limits_and_exit_status(tmp_path, limits, status):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/daily_ci.yml").read_text())
+    steps = workflow["jobs"]["qwen-performance"]["steps"]
+    benchmark = next(step for step in steps if step.get("id") == "benchmark")
+    checkout = tmp_path / "qwen-checkout"
+    checkout.mkdir()
+    (checkout / "activate.sh").write_text("")
+    # Exercise both shell boundaries without accessing a device or starting a server.
+    stubs = '''
+task-submit() {
+    [[ "$1 $2 $3 $4" == "--device auto --device-num 1" ]] || return 2
+    bash -ec "${!#}"
+}
+python() {
+    [[ "$1" == scripts/daily_qwen_perf.py && "$2" == --model && "$3" == "$PYPTO_QWEN3_MODEL_DIR" ]] || return 3
+    [[ "$4" == --limits && "$5" == "$LIMITS" && "$6" == --output-dir && "$7" == qwen-results-123-2 ]] || return 4
+    [[ "$PYPTO_LIB_ROOT" == "$PWD/pypto-lib" ]] || return 5
+    return "$TASK_STATUS"
+}
+export -f python
+'''
+    result = subprocess.run(
+        ["bash", "-ec", stubs + benchmark["run"]], timeout=15,
+        env={"PATH": os.defpath, "GITHUB_WORKSPACE": str(tmp_path), "PYPTO_SRC": "compiler dir",
+             "PYPTO_QWEN3_MODEL_DIR": "model dir", "LIMITS": limits, "TASK_STATUS": str(status),
+             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"},
+    )
+    assert result.returncode == status
 
 
 @pytest.mark.parametrize("task_status", [0, 1])
