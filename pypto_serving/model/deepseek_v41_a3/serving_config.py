@@ -117,8 +117,13 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         ),
     )
     parallel = options.parallel_config("overlapped", model_local_attention=True)
-    # Speculative decode runs synchronously via run_decode; Prefill stays async even with tail capture.
-    async_scheduling = spec_tokens == 0 or options.pd_role == "prefill"
+    # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1 device-Engram fused DSpark.
+    fused_dspark_async = (
+        spec_tokens == DSPARK_SPEC_TOKENS
+        and options.tp_size == 1
+        and options.engram_storage == "device"
+    )
+    async_scheduling = spec_tokens == 0 or options.pd_role == "prefill" or fused_dspark_async
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV41A3Executor",
         parallel=parallel,
@@ -137,6 +142,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         ),
         executor_kwargs={
             "prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role in (None, "prefill")),
+            "engram_storage": options.engram_storage,
             "tp_size": options.tp_size,
             "dp_size": options.dp_size,
             "ep_size": options.ep_size,
