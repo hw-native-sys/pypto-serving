@@ -14,6 +14,7 @@ Set PYPTO_QWEN38_MODEL_DIR to the checkpoint and run through task-submit.
 
 import asyncio
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -62,15 +63,25 @@ def greedy_config(*, stream=False):
     return GenerateConfig(max_new_tokens=MAX_NEW_TOKENS, temperature=0.0, stream=stream)
 
 
-def test_qwen38_output_matches_expected_tokens():
-    async def run():
-        engine = make_qwen38_engine()
-        await engine.start()
+@contextmanager
+def running_qwen38_engine():
+    engine = make_qwen38_engine()
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(engine.start())
         try:
-            return await engine.generate_result(PROMPT, greedy_config())
+            yield engine, loop.run_until_complete
         finally:
-            await engine.stop()
+            loop.run_until_complete(engine.stop())
+    finally:
+        loop.close()
 
-    result = asyncio.run(run())
+
+def assert_greedy_output(engine, run):
+    result = run(engine.generate_result(PROMPT, greedy_config()))
     assert result.token_ids == EXPECTED_TOKEN_IDS, result
     assert result.finish_reason == "length", result
+
+
+def test_qwen38_output_matches_expected_tokens(qwen38_engine):
+    assert_greedy_output(*qwen38_engine)

@@ -135,6 +135,7 @@ def test_qwen38_generation_publishes_and_reuses_ready(tmp_path):
 if __name__ in ("__main__", "__mp_main__"):
     _install_worker_checks()
     if __name__ == "__main__":
-        from tests.test_qwen38_accuracy import test_qwen38_output_matches_expected_tokens
+        from tests.test_qwen38_accuracy import assert_greedy_output, running_qwen38_engine
 
-        test_qwen38_output_matches_expected_tokens()
+        with running_qwen38_engine() as running:
+            assert_greedy_output(*running)

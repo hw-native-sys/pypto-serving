@@ -19,7 +19,6 @@ from tests.test_qwen38_accuracy import (
     PREFILL_TOKENS,
     PROMPT,
     greedy_config,
-    make_qwen38_engine,
 )
 
 
@@ -45,8 +44,8 @@ async def _assert_stream_tokens(engine, prompt, expected_token_ids):
 
 
 @pytest.fixture(scope="module")
-def serving():
-    engine = make_qwen38_engine()
+def serving(qwen38_engine):
+    engine, run = qwen38_engine
     assert engine.config.resolve_async_scheduling()
     schedule_events = []
     schedule = engine.scheduler.schedule
@@ -62,15 +61,7 @@ def serving():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(engine.scheduler, "schedule", record_schedule)
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(engine.start())
-            try:
-                yield engine, loop.run_until_complete, schedule_events
-            finally:
-                loop.run_until_complete(engine.stop())
-        finally:
-            loop.close()
+        yield engine, run, schedule_events
 
 
 def test_qwen38_concurrent_decode(serving):
