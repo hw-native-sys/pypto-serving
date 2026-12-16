@@ -33,9 +33,10 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node, decode
+from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+                       NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
-from .service import ExecutionError, NodeUnavailable, Service
+from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
 
 
@@ -120,6 +121,7 @@ class Server(ServingServer):
     def _register_exception_handlers(self):
         super()._register_exception_handlers()
         self.app.add_exception_handler(NodeUnavailable, self.unavailable)
+        self.app.add_exception_handler(RequestCancelled, self.cancelled)
         self.app.add_exception_handler(ExecutionError, self.execution_error)
         self.app.add_exception_handler(CapacityExhausted, self.capacity_exhausted)
 
@@ -132,7 +134,11 @@ class Server(ServingServer):
 
     @staticmethod
     async def unavailable(request, exc):
-        return JSONResponse(dict(object="error", code="pd_node_unavailable", message=str(exc)), status_code=503)
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=503)
+
+    @staticmethod
+    async def cancelled(request, exc):
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=499)
 
     @staticmethod
     async def execution_error(request, exc):
@@ -215,7 +221,7 @@ class Server(ServingServer):
             if entry.error is not None:
                 raise entry.error
             if entry.cancelled:
-                raise ValueError("request cancelled")
+                raise RequestCancelled("request cancelled")
             continuation = entry.continuation
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
@@ -240,7 +246,8 @@ class Server(ServingServer):
                 async for chunk in iterator:
                     yield chunk
         except Exception as exc:
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
+            kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
+            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
             yield "data: [DONE]\n\n"
 
 

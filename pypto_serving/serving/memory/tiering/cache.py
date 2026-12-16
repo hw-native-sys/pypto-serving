@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 _OFFLOADED = (Page, FilePage)
 
 
+class RestoreCancelled(ValueError):
+    """This waiter stopped waiting, independently of the shared LOAD."""
+
+
 @dataclass
 class RestorePins:
     snapshot: object
@@ -86,7 +90,7 @@ class TieredCache:
         try:
             while True:
                 if cancelled():
-                    raise ValueError("request cancelled during cache restore")
+                    raise RestoreCancelled("request cancelled during cache restore")
                 ready, destination = self.prepare(
                     request, hashes, tokens, maximum=maximum, groups=groups, partitions=partitions,
                     allocation_tokens=tokens if self.cache.enable_dplb else None)
@@ -97,7 +101,7 @@ class TieredCache:
                 if pending.remaining:
                     await pending.changed.wait()
                 if self.pending.get(request) is not pending:
-                    raise ValueError("request cancelled during cache restore")
+                    raise RestoreCancelled("request cancelled during cache restore")
         except BaseException:
             self.cancel(request)
             raise

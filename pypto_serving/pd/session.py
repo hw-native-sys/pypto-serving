@@ -12,7 +12,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from .protocol import CapacityExhausted, receive, send
+from .protocol import CapacityExhausted, NodeUnavailable, RequestCancelled, receive, send
 
 
 class Session:
@@ -37,9 +37,16 @@ class Session:
                 if future is None or future.done():
                     raise ValueError("unexpected control reply")
                 if "error" in reply:
-                    error = (CapacityExhausted(reply["error"], stage=reply.get("stage"))
-                             if reply.get("code") == "capacity_exhausted" else RuntimeError(reply["error"]))
-                    future.set_exception(error)
+                    code = reply.get("code")
+                    if code == "capacity_exhausted":
+                        failure = CapacityExhausted(reply["error"], stage=reply.get("stage"))
+                    elif code == RequestCancelled.code:
+                        failure = RequestCancelled(reply["error"])
+                    elif code == NodeUnavailable.code:
+                        failure = NodeUnavailable(reply["error"])
+                    else:
+                        failure = RuntimeError(reply["error"])
+                    future.set_exception(failure)
                 else:
                     future.set_result(reply["result"])
         except (Exception, asyncio.CancelledError) as exc:

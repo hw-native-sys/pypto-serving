@@ -32,7 +32,9 @@ from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, 
 from pypto_serving.pd.a5_owner import source_data_pids
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import plan_chunk
-from pypto_serving.pd.protocol import Binding, CapacityExhausted, Continuation, Copy, Node, Placement, Topology, digest
+from pypto_serving.pd.protocol import (
+    Binding, CapacityExhausted, Continuation, Copy, Node, Placement, RequestCancelled, Topology, digest,
+)
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Region, TransferError
 from pypto_serving.pd.worker import Services, WorkerSettings
@@ -336,7 +338,7 @@ def test_v41_pd_waits_for_complete_history(role, source, monkeypatch):
             assert entry.reservation is None
             await service.abort(other, stopped=True)
         elif source == "cancel":
-            with pytest.raises(ValueError, match="cancelled"):
+            with pytest.raises(RequestCancelled, match="cancelled"):
                 await reserve
             service.worker.assert_not_called()
         else:
