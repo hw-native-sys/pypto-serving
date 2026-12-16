@@ -24,6 +24,7 @@ call sites.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Union
 
 import msgspec
@@ -66,6 +67,16 @@ class NewRequestData(msgspec.Struct):
     initial_output_token_ids: tuple[int, ...] = ()
     # A successor may use the device result only when Host cannot replace it.
     allow_token_feedback: bool = False
+    # Authoritative prefill length (prompt + replayed committed tokens). When set,
+    # prompt_token_ids can stay empty (or carry only a prefix-cache slice) so
+    # registration stays O(1) over IPC when prefix tokens are not needed.
+    num_prompt_tokens: int | None = None
+
+    @property
+    def prompt_length(self) -> int:
+        if self.num_prompt_tokens is not None:
+            return self.num_prompt_tokens
+        return len(self.prompt_token_ids)
 
 
 class PrefillRequest(msgspec.Struct):
@@ -78,8 +89,10 @@ class PrefillRequest(msgspec.Struct):
     num_computed_tokens: int
     # KV-cache block table for this request (may grow step-over-step).
     block_ids: list[int]
-    # Model-specific grouped cache tables and their stable rank partition.
-    block_ids_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
+    # Model-specific grouped cache tables (resolved worker-side to immutable tuples).
+    block_ids_by_group: dict[str, Sequence[int]] = msgspec.field(default_factory=dict)
+    # Append-only per-group page deltas relative to the worker's cached table.
+    block_ids_delta_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
     cache_partition: int | None = None
     # Absolute logical page -> retained physical page, only for entry history.
     read_block_ids_by_group: dict[str, dict[int, int]] = msgspec.field(default_factory=dict)
@@ -106,8 +119,10 @@ class DecodeRequest(msgspec.Struct):
     seq_len: int
     # Full KV block table for this request.
     block_ids: list[int]
-    # Model-specific grouped cache tables and their stable rank partition.
-    block_ids_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
+    # Model-specific grouped cache tables (resolved worker-side to immutable tuples).
+    block_ids_by_group: dict[str, Sequence[int]] = msgspec.field(default_factory=dict)
+    # Append-only per-group page deltas relative to the worker's cached table.
+    block_ids_delta_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
     cache_partition: int | None = None
 
 

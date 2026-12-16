@@ -132,6 +132,7 @@ class GroupCheckpointWriter:
                     owned[slot] = block
                     manager._release_group_blocks(pool, partition, (previous,))
                 tables[name] = [pool.local_block_id(block) for block in owned]
+                pool.request_local_ids[request] = list(tables[name])
             return CheckpointWritePlan(partition, tuple(sorted(records)),
                                        original, publications, records, snapshot)
         finally:
