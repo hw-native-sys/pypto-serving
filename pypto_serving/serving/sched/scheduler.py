@@ -210,6 +210,18 @@ class Request:
             return self.prompt_token_ids + self.output_token_ids[:self.num_replay_tokens]
         return self.prompt_token_ids
 
+    def prefill_token_slice(self, start: int, stop: int) -> list[int]:
+        """Return ``prefill_token_ids[start:stop]`` without concatenating the full prompt."""
+        if not self.num_replay_tokens:
+            return list(self.prompt_token_ids[start:stop])
+        prompt_len = len(self.prompt_token_ids)
+        if stop <= prompt_len:
+            return list(self.prompt_token_ids[start:stop])
+        replay_end = min(stop - prompt_len, self.num_replay_tokens)
+        if start >= prompt_len:
+            return list(self.output_token_ids[start - prompt_len : replay_end])
+        return list(self.prompt_token_ids[start:]) + list(self.output_token_ids[:replay_end])
+
     @property
     def num_tokens(self) -> int:
         # Placeholders count as (not-yet-materialised) output tokens so that
@@ -414,6 +426,7 @@ class Scheduler:
             output.finish_reason = finish.name
             self._free_request_blocks(request)
             self.running.remove(request)
+            self.requests.pop(request_id, None)
         return request, output
 
     def finish_prefilled_request(self, request_id: str) -> None:
@@ -426,6 +439,7 @@ class Scheduler:
         request.status = RequestStatus.FINISHED_PREFILL
         self._free_request_blocks(request)
         self.running = [item for item in self.running if item.request_id != request_id]
+        self.requests.pop(request_id, None)
 
     def hold_request(self, request_id: str) -> None:
         request = self.requests.get(request_id)
@@ -466,6 +480,7 @@ class Scheduler:
             return
         self._free_request_blocks(request)
         self.running = [r for r in self.running if r.request_id != request_id]
+        self.requests.pop(request_id, None)
 
     @property
     def num_waiting_reqs(self) -> int:
@@ -889,8 +904,12 @@ class Scheduler:
     def _record_waiting_group_prefix(self, request, match) -> None:
         cache = self.kv_cache_manager
         request.allocated_group_block_ids, hit, request.cache_partition = match
-        request.group_shared_prefix_boundary = cache.group_history_prefix_hit(
-            request.group_block_hashes, request.group_checkpoint_boundary,
+        request.group_shared_prefix_boundary = (
+            cache.group_history_prefix_hit(
+                request.group_block_hashes, request.group_checkpoint_boundary,
+            )
+            if cache.has_checkpoint_state_groups
+            else 0
         )
         request.num_group_blocks_cached = cache.published_group_block_counts(hit) if hit else {}
         request.num_computed_tokens = self._prefill_start(request, hit)
@@ -1303,7 +1322,7 @@ class Scheduler:
                     ))
 
         for req_id in finished_ids:
-            request = self.requests.get(req_id)
+            request = self.requests.pop(req_id, None)
             if request is not None:
                 self._free_request_blocks(request)
             self.running = [r for r in self.running if r.request_id != req_id]
