@@ -114,6 +114,59 @@ def test_v41_packed_history_and_owner_layout(ranks):
         backend.close()
 
 
+def test_v41_ddr_holds_fabric_lease_until_copy_owner_retires():
+    from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
+
+    endpoint, owner = Mock(), Mock()
+    offload = V41CacheOffload(None, (endpoint,), None, None, fabric_owners=(owner,))
+    worker = offload.worker = Mock()
+    worker._w.retain_service_buffer.return_value = ("ddr", None)
+    offload._register_shard("kv", 0, endpoint, Mock(nbytes=64))
+    endpoint.call.assert_called_once_with("register", ("kv", owner.describe.return_value, 64))
+    endpoint.stopped.value = False
+    offload.processes.append(Mock(exitcode=0))
+    with pytest.raises(RuntimeError, match="did not retire"):
+        offload.close()
+    worker._w.release_service_buffer.assert_not_called()
+    endpoint.stopped.value = True
+    offload.close()
+    worker._w.release_service_buffer.assert_called_once_with("ddr")
+
+
+@pytest.fixture
+def fabric_copy(monkeypatch):
+    from pypto_serving.serving.memory.tiering.simpler import NativeCopy
+
+    monkeypatch.setattr(ctypes, "CDLL", Mock())
+    monkeypatch.setattr(NativeCopy, "_call", Mock())
+    copy = NativeCopy(0)
+    copy.fabric = Mock()
+    return copy
+
+
+@pytest.mark.parametrize("extent", [64, 65])
+def test_ddr_fabric_mapping(fabric_copy, extent):
+    fabric_copy.fabric.import_region.return_value = (4096, 96, "mapping")
+    descriptor = dict(fabric=b"handle", offset=32)
+    if extent == 64:
+        fabric_copy.register("kv", descriptor, extent)
+        assert fabric_copy.regions["kv"][1:3] == (4128, 64)
+    else:
+        with pytest.raises(ValueError, match="exceeds"):
+            fabric_copy.register("kv", descriptor, extent)
+    fabric_copy.close()
+    fabric_copy.fabric.close_mapping.assert_called_once_with("mapping")
+
+
+def test_uncertain_fabric_import_poisons_copy(fabric_copy):
+    from pypto_serving.pd.transfer import TransferError
+
+    fabric_copy.fabric.import_region.side_effect = TransferError("rollback failed", uncertain=True)
+    with pytest.raises(TransferError):
+        fabric_copy.register("kv", dict(fabric=b"handle", offset=0), 64)
+    assert fabric_copy.poisoned
+
+
 @pytest.mark.parametrize("platform,windows,batch_copy",
                          [("a5", (None,), True), ("a5", (None, 128), False), ("a2a3", (None,), False)])
 def test_native_copy_defaults(monkeypatch, platform, windows, batch_copy):

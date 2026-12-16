@@ -124,6 +124,14 @@ class RequestSlice:
     def end(self):
         return self.start + len(self.token_ids)
 
+    @property
+    def starts_prefill(self):
+        return self.start == prefill_replay_start(self.shared_prefix_tokens)
+
+
+def prefill_replay_start(prefix_hit):
+    return max(0, prefix_hit - 128)
+
 
 @dataclass(frozen=True)
 class ForwardStep:
@@ -302,7 +310,7 @@ class RequestLedger:
         if self.poisoned or self.pending is not None:
             raise RuntimeError("cannot commit state on an unavailable V4.1 ledger")
         if (not owner.awaiting_import or len(tokens) != owner.prompt_length
-                or type(prefix_hit) is not int or prefix_hit != 0
+                or type(prefix_hit) is not int or not 0 <= prefix_hit <= owner.prompt_length or prefix_hit % 128
                 or not self.sliding_groups <= pages.keys()
                 or any(not ids or any(type(page) is not int or page < 0 for page in ids)
                        for ids in pages.values())):
@@ -312,6 +320,7 @@ class RequestLedger:
         self._validate_page_ownership((span,))
         self._index_update_owner(request, owner, owner.length, owner.pages, owner.prompt_length, pages)
         owner.pages = pages
+        owner.shared_prefix_tokens = prefix_hit
         owner.length = owner.prompt_length
         owner.awaiting_import = False
 
@@ -636,7 +645,7 @@ class RequestLedger:
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
             if owner is None:
-                if start != max(0, shared - 128):
+                if start != prefill_replay_start(shared):
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
                 if not available[partition]:
                     raise ValueError("compressor state slot capacity exhausted")
