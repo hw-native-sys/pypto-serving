@@ -29,7 +29,10 @@ from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpar
 from pypto_serving.pd.config import Config, Endpoint
 from pypto_serving.pd.integration import Application, Chunk
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
-from pypto_serving.pd.protocol import DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract, Copy, Node, Placement, Plan, Topology, digest
+from pypto_serving.pd.protocol import (
+    DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract,
+    Copy, Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, digest,
+)
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -350,6 +353,76 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
+def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+    async def run():
+        s, p, d = service()
+        s.node, s.role, s.adapter = p, "prefill", Mock()
+        s.config = replace(s.config, handoff_timeout=.02)
+        entry = s.register_http(Binding.create(p, d, {}), {})
+        stopped = asyncio.Event()
+        operations = []
+
+        async def rpc(operation, payload):
+            operations.append(operation)
+            if operation == "begin":
+                if stage == "decode_begin":
+                    await asyncio.Event().wait()
+                return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
+            assert operation == "abort" and payload["stopped"]
+            return {}
+
+        @asynccontextmanager
+        async def use(*args):
+            yield SimpleNamespace(call=rpc, geometry=())
+
+        async def restore(*args, **kwargs):
+            await stopped.wait()
+            yield None
+
+        monkeypatch.setattr(s.peers, "use", use)
+        s.core.add_request = Mock(side_effect=restore)
+        s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
+        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        assert operations == ["begin", "abort"]
+        assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
+        assert stopped.is_set() and not s.pins.active and not s.requests
+
+    asyncio.run(run())
+
+
+def test_explicit_abort_survives_control_and_http_without_poisoning_the_session():
+    from pypto_serving.pd.integration import Server
+
+    async def run():
+        receiver, p, d = service()
+        sender = service()[0]
+        registry = dict(geometry=[], topology=msgspec.to_builtins(p.topology))
+        receiver.registry = sender.registry = registry
+        sender.node = msgspec.structs.replace(p, registry=digest(registry))
+        receiver.node = msgspec.structs.replace(d, registry=digest(registry))
+        receiver.control = AsyncMock(side_effect=[RequestCancelled("abort"), NodeUnavailable("gated"), {}])
+        sender.worker = AsyncMock()
+        async with await asyncio.start_server(receiver._accept, "127.0.0.1", 0) as server:
+            endpoint = replace(sender.config.decode[0], host="127.0.0.1", control_port=server.sockets[0].getsockname()[1])
+            sender.config = replace(sender.config, decode=(endpoint,))
+            session = await sender.connect(receiver.node)
+            try:
+                with pytest.raises(RequestCancelled) as aborted:
+                    await session.call("begin", {})
+                response = await Server.cancelled(None, aborted.value)
+                assert response.status_code == 499 and msgspec.json.decode(response.body)["code"] == "request_cancelled"
+                with pytest.raises(NodeUnavailable):
+                    await session.call("begin", {})
+                assert await session.call("begin", {}) == {}
+            finally:
+                await session.close()
+
+    asyncio.run(run())
+
+
 def test_active_handoff_capacity_uses_the_retryable_error():
     s, p, d = service()
     s.config = replace(s.config, capacity=1)
@@ -431,6 +504,7 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
         entry.pending = Plan(binding, "continuation", 0, 0, 128, True, ((0, 0),), (), ((0, "kv"),))
         entry.pending_digest = digest(entry.pending)
         s.fail(entry, TransferError("native result unknown", uncertain=True))
+        s.fail(entry, RequestCancelled("late cancellation"))
         await s.abort(entry)
         status = s.status(binding.request)
         assert status["reservation"]["state"] == "QUARANTINED" and status["handoff"]["uncertain"]

@@ -382,7 +382,7 @@ def test_async_shared_restore_cancel_and_unknown(outcome):
 @pytest.mark.parametrize('v41', [False, True], ids=['v4', 'v41'])
 def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
     from pypto_serving.pd.adapter import DeepSeekDSpark
-    from pypto_serving.pd.protocol import Binding, Continuation
+    from pypto_serving.pd.protocol import Binding, Continuation, RequestCancelled
     from tests.unit.pd.test_service import service, warm as warm_history
 
     async def run():
@@ -423,7 +423,7 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
         assert {name for _, name, _ in tier.loads} == set(history)
         if cancelled:
             await node.abort(entry, stopped=True)
-            with pytest.raises(ValueError, match='cancelled'):
+            with pytest.raises(RequestCancelled, match='cancelled'):
                 await task
         *early, last = backend.waiting
         done = dict(bytes=1, stopped=True, native_completed=True)
