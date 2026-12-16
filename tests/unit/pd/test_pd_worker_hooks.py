@@ -134,6 +134,7 @@ def test_worker_prefill_prefix_tokens_opt_in_and_async_prefill_loop():
         num_computed_tokens=3,
         prefix_cache_hit_tokens=4,
         block_ids=[0],
+        model_extension=b"model-prefill-metadata",
     )
     runtime_model = SimpleNamespace(runtime=SimpleNamespace(device="cpu"))
 
@@ -141,6 +142,7 @@ def test_worker_prefill_prefix_tokens_opt_in_and_async_prefill_loop():
     worker.executor = SimpleNamespace(supports_device_embedding=True)
     batch_default = worker._make_prefill_batch([pr], runtime_model)
     assert batch_default.prefix_token_ids == {}
+    assert batch_default.model_extensions == {"r1": b"model-prefill-metadata"}
 
     # Opt-in executor receives exact prefix tokens up to num_computed_tokens.
     worker.executor = SimpleNamespace(
@@ -149,6 +151,7 @@ def test_worker_prefill_prefix_tokens_opt_in_and_async_prefill_loop():
     )
     batch_opt_in = worker._make_prefill_batch([pr], runtime_model)
     assert batch_opt_in.prefix_token_ids == {"r1": (10, 20, 30)}
+    assert batch_opt_in.model_extensions == {"r1": b"model-prefill-metadata"}
 
     # Prefill-only async reclaim executor enters _pipelined_busy_loop.
     pipelined_called = []

@@ -50,6 +50,21 @@ def _reshaped_column_groups(name: str, weight: torch.Tensor, groups: int) -> tor
     return weight.reshape(rows, groups, cols // groups).permute(1, 0, 2).contiguous()
 
 
+def orient_layer_weight(rule: LayerWeightRule, tensor: torch.Tensor) -> torch.Tensor:
+    """Apply the kernel's orientation before dtype conversion, sharding or NZ packing."""
+    if rule.reshape_groups is not None:
+        tensor = _reshaped_groups(rule.name, tensor, rule.reshape_groups)
+    if rule.column_reshape_groups is not None:
+        tensor = _reshaped_column_groups(rule.name, tensor, rule.column_reshape_groups)
+    if rule.transpose:
+        tensor = tensor.transpose(0, 1)
+    if rule.flatten_to_row:
+        # reshape, not view: a gamma is 1-D contiguous today, but reshape also handles a
+        # non-contiguous source instead of raising.
+        tensor = tensor.reshape(1, -1)
+    return tensor
+
+
 def pack_layer(
     rules: Sequence[LayerRule],
     raw: Mapping[str, torch.Tensor],
@@ -158,16 +173,7 @@ def pack_layer(
             tensor = raw[source_name]
         except KeyError as exc:
             raise KeyError(missing_source_error.format(name=source_name)) from exc
-        if rule.reshape_groups is not None:
-            tensor = _reshaped_groups(rule.name, tensor, rule.reshape_groups)
-        if rule.column_reshape_groups is not None:
-            tensor = _reshaped_column_groups(rule.name, tensor, rule.column_reshape_groups)
-        if rule.transpose:
-            tensor = tensor.transpose(0, 1)
-        if rule.flatten_to_row:
-            # reshape, not view: a gamma is 1-D contiguous today, but reshape also handles a
-            # non-contiguous source instead of raising.
-            tensor = tensor.reshape(1, -1)
+        tensor = orient_layer_weight(rule, tensor)
         if rule.pack_nz:
             if nz_pack is None:
                 raise ValueError(f"{rule.name} needs nz_pack but none was given")

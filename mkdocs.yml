@@ -110,6 +110,7 @@ nav:
           - V4.1 Optimization: models/deepseek-v4/v41-optimization.md
           - MTP Deployment: models/deepseek-v4/mtp.md
           - DSpark Deployment: models/deepseek-v4/dspark.md
+          - Lowlat Deployment: models/deepseek-v4/lowlat.md
           - DSpark Tool Constraints: models/deepseek-v4/tool-constraints.md
           - Internals:
               - MTP: models/deepseek-v4/mtp-internals.md
@@ -125,6 +126,7 @@ nav:
       - Feature Development: developer-guide/feature-development.md
       - V4.1 Cache Migration: developer-guide/v41-cache-migration.md
       - Model Integration: developer-guide/model-integration.md
+      - Lowlat Model Integration: developer-guide/lowlat-model-unification.md
       - Weight Staging: developer-guide/weight-staging.md
       - V4.1 Engram and Decode Optimization: developer-guide/v41-engram-decode-optimization.md
       - JIT Cache: developer-guide/jit-cache.md
