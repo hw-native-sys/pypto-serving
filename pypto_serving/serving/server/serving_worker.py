@@ -665,10 +665,10 @@ class WorkerProcess:
                             logger.exception(
                                 "Worker deferred release cleanup after decode dispatch failure failed"
                             )
-                    result = self._step_failure(exc, cmd.step_id)
-                    if cleanup_fatal is not None and not result.executor_fatal:
-                        self._step_failure(cleanup_fatal, cmd.step_id)
-                        result = replace(result, executor_fatal=True)
+                    if cleanup_fatal is not None and not isinstance(exc, ExecutorFatalError):
+                        result = self._step_failure(cleanup_fatal, cmd.step_id)
+                    else:
+                        result = self._step_failure(exc, cmd.step_id)
                     output_work_queue.put(
                         _CompletedStepOutput(
                             result,
@@ -696,6 +696,7 @@ class WorkerProcess:
         slot_ownership: list[threading.Semaphore],
     ) -> None:
         """Reclaim completed outputs and publish StepResults in dispatch order."""
+        deferred_release_errors: dict[int, Exception] = {}
         while True:
             work = output_work_queue.get()
             if isinstance(work, ShutdownCommand):
@@ -736,6 +737,7 @@ class WorkerProcess:
                     self._eplb_reclaim_error = str(exc)
                     if isinstance(exc, ExecutorFatalError):
                         self._executor_fatal_error = str(exc)
+                    deferred_release_errors[work.step_id] = exc
                 continue
             if isinstance(work, _CompletedStepOutput):
                 result = work.result
@@ -745,6 +747,11 @@ class WorkerProcess:
                     result = self._reclaim_pending_decode(work)
                 finally:
                     self._finish_pending_decode_reclaims(work.scheduled)
+                release_exc = deferred_release_errors.pop(work.cmd.step_id, None)
+                if release_exc is not None:
+                    release_failure = self._step_failure(release_exc, work.cmd.step_id)
+                    if (release_failure.executor_fatal and not result.executor_fatal) or not result.error:
+                        result = release_failure
                 buffer_slot = work.buffer_slot
                 if result.error:
                     self._eplb_reclaim_error = result.error
