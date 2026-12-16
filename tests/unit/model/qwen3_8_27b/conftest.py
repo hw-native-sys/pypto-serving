@@ -6,13 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Checkpoint-shaped fixtures shared by the Qwen3.8-27B host-side tests.
-
-Both the loader tests and the executor test need the published ``config.json`` body, and
-both the weight-spec test and the executor test need a layer tensor small enough that a
-64-layer stack fits in host memory. Keeping them here means a checkpoint contract change
-is edited once instead of drifting between files.
-"""
+"""Checkpoint-shaped fixtures for the Qwen3.8-27B loader and weight-spec tests."""
 
 import pytest
 import torch
