@@ -910,6 +910,18 @@ def test_full_admission_pool_keeps_overlapping_native_request_bound(monkeypatch)
     assert admission.policy.registry.find("session-a") is None
 
 
+def test_full_admission_pool_keeps_same_program_waiters_in_order(monkeypatch) -> None:
+    admission = _admission(num_blocks=8, block_size=128, config=SchedulerConfig(max_seq_len=4096))
+    monkeypatch.setattr("pypto_serving.serving.agent_scheduling.admission.MAX_RETAINED_REQUESTS", 1)
+    first = Request("first", list(range(1800)), max_new_tokens=1)
+    second = Request("second", [1, 2], max_new_tokens=1)
+
+    assert not admission.arrive(first, "session-a")
+    assert not admission.arrive(second, "session-a")
+    assert admission.retained_request_ids == ("first", "second")
+    assert not admission.native.waiting
+
+
 def test_prefix_ownership_is_captured_before_each_request_acquires_references():
     admission = _admission()
     manager, native = admission.kv_cache_manager, admission.native

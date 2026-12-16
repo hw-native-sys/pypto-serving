@@ -46,6 +46,7 @@ def _require_blocking_parent(parent: str | None, blocking: bool | None, error: s
 
 
 _CONTEXT_LIMIT = 16 * 1024
+_IDENTIFIER_LIMIT = 128
 # The generated form uses a reserved separator when either component contains a colon.
 AGENT_SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]*(?:~[A-Za-z0-9._:-]+)?$"
 _CLIENT_HEADERS = {
@@ -193,12 +194,15 @@ def _text(data: dict, *fields: str) -> str | None:
 
 def _identifier(value: object, name: str, *, required_in: str | None = None) -> str:
     if type(value) is int:
-        return str(value)
+        value = str(value)
     if type(value) is str:
-        trimmed = value.strip()
-        if trimmed:
-            return trimmed
-        raise MetadataError(f"{name} must not be empty")
+        if not value:
+            raise MetadataError(f"{name} must not be empty")
+        if len(value) > _IDENTIFIER_LIMIT:
+            raise MetadataError(f"{name} must not exceed {_IDENTIFIER_LIMIT} characters")
+        if any(char.isspace() for char in value):
+            raise MetadataError(f"{name} must not contain whitespace")
+        return value
     if value is None and required_in is not None:
         raise MetadataError(f"{required_in}.{name} is required")
     raise MetadataError(f"{name} must be a string-compatible identifier")

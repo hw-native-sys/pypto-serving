@@ -317,6 +317,35 @@ def test_invalid_agent_identity_is_rejected_before_generation(client, engine, me
     assert engine.calls == []
 
 
+@pytest.mark.parametrize("field", ["task_id", "parent_program_id"])
+@pytest.mark.parametrize("value", [
+    "bad value",
+    "x" * 129,
+    pytest.param(10**128, id="129-digit-integer"),
+    pytest.param(-(10**127), id="129-character-negative-integer"),
+])
+def test_canonical_context_validates_all_identity_fields(client, engine, field, value):
+    context = {"program_id": "run-123:worker", "task_id": "run-123", "agent_id": "worker"}
+    context[field] = value
+    response = _chat(client, vllm_xargs={"agentic_context": context})
+    assert response.status_code == 422
+    assert field in response.json()["detail"]
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize("field", ["task_id", "parent_program_id"])
+@pytest.mark.parametrize("value", [
+    pytest.param(10**127, id="128-digit-integer"),
+    pytest.param(-(10**126), id="128-character-negative-integer"),
+])
+def test_canonical_context_accepts_integer_identifiers_at_length_limit(client, engine, field, value):
+    context = {"program_id": "run-123:worker", field: value}
+    response = _chat(client, vllm_xargs={"agentic_context": context})
+    assert response.status_code == 200
+    identity = engine.calls[0][2]["agent_identity"]
+    assert getattr(identity, field) == str(value)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("finish_reason, mode, tool_calls, expected", [
     ("FINISHED_EOS", "explicit", (), None),
