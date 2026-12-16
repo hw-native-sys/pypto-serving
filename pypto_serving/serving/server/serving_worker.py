@@ -1372,6 +1372,10 @@ class WorkerProcess:
                         else prefill_result.logits
                     )
                     params = self._sampling_params(pr.request_id)
+                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
+                    allowed_bitmask = self._host_constraint_bitmask(
+                        constraint_state, prefill_result, allow_device_greedy_sampling,
+                    )
                     token_id = self._sample_result_row(
                         prefill_result,
                         logits,
@@ -1380,9 +1384,9 @@ class WorkerProcess:
                         i,
                         allow_device_greedy_sampling,
                         allow_device_topk_sampling=allow_device_topk_sampling,
+                        allowed_token_bitmask=allowed_bitmask,
                     )
                     new_tokens[pr.request_id] = [token_id]
-                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
                     if constraint_state is not None:
                         constraint_state.accept((token_id,))
                     self._accept_output_tokens(pr.request_id, 1)
@@ -1643,6 +1647,10 @@ class WorkerProcess:
                     else decode_result.logits
                 )
             params = self._sampling_params(dr.request_id)
+            constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
+            allowed_bitmask = self._host_constraint_bitmask(
+                constraint_state, decode_result, allow_device_greedy_sampling,
+            )
             token_id = self._sample_result_row(
                 decode_result,
                 logits,
@@ -1651,9 +1659,9 @@ class WorkerProcess:
                 i,
                 allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
+                allowed_token_bitmask=allowed_bitmask,
             )
             new_tokens[dr.request_id] = [token_id]
-            constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
             if constraint_state is not None:
                 constraint_state.accept((token_id,))
             self._accept_output_tokens(dr.request_id, 1)
@@ -1676,6 +1684,19 @@ class WorkerProcess:
         if callable(close):
             close()
 
+    @staticmethod
+    def _host_constraint_bitmask(
+        constraint_state: ConstraintState | None,
+        result,
+        allow_device_sampled: bool,
+    ):
+        if constraint_state is None:
+            return None
+        if allow_device_sampled and getattr(result, "sampled_token_ids", None) is not None:
+            return None
+        _, rows = constraint_state.plan_draft_rows(())
+        return rows[0]
+
     def _sample_result_row(
         self,
         result,
@@ -1685,6 +1706,8 @@ class WorkerProcess:
         row_idx: int,
         allow_device_sampled: bool,
         allow_device_topk_sampling: bool,
+        *,
+        allowed_token_bitmask=None,
     ) -> int:
         """Return a sampled token from executor output, falling back to host sampling."""
         sampled = getattr(result, "sampled_token_ids", None)
@@ -1705,6 +1728,10 @@ class WorkerProcess:
             )
         if logits is None or logits.numel() == 0:
             raise ValueError("host sampling requires logits when device sampling is unavailable")
+        if allowed_token_bitmask is not None:
+            return self.sampler.sample(
+                logits, params, request_id, allowed_token_bitmask=allowed_token_bitmask,
+            )
         return self.sampler.sample(logits, params, request_id)
 
     def _accept_output_tokens(self, request_id: str, count: int) -> None:
@@ -1766,6 +1793,9 @@ class WorkerProcess:
         max_device_topk = self.executor.device_topk_sampling_k
         if self._needs_host_stop_token_mask(scheduled, phase):
             return False
+        constraints = getattr(self, "_constraint_states", {})
+        if any(item.request_id in constraints for item in scheduled):
+            return False
         cached_requests = [self._req_cache[item.request_id] for item in scheduled]
         return (
             max_device_topk > 0
@@ -1786,9 +1816,13 @@ class WorkerProcess:
         if self._needs_host_stop_token_mask(scheduled, phase):
             return False
         capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
+        constraints = getattr(self, "_constraint_states", {})
+        if capabilities.constraint_mode != "device" and any(
+            item.request_id in constraints for item in scheduled
+        ):
+            return False
         if capabilities.top_p_on_device:
-            constraints = getattr(self, "_constraint_states", {})
-            return all(item.request_id not in constraints for item in scheduled)
+            return True
         requests = [self._req_cache[item.request_id] for item in scheduled]
         return all(
             request.temperature <= 0.0

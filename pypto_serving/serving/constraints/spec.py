@@ -21,17 +21,22 @@ class ConstraintSpec:
 
     provider_id: str
     format_id: str
-    tools: tuple[dict[str, Any], ...]
-    tool_choice: str | dict[str, Any]
-    reasoning: bool
+    tools: tuple[dict[str, Any], ...] = ()
+    tool_choice: str | dict[str, Any] = "none"
+    reasoning: bool = False
     parallel_tool_calls: bool = True
+    response_format: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if not self.provider_id or not self.format_id or not self.tools:
-            raise ValueError("active constraints require provider, format, and tools")
+        if not self.provider_id or not self.format_id:
+            raise ValueError("active constraints require provider and format")
+        if self.tools and self.response_format is not None:
+            raise ValueError("cannot combine tool constraints with response_format")
+        if not self.tools and self.response_format is None:
+            raise ValueError("active constraints require tools or response_format")
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "provider_id": self.provider_id,
             "format_id": self.format_id,
             "tools": list(self.tools),
@@ -39,14 +44,18 @@ class ConstraintSpec:
             "reasoning": self.reasoning,
             "parallel_tool_calls": self.parallel_tool_calls,
         }
+        if self.response_format is not None:
+            payload["response_format"] = self.response_format
+        return payload
 
     @classmethod
     def from_wire(cls, value: dict[str, Any]) -> "ConstraintSpec":
         return cls(
             provider_id=value["provider_id"],
             format_id=value["format_id"],
-            tools=tuple(value["tools"]),
-            tool_choice=value["tool_choice"],
+            tools=tuple(value.get("tools") or ()),
+            tool_choice=value.get("tool_choice", "none"),
             reasoning=value["reasoning"],
             parallel_tool_calls=value.get("parallel_tool_calls", True),
+            response_format=value.get("response_format"),
         )
