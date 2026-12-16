@@ -384,6 +384,8 @@ class AgentReplicaScheduler(Generic[RetainedRequestT]):
         already_waiting = not created and self._first_waiting_id(session.ref) is not None
         self._record_arrival(session, created, request_id, prompt_tokens, retained_request)
         if native_fallback:
+            if already_waiting:
+                return False
             self.admit_native_fallback(request_id, reason="native_queue_full")
         elif already_waiting:
             return False
