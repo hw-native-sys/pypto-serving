@@ -666,7 +666,7 @@ class PrefillForwardSegment:
             self.close()
             raise
 
-    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None):
+    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
         meta = self.metadata if metadata is None else metadata
         arguments = dict(self.arguments)
         if meta is not self.metadata:
@@ -689,6 +689,8 @@ class PrefillForwardSegment:
             arguments.update(sampling_inputs)
         if logits is not None and "logits" in self.param_names:
             arguments["logits"] = logits
+        if sampled_ids is not None and "sampled_ids" in self.param_names:
+            arguments["sampled_ids"] = sampled_ids
         return arguments
 
     def run(self, *, metadata=None, sampling_inputs=None, logits=None):
@@ -710,7 +712,7 @@ class PrefillForwardSegment:
                 raise
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
 
-    def submit(self, *, metadata=None, sampling_inputs=None, logits=None):
+    def submit(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
         """Submit one full-graph prefill run asynchronously without blocking."""
         with profile_span('v41.PrefillForwardSegment.submit', cat='v41.host', level='verbose'):
             if self.failed:
@@ -719,7 +721,8 @@ class PrefillForwardSegment:
                 raise RuntimeError("full prefill requires a persistent worker")
             try:
                 arguments = self._build_arguments(
-                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
+                    metadata=metadata, sampling_inputs=sampling_inputs,
+                    logits=logits, sampled_ids=sampled_ids,
                 )
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
@@ -1207,6 +1210,7 @@ class V41ResidentResources:
         self._dspark_decode_arg_cache_key = None
         self._owned = []
         self._step = None
+        self._active_prefill_steps = {}
         self._output_rows = None
         self._group_counts = None
         self._prefill_fwd = None
@@ -1848,10 +1852,18 @@ class V41ResidentResources:
 
     def begin_step(
         self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False,
-        engram_commits=None,
+        engram_commits=None, allow_pipelined_prefill: bool = False,
     ):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
-            if self.closed or self._step is not None:
+            active_prefills = getattr(self, "_active_prefill_steps", None)
+            if active_prefills is None:
+                active_prefills = {}
+                self._active_prefill_steps = active_prefills
+            if allow_pipelined_prefill:
+                if (self.closed or self._step is not None
+                        or step.phase != "prefill" or prefill_slot in active_prefills):
+                    raise RuntimeError("V4.1 worker is closed or prefill slot is already active")
+            elif self.closed or self._step is not None or active_prefills:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
             if step.phase == "prefill" and self._prefill_binding[0] is not None:
                 self._activate_prefill()
@@ -1889,6 +1901,12 @@ class V41ResidentResources:
                     else:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
+                if allow_pipelined_prefill:
+                    slot_sampled = host.fields.get("full_sampled_ids")
+                    if slot_sampled is not None:
+                        slot_sampled.fill_(-1)
+                    active_prefills[prefill_slot] = step
+                    return state
                 ends = [0] * host.topology.dp
                 last_rows = []
                 for request in step.requests:
@@ -1931,24 +1949,41 @@ class V41ResidentResources:
 
     def submit_prefill_fwd(self, step, *, buffer_slot: int = 0):
         """Submit one pre-staged full-graph prefill run asynchronously."""
-        if (self.closed or step is not self._step or step.phase != "prefill"
+        active_prefills = getattr(self, "_active_prefill_steps", {})
+        pipelined = active_prefills.get(buffer_slot) is step
+        if (self.closed or (step is not self._step and not pipelined) or step.phase != "prefill"
                 or self._prefill_fwd is None):
             raise ValueError("full prefill submit requires an active prefill step")
         slot_meta = self.prefill_host_slot(buffer_slot)
         logits_buffer = getattr(self.final, "device_logits", None)
         if logits_buffer is None:
             self.final.host.logits.zero_()
-        handle = self._prefill_fwd.submit(
-            metadata=slot_meta, sampling_inputs=None, logits=logits_buffer,
-        )
+        sampled_ids = slot_meta.fields.get("full_sampled_ids") if pipelined else None
+        submit_kwargs = {
+            "metadata": slot_meta,
+            "sampling_inputs": None,
+            "logits": logits_buffer,
+        }
+        if sampled_ids is not None:
+            submit_kwargs["sampled_ids"] = sampled_ids
+        handle = self._prefill_fwd.submit(**submit_kwargs)
         try:
             self._record_first_dispatch("prefill")
         except Exception:
             _LOG.debug("Ignoring first-dispatch log error after prefill submit", exc_info=True)
         return handle
 
-    def clear_active_step(self):
+    def clear_active_step(self, *, prefill_slot: int | None = None):
+        active_prefills = getattr(self, "_active_prefill_steps", None)
+        if prefill_slot is not None:
+            if active_prefills is not None:
+                active_prefills.pop(prefill_slot, None)
+            if self._step is not None and getattr(self, "_active_prefill_slot", 0) == prefill_slot:
+                self._step = self._group_counts = self._output_rows = None
+            return
         self._step = self._group_counts = self._output_rows = None
+        if active_prefills is not None:
+            active_prefills.clear()
 
     def _record_first_dispatch(self, phase):
         if phase not in self._first_dispatches:
