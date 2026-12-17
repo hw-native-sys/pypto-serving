@@ -61,7 +61,8 @@ jobs:
           printf -v model '%q' "$PYPTO_QWEN3_MODEL_DIR"
           printf -v limits '%q' "$LIMITS"
           printf -v source_q '%q' "$PYPTO_SRC"
-          run_cmd="cd $checkout && source activate.sh && PYTHONPATH=$checkout PYPTO_LIB_ROOT=$checkout/pypto-lib"
+          run_cmd="cd $checkout && source activate.sh"
+          run_cmd+=' && PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" PYPTO_LIB_ROOT="$PWD/pypto-lib"'
           run_cmd+=" PYPTO_SRC=$source_q PYPTO_LOG_LEVEL=error PYPTO_RUNTIME_LOG=error"
           run_cmd+=" python scripts/daily_qwen_perf.py --model $model --limits $limits"
           run_cmd+=" --output-dir qwen-results-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

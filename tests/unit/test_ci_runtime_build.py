@@ -256,17 +256,18 @@ def test_daily_qwen_task_forwards_limits_and_exit_status(tmp_path, limits, statu
     benchmark = next(step for step in steps if step.get("id") == "benchmark")
     checkout = tmp_path / "qwen-checkout"
     checkout.mkdir()
-    (checkout / "activate.sh").write_text("")
+    (checkout / "activate.sh").write_text('export PYTHONPATH="${STAGE:-runner}/job:ptoas site"\n')
     # Exercise both shell boundaries without accessing a device or starting a server.
     stubs = '''
 task-submit() {
     [[ "$1 $2 $3 $4" == "--device auto --device-num 1" ]] || return 2
-    bash -ec "${!#}"
+    STAGE=task bash -ec "${!#}"
 }
 python() {
     [[ "$1" == scripts/daily_qwen_perf.py && "$2" == --model && "$3" == "$PYPTO_QWEN3_MODEL_DIR" ]] || return 3
     [[ "$4" == --limits && "$5" == "$LIMITS" && "$6" == --output-dir && "$7" == qwen-results-123-2 ]] || return 4
     [[ "$PYPTO_LIB_ROOT" == "$PWD/pypto-lib" ]] || return 5
+    [[ "$PYTHONPATH" == "$PWD:task/job:ptoas site" ]] || return 6
     return "$TASK_STATUS"
 }
 export -f python
