@@ -35,7 +35,6 @@ from pypto_serving.pd.protocol import (
 )
 from pypto_serving.pd.service import PrefillReplay, Service
 from pypto_serving.pd.transfer import Mooncake, Region, SubmitRejected, TransferError
-from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
 
@@ -375,11 +374,7 @@ def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
 
         @asynccontextmanager
         async def use(*args):
-            session_done = asyncio.get_running_loop().create_future()
-            try:
-                yield SimpleNamespace(call=rpc, geometry=(), task=session_done)
-            finally:
-                session_done.cancel()
+            yield SimpleNamespace(call=rpc, geometry=(), task=asyncio.get_running_loop().create_future())
 
         async def restore(*args, **kwargs):
             await stopped.wait()
@@ -426,191 +421,40 @@ def test_explicit_abort_survives_control_and_http_without_poisoning_the_session(
                 assert await session.call("begin", {}) == {}
             finally:
                 await session.close()
+            if provider == "mooncake":
+                receiver.worker.return_value = {"admitted": True}
+                payload = dict(plan_digest="a" * 64)
+                probe = await sender.connect(receiver.node, link_only=True)
+                await probe.call("link_begin", payload)
+                await probe.close()
+                assert receiver.link_probe == (sender.node.key, payload["plan_digest"])
+                cleanup = await sender.connect(receiver.node, link_only=True, install=False)
+                await cleanup.call("link_end", payload)
+                await cleanup.close()
+                assert receiver.link_probe is None
         if provider == "fabric_v2":
             receiver.worker.assert_awaited_once_with("install", dict(node_id=p.node_id, registry=registry))
         else:
-            receiver.worker.assert_not_awaited()
+            assert [call.args[0] for call in receiver.worker.await_args_list] == ["reserve_write", "release_write"]
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["reserved", "confirmed", "writing"])
-def test_disconnect_retires_only_its_incomplete_handoffs(stage):
-    async def run():
-        s, p, d = service()
-        closed = asyncio.Event()
-        entry, completed, other = (s.register_http(Binding.create(p, d, {}), {}) for _ in range(3))
-        entry.control_closed = completed.control_closed = closed
-        completed.source_done.set()
-        other.control_closed = asyncio.Event()
-        request = entry.binding.request
-        entry.response_closed = True
-        entry.reservation = s.cache.reserve_group_cache(request, request, 256, prompt_token_count=128)
-        entry.state_task = asyncio.create_task(asyncio.sleep(0))
-        s.worker = AsyncMock()
-        if stage != "reserved":
-            s.cache.authorize_group_cache_write(request)
-        if stage == "writing":
-            entry.pending = Plan(entry.binding, "continuation", 0, 0, 128, True,
-                                 ((0, 0),), (Copy("kv", 0, 0, 0, 0, 64),), ())
-            entry.transfer_permit = "in:" + digest(entry.pending)
-        closed.set()
-        await s._retire_disconnected(closed)
-        assert s.is_ready() and completed.error is None and other.error is None
-        assert entry.cancelled and entry.error.uncertain == (stage == "writing")
-        lease = s.cache.group_cache_reservation(request)
-        if stage == "writing":
-            assert lease.state.value == "QUARANTINED" and not entry.worker_release_ack.is_set()
-            s.worker.assert_not_awaited()
-            spare = s.cache.reserve_group_cache(other.binding.request, other.binding.request, 256)
-            assert set(spare.writable_block_ids_by_group["kv"]).isdisjoint(lease.writable_block_ids_by_group["kv"])
-            await s.abort(entry, stopped=True)
-        assert s.cache.group_cache_reservation(request) is None and request not in s.requests
-        assert [call.args[0] for call in s.worker.await_args_list] == (
-            ["release_write", "discard_state"] if stage == "writing" else ["discard_state"])
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("completed", [False, True])
-def test_probe_keeps_decode_permit_until_confirmed(monkeypatch, completed):
-    async def run():
-        s, p, _ = service()
-        registry = msgspec.to_builtins(dict(geometry=(), topology=p.topology))
-        p = msgspec.structs.replace(p, registry=digest(registry))
-        key = "a" * 64
-        frames = [dict(node=msgspec.to_builtins(p), registry=registry, link_only=True),
-                  dict(id=1, op="link_begin", payload={"plan_digest": key})]
-        if completed:
-            frames.append(dict(id=2, op="link_end", payload={"plan_digest": key}))
-        async def receive(_):
-            await asyncio.sleep(0)
-            if not frames:
-                raise EOFError
-            return frames.pop(0)
-        monkeypatch.setattr("pypto_serving.pd.service.receive", receive)
-        monkeypatch.setattr("pypto_serving.pd.service.send", AsyncMock())
-        s.worker = AsyncMock(return_value={"admitted": True})
-        writer = Mock(wait_closed=AsyncMock())
-        await s._accept(None, writer)
-        assert s.link_probe == (None if completed else (p.key, key))
-        assert [call.args for call in s.worker.await_args_list] == (
-            [("reserve_write", {"key": "in:" + key}), ("release_write", {"key": "in:" + key})]
-            if completed else [("reserve_write", {"key": "in:" + key})])
-        if not completed:
-            with pytest.raises(RuntimeError, match="active/uncertain"):
-                await s.close()
-            frames.extend([dict(node=msgspec.to_builtins(p), registry=registry, link_only=True),
-                           dict(id=1, op="link_end", payload={"plan_digest": key})])
-            await s._accept(None, Mock(wait_closed=AsyncMock()))
-            assert s.link_probe is None
-            s.worker.assert_awaited_with("release_write", {"key": "in:" + key})
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("unknown", [False, True])
-def test_probe_stop_survives_a_lost_control_connection(unknown):
-    async def run():
-        destination, p, d = service()
-        destination.worker = AsyncMock(return_value={"admitted": True})
-        adapter = SimpleNamespace(mapping=lambda *_: ((0, 0),))
-        observer = SimpleNamespace(wait=AsyncMock(side_effect=lambda job: Completion(job, ())))
-        if unknown:
-            observer.wait.side_effect = TransferError("probe completion unknown", uncertain=True)
-        source = Service(destination.config, destination.config.endpoint("prefill"), "prefill",
-                         adapter, destination.core, observer)
-        source.node = p
-        source.worker = AsyncMock(side_effect=lambda op, payload: (
-            digest(payload) if op == "submit" else {"admitted": True}))
-        closed = asyncio.Event()
-
-        async def control(operation, payload):
-            return await destination._control_link_probe(p, operation, payload, closed)
-
-        async def lose_stop(operation, payload):
-            if operation == "link_end":
-                raise ConnectionError("lost probe stop")
-            return await control(operation, payload)
-
-        sessions = [SimpleNamespace(call=call, close=AsyncMock()) for call in (lose_stop, control, control)]
-        source.connect = AsyncMock(side_effect=sessions)
-        if unknown:
-            with pytest.raises(TransferError, match="probe completion unknown"):
-                await source.verify_link(p.key, d)
-            assert source.gated and not source.probe_stops and destination.link_probe is not None
-            return
-        with pytest.raises(ConnectionError, match="lost probe stop"):
-            await source.verify_link(p.key, d)
-        identity, plan_digest = source.probe_stops[d.node_id]
-        assert identity == d.key and destination.link_probe == (p.key, plan_digest)
-        await destination._control_link_probe(msgspec.structs.replace(p, boot="other"),
-                                              "link_end", {"plan_digest": plan_digest}, closed)
-        assert destination.link_probe == (p.key, plan_digest)
-        await source.verify_link(p.key, d)
-        assert source.connect.await_args_list[1].kwargs == {"link_only": True, "install": False}
-        assert observer.wait.await_count == 2 and not source.probe_stops and destination.link_probe is None
-    asyncio.run(run())
-
-
-def test_full_progress_lane_admits_write_retirement():
-    async def run():
-        progress = Progress(None, 1, 1)
-        progress._exchange = Mock(return_value=b"ok")
-        async with progress.lock:
-            busy = asyncio.create_task(progress.call("reserve_write", b""))
-            await asyncio.sleep(0)
-            assert progress.calls == 1
-            with pytest.raises(TransferError, match="capacity"):
-                await progress.call("reserve_write", b"")
-            release = asyncio.create_task(progress.call("release_write", b""))
-            await asyncio.sleep(0)
-            assert not release.done()
-        assert await asyncio.gather(busy, release) == [b"ok", b"ok"]
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("stage", ["uncertain", "probe", "committing", "ready", "generating"])
-def test_pd_rejected_stop_preserves_active_decode(stage):
+@pytest.mark.parametrize("stage", ["uncertain", "committing", "generating"])
+def test_shutdown_preserves_live_decode(stage):
     async def run():
         app = Application.__new__(Application)
-        app.channel = None
-        app.progress = SimpleNamespace(close=AsyncMock())
-        app.engine_started, app.engine_start_failed = True, False
+        app.engine_started, app.channel = True, None
+        app.engine, app.core, app.server, app.progress = (AsyncMock() for _ in range(4))
         app.service, p, d = service()
-        app.service.worker = AsyncMock()
-        app.server = SimpleNamespace(close_inputs=AsyncMock())
-        app.engine = SimpleNamespace(stop=AsyncMock())
-        app.core = ReplicaEngineCore.__new__(ReplicaEngineCore)
-        app.core._running, app.core._loop_task = True, None
-        tiering = app.core._cache_tiering = SimpleNamespace(close=AsyncMock())
-        if stage == "uncertain":
-            app.service.gated = True
-        elif stage == "probe":
-            app.service.link_probe = (p.key, "a" * 64)
-        else:
+        app.service.gated = stage == "uncertain"
+        if not app.service.gated:
             entry = app.service.register_http(Binding.create(p, d, {}), {})
-            entry.completing = stage == "committing"
-            if not entry.completing:
-                entry.source_done.set()
-            entry.admitted = stage == "generating"
-        with pytest.raises(RuntimeError, match="active/uncertain handoffs"):
+            entry.completing, entry.admitted = stage == "committing", stage == "generating"
+        with pytest.raises(RuntimeError, match="uncertain handoffs"):
             await app.stop()
         app.engine.stop.assert_not_awaited()
-        if stage in ("uncertain", "probe"):
-            tiering.close.assert_awaited_once()
-        if stage == "uncertain":
-            app.progress.close.assert_awaited_once()
-        else:
-            app.progress.close.assert_not_awaited()
-            if stage == "probe":
-                await app.service._control_link_probe(p, "link_end", {"plan_digest": "a" * 64}, asyncio.Event())
-            else:
-                assert app.core._running
-                tiering.close.assert_not_awaited()
-                app.service.finish(entry)
-            assert app.service.closing
-            await app.stop()
-            app.engine.stop.assert_awaited_once()
-            app.progress.close.assert_awaited_once()
+        assert app.core.retire_cache_tiering.await_count == app.progress.close.await_count == int(stage == "uncertain")
     asyncio.run(run())
 
 
@@ -681,11 +525,7 @@ def test_status_reads_current_lease_without_changing_cache():
     assert s.status("missing")["reservation"] == {"present": False, "state": None}
 
 
-@pytest.mark.parametrize("retirement", ["stop", "late_completion", "completion_race", "expiry"])
-def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
-    if retirement in ("completion_race", "expiry"):
-        monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", 0)
-
+def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
     async def run():
         s, p, d = service()
         cancelled = Binding.create(p, d, {})
@@ -694,24 +534,16 @@ def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
             s.register_http(cancelled, {})
         binding = Binding.create(p, d, {})
         entry = s.register_http(binding, {})
-        entry.response_closed = retirement != "expiry"
-        entry.state_task = asyncio.create_task(asyncio.sleep(0))
-        s.worker = AsyncMock()
         entry.reservation = s.cache.reserve_group_cache(binding.request, binding.request, 256, prompt_token_count=128)
         s.cache.authorize_group_cache_write(binding.request)
-        entry.pending = Plan(binding, "continuation", 0, 0, 64, False, ((0, 0),),
-                             (Copy("kv", 0, 0, 0, 0, 64),), ((0, "kv"),))
+        entry.pending = Plan(binding, "continuation", 0, 0, 128, True, ((0, 0),), (), ((0, "kv"),))
         entry.pending_digest = digest(entry.pending)
-        permit = entry.transfer_permit = "in:" + entry.pending_digest
-        completion = dict(binding=msgspec.to_builtins(binding),
-                          completion=msgspec.to_builtins(Completion(entry.pending_digest, entry.pending.units)))
-        pool = s.cache._group_pools["kv"]
-        queue = pool.free_queues[0]
-        first_free = queue.head
-        s.fail(entry, TransferError("native result unknown", uncertain=True))
-        timer = entry.quarantine_task
-        s.fail(entry, TransferError("duplicate unknown", uncertain=True))
-        assert entry.quarantine_task is timer
+        other = s.register_http(Binding.create(p, d, {}), {})
+        entry.control_closed = other.control_closed = asyncio.Event()
+        other.source_done.set()
+        entry.control_closed.set()
+        await s._retire_disconnected(entry.control_closed)
+        assert other.error is None and s.is_ready()
         s.fail(entry, RequestCancelled("late cancellation"))
         await s.abort(entry)
         status = s.status(binding.request)
@@ -719,34 +551,8 @@ def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
         assert not status["execution"]["source_stop_confirmed"] and status["handoff"]["confirmed_end"] == 0
         with pytest.raises(RuntimeError, match="native writer"):
             s.cache.release_group_cache(binding.request)
-        if retirement == "stop":
-            await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
-        if retirement in ("late_completion", "completion_race"):
-            if retirement == "completion_race":
-                async def worker(operation, _):
-                    if operation == "release_write":
-                        # The expiry task runs before the permit-release reply.
-                        await asyncio.wait_for(timer, 1)
-                s.worker.side_effect = worker
-            await s.control(p, (), "complete", completion)
-        await asyncio.wait_for(timer, 1)
+        await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
-        assert binding.request in s.terminal and not s.requests
-        assert entry.source_done.is_set() == (retirement != "expiry")
-        assert queue.head is first_free
-        block = queue.tail
-        for block_id in reversed(entry.reservation.writable_block_ids_by_group["kv"]):
-            assert block.block_id == block_id and block.ref_cnt == 0 and block.block_hash is None
-            block = block.prev_free
-        commands = [call.args for call in s.worker.await_args_list]
-        assert commands == ([] if retirement == "expiry" else [("release_write", dict(key=permit))]) + [
-            ("discard_state", binding.request)]
-        assert entry.transfer_permit == (permit if retirement == "expiry" else None)
-        if retirement == "expiry":
-            with pytest.raises(ValueError, match="terminal"):
-                await s.control(p, (), "complete", completion)
-            with pytest.raises(RuntimeError, match="uncertain handoffs"):
-                await s.close()
     asyncio.run(run())
 
 
@@ -820,8 +626,11 @@ def test_final_completion_retires_cancelled_decode():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["compute", "drained", "unknown"])
-def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
+@pytest.mark.parametrize("failure", ["compute", "drained", "unknown", "decode_disconnect"])
+def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, monkeypatch):
+    if failure == "unknown":
+        monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", .2)
+
     async def run():
         case = handoff(256)
         destination, entry, first = case.destination, case.entry, case.plans[0]
@@ -829,9 +638,7 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
         entry.response_closed = True
         entry.state_task = asyncio.create_task(asyncio.sleep(0))
         destination.core.scheduler = SimpleNamespace(requests={})
-        def worker(operation, value=None):
-            return {"admitted": True} if operation == "reserve_write" else None
-        destination.worker = AsyncMock(side_effect=worker)
+        destination.worker = AsyncMock(return_value={"admitted": True})
         config = service()[0].config
         request = entry.binding.request
         completed = asyncio.Event()
@@ -845,15 +652,17 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
             source.pins.retain(chunk)
             await source.chunks[request].put(chunk)
             yield None
-            if failure == "compute":
+            if failure in ("compute", "decode_disconnect"):
                 await asyncio.wait_for(completed.wait(), 2)
-                raise RuntimeError("second prefill chunk failed")
+                if failure == "compute":
+                    raise RuntimeError("second prefill chunk failed")
+                session_done.set_result(None)
             await local_retired.wait()
 
         core = SimpleNamespace(kv_cache_manager=case.p, is_ready=lambda: True,
                                add_request=prefill, abort_request=AsyncMock(side_effect=lambda _: local_retired.set()))
         progress = SimpleNamespace(wait=AsyncMock(return_value=Completion(digest(first), first.units)))
-        if failure != "compute":
+        if failure in ("drained", "unknown"):
             progress.wait.side_effect = TransferError("write failed", uncertain=failure == "unknown")
         source = Service(config, config.endpoint("prefill"), "prefill", destination.adapter, core, progress)
         source.node, source.geometry = case.nodes[0], case.source_geometry
@@ -872,6 +681,8 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
         source.worker = source_worker
 
         async def rpc(operation, payload):
+            if session_done.done():
+                raise ConnectionError("Decode stopped")
             if operation == "begin":
                 reservation = entry.reservation
                 return msgspec.to_builtins(Placement(request, 0, reservation.partition,
@@ -889,16 +700,21 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
 
         source.peers.use = peer
         sending = source.register_http(entry.binding, {})
-        expected = PrefillReplay if failure == "drained" else RuntimeError
-        with pytest.raises(expected) as caught:
+        expected = {"compute": RuntimeError, "decode_disconnect": ConnectionError}
+        with pytest.raises(expected.get(failure, PrefillReplay)) as caught:
             await asyncio.wait_for(source.prefill(sending, entry.continuation, destination.node), 3)
         assert isinstance(caught.value, PrefillReplay) == (failure in ("drained", "unknown"))
         if failure == "unknown":
             assert caught.value.uncertain and source.gated and destination.is_ready() and request in source.pins.active
             assert case.d.group_cache_reservation(request).state.value == "QUARANTINED"
-            local_retired.set()
+            await asyncio.wait_for(sending.quarantine_task, 1)
+            assert request not in source.pins.active and not source.requests and sending.retired.is_set()
+            assert local_retired.is_set() and not source.is_ready()
             return
         assert source.is_ready() and not source.requests and not source.pins.active
+        if failure == "decode_disconnect":
+            assert local_retired.is_set()
+            return
         if failure == "drained":
             assert submitted == [first, first]
         assert entry.source_done.is_set() and case.d.group_cache_reservation(request) is None

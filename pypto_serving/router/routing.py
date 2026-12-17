@@ -414,6 +414,9 @@ class HealthMonitor:
                 raise
             except Exception:  # noqa: BLE001 - the poller must outlive one bad cycle
                 logger.exception("health poll cycle failed")
+            # wait_for can swallow cancellation when a probe finishes concurrently.
+            if self._task is not asyncio.current_task():
+                return
             await asyncio.sleep(self._config.health_interval_seconds)
 
     async def probe_once(self) -> None:

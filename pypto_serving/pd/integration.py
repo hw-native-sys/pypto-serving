@@ -277,7 +277,6 @@ class Application:
         scheduling, worker = self.adapter.prefill_options(engine_config) if role == "prefill" else ({}, {})
         self.config = config
         self.engine_started = False
-        self.engine_start_failed = False
         parent, channel = socket.socketpair()
         # One Prefill link check can share the independent transfer lane.
         transfer_capacity = config.capacity + int(role == "prefill" and supports_link_probe(config.provider))
@@ -354,10 +353,8 @@ class Application:
         return complete
 
     async def start(self):
-        self.engine_start_failed = True
         try:
             await self.engine.start()
-            self.engine_start_failed = False
             self.engine_started = True
             if self.channel is not None:
                 self.channel.close()
@@ -385,33 +382,32 @@ class Application:
             if self.progress is not None:
                 cleanup.push_async_callback(self.progress.close)
             cleanup.push_async_callback(self.server.close_inputs)
-            if self.engine_start_failed:
+            if not self.engine_started:
                 return
-            if self.engine_started:
-                try:
-                    await self.service.close()
-                except BaseException:
-                    decode_work = self.service.has_decode_work()
-                    if decode_work or self.service.link_probe is not None:
-                        # Preserve control while Decode serves or a probe stop can still arrive.
-                        cleanup.pop_all()
-                    if decode_work:
-                        raise
-                    # DDR can drain independently of the registered PD memory.
-                    try:
-                        await self.core.retire_cache_tiering()
-                    except Exception:
-                        logger.exception("DDR retirement incomplete during PD shutdown")
+            try:
+                await self.service.close()
+            except BaseException:
+                decode_work = self.service.has_decode_work()
+                if decode_work or self.service.link_probe is not None:
+                    # Preserve control while Decode serves or a probe stop can still arrive.
+                    cleanup.pop_all()
+                if decode_work:
                     raise
+                # DDR can drain independently of the registered PD memory.
+                try:
+                    await self.core.retire_cache_tiering()
+                except Exception:
+                    logger.exception("DDR retirement incomplete during PD shutdown")
+                raise
             if not await self.engine.stop():
                 raise RuntimeError("PD engine did not retire safely")
             self.engine_started = False
 
 
 def run(args, engine_config, generate):
-    import uvicorn
     from pypto_serving.tools.profile import configure_profiler
-    from pypto_serving.serving.utils.env import configure_runtime_logging, graceful_shutdown_timeout_seconds
+    from pypto_serving.serving.utils.env import configure_runtime_logging
+    from .shutdown import adopt_orphan_workers, serve
     from .transfer import provider_class
     from pypto_serving.model.tokenizer import load_tokenizer
     if args.prompt or not args.pd_config:
@@ -419,9 +415,8 @@ def run(args, engine_config, generate):
     config = Config.load(args.pd_config)
     if config.provider == "mooncake":
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-        if not hasattr(os, "pidfd_open"):
-            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
         check_buffer_exports()
+        adopt_orphan_workers()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()
@@ -431,5 +426,4 @@ def run(args, engine_config, generate):
         raise ValueError("HTTP --port must equal this node's configured port")
     application = Application(engine_config, config, args.pd_role, endpoint,
                               load_tokenizer(engine_config.model_dir), generate)
-    uvicorn.run(application.app, host=args.host, port=args.port,
-                timeout_graceful_shutdown=max(1, round(graceful_shutdown_timeout_seconds())))
+    serve(application, args.host, args.port)

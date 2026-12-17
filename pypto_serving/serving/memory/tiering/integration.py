@@ -181,11 +181,7 @@ class Session:
             if self._worker_started:
                 await asyncio.gather(*(asyncio.to_thread(owner.stop) for owner in self.owners
                                        if owner.started.value and not owner.stopped.value))
-            if self.file_owner is not None:
-                self.file_owner.parent.close()
-                self.file_owner.child.close()
-            self.pool.close()
-            self.copy_library.cleanup()
+            self.release_storage()
             return
         drained = False
         try:
@@ -212,12 +208,17 @@ class Session:
                     self.cache.tier.error = error
                     raise
                 logger.exception("DDR backend shutdown also failed; preserving the drain error")
-        if self.file_owner is not None:
-            self.file_owner.parent.close()
-        self.pool.close()
-        self.copy_library.cleanup()
+        self.release_storage()
         self.cache.tier.finish_close()
         self.core.kv_cache_manager.tiering = None
         if self.trace is not None:
             self.trace.emit("shutdown", resources_closed=True)
         logger.info("kv_offload_closed counters=%s", self.cache.tier.counters)
+
+    def release_storage(self):
+        """Release local backing only after the copy and file owners have exited."""
+        if self.file_owner is not None:
+            self.file_owner.parent.close()
+            self.file_owner.child.close()
+        self.pool.close()
+        self.copy_library.cleanup()
