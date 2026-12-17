@@ -69,18 +69,37 @@ from .topology import (
 )
 
 
+_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 8, 16)
+
+
+def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MAX_BATCH_PER_DP) -> int:
+    """Round per-DP decode request count up to a power-of-two bucket.
+
+    Rounding active DP ranks up to a shared power-of-two bucket keeps A5
+    Calendar PGO's (local_bs, group_max_bs) cache working set bounded while
+    unassigned rows stay inactive (slot_ids == -1).
+    """
+    if max_requests <= 0:
+        return 0
+    for bucket in _DSPARK_DECODE_REQUEST_BUCKETS:
+        if max_requests <= bucket:
+            return min(bucket, max_slots)
+    return max_slots
+
+
 def _select_disable_pgo_programs(programs, prefill_program):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
-    Dynamic serving hits frequent Calendar PGO cache misses and multi-second
-    phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
-    and risks cross-rank PGO ordering divergence (simpler#3567). Disable A5
-    Calendar PGO by default for all programs; allow opting decode PGO back in
-    via PYPTO_V41_ENABLE_DECODE_PGO=1 for fixed-shape A/B runs.
+    Prefill still sees dynamic outer-phase shapes and multi-second placement
+    stalls (simpler#3528, simpler#3592), so keep A5 Calendar PGO disabled for
+    prefill by default. Decode uses power-of-two request bucketing to keep its
+    Calendar PGO cache working set bounded, so enable A5 Calendar PGO for
+    decode by default; allow opting decode out via
+    PYPTO_V41_ENABLE_DECODE_PGO=0.
     """
-    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
-        return (prefill_program,) if prefill_program is not None else ()
-    return tuple(programs)
+    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "0":
+        return tuple(programs)
+    return (prefill_program,) if prefill_program is not None else ()
 
 
 def make_segment_worker(
@@ -1682,6 +1701,18 @@ class V41ResidentResources:
                         )
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
+            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", "nonempty")
+            if rows_by_rank and bucket_mode != "0":
+                max_slots = int(slot_buffers.slot_ids.shape[1])
+                bucket_reqs = _bucket_dspark_decode_requests(max(rows_by_rank.values()), max_slots)
+                bucket_tokens = bucket_reqs * DSPARK_ROWS_PER_REQUEST
+                if bucket_mode == "all":
+                    np_attn_tok[:] = bucket_tokens
+                    np_moe_tok[:] = bucket_tokens
+                else:
+                    for active_rank in rows_by_rank:
+                        np_attn_tok[active_rank] = bucket_tokens
+                        np_moe_tok[active_rank] = bucket_tokens
             self._stage_dspark_tables(
                 resources, batch, partitions, request_rows,
                 slot_buffers=slot_buffers, owner_slots=owner_slots,
