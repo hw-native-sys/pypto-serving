@@ -2274,6 +2274,19 @@ class A3ModelRunner:
         self, batch: DecodeBatch, prepared: PreparedFusedDSparkSlot
     ) -> PendingFusedDSpark:
         """Submit one non-blocking fused DSpark K=5 decode step in the 2-slot pipeline."""
+        if (
+            batch.request_ids
+            and (
+                not bool(batch.allow_device_greedy_sampling)
+                or bool(batch.stop_token_masks)
+                or bool(batch.constraint_states)
+                or any(not self._is_greedy_sampling_param(sp) for sp in batch.sampling_params)
+            )
+        ):
+            raise StaleDecodeMetadata(
+                f"Fused DSpark decode slot {prepared.buffer_slot} cannot serve late-bound "
+                "constrained, stop-masked, or non-greedy batch; re-prepare via fallback path."
+            )
         with profile_span("a3.dispatch_fused_dspark", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
             prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
@@ -2803,6 +2816,7 @@ class A3ModelRunner:
                 tables = {k: tuple(v) for k, v in raw_tables.items()}
                 sp = batch.sampling_params[row_idx] if row_idx < len(batch.sampling_params) else None
                 stop_mask = batch.stop_token_masks.get(rid)
+                constraint = batch.constraint_states.get(rid)
                 entry: dict[str, object] = {
                     "row_idx": row_idx,
                     "rid": rid,
@@ -2813,6 +2827,8 @@ class A3ModelRunner:
                     "tables": tables,
                     "sampling_params": sp,
                     "stop_mask": stop_mask,
+                    "constraint": constraint,
+                    "grammar_masks": None,
                     "drafts": [],
                 }
                 dp_entries[dp].append(entry)
@@ -2837,6 +2853,21 @@ class A3ModelRunner:
                     if wave_idx < len(items):
                         rid = items[wave_idx]["rid"]
                         items[wave_idx]["drafts"] = proposed[rid]
+
+            # Plan grammar masks against proposed drafts and truncate to the valid prefix.
+            for items in dp_entries.values():
+                for item in items:
+                    constraint = item["constraint"]
+                    if constraint is None:
+                        continue
+                    proposed_drafts = list(item["drafts"])
+                    valid, rows = constraint.plan_draft_rows(proposed_drafts)
+                    if not 0 <= valid <= len(proposed_drafts):
+                        raise ValueError("constraint provider returned an invalid draft prefix length")
+                    if rows.ndim != 2 or rows.shape[0] != valid + 1:
+                        raise ValueError(f"constraint provider returned invalid row masks {rows.shape}")
+                    item["drafts"] = proposed_drafts[:valid]
+                    item["grammar_masks"] = rows.copy()
 
             # Stage 2: Pack verify sub-waves per DP so total verify rows <= MAX_LOGIT_ROWS (16).
             dp_subwaves: dict[int, list[list[dict[str, object]]]] = {}
@@ -3131,6 +3162,7 @@ class A3ModelRunner:
                         target_logits,
                         sampling_params=item["sampling_params"],
                         stop_mask=item["stop_mask"],
+                        grammar_masks=item["grammar_masks"],
                         anchor_pos=anchor_pos,
                     )
                     row_idx = int(item["row_idx"])

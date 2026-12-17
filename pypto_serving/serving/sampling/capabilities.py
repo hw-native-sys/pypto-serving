@@ -42,7 +42,10 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
             supports_stochastic_speculation=num_speculative_tokens > 0,
             constraint_mode=(
                 "host"
-                if executor_cls == "PyptoDeepSeekV41Executor" and num_speculative_tokens == 0
+                if (
+                    executor_cls == "PyptoDeepSeekV41A3Executor"
+                    or num_speculative_tokens == 0
+                )
                 else "none"
             ),
         )

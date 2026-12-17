@@ -1053,7 +1053,15 @@ class WorkerProcess:
             if mask := self._stop_token_mask(request.request_id):
                 stop_masks[request.request_id] = mask
         if constraints or stop_masks or batch.constraint_states or batch.stop_token_masks:
-            batch = replace(batch, constraint_states=constraints, stop_token_masks=stop_masks)
+            capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
+            updates: dict[str, object] = {
+                "constraint_states": constraints,
+                "stop_token_masks": stop_masks,
+            }
+            if constraints and capabilities.constraint_mode != "device":
+                updates["allow_device_greedy_sampling"] = False
+                updates["allow_device_topk_sampling"] = False
+            batch = replace(batch, **updates)
         requires_token = (
             force_host_token
             or (batch.token_ids_from_predecessor and bool(constraints or stop_masks))
@@ -1878,6 +1886,14 @@ class WorkerProcess:
             for item in scheduled
         )
 
+    def _has_scheduled_constraints(self, scheduled: list) -> bool:
+        constraints = getattr(self, "_constraint_states", {})
+        return any(
+            item.request_id in constraints
+            or getattr(self._req_cache.get(item.request_id), "constraint_spec", None) is not None
+            for item in scheduled
+        )
+
     def _allow_device_topk_sampling(
         self, scheduled: list, *, phase: Literal["prefill", "decode"]
     ) -> bool:
@@ -1887,8 +1903,7 @@ class WorkerProcess:
         max_device_topk = self.executor.device_topk_sampling_k
         if self._needs_host_stop_token_mask(scheduled, phase):
             return False
-        constraints = getattr(self, "_constraint_states", {})
-        if any(item.request_id in constraints for item in scheduled):
+        if self._has_scheduled_constraints(scheduled):
             return False
         cached_requests = [self._req_cache[item.request_id] for item in scheduled]
         return (
@@ -1910,10 +1925,7 @@ class WorkerProcess:
         if self._needs_host_stop_token_mask(scheduled, phase):
             return False
         capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
-        constraints = getattr(self, "_constraint_states", {})
-        if capabilities.constraint_mode != "device" and any(
-            item.request_id in constraints for item in scheduled
-        ):
+        if capabilities.constraint_mode != "device" and self._has_scheduled_constraints(scheduled):
             return False
         if capabilities.top_p_on_device:
             return True

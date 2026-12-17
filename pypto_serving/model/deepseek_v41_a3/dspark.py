@@ -12,7 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
+
+from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 
 from .device_views import resident_graph_argument, slice_device_tensor
 from .weights import (
@@ -529,6 +532,54 @@ def build_l3_markov_ep16(dspark_markov_mod):
     return l3_markov_ep16
 
 
+def _row_forbidden_ids(stop_mask, offset: int) -> tuple[int, ...]:
+    if stop_mask is None:
+        return ()
+    legacy = getattr(stop_mask, "forbidden_ids", None)
+    if legacy:
+        return tuple(int(tid) for tid in legacy)
+    stop_ids = getattr(stop_mask, "stop_token_ids", None)
+    if stop_ids:
+        remaining = int(getattr(stop_mask, "remaining_tokens", 0))
+        return blocked_token_ids(tuple(stop_ids), remaining, offset)
+    return ()
+
+
+def _apply_grammar_and_stop_masks(
+    scores: torch.Tensor,
+    grammar_mask_row: np.ndarray | None,
+    row_forbidden: tuple[int, ...],
+) -> torch.Tensor:
+    """Apply packed int32 grammar bitmask and optional stop-token mask in place on cloned scores."""
+    allowed_mask: torch.Tensor | None = None
+    if grammar_mask_row is not None:
+        vocab_size = scores.numel()
+        expected_words = (vocab_size + 31) // 32
+        words = np.ascontiguousarray(grammar_mask_row, dtype=np.int32).reshape(-1)
+        if words.size < expected_words:
+            raise ValueError(
+                f"grammar bitmask has {words.size} words, expected at least {expected_words}"
+            )
+        if not bool((words[:expected_words] == -1).all()):
+            packed = words[:expected_words].view("<u4").view(np.uint8)
+            bits = np.unpackbits(packed, bitorder="little")[:vocab_size]
+            allowed_mask = torch.from_numpy(bits.astype(np.bool_, copy=False)).to(device=scores.device)
+            if not bool(allowed_mask.any()):
+                raise ValueError("grammar bitmask allows no tokens")
+            scores[~allowed_mask] = float("-inf")
+    if row_forbidden:
+        forbidden = [tid for tid in row_forbidden if 0 <= tid < scores.numel()]
+        if forbidden:
+            if allowed_mask is not None:
+                remaining = allowed_mask.clone()
+                remaining[forbidden] = False
+                if bool(remaining.any()):
+                    scores[forbidden] = float("-inf")
+            else:
+                scores[forbidden] = float("-inf")
+    return scores
+
+
 def _filtered_target_probs(
     logits: torch.Tensor,
     *,
@@ -536,11 +587,14 @@ def _filtered_target_probs(
     top_k: int | None = None,
     top_p: float = 1.0,
     stop_mask=None,
+    grammar_mask_row: np.ndarray | None = None,
+    offset: int = 0,
 ) -> torch.Tensor:
     """Compute filtered target probabilities on CPU FP32 for stochastic rejection sampling."""
     scores = logits.float().clone()
-    if stop_mask is not None and getattr(stop_mask, "forbidden_ids", None):
-        scores[list(stop_mask.forbidden_ids)] = float("-inf")
+    row_forbidden = _row_forbidden_ids(stop_mask, offset)
+    scores = _apply_grammar_and_stop_masks(scores, grammar_mask_row, row_forbidden)
+    masked_logits = scores
     if temperature <= 0.0:
         probs = torch.zeros_like(scores)
         probs[int(scores.argmax().item())] = 1.0
@@ -560,13 +614,14 @@ def _filtered_target_probs(
     total = float(probs.sum().item())
     if total <= 0.0 or not torch.isfinite(probs).all():
         probs = torch.zeros_like(scores)
-        probs[int(logits.float().argmax().item())] = 1.0
+        fallback = masked_logits if grammar_mask_row is not None else logits.float()
+        probs[int(fallback.argmax().item())] = 1.0
     return probs
 
 
 @dataclass(frozen=True)
 class VerifiedAcceptance:
-    """Result of verifying zero or five drafts for one request."""
+    """Result of verifying zero or up to five drafts for one request."""
 
     matched_drafts: int
     emitted_ids: tuple[int, ...]
@@ -580,22 +635,34 @@ def accept_verified_tokens(
     *,
     sampling_params=None,
     stop_mask=None,
+    grammar_masks: np.ndarray | None = None,
     anchor_pos: int = 0,
 ) -> VerifiedAcceptance:
     """Accept matching drafts plus one bonus token (greedy fast-path or lossless stochastic rejection)."""
-    if len(drafts) not in (0, DSPARK_SPEC_TOKENS):
-        raise ValueError(f"DSpark verification expects 0 or {DSPARK_SPEC_TOKENS} drafts, got {len(drafts)}")
+    if not 0 <= len(drafts) <= DSPARK_SPEC_TOKENS:
+        raise ValueError(
+            f"DSpark verification expects 0..{DSPARK_SPEC_TOKENS} drafts, got {len(drafts)}"
+        )
     if len(target_sampled_ids) != len(drafts) + 1:
         raise ValueError("target_sampled_ids must cover the anchor row plus each draft row")
+    if grammar_masks is not None and len(grammar_masks) != len(drafts) + 1:
+        raise ValueError("grammar_masks must cover the anchor row plus each draft row")
 
     temperature = float(getattr(sampling_params, "temperature", 0.0) or 0.0)
     top_k = getattr(sampling_params, "top_k", None)
     top_p = float(getattr(sampling_params, "top_p", 1.0) or 1.0)
     seed = getattr(sampling_params, "seed", None)
-    has_stop_mask = stop_mask is not None and bool(getattr(stop_mask, "forbidden_ids", None))
+    has_stop_mask = stop_mask is not None and (
+        bool(getattr(stop_mask, "forbidden_ids", None))
+        or (
+            bool(getattr(stop_mask, "stop_token_ids", None))
+            and int(getattr(stop_mask, "remaining_tokens", 0)) > 0
+        )
+    )
+    has_grammar_mask = grammar_masks is not None
 
     # Fast greedy path: exact match against device-sampled greedy target IDs.
-    if temperature <= 0.0 and not has_stop_mask:
+    if temperature <= 0.0 and not has_stop_mask and not has_grammar_mask:
         matched = 0
         while matched < len(drafts) and int(drafts[matched]) == int(target_sampled_ids[matched]):
             matched += 1
@@ -603,7 +670,9 @@ def accept_verified_tokens(
         return VerifiedAcceptance(matched_drafts=matched, emitted_ids=emitted, committed_rows=len(emitted))
 
     if target_logits is None:
-        raise ValueError("Stochastic or stop-masked DSpark verification requires host FP32 target logits")
+        raise ValueError(
+            "Stochastic, stop-masked, or constrained DSpark verification requires host FP32 target logits"
+        )
 
     generator = None
     if seed is not None:
@@ -616,7 +685,7 @@ def accept_verified_tokens(
     def _sample_from(probs: torch.Tensor) -> int:
         total = float(probs.sum().item())
         if total <= 0.0:
-            return int(target_sampled_ids[0])
+            return int(probs.argmax().item()) if has_grammar_mask else int(target_sampled_ids[0])
         return int(torch.multinomial(probs / total, 1, generator=generator).item())
 
     matched = 0
@@ -627,6 +696,8 @@ def accept_verified_tokens(
             top_k=top_k,
             top_p=top_p,
             stop_mask=stop_mask,
+            grammar_mask_row=grammar_masks[idx] if grammar_masks is not None else None,
+            offset=idx,
         )
         p_draft = float(p[draft_token].item())
         if _draw_uniform() < p_draft:
@@ -645,6 +716,8 @@ def accept_verified_tokens(
         top_k=top_k,
         top_p=top_p,
         stop_mask=stop_mask,
+        grammar_mask_row=grammar_masks[len(drafts)] if grammar_masks is not None else None,
+        offset=len(drafts),
     )
     bonus = _sample_from(p_bonus)
     emitted = tuple(int(t) for t in drafts) + (bonus,)
