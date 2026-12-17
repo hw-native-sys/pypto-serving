@@ -239,9 +239,9 @@ def test_partial_installation_stops_compute_and_new_dma_but_allows_confirmed_ret
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, expired):
-    if expired:
+@pytest.mark.parametrize("retire", ["stop", "late_stop", "close"])
+def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, retire):
+    if retire != "stop":
         monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", 0)
 
     async def run():
@@ -273,16 +273,15 @@ def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, expired):
             await control("abort", stopped=False)
             assert case.destination.cache.group_cache_reservation(plan.binding.request).state.value == "QUARANTINED"
             assert destination.gate.permits and not destination.gate.enter(0)
-            if expired:
+            if retire != "stop":
                 await asyncio.wait_for(case.entry.quarantine_task, 1)
-                assert destination.gate.permits == {"in:" + digest(plan)}
-                assert not destination.gate.enter(0)
-                replacement = "in:" + "0" * 64
-                assert destination.gate.reserve(replacement)
-                destination.gate.release(replacement)
+                assert not case.entry.source_done.is_set() and not destination.gate.enter(0)
+                assert case.destination.cache.group_cache_reservation(plan.binding.request) is None
+            if retire == "close":
+                await case.destination.close()
             else:
                 await control("abort", stopped=True)
-                assert not destination.gate.permits
+            assert not destination.gate.permits and not case.destination.expired_receives
             assert case.destination.cache.group_cache_reservation(plan.binding.request) is None
         finally:
             for observer in observers:
@@ -291,7 +290,6 @@ def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, expired):
             source.jobs.clear()
             source.gate.permits.clear()
             source.uncertain = False
-            destination.gate.permits.clear()
             for runtime in runtimes:
                 runtime.close()
     asyncio.run(run())
