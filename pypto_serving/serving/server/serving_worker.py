@@ -115,6 +115,15 @@ class _CompletedStepOutput:
 
 
 @dataclass(frozen=True)
+class _DeferredFinishedRelease:
+    """Finished-request release deferred onto the FIFO output lane during split decode."""
+
+    step_id: int
+    request_ids: tuple[str, ...]
+    expected_cache_entries: dict[str, object]
+
+
+@dataclass(frozen=True)
 class _DecodeCommandFailure:
     """Malformed input forwarded through the ordered device/output lanes."""
 
@@ -525,12 +534,15 @@ class WorkerProcess:
                 ))
                 continue
             try:
+                split_decode = self._can_split_decode_output(cmd, prepared)
+                defer_finished_release = self._can_defer_finished_release(cmd, prepared)
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
-                        and not self._can_split_decode_output(cmd, prepared)):
+                        and not split_decode):
                     with self._pending_decode_condition:
                         prior = list(self._pending_decode_request_counts)
                     self._wait_for_pending_decode_reclaims(prior)
-                self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                if not defer_finished_release:
+                    self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                 accepted_lengths = getattr(self, "_accepted_output_lengths", {})
                 # Both grammar and stop-token masks depend on committed output.
                 self._wait_for_pending_decode_reclaims(
@@ -545,8 +557,9 @@ class WorkerProcess:
                              ))
                     ]
                 )
-                self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                self._apply_command_lifecycle(cmd, release_cache_entries)
+                if not defer_finished_release:
+                    self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                    self._apply_command_lifecycle(cmd, release_cache_entries)
                 split_prefill = self._can_split_prefill_output(cmd, prepared)
                 if cmd.prefill_requests and wait_for_scratch is not None:
                     # The previous ticket knows the last device reader. Its Host
@@ -592,7 +605,7 @@ class WorkerProcess:
                         buffer_slot=prepared.buffer_slot,
                     ))
                 continue
-            if self._can_split_decode_output(cmd, prepared):
+            if split_decode:
                 assert prepared is not None and prepared.batch is not None
                 try:
                     if self.executor.prepared_decode_requires_token(prepared.prepared):
@@ -619,6 +632,17 @@ class WorkerProcess:
                             ticket = self.executor.prepare_decode(model, dispatch_batch, buffer_slot=prepared.buffer_slot)
                             pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, ticket)
                     self._track_pending_decode_requests(cmd.decode_requests)
+                    if defer_finished_release:
+                        # Enqueue ahead of this step's pending decode so FIFO
+                        # ordering guarantees older decodes/prefills have already
+                        # reclaimed while this new decode stays in flight.
+                        output_work_queue.put(
+                            _DeferredFinishedRelease(
+                                step_id=cmd.step_id,
+                                request_ids=tuple(cmd.finished_request_ids),
+                                expected_cache_entries=release_cache_entries,
+                            )
+                        )
                     output_work_queue.put(
                         _PendingDecodeOutput(
                             cmd=cmd,
@@ -631,9 +655,28 @@ class WorkerProcess:
                     )
                 except Exception as exc:
                     logger.error("Worker decode dispatch failed: %s", exc, exc_info=True)
+                    cleanup_fatal: ExecutorFatalError | None = None
+                    if defer_finished_release:
+                        try:
+                            self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                            self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                            self._apply_command_lifecycle(cmd, release_cache_entries)
+                        except ExecutorFatalError as cleanup_exc:
+                            logger.exception(
+                                "Worker deferred release cleanup after decode dispatch failure failed"
+                            )
+                            cleanup_fatal = cleanup_exc
+                        except Exception:
+                            logger.exception(
+                                "Worker deferred release cleanup after decode dispatch failure failed"
+                            )
+                    if cleanup_fatal is not None and not isinstance(exc, ExecutorFatalError):
+                        result = self._step_failure(cleanup_fatal, cmd.step_id)
+                    else:
+                        result = self._step_failure(exc, cmd.step_id)
                     output_work_queue.put(
                         _CompletedStepOutput(
-                            self._step_failure(exc, cmd.step_id),
+                            result,
                             buffer_slot=prepared.buffer_slot,
                         )
                     )
@@ -658,6 +701,7 @@ class WorkerProcess:
         slot_ownership: list[threading.Semaphore],
     ) -> None:
         """Reclaim completed outputs and publish StepResults in dispatch order."""
+        deferred_release_errors: dict[int, Exception] = {}
         while True:
             work = output_work_queue.get()
             if isinstance(work, ShutdownCommand):
@@ -681,6 +725,25 @@ class WorkerProcess:
                 finally:
                     work.completed.set()
                 continue
+            if isinstance(work, _DeferredFinishedRelease):
+                try:
+                    with profile_span(
+                        "WorkerProcess.release_finished",
+                        cat="worker",
+                        args={"step_id": work.step_id, "count": len(work.request_ids)},
+                    ):
+                        released = self._release_finished_request_state(
+                            list(work.request_ids),
+                            expected_cache_entries=work.expected_cache_entries,
+                        )
+                    self._publish_release(released, work.step_id)
+                except Exception as exc:
+                    logger.error("Worker deferred finished release failed: %s", exc, exc_info=True)
+                    self._eplb_reclaim_error = str(exc)
+                    if isinstance(exc, ExecutorFatalError):
+                        self._executor_fatal_error = str(exc)
+                    deferred_release_errors[work.step_id] = exc
+                continue
             if isinstance(work, _CompletedStepOutput):
                 result = work.result
                 buffer_slot = work.buffer_slot
@@ -689,6 +752,11 @@ class WorkerProcess:
                     result = self._reclaim_pending_decode(work)
                 finally:
                     self._finish_pending_decode_reclaims(work.scheduled)
+                release_exc = deferred_release_errors.pop(work.cmd.step_id, None)
+                if release_exc is not None:
+                    release_failure = self._step_failure(release_exc, work.cmd.step_id)
+                    if (release_failure.executor_fatal and not result.executor_fatal) or not result.error:
+                        result = release_failure
                 buffer_slot = work.buffer_slot
                 if result.error:
                     self._eplb_reclaim_error = result.error
@@ -899,6 +967,27 @@ class WorkerProcess:
             and not cmd.new_requests
             and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
         )
+
+    def _can_defer_finished_release(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> bool:
+        """Return whether finished-request release can run on the FIFO output lane."""
+        if not (
+            cmd.finished_request_ids
+            and self._can_split_decode_output(cmd, prepared)
+            and bool(getattr(self.executor, "supports_async_finished_release", False))
+        ):
+            return False
+        active_decode_ids = {request.request_id for request in cmd.decode_requests}
+        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
+            return False
+        assert prepared is not None and prepared.batch is not None
+        can_defer = getattr(self.executor, "can_defer_finished_release", None)
+        if callable(can_defer):
+            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
+        return True
 
     def _step_failure(self, error: Exception, step_id: int) -> StepResult:
         """Publish permanent executor failures through the engine readiness contract."""
