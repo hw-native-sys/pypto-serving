@@ -606,7 +606,7 @@ class RequestLedger:
                                     raise ValueError("cache page belongs to another live request")
                         batch_non_sliding.setdefault(addr, []).append((req_id, immutable, idx))
 
-    def begin_prefill(self, requests, *, prefix_cache_hits=None, sampling_params=None):
+    def begin_prefill(self, requests, *, prefix_cache_hits=None, sampling_params=None, pipelined=False):
         """Validate the complete batch before taking ownership of any new slot.
 
         Each item is (request_id, partition, start, token_ids, prompt_length, pages,
@@ -615,7 +615,10 @@ class RequestLedger:
         """
         if self.poisoned:
             raise RuntimeError("session requires recovery after device reset failure")
-        if self._in_flight:
+        if self._in_flight and (
+            not pipelined or len(self._in_flight) != 1 or self._in_flight[0].phase != "prefill"
+            or any(self._in_flight[0].terminal_prefill)
+        ):
             raise RuntimeError("a request batch is already in flight")
         if not requests or len({r[0] for r in requests}) != len(requests):
             raise ValueError("batch must contain distinct request IDs")
@@ -656,7 +659,9 @@ class RequestLedger:
                 additions[key] = owner
             if owner.shared_prefix_tokens != shared:
                 raise ValueError("request prefix boundary changed")
-            if owner.partition != partition or owner.length != start or owner.prompt_length != prompt_length:
+            # A queued prefill has fixed length. Only FIFO reclaim updates the committed position.
+            expected = owner.length + self._in_flight_max_advance(key)
+            if owner.partition != partition or expected != start or owner.prompt_length != prompt_length:
                 raise ValueError("request partition, committed position or prompt length changed")
             if owner.length == owner.prompt_length:
                 raise ValueError("prefill already completed")

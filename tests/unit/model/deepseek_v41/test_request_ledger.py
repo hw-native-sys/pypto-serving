@@ -73,3 +73,27 @@ def test_fatal_transaction_retains_ledger_and_does_not_reset_device_buffers():
     assert runner.ledger.pending is step
     assert "r" in runner.ledger.owners
     assert not unexpected
+
+
+def test_prefill_pipeline_reserves_exact_span_and_commits_fifo():
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1)
+    first = ledger.begin_prefill([("a", 0, 0, [1, 2], 4, {"kv": [5]})])
+    second = [("a", 0, 2, [3, 4], 4, {"kv": [5]})]
+    with pytest.raises(RuntimeError, match="in flight"):
+        ledger.begin_prefill(second)
+    with pytest.raises(ValueError, match="position"):
+        ledger.begin_prefill([("a", 0, 1, [2], 4, {"kv": [5]})], pipelined=True)
+    with pytest.raises(ValueError):
+        ledger.begin_prefill([("b", 0, 0, [1], 3, {"kv": [5]})], pipelined=True)
+    last = ledger.begin_prefill(second, pipelined=True)
+    assert ledger.owners["a"].length == 0
+    with pytest.raises(RuntimeError, match="in flight"):
+        ledger.begin_prefill(second, pipelined=True)
+    with pytest.raises(ValueError, match="stale"):
+        ledger.commit(last)
+    ledger.commit(first)
+    assert ledger.owners["a"].length == 2
+    with pytest.raises(RuntimeError, match="in flight"):
+        ledger.begin_prefill([("b", 0, 0, [1], 3, {})], pipelined=True)
+    ledger.commit(last)
+    assert ledger.owners["a"].length == 4
