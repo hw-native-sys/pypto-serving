@@ -1596,13 +1596,15 @@ class V41ModelRunner:
                 raise
 
 
-_PREFILL_MOE_TOKENS_DEFAULT = 1024
 _MOE_TOKENS_DEPENDENT_MODULES = (
     "gate",
     "hc",
     "expert_routed",
     "expert_shared",
     "mega_moe",
+    "decode_moe",
+    "dspark_attn",
+    "dspark_drafter",
     "prefill_moe",
     "prefill_layer",
     "prefill_fwd",
@@ -1610,17 +1612,7 @@ _MOE_TOKENS_DEPENDENT_MODULES = (
 
 
 def _prefill_moe_tokens(topology) -> int:
-    configured = os.environ.get("PYPTO_V41_PREFILL_MOE_TOKENS")
-    if configured:
-        cap = int(configured)
-        if cap <= 0 or cap % 16:
-            raise ValueError(
-                f"PYPTO_V41_PREFILL_MOE_TOKENS must be a positive multiple of 16, got {configured!r}"
-            )
-    else:
-        cap = _PREFILL_MOE_TOKENS_DEFAULT
-    aligned = (topology.local_capacity + 15) // 16 * 16
-    return min(aligned, cap)
+    return (topology.local_capacity + 15) // 16 * 16
 
 
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
@@ -1645,8 +1637,7 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
-                    "--max-requests", str(_MAX_REQUESTS_PER_DP),
-                    "--moe-tokens", str(prefill_moe_tokens)]
+                    "--max-requests", str(_MAX_REQUESTS_PER_DP)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
         if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
             raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")

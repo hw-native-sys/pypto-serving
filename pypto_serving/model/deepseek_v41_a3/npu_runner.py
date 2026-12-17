@@ -598,7 +598,6 @@ class A3ModelRunner:
                 compiled_list,
                 config=self.run_config,
                 persistent=True,
-                reset_persistent_windows=False,
                 inherited_host_tensors=inherited,
             )
             self.worker = worker
@@ -613,7 +612,6 @@ class A3ModelRunner:
                     )
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
-            self.worker._reset_persistent_windows = False
 
             # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
             self.cache_pools = A3CachePools(

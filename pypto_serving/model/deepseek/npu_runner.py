@@ -4463,7 +4463,6 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             ):
                 worker_kwargs: dict[str, Any] = {
                     "persistent": True,
-                    "reset_persistent_windows": False,
                     "inherited_host_tensors": self._inherited_host_weights(),
                 }
                 run_config = getattr(self, "_l3_run_config", None)
