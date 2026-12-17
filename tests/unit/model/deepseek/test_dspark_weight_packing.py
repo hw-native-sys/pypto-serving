@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,7 @@ def _assert_same_banks(actual, expected):
         for name, tensor in left.items():
             assert tensor.shape == right[name].shape, name
             assert tensor.dtype == right[name].dtype, name
+            assert tensor.stride() == right[name].stride(), name
             assert torch.equal(tensor.view(torch.uint8), right[name].view(torch.uint8)), name
 
 
@@ -53,6 +55,69 @@ def _mapping_permissions(tensor):
         if start <= address < end:
             return permissions
     pytest.fail("tensor address is not mapped")
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+def test_dspark_parallel_packing_matches_serial(deepseek_checkpoint, monkeypatch, workers):
+    checkpoint = deepseek_checkpoint(compress_ratios=(0, 4, 128, 4, 128), ranks=4)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    layout = dict(ranks=4, n_routed_experts=4, compress_ratios=checkpoint.compress_ratios, num_hash_layers=1)
+    monkeypatch.delenv("PYPTO_DSPARK_PACK_WORKERS", raising=False)
+    serial = store.load_stacked_layer_weights(**layout)
+    pack = store.load_packed_layer_weights
+    barrier = threading.Barrier(workers, timeout=10)
+
+    def concurrent_pack(layer_id, **kwargs):
+        if 1 <= layer_id <= workers:
+            barrier.wait()
+        return pack(layer_id, **kwargs)
+
+    monkeypatch.setattr(store, "load_packed_layer_weights", concurrent_pack)
+    monkeypatch.setenv("PYPTO_DSPARK_PACK_WORKERS", str(workers))
+    actual = store.load_stacked_layer_weights(**layout, shared_expert_weights=workers == 4)
+    _assert_same_banks(actual, serial)
+
+
+def test_dspark_parallel_failure_joins_workers_before_retry(deepseek_checkpoint, monkeypatch):
+    checkpoint = deepseek_checkpoint(ranks=4)
+    store = DSparkWeightStore(model_dir=checkpoint.model_dir, weight_map=checkpoint.weight_map)
+    layout = dict(ranks=4, n_routed_experts=4, compress_ratios=checkpoint.compress_ratios, num_hash_layers=1)
+    monkeypatch.setenv("PYPTO_DSPARK_PACK_WORKERS", "1")
+    serial = store.load_stacked_layer_weights(**layout)
+    pack = store.load_packed_layer_weights
+    threads = []
+    barrier = threading.Barrier(2, timeout=10)
+
+    def fail_pack(layer_id, **kwargs):
+        if layer_id in (1, 2):
+            threads.append(threading.current_thread())
+            barrier.wait()
+        if layer_id == 1:
+            raise RuntimeError("packing failed")
+        return pack(layer_id, **kwargs)
+
+    monkeypatch.setenv("PYPTO_DSPARK_PACK_WORKERS", "2")
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(store, "load_packed_layer_weights", fail_pack)
+            with pytest.raises(RuntimeError, match="packing failed"):
+                store.load_stacked_layer_weights(**layout)
+        assert len(threads) == 2 and not any(thread.is_alive() for thread in threads)
+        assert torch.get_num_threads() == 2
+        _assert_same_banks(store.load_stacked_layer_weights(**layout), serial)
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize("value", ["0", "3", "8", "auto", ""])
+def test_dspark_invalid_pack_workers_before_checkpoint_read(monkeypatch, tmp_path, value):
+    store = DSparkWeightStore(model_dir=tmp_path, weight_map={})
+    monkeypatch.setenv("PYPTO_DSPARK_PACK_WORKERS", value)
+    with pytest.raises(ValueError, match="PYPTO_DSPARK_PACK_WORKERS"):
+        store.load_stacked_layer_weights(ranks=4, n_routed_experts=4, compress_ratios=(0,), num_hash_layers=1)
 
 
 def test_dspark_prepacked_weights_match_online_layout(deepseek_checkpoint, tmp_path, monkeypatch, caplog):
@@ -85,6 +150,7 @@ def test_dspark_prepacked_weights_match_online_layout(deepseek_checkpoint, tmp_p
             pytest.fail("valid DSpark sidecar should skip all per-layer packing")
 
         scoped.setattr(store, "load_packed_layer_weights", fail_online)
+        scoped.setenv("PYPTO_DSPARK_PACK_WORKERS", "invalid")
         mapped = store.load_stacked_layer_weights(**layout, prepacked_path=path)
         _assert_same_banks(mapped, online)
         assert _mapping_permissions(mapped.tensors["routed_w1"]) == "r--s"
@@ -142,7 +208,8 @@ def test_dspark_prepacked_weights_match_online_layout(deepseek_checkpoint, tmp_p
 
     # The fixed sidecar placement cannot supply replicas for an EPLB launch.
     placement = Placement.initial(layers=3, logical_experts=4, ranks=4, redundant_experts=4)
-    with caplog.at_level("INFO"):
+    with caplog.at_level("INFO"), monkeypatch.context() as scoped:
+        scoped.setenv("PYPTO_DSPARK_PACK_WORKERS", "invalid")
         balanced = store.load_stacked_layer_weights(**layout, prepacked_path=path, expert_placement=placement)
     assert "EPLB requires online expert placement" in caplog.text
     assert balanced.tensors["routed_w1"].numel() == 2 * online.tensors["routed_w1"].numel()
