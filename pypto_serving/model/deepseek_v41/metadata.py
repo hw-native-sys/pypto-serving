@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+import numpy as np
 import torch
 
 from pypto_serving.tools.profile import profile_span
@@ -532,6 +533,53 @@ class ResidentEngramWeights:
             raise first_error
 
 
+_MAIN_PLAN_LANES: dict[int, np.ndarray] = {
+    64: np.arange(64, dtype=np.int32),
+    128: np.arange(128, dtype=np.int32),
+}
+_MAIN_PLAN_ARANGE: np.ndarray = np.arange(262144, dtype=np.int32)
+
+
+def _main_plan_arange(length: int) -> np.ndarray:
+    global _MAIN_PLAN_ARANGE
+    if length > _MAIN_PLAN_ARANGE.shape[0]:
+        new_len = max(length, _MAIN_PLAN_ARANGE.shape[0] * 2)
+        _MAIN_PLAN_ARANGE = np.arange(new_len, dtype=np.int32)
+    return _MAIN_PLAN_ARANGE[:length]
+
+
+def _clear_main_map_entries(
+    inverse_out: torch.Tensor,
+    entries: Sequence[tuple[int, np.ndarray | None, tuple[int, int] | None]],
+) -> None:
+    inv_np = inverse_out.numpy()
+    pool_rows = inv_np.shape[0]
+    for page, full_blks, tail in entries:
+        if full_blks is not None and full_blks.size:
+            pool_blocks = pool_rows // page
+            inv_np[:pool_blocks * page].reshape(pool_blocks, page)[full_blks] = -1
+        if tail is not None:
+            inv_np[tail[0]:tail[1]] = -1
+
+
+def _copy_main_map_entries(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    entries: Sequence[tuple[int, np.ndarray | None, tuple[int, int] | None]],
+) -> None:
+    dst_np = dst.numpy()
+    src_np = src.numpy()
+    pool_rows = dst_np.shape[0]
+    for page, full_blks, tail in entries:
+        if full_blks is not None and full_blks.size:
+            pool_blocks = pool_rows // page
+            dst_2d = dst_np[:pool_blocks * page].reshape(pool_blocks, page)
+            src_2d = src_np[:pool_blocks * page].reshape(pool_blocks, page)
+            dst_2d[full_blks] = src_2d[full_blks]
+        if tail is not None:
+            dst_np[tail[0]:tail[1]] = src_np[tail[0]:tail[1]]
+
+
 def _fill_prefill_main_plan(
     main_out: torch.Tensor,
     inverse_out: torch.Tensor,
@@ -541,7 +589,7 @@ def _fill_prefill_main_plan(
     block_table: torch.Tensor,
     ratio: int,
     pre_filled: bool = False,
-) -> None:
+) -> list[tuple[int, np.ndarray | None, tuple[int, int] | None]]:
     """Populate contiguous physical compressed-cache rows and their inverse pool map."""
     if not pre_filled:
         main_out.fill_(-1)
@@ -549,6 +597,66 @@ def _fill_prefill_main_plan(
     page = 128 // ratio
     pool_rows = int(inverse_out.shape[0])
     main_capacity = int(main_out.shape[0])
+    fast_numpy = (
+        page in _MAIN_PLAN_LANES
+        and main_out.device.type == "cpu"
+        and inverse_out.device.type == "cpu"
+        and block_table.device.type == "cpu"
+        and main_out.dtype == torch.int32
+        and inverse_out.dtype == torch.int32
+        and block_table.dtype == torch.int32
+        and main_out.is_contiguous()
+        and inverse_out.is_contiguous()
+        and block_table.is_contiguous()
+    )
+    dirty_entries: list[tuple[int, np.ndarray | None, tuple[int, int] | None]] = []
+    if fast_numpy:
+        lane = _MAIN_PLAN_LANES[page]
+        m_np = main_out.numpy()
+        inv_np = inverse_out.numpy()
+        bt_np = block_table.numpy()
+        pool_blocks = pool_rows // page
+        inv_2d = inv_np[:pool_blocks * page].reshape(pool_blocks, page)
+        total_rows = sum(end_pos // ratio for count, end_pos in zip(query_lens, end_positions, strict=True) if count)
+        if total_rows > main_capacity:
+            raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+        arange_all = _main_plan_arange(total_rows)
+        cursor = 0
+        for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
+            if count == 0:
+                continue
+            num_rows = end_pos // ratio
+            if num_rows == 0:
+                continue
+            full_blks = num_rows // page
+            rem = num_rows - full_blks * page
+            needed_blks = full_blks + (1 if rem else 0)
+            if needed_blks > bt_np.shape[1]:
+                raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+            blk_ids_written: np.ndarray | None = None
+            tail_written: tuple[int, int] | None = None
+            if full_blks:
+                blk_ids = bt_np[req_idx, :full_blks]
+                if int(blk_ids.min()) < 0 or int(blk_ids.max()) >= pool_blocks:
+                    raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+                full_rows = full_blks * page
+                m_2d = m_np[cursor:cursor + full_rows].reshape(full_blks, page)
+                np.add(blk_ids[:, None] * page, lane[None, :], out=m_2d)
+                inv_2d[blk_ids] = arange_all[cursor:cursor + full_rows].reshape(full_blks, page)
+                blk_ids_written = blk_ids.copy()
+                cursor += full_rows
+            if rem:
+                b_last = int(bt_np[req_idx, full_blks])
+                if b_last < 0 or b_last * page + rem > pool_rows:
+                    raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+                base = b_last * page
+                np.add(base, lane[:rem], out=m_np[cursor:cursor + rem])
+                inv_np[base:base + rem] = arange_all[cursor:cursor + rem]
+                tail_written = (base, base + rem)
+                cursor += rem
+            dirty_entries.append((page, blk_ids_written, tail_written))
+        return dirty_entries
+
     cursor = 0
     for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
         if count == 0:
@@ -566,6 +674,7 @@ def _fill_prefill_main_plan(
         main_out[cursor:cursor + num_rows] = physical.int()
         inverse_out[physical] = torch.arange(cursor, cursor + num_rows, dtype=torch.int32)
         cursor += num_rows
+    return dirty_entries
 
 
 def _make_prefill_swa_plan(
@@ -1363,54 +1472,78 @@ class PrefillMetadataResources:
             c1a_end = (int(self._active_index_tables["c1a_index_block_table"].max()) + 1) * 128
             rows = max(1, c2a_end, c1a_end)
             self._main_map_view = storage.view(-1)[:world * 2 * 2 * rows].view(world, 2, 2, rows)
-            self._main_map_view.fill_(-1)
-            for dp_rank in range(self.topology.dp):
-                enc_active_mask = tuple(bool(c) for c in stage_specs[(dp_rank, 0)][0])
-                for stage in (0, 1):
-                    q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
-                    active_stage = any(q_lens)
-                    same_as_stage0 = stage == 1 and replay_plan is None
-                    same_main_as_stage0 = (
-                        stage == 1
-                        and active_stage
-                        and tuple(bool(c) for c in q_lens) == enc_active_mask
-                    )
-                    clear_tail = stage == 0 or replay_plan is None
-                    for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
-                        if not active_stage:
-                            if clear_tail:
-                                f["full_window_slots"][rank, stage].fill_(-1)
-                                f["full_window_indices"][rank, stage].fill_(-1)
-                            continue
-                        if same_as_stage0:
-                            f["full_window_slots"][rank, 1].copy_(f["full_window_slots"][rank, 0])
-                            f["full_window_indices"][rank, 1].copy_(f["full_window_indices"][rank, 0])
-                            self._history_slots_view[rank, 1].copy_(self._history_slots_view[rank, 0])
-                        else:
-                            _prefill_store_tail_inplace(
-                                f["full_window_slots"][rank, stage], q_lens, window=128,
-                                clear_tail=clear_tail,
-                            )
-                            _make_prefill_swa_plan(
-                                f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
-                                indices_out=f["full_window_indices"][rank, stage],
-                                history_out=self._history_slots_view[rank, stage],
-                                clear_tail=clear_tail,
-                            )
-                        if same_main_as_stage0:
-                            self._main_slots_view[rank, 1].copy_(self._main_slots_view[rank, 0])
-                            self._main_map_view[rank, 1].copy_(self._main_map_view[rank, 0])
-                        else:
-                            for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
-                                _fill_prefill_main_plan(
-                                    self._main_slots_view[rank, stage, family_idx],
-                                    self._main_map_view[rank, stage, family_idx],
-                                    query_lens=q_lens,
-                                    end_positions=end_positions,
-                                    block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
-                                    ratio=ratio,
-                                    pre_filled=True,
+            prev_map_rows = getattr(self, "_main_map_dirty_rows", None)
+            prev_map_dirty = getattr(self, "_main_map_dirty_slices", None)
+            if prev_map_rows == rows and prev_map_dirty is not None:
+                for (d_rank, d_stage, d_fam), d_entries in prev_map_dirty.items():
+                    _clear_main_map_entries(self._main_map_view[d_rank, d_stage, d_fam], d_entries)
+            else:
+                self._main_map_view.fill_(-1)
+            new_map_dirty: dict[tuple[int, int, int], list[tuple[int, np.ndarray | None, tuple[int, int] | None]]] = {}
+            try:
+                for dp_rank in range(self.topology.dp):
+                    enc_active_mask = tuple(bool(c) for c in stage_specs[(dp_rank, 0)][0])
+                    for stage in (0, 1):
+                        q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
+                        active_stage = any(q_lens)
+                        same_as_stage0 = stage == 1 and replay_plan is None
+                        same_main_as_stage0 = (
+                            stage == 1
+                            and active_stage
+                            and tuple(bool(c) for c in q_lens) == enc_active_mask
+                        )
+                        clear_tail = stage == 0 or replay_plan is None
+                        for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
+                            if not active_stage:
+                                if clear_tail:
+                                    f["full_window_slots"][rank, stage].fill_(-1)
+                                    f["full_window_indices"][rank, stage].fill_(-1)
+                                continue
+                            if same_as_stage0:
+                                f["full_window_slots"][rank, 1].copy_(f["full_window_slots"][rank, 0])
+                                f["full_window_indices"][rank, 1].copy_(f["full_window_indices"][rank, 0])
+                                self._history_slots_view[rank, 1].copy_(self._history_slots_view[rank, 0])
+                            else:
+                                _prefill_store_tail_inplace(
+                                    f["full_window_slots"][rank, stage], q_lens, window=128,
+                                    clear_tail=clear_tail,
                                 )
+                                _make_prefill_swa_plan(
+                                    f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
+                                    indices_out=f["full_window_indices"][rank, stage],
+                                    history_out=self._history_slots_view[rank, stage],
+                                    clear_tail=clear_tail,
+                                )
+                            if same_main_as_stage0:
+                                self._main_slots_view[rank, 1].copy_(self._main_slots_view[rank, 0])
+                                for family_idx in (0, 1):
+                                    s0_entries = new_map_dirty.get((rank, 0, family_idx))
+                                    if s0_entries:
+                                        _copy_main_map_entries(
+                                            self._main_map_view[rank, 1, family_idx],
+                                            self._main_map_view[rank, 0, family_idx],
+                                            s0_entries,
+                                        )
+                                        new_map_dirty[(rank, 1, family_idx)] = s0_entries
+                            else:
+                                for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
+                                    entries = _fill_prefill_main_plan(
+                                        self._main_slots_view[rank, stage, family_idx],
+                                        self._main_map_view[rank, stage, family_idx],
+                                        query_lens=q_lens,
+                                        end_positions=end_positions,
+                                        block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
+                                        ratio=ratio,
+                                        pre_filled=True,
+                                    )
+                                    if entries:
+                                        new_map_dirty[(rank, stage, family_idx)] = entries
+                self._main_map_dirty_rows = rows
+                self._main_map_dirty_slices = new_map_dirty
+            except BaseException:
+                self._main_map_dirty_rows = None
+                self._main_map_dirty_slices = None
+                raise
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
             draft_dirty_end = getattr(self, "_draft_dirty_end", None)
