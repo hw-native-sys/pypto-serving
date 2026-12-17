@@ -111,6 +111,30 @@ Qwen uses the standard `pypto-serving` runtime capacity, generation, prefix cach
 
 Prefix caching and chunked prefill are enabled by default for Qwen serving.
 
+## Daily Program Performance
+
+The **Daily Serving Performance** workflow runs Qwen independently of DSpark.
+Select `qwen` for a manual run. Set `PYPTO_QWEN3_MODEL_DIR` on the runner as
+for the Program request guards. One device runs TMR and HBG in sequence, each
+with a fresh server, one warmup and seven timed rounds. Each round sends 16
+concurrent greedy HTTP requests with 3338 input and 128 output tokens. Prefix
+caching is off. Concurrency does not imply a fixed decode batch at every step.
+
+The client takes the median SSE arrival timestamp across requests at each
+output position and drops the first five intervals. The summary reports the
+mean and P99 of the remaining 122 intervals averaged over rounds, plus output
+tokens per second including prefill. The artifact contains per-stream timestamps,
+output hashes, runtime metadata and server logs. Each stream, including warmup,
+must match the SHA-256 of the decoded Program reference text. This HTTP check
+does not replace the per-token ID checks below.
+
+With no `QWEN_PROGRAM_TPOT_LIMITS_MS` repository variable the report is
+**unrated**. After collecting comparable runs, set the variable to a JSON
+object with `TMR` and `HBG` keys and positive numeric limits in milliseconds.
+If the seven-round mean exceeds its runtime's limit, the same server repeats
+seven rounds once. Two consecutive breaches fail the job. Missing results,
+invalid streams and output changes fail even without limits.
+
 ## Program Request Acceptance
 
 The pull-request CI runs `tests/test_qwen3_serving.py` once per runtime (TMR

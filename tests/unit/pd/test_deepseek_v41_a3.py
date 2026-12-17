@@ -43,7 +43,7 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
     rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8}
     geometry = [Geometry(c.name, (0, 1), 8, rows[c.group], 4, "torch.uint8") for c in COMPONENTS]
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
-    assert adapter.drafter_capacity(geometry) == 8
+    assert adapter.state_slot_capacity(geometry) == 8
     contract = adapter.contract("1017", geometry)
     assert contract == adapter.contract("1017", tuple(reversed(geometry)))
     wider_state_pool = [msgspec.structs.replace(g, blocks=16) if g.name == "state" else g for g in geometry]
@@ -52,6 +52,20 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
     changed = [msgspec.structs.replace(g, **change) if g.name == component else g for g in geometry]
     with pytest.raises(ValueError, match=error):
         adapter.contract("1017", changed)
+
+
+@pytest.mark.parametrize("tokens", [0, 5])
+def test_a3_pd_deployment(tokens):
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    engine = SimpleNamespace(runtime_config=SimpleNamespace(num_speculative_tokens=tokens))
+    config = SimpleNamespace(provider="mooncake")
+    assert adapter.needs_prompt_history and adapter.partial_pages and not adapter.commit_received_state
+    for role, expected in (("prefill", 0), ("decode", tokens)):
+        count, kwargs = adapter.deployment(engine, config, role)
+        assert count == kwargs["num_speculative_tokens"] == expected
+        assert kwargs["capture_prefill_tail"] == (role == "prefill" and tokens > 0)
+    with pytest.raises(ValueError, match="Mooncake"):
+        adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "decode")
 
 
 def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
@@ -71,7 +85,7 @@ def test_a3_partial_handoff(length, dp):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
     groups = (
-        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128, prefix_cacheable=False),
         KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
         KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
     )
@@ -116,6 +130,8 @@ def test_a3_partial_handoff(length, dp):
         total_c2a_bytes += sum(c.length for c in slices if c.component == "c2a_payload")
         assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
+            if length == 256:
+                assert plan.valid_from == {"window": 0}
             copy = next(c for c in slices if c.component == "c1a_payload")
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(
@@ -208,9 +224,13 @@ def test_first_decode_restores_prompt_history_once_zero_copy():
     ext = object.__new__(A3Extension)
     tokens = (11, 23, 71)
     committed = []
+    engram = Mock()
     ext.runner = SimpleNamespace(
-        engram=Mock(),
-        mark_committed=lambda rid, length: committed.append((rid, length)),
+        engram=engram,
+        seed_handoff_request=lambda rid, toks, first_token=None: (
+            engram.hash_ids(toks, request_id=rid),
+            committed.append((rid, len(toks))),
+        ),
     )
     ext.pending = {"rid": tokens}
     batch = SimpleNamespace(request_ids=["rid"], prefill_first_tokens=(), block_ids_by_group=[{}])
@@ -297,10 +317,12 @@ def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
         prefill_shards={k: [SimpleNamespace(data_ptr=v.data_ptr())] for k, v in native.items()},
         reset_templates={k: torch.zeros((2,), dtype=torch.uint8) for k in native},
     )
+    engram = Mock()
     ext.runner = SimpleNamespace(
         worker=SimpleNamespace(copy_from=read, copy_to=write),
         cache_pools=pools,
-        engram=Mock(),
+        engram=engram,
+        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
         prefix_alignment=256,
         request_slots=1,
     )
@@ -516,11 +538,13 @@ def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
         k: [SimpleNamespace(data_ptr=1000 * (idx + 1) + r) for r in range(16)]
         for idx, k in enumerate(specs)
     }
+    engram = SimpleNamespace(hash_ids=Mock())
     ext.runner = SimpleNamespace(
         has_draft_cache=True,
         prefix_alignment=256,
         request_slots=4,
-        engram=SimpleNamespace(hash_ids=Mock()),
+        engram=engram,
+        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
         cache_pools=SimpleNamespace(
             layout=SimpleNamespace(prefill_specs=lambda: specs),
             reset_templates=templates,

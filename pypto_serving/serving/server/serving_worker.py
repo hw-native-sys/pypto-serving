@@ -40,6 +40,7 @@ from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
 from pypto_serving.serving.utils.env import configure_runtime_logging
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
+    WORKER_INIT_FAILED,
     DecodeRequest,
     NewRequestData,
     ControlCommand,
@@ -111,6 +112,15 @@ class _CompletedStepOutput:
 
     result: StepResult
     buffer_slot: int | None = None
+
+
+@dataclass(frozen=True)
+class _DeferredFinishedRelease:
+    """Finished-request release deferred onto the FIFO output lane during split decode."""
+
+    step_id: int
+    request_ids: tuple[str, ...]
+    expected_cache_entries: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -282,6 +292,10 @@ class WorkerProcess:
             from pypto_serving.model.qwen.npu_executor import Qwen314BPyptoExecutor
 
             return Qwen314BPyptoExecutor
+        if self.config.executor_cls == "PyptoQwen38Executor":
+            from pypto_serving.model.qwen3_8_27b.npu_executor import Qwen38PyptoExecutor
+
+            return Qwen38PyptoExecutor
         if self.config.executor_cls == "PyptoDeepSeekV4Executor":
             from pypto_serving.model.deepseek.npu_executor import DeepSeekV4PyptoExecutor
 
@@ -520,12 +534,15 @@ class WorkerProcess:
                 ))
                 continue
             try:
+                split_decode = self._can_split_decode_output(cmd, prepared)
+                defer_finished_release = self._can_defer_finished_release(cmd, prepared)
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
-                        and not self._can_split_decode_output(cmd, prepared)):
+                        and not split_decode):
                     with self._pending_decode_condition:
                         prior = list(self._pending_decode_request_counts)
                     self._wait_for_pending_decode_reclaims(prior)
-                self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                if not defer_finished_release:
+                    self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                 accepted_lengths = getattr(self, "_accepted_output_lengths", {})
                 # Both grammar and stop-token masks depend on committed output.
                 self._wait_for_pending_decode_reclaims(
@@ -540,8 +557,9 @@ class WorkerProcess:
                              ))
                     ]
                 )
-                self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                self._apply_command_lifecycle(cmd, release_cache_entries)
+                if not defer_finished_release:
+                    self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                    self._apply_command_lifecycle(cmd, release_cache_entries)
                 split_prefill = self._can_split_prefill_output(cmd, prepared)
                 if cmd.prefill_requests and wait_for_scratch is not None:
                     # The previous ticket knows the last device reader. Its Host
@@ -587,7 +605,7 @@ class WorkerProcess:
                         buffer_slot=prepared.buffer_slot,
                     ))
                 continue
-            if self._can_split_decode_output(cmd, prepared):
+            if split_decode:
                 assert prepared is not None and prepared.batch is not None
                 try:
                     if self.executor.prepared_decode_requires_token(prepared.prepared):
@@ -614,6 +632,17 @@ class WorkerProcess:
                             ticket = self.executor.prepare_decode(model, dispatch_batch, buffer_slot=prepared.buffer_slot)
                             pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, ticket)
                     self._track_pending_decode_requests(cmd.decode_requests)
+                    if defer_finished_release:
+                        # Enqueue ahead of this step's pending decode so FIFO
+                        # ordering guarantees older decodes/prefills have already
+                        # reclaimed while this new decode stays in flight.
+                        output_work_queue.put(
+                            _DeferredFinishedRelease(
+                                step_id=cmd.step_id,
+                                request_ids=tuple(cmd.finished_request_ids),
+                                expected_cache_entries=release_cache_entries,
+                            )
+                        )
                     output_work_queue.put(
                         _PendingDecodeOutput(
                             cmd=cmd,
@@ -626,9 +655,28 @@ class WorkerProcess:
                     )
                 except Exception as exc:
                     logger.error("Worker decode dispatch failed: %s", exc, exc_info=True)
+                    cleanup_fatal: ExecutorFatalError | None = None
+                    if defer_finished_release:
+                        try:
+                            self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                            self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                            self._apply_command_lifecycle(cmd, release_cache_entries)
+                        except ExecutorFatalError as cleanup_exc:
+                            logger.exception(
+                                "Worker deferred release cleanup after decode dispatch failure failed"
+                            )
+                            cleanup_fatal = cleanup_exc
+                        except Exception:
+                            logger.exception(
+                                "Worker deferred release cleanup after decode dispatch failure failed"
+                            )
+                    if cleanup_fatal is not None and not isinstance(exc, ExecutorFatalError):
+                        result = self._step_failure(cleanup_fatal, cmd.step_id)
+                    else:
+                        result = self._step_failure(exc, cmd.step_id)
                     output_work_queue.put(
                         _CompletedStepOutput(
-                            self._step_failure(exc, cmd.step_id),
+                            result,
                             buffer_slot=prepared.buffer_slot,
                         )
                     )
@@ -653,6 +701,7 @@ class WorkerProcess:
         slot_ownership: list[threading.Semaphore],
     ) -> None:
         """Reclaim completed outputs and publish StepResults in dispatch order."""
+        deferred_release_errors: dict[int, Exception] = {}
         while True:
             work = output_work_queue.get()
             if isinstance(work, ShutdownCommand):
@@ -676,6 +725,25 @@ class WorkerProcess:
                 finally:
                     work.completed.set()
                 continue
+            if isinstance(work, _DeferredFinishedRelease):
+                try:
+                    with profile_span(
+                        "WorkerProcess.release_finished",
+                        cat="worker",
+                        args={"step_id": work.step_id, "count": len(work.request_ids)},
+                    ):
+                        released = self._release_finished_request_state(
+                            list(work.request_ids),
+                            expected_cache_entries=work.expected_cache_entries,
+                        )
+                    self._publish_release(released, work.step_id)
+                except Exception as exc:
+                    logger.error("Worker deferred finished release failed: %s", exc, exc_info=True)
+                    self._eplb_reclaim_error = str(exc)
+                    if isinstance(exc, ExecutorFatalError):
+                        self._executor_fatal_error = str(exc)
+                    deferred_release_errors[work.step_id] = exc
+                continue
             if isinstance(work, _CompletedStepOutput):
                 result = work.result
                 buffer_slot = work.buffer_slot
@@ -684,6 +752,11 @@ class WorkerProcess:
                     result = self._reclaim_pending_decode(work)
                 finally:
                     self._finish_pending_decode_reclaims(work.scheduled)
+                release_exc = deferred_release_errors.pop(work.cmd.step_id, None)
+                if release_exc is not None:
+                    release_failure = self._step_failure(release_exc, work.cmd.step_id)
+                    if (release_failure.executor_fatal and not result.executor_fatal) or not result.error:
+                        result = release_failure
                 buffer_slot = work.buffer_slot
                 if result.error:
                     self._eplb_reclaim_error = result.error
@@ -895,6 +968,27 @@ class WorkerProcess:
             and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
         )
 
+    def _can_defer_finished_release(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> bool:
+        """Return whether finished-request release can run on the FIFO output lane."""
+        if not (
+            cmd.finished_request_ids
+            and self._can_split_decode_output(cmd, prepared)
+            and bool(getattr(self.executor, "supports_async_finished_release", False))
+        ):
+            return False
+        active_decode_ids = {request.request_id for request in cmd.decode_requests}
+        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
+            return False
+        assert prepared is not None and prepared.batch is not None
+        can_defer = getattr(self.executor, "can_defer_finished_release", None)
+        if callable(can_defer):
+            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
+        return True
+
     def _step_failure(self, error: Exception, step_id: int) -> StepResult:
         """Publish permanent executor failures through the engine readiness contract."""
         fatal = isinstance(error, ExecutorFatalError)
@@ -959,7 +1053,15 @@ class WorkerProcess:
             if mask := self._stop_token_mask(request.request_id):
                 stop_masks[request.request_id] = mask
         if constraints or stop_masks or batch.constraint_states or batch.stop_token_masks:
-            batch = replace(batch, constraint_states=constraints, stop_token_masks=stop_masks)
+            capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
+            updates: dict[str, object] = {
+                "constraint_states": constraints,
+                "stop_token_masks": stop_masks,
+            }
+            if constraints and capabilities.constraint_mode != "device":
+                updates["allow_device_greedy_sampling"] = False
+                updates["allow_device_topk_sampling"] = False
+            batch = replace(batch, **updates)
         requires_token = (
             force_host_token
             or (batch.token_ids_from_predecessor and bool(constraints or stop_masks))
@@ -1372,6 +1474,10 @@ class WorkerProcess:
                         else prefill_result.logits
                     )
                     params = self._sampling_params(pr.request_id)
+                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
+                    allowed_bitmask = self._host_constraint_bitmask(
+                        constraint_state, prefill_result, allow_device_greedy_sampling,
+                    )
                     token_id = self._sample_result_row(
                         prefill_result,
                         logits,
@@ -1380,9 +1486,9 @@ class WorkerProcess:
                         i,
                         allow_device_greedy_sampling,
                         allow_device_topk_sampling=allow_device_topk_sampling,
+                        allowed_token_bitmask=allowed_bitmask,
                     )
                     new_tokens[pr.request_id] = [token_id]
-                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
                     if constraint_state is not None:
                         constraint_state.accept((token_id,))
                     self._accept_output_tokens(pr.request_id, 1)
@@ -1643,6 +1749,10 @@ class WorkerProcess:
                     else decode_result.logits
                 )
             params = self._sampling_params(dr.request_id)
+            constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
+            allowed_bitmask = self._host_constraint_bitmask(
+                constraint_state, decode_result, allow_device_greedy_sampling,
+            )
             token_id = self._sample_result_row(
                 decode_result,
                 logits,
@@ -1651,9 +1761,9 @@ class WorkerProcess:
                 i,
                 allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
+                allowed_token_bitmask=allowed_bitmask,
             )
             new_tokens[dr.request_id] = [token_id]
-            constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
             if constraint_state is not None:
                 constraint_state.accept((token_id,))
             self._accept_output_tokens(dr.request_id, 1)
@@ -1676,6 +1786,19 @@ class WorkerProcess:
         if callable(close):
             close()
 
+    @staticmethod
+    def _host_constraint_bitmask(
+        constraint_state: ConstraintState | None,
+        result,
+        allow_device_sampled: bool,
+    ):
+        if constraint_state is None:
+            return None
+        if allow_device_sampled and getattr(result, "sampled_token_ids", None) is not None:
+            return None
+        _, rows = constraint_state.plan_draft_rows(())
+        return rows[0]
+
     def _sample_result_row(
         self,
         result,
@@ -1685,6 +1808,8 @@ class WorkerProcess:
         row_idx: int,
         allow_device_sampled: bool,
         allow_device_topk_sampling: bool,
+        *,
+        allowed_token_bitmask=None,
     ) -> int:
         """Return a sampled token from executor output, falling back to host sampling."""
         sampled = getattr(result, "sampled_token_ids", None)
@@ -1705,6 +1830,10 @@ class WorkerProcess:
             )
         if logits is None or logits.numel() == 0:
             raise ValueError("host sampling requires logits when device sampling is unavailable")
+        if allowed_token_bitmask is not None:
+            return self.sampler.sample(
+                logits, params, request_id, allowed_token_bitmask=allowed_token_bitmask,
+            )
         return self.sampler.sample(logits, params, request_id)
 
     def _accept_output_tokens(self, request_id: str, count: int) -> None:
@@ -1757,6 +1886,14 @@ class WorkerProcess:
             for item in scheduled
         )
 
+    def _has_scheduled_constraints(self, scheduled: list) -> bool:
+        constraints = getattr(self, "_constraint_states", {})
+        return any(
+            item.request_id in constraints
+            or getattr(self._req_cache.get(item.request_id), "constraint_spec", None) is not None
+            for item in scheduled
+        )
+
     def _allow_device_topk_sampling(
         self, scheduled: list, *, phase: Literal["prefill", "decode"]
     ) -> bool:
@@ -1765,6 +1902,8 @@ class WorkerProcess:
             return False
         max_device_topk = self.executor.device_topk_sampling_k
         if self._needs_host_stop_token_mask(scheduled, phase):
+            return False
+        if self._has_scheduled_constraints(scheduled):
             return False
         cached_requests = [self._req_cache[item.request_id] for item in scheduled]
         return (
@@ -1786,9 +1925,10 @@ class WorkerProcess:
         if self._needs_host_stop_token_mask(scheduled, phase):
             return False
         capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
+        if capabilities.constraint_mode != "device" and self._has_scheduled_constraints(scheduled):
+            return False
         if capabilities.top_p_on_device:
-            constraints = getattr(self, "_constraint_states", {})
-            return all(item.request_id not in constraints for item in scheduled)
+            return True
         requests = [self._req_cache[item.request_id] for item in scheduled]
         return all(
             request.temperature <= 0.0
@@ -1825,8 +1965,10 @@ def _worker_entry(
     )
     configure_runtime_logging()
 
-    worker = WorkerProcess(config, input_queue, output_queue, profile_output_queue, services_factory)
+    worker = None
+    initialized = False
     try:
+        worker = WorkerProcess(config, input_queue, output_queue, profile_output_queue, services_factory)
         num_pages = worker.init_device_and_model()
         sizes = worker.executor.cache_group_sizes(config.model_id)
         groups = config.resolve_runtime_config().kv_cache_groups
@@ -1848,14 +1990,19 @@ def _worker_entry(
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
         # gc.freeze() does not cross the spawn boundary.
         freeze_gc_heap()
+        initialized = True
         ready_event.set()
         worker.busy_loop()
     except Exception as e:
         logger.error(f"Worker process failed: {e}", exc_info=True)
-        ready_event.set()
+        if not initialized:
+            cache_capacity[0] = WORKER_INIT_FAILED
+            output_queue.put(f"{type(e).__name__}: {e}")
+            ready_event.set()
     finally:
         try:
-            worker.close()
+            if worker is not None:
+                worker.close()
         except Exception:
             logger.exception("Worker process cleanup failed")
         get_profiler(initially_active=False).stop()
@@ -1868,6 +2015,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     through one shared array after model initialization. The main process
     initializes allocator metadata from these exact sizes. Profile replies use a
     dedicated output queue so they cannot be mistaken for inference results.
+    If initialization fails, the primary capacity carries a failure marker and
+    the output queue carries the startup error.
     """
     ctx = mp.get_context("spawn")
     input_queue = ctx.Queue()

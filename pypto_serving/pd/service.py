@@ -19,24 +19,23 @@ import msgspec
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
+from pypto_serving.serving.memory.tiering.cache import RestoreCancelled
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
+from .load_balancing import decode_partition_load
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
-from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation, Node, Placement, Plan, Topology,
-                       decode, digest, receive, send)
+from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
+                       Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
+                       receive, send)
 from .session import PeerPool, Session
-from .transfer import TransferError
+from .transfer import TransferError, provider_class
 
 logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
-
-
-class NodeUnavailable(RuntimeError):
-    """This node cannot admit new work; existing retirement remains allowed."""
 
 
 class ExecutionError(RuntimeError):
@@ -70,6 +69,7 @@ class Request:
     mapping: tuple = ()
     normalized_digest: str = ""
     state_task: object = None
+    completing: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -84,6 +84,9 @@ class Service:
         self.cache = core.kv_cache_manager
         self.admission = DFirst()
         self.requests, self.terminal = {}, OrderedDict()
+        if role == "decode":
+            self.cache.dplb_partition_load = lambda tokens=0: decode_partition_load(
+                self.cache, self.requests, tokens)
         self.peers = PeerPool(len(config.prefill) + len(config.decode))
         self.pins = SourcePins(self.cache)
         self.chunks = {}
@@ -123,7 +126,7 @@ class Service:
         self.node = Node(self.endpoint.node_id, self.role, boot, contract, digest(self.registry),
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
-            self.drafter_capacity = self.adapter.drafter_capacity(self.geometry)
+            self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
             self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
@@ -194,7 +197,7 @@ class Service:
             raise ValueError("HTTP input differs from routed request")
         entry = self.entry(binding, create=True)
         if entry.cancelled:
-            raise ValueError("request cancelled")
+            raise RequestCancelled("request cancelled")
         if entry.http.is_set():
             raise ValueError("duplicate generation POST")
         entry.http.set()
@@ -241,7 +244,7 @@ class Service:
         if not self.admission.accepts(active, self.core.config.max_num_running_reqs):
             return ()
         return tuple(group for group, used in enumerate(leases)
-                     if used < self.drafter_capacity and group not in excluded)
+                     if used < self.state_slot_capacity and group not in excluded)
 
     async def _reserve_decode(self, entry, prompt_tokens, max_new_tokens):
         request = entry.binding.request
@@ -249,7 +252,7 @@ class Service:
         excluded = set()
         while partitions := self._decode_partitions(excluded):
             if entry.cancelled:
-                raise ValueError("request cancelled before resource reservation")
+                raise RequestCancelled("request cancelled before resource reservation")
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if requirements is None:
@@ -257,18 +260,26 @@ class Service:
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
             restored_partition = None
             if self.cache.tiering is not None:
-                restored_partition = await self.cache.tiering.restore(
-                    request, requirements["prefix_block_hashes"], prompt_tokens,
-                    maximum=prompt_tokens, groups=requirements["shareable_group_names"], partitions=partitions,
-                    cancelled=lambda: entry.cancelled or not self.is_ready())
-                if restored_partition is not None:
-                    # Waiting for LOAD may have changed both the slot and page budgets.
-                    partitions = self._decode_partitions(excluded)
-                    if not partitions:
-                        break
-                    if restored_partition not in partitions:
-                        excluded.add(restored_partition)
-                        continue
+                try:
+                    restored_partition = await self.cache.tiering.restore(
+                        request, requirements["prefix_block_hashes"], prompt_tokens, maximum=prompt_tokens,
+                        groups=requirements["shareable_group_names"], partitions=partitions,
+                        cancelled=lambda: entry.cancelled or not self.is_ready())
+                except RestoreCancelled as exc:
+                    if not entry.cancelled and not self.is_ready():
+                        raise NodeUnavailable("PD node is unavailable") from exc
+                    raise RequestCancelled(str(exc)) from exc
+                if entry.cancelled:
+                    raise RequestCancelled("request cancelled during cache restore")
+                if not self.is_ready():
+                    raise NodeUnavailable("PD node is unavailable")
+                # A failed LOAD can also have waited while other requests took slots.
+                partitions = self._decode_partitions(excluded)
+                if not partitions:
+                    break
+                if restored_partition is not None and restored_partition not in partitions:
+                    excluded.add(restored_partition)
+                    continue
             try:
                 reservation = self.cache.reserve_group_cache(
                     request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
@@ -291,7 +302,7 @@ class Service:
             entry.state_task = asyncio.create_task(self.worker("reserve_state", state))
             slots = await asyncio.shield(entry.state_task)
             if entry.cancelled:
-                raise ValueError("request cancelled during state reservation")
+                raise RequestCancelled("request cancelled during state reservation")
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if slots != {"capacity_exhausted": True}:
@@ -348,6 +359,8 @@ class Service:
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
+            if getattr(provider_class(self.node.provider), "authorize_receiver", False):
+                await self.worker("install", hello["registry"])
             await send(writer, dict(node=self.node, registry=self.registry))
             async def dispatch(message):
                 try:
@@ -360,6 +373,8 @@ class Service:
                         reply["code"] = "capacity_exhausted"
                         if exc.stage is not None:
                             reply["stage"] = exc.stage
+                    elif isinstance(exc, (RequestCancelled, NodeUnavailable)):
+                        reply["code"] = exc.code
                 async with write_lock:
                     await send(writer, reply)
             while True:
@@ -407,13 +422,13 @@ class Service:
                 if not done:
                     raise TimeoutError("generation POST did not arrive")
                 if entry.cancelled or not entry.http.is_set():
-                    raise ValueError("request cancelled before generation POST")
+                    raise RequestCancelled("request cancelled before generation POST")
             finally:
                 for task in (http, stopped):
                     task.cancel()
                 await asyncio.gather(http, stopped, return_exceptions=True)
             if entry.cancelled:
-                raise ValueError("request cancelled before resource reservation")
+                raise RequestCancelled("request cancelled before resource reservation")
             continuation = decode(payload["continuation"], Continuation)
             config = GenerateConfig(**continuation.config)
             self.adapter.validate(config)
@@ -437,7 +452,7 @@ class Service:
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if entry.cancelled:
-                raise ValueError("cancelled request cannot authorize new writes")
+                raise RequestCancelled("cancelled request cannot authorize new writes")
             plan = decode(payload["plan"], Plan)
             p_hit = payload["p_hit"]
             if (type(p_hit) is not int or not 0 <= p_hit <= plan.end
@@ -475,11 +490,25 @@ class Service:
             return plan_digest
         if operation == "complete":
             plan = entry.pending
-            if plan is None:
+            if plan is None or entry.completing or entry.source_done.is_set():
                 raise ValueError("no authorized chunk")
             completion = decode(payload["completion"], Completion)
             completion.check(entry.pending_digest, plan.units)
-            await self.release_transfer_permit(entry)
+            entry.completing = True
+            try:
+                await self.release_transfer_permit(entry)
+                if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
+                    try:
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
+                            request=request, tokens=entry.continuation.tokens, first_token=plan.first_token,
+                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        await asyncio.shield(entry.state_task)
+                    except Exception as exc:
+                        self.fail(entry, exc)
+                        await self.abort(entry, stopped=True)
+                        return dict(error=str(exc))
+            finally:
+                entry.completing = False
             entry.pending = None
             entry.pending_digest = None
             entry.chunk += 1
@@ -618,6 +647,10 @@ class Service:
                     raise ValueError("copy plan does not cover the required destination pages")
 
     def fail(self, entry, error):
+        if isinstance(error, RequestCancelled):
+            entry.cancelled = True
+            if entry.error is not None:
+                return  # A late abort must not hide an earlier failure or uncertain transfer.
         entry.error = error
         entry.prepared.set()
         entry.transferred.set()
@@ -627,7 +660,8 @@ class Service:
                 self.cache.tiering.wake()
             if entry.reservation is not None:
                 self.cache.quarantine_group_cache(entry.binding.request)
-        self.observe("request.error", entry, error=type(error).__name__,
+        self.observe("request.cancelled" if isinstance(error, RequestCancelled) else "request.error",
+                     entry, error=type(error).__name__,
                      uncertain=isinstance(error, TransferError) and error.uncertain)
 
     async def abort(self, entry, stopped=False):
@@ -684,7 +718,7 @@ class Service:
         key = "out:" + plan_digest
         while True:
             if entry.cancelled:
-                raise ValueError("request cancelled while waiting for transfer admission")
+                raise RequestCancelled("request cancelled while waiting for transfer admission")
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("PD transfer admission deadline")
             admitted = not plan.copies or (await self.worker("reserve_write", dict(key=key)))["admitted"]
@@ -724,7 +758,7 @@ class Service:
             try:
                 placement = decode(await call("begin", continuation=continuation), Placement)
                 if entry.cancelled:
-                    raise ValueError("request cancelled")
+                    raise RequestCancelled("request cancelled")
                 peer_geometry = session.geometry
                 drain = asyncio.create_task(consume())
                 p_hit = None
@@ -741,14 +775,14 @@ class Service:
                         raise RuntimeError("Prefill ended before its next confirmed chunk")
                     chunk = chunk_task.result()
                     if chunk is None:
-                        raise ValueError("request cancelled")
+                        raise RequestCancelled("request cancelled")
                     if p_hit is None:
                         p_hit = chunk.start
                         entry.p_hit = p_hit
                     if inflight is not None:
                         await inflight
                     if entry.cancelled:
-                        raise ValueError("request cancelled")
+                        raise RequestCancelled("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
                     with span(logger, "pd.plan.build", log=False, thread_cpu=True,
@@ -828,7 +862,7 @@ class Service:
                 if uncertain:
                     self.fail(entry, TransferError("source completion unknown", uncertain=True))
                 else:
-                    self.fail(entry, exc if isinstance(exc, Exception) else ValueError("request cancelled"))
+                    self.fail(entry, exc if isinstance(exc, Exception) else RequestCancelled("request cancelled"))
                     if request in self.pins.active:
                         self.pins.release(request)
                     if source_permit is not None:
@@ -861,7 +895,7 @@ class Service:
             if entry.error is not None:
                 raise entry.error
             if entry.cancelled:
-                raise ValueError("request cancelled")
+                raise RequestCancelled("request cancelled")
             continuation = entry.continuation
             config = GenerateConfig(**continuation.config)
             entry.admitted = True
@@ -936,5 +970,6 @@ class Service:
             if self.connections:
                 raise RuntimeError("stop Prefill senders before Decode receivers")
             await self.worker("release")
-            self.listener.close()
-            await self.listener.wait_closed()
+            if self.listener is not None:
+                self.listener.close()
+                await self.listener.wait_closed()

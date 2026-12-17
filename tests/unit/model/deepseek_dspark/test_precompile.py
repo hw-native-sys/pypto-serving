@@ -113,9 +113,10 @@ def test_precompile_dspark_programs_k7_uses_canonical_devices(monkeypatch, tmp_p
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
             self.canonicalize_devices = canonicalize_devices
+            self.warmup = warmup
 
         def compile(self, name, entry, **kwargs):
             calls.append((
@@ -123,6 +124,7 @@ def test_precompile_dspark_programs_k7_uses_canonical_devices(monkeypatch, tmp_p
                 self.run_config.platform,
                 list(self.run_config.distributed_config.device_ids),
                 self.canonicalize_devices,
+                self.warmup,
             ))
             return SimpleNamespace(name=name)
 
@@ -176,14 +178,14 @@ def test_precompile_dspark_programs_k7_uses_canonical_devices(monkeypatch, tmp_p
         "draft_tokens": 7,
         "speculative": True,
     }
-    assert calls == [(name, "a2a3", list(range(8)), True) for name in expected_names]
+    assert calls == [(name, "a2a3", list(range(8)), True, True) for name in expected_names]
 
 
 def test_precompile_dspark_skips_heavy_graphs_when_cache_bypassed(monkeypatch, tmp_path):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
         def compile(self, name, entry, **kwargs):
@@ -212,7 +214,7 @@ def test_precompile_dspark_k0_compiles_non_speculative_targets(monkeypatch, tmp_
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
         def compile(self, name, entry, **kwargs):

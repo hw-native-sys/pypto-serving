@@ -33,6 +33,7 @@ import msgspec
 # sampled token is known, so it sends this placeholder and the worker substitutes
 # the token it last sampled for that request.
 PLACEHOLDER_TOKEN: int = -1
+WORKER_INIT_FAILED: int = -1  # Primary cache capacity marker before the worker enters its loop.
 MAX_CONTROL_PAYLOAD_BYTES: int = 16 << 20
 
 

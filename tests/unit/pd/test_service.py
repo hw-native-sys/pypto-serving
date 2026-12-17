@@ -21,14 +21,18 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
+from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
 from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpark
 from pypto_serving.pd.config import Config, Endpoint
 from pypto_serving.pd.integration import Application, Chunk
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
-from pypto_serving.pd.protocol import DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract, Copy, Node, Placement, Plan, Topology, digest
+from pypto_serving.pd.protocol import (
+    DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract,
+    Copy, Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, digest,
+)
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -46,7 +50,7 @@ def test_pd_decode_validates_draft_tokens_before_startup(monkeypatch, draft_toke
     error = RuntimeError if accepted else ValueError
     message = "socket setup reached" if accepted else f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}"
     with pytest.raises(error, match=message):
-        Application(engine_config, None, "decode", None, None, None)
+        Application(engine_config, SimpleNamespace(provider="mooncake"), "decode", None, None, None)
     assert socketpair.called is accepted
 
 
@@ -265,6 +269,32 @@ def test_probe_failure_retires_all_unregistered_owners(monkeypatch):
     runtime.close()
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_fabric_registry_failure_retires_each_safe_rank(uncertain):
+    model = Mock(ranks=2, tp=1)
+    model.regions.return_value = {"kv": Mock(shards=(object(), object()))}
+    runtime = WorkerRuntime(WorkerSettings("boot", "host", "fabric_v2", 2, 2), model)
+    first, second = runtime.owners = (Mock(rank=0), Mock(rank=1))
+    second.call.side_effect = TransferError("import failed", uncertain=uncertain)
+    if uncertain:
+        second.release.side_effect = TransferError("release unknown", uncertain=True)
+    with runtime.pool, pytest.raises(TransferError, match="import failed"):
+        runtime.prepare()
+    assert runtime.registry is None and runtime.uncertain == uncertain
+    first.close.assert_called_once()
+    second.release.assert_called_once()
+    assert second.close.call_count == int(not uncertain)
+
+
+def test_fabric_stop_failure_does_not_strand_other_drained_ranks():
+    runtime = WorkerRuntime(WorkerSettings("boot", "host", "fabric_v2", 2, 2), Mock(ranks=2))
+    first, second = runtime.owners = (Mock(rank=0, retained={}), Mock(rank=1, retained={}))
+    first.close.side_effect = TransferError("finalize failed", uncertain=True)
+    with pytest.raises(TransferError, match="finalize failed"):
+        runtime.close()
+    second.close.assert_called_once_with()
+
+
 def service():
     config = Config((Endpoint("p", 8111, "p"),), (Endpoint("d", 8112, "d"),), log_enabled=False)
     contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
@@ -275,8 +305,24 @@ def service():
     core = SimpleNamespace(kv_cache_manager=cache, scheduler=SimpleNamespace(requests={}), is_ready=lambda: True)
     result = Service(config, config.endpoint("decode"), "decode", None, core, None)
     result.node = d
-    result.drafter_capacity = 64
+    result.state_slot_capacity = 64
     return result, p, d
+
+
+@pytest.mark.parametrize("uncertain", (False, True))
+def test_start_failure_stops_engine_only_after_worker_release(uncertain):
+    decoder, _, _ = service()
+    release = TransferError("release unknown", uncertain=True) if uncertain else None
+    decoder.worker = AsyncMock(side_effect=[RuntimeError("registry failed"), release])
+    app = Application.__new__(Application)
+    app.config, app.service, app.boot = decoder.config, decoder, "boot"
+    app.channel = app.progress = None
+    app.core = SimpleNamespace(config=EngineConfig(model_id="model", runtime_config=RuntimeConfig()))
+    app.engine, app.server = AsyncMock(), AsyncMock()
+    with pytest.raises(RuntimeError, match="registry failed"):
+        asyncio.run(app.start())
+    assert [args.args for args in decoder.worker.await_args_list] == [("registry",), ("release",)]
+    assert app.engine.stop.await_count == int(not uncertain)
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -307,6 +353,76 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
+def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+    async def run():
+        s, p, d = service()
+        s.node, s.role, s.adapter = p, "prefill", Mock()
+        s.config = replace(s.config, handoff_timeout=.02)
+        entry = s.register_http(Binding.create(p, d, {}), {})
+        stopped = asyncio.Event()
+        operations = []
+
+        async def rpc(operation, payload):
+            operations.append(operation)
+            if operation == "begin":
+                if stage == "decode_begin":
+                    await asyncio.Event().wait()
+                return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
+            assert operation == "abort" and payload["stopped"]
+            return {}
+
+        @asynccontextmanager
+        async def use(*args):
+            yield SimpleNamespace(call=rpc, geometry=())
+
+        async def restore(*args, **kwargs):
+            await stopped.wait()
+            yield None
+
+        monkeypatch.setattr(s.peers, "use", use)
+        s.core.add_request = Mock(side_effect=restore)
+        s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
+        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        assert operations == ["begin", "abort"]
+        assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
+        assert stopped.is_set() and not s.pins.active and not s.requests
+
+    asyncio.run(run())
+
+
+def test_explicit_abort_survives_control_and_http_without_poisoning_the_session():
+    from pypto_serving.pd.integration import Server
+
+    async def run():
+        receiver, p, d = service()
+        sender = service()[0]
+        registry = dict(geometry=[], topology=msgspec.to_builtins(p.topology))
+        receiver.registry = sender.registry = registry
+        sender.node = msgspec.structs.replace(p, registry=digest(registry))
+        receiver.node = msgspec.structs.replace(d, registry=digest(registry))
+        receiver.control = AsyncMock(side_effect=[RequestCancelled("abort"), NodeUnavailable("gated"), {}])
+        sender.worker = AsyncMock()
+        async with await asyncio.start_server(receiver._accept, "127.0.0.1", 0) as server:
+            endpoint = replace(sender.config.decode[0], host="127.0.0.1", control_port=server.sockets[0].getsockname()[1])
+            sender.config = replace(sender.config, decode=(endpoint,))
+            session = await sender.connect(receiver.node)
+            try:
+                with pytest.raises(RequestCancelled) as aborted:
+                    await session.call("begin", {})
+                response = await Server.cancelled(None, aborted.value)
+                assert response.status_code == 499 and msgspec.json.decode(response.body)["code"] == "request_cancelled"
+                with pytest.raises(NodeUnavailable):
+                    await session.call("begin", {})
+                assert await session.call("begin", {}) == {}
+            finally:
+                await session.close()
+
+    asyncio.run(run())
+
+
 def test_active_handoff_capacity_uses_the_retryable_error():
     s, p, d = service()
     s.config = replace(s.config, capacity=1)
@@ -324,7 +440,7 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         tokens = tuple(range(1025))
         node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
         node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
-        node.adapter, node.drafter_capacity = DeepSeekDSpark(), 1
+        node.adapter, node.state_slot_capacity = DeepSeekDSpark(), 1
         for partition, hit in enumerate((896, 384)):
             warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
 
@@ -388,6 +504,7 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
         entry.pending = Plan(binding, "continuation", 0, 0, 128, True, ((0, 0),), (), ((0, "kv"),))
         entry.pending_digest = digest(entry.pending)
         s.fail(entry, TransferError("native result unknown", uncertain=True))
+        s.fail(entry, RequestCancelled("late cancellation"))
         await s.abort(entry)
         status = s.status(binding.request)
         assert status["reservation"]["state"] == "QUARANTINED" and status["handoff"]["uncertain"]
@@ -397,6 +514,48 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
         await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ("ready", "cancelled", "failed"))
+def test_imported_model_state_precedes_decode_cache_commit(outcome):
+    case = handoff(128, enabled=False)
+    service, entry, plan = case.destination, case.entry, case.plans[-1]
+    service.core.scheduler = SimpleNamespace(requests={})
+    service.adapter.commit_received_state = True
+    request = entry.binding.request
+    entry.pending, entry.pending_digest = plan, digest(plan)
+    entry.transfer_permit = "in:" + entry.pending_digest
+    service.cache.authorize_group_cache_write(request)
+    completion = Completion(entry.pending_digest, plan.units)
+    payload = msgspec.to_builtins(dict(binding=entry.binding, completion=completion))
+
+    async def worker(operation, value):
+        if operation != "commit_state":
+            return
+        assert entry.transfer_permit is None and not entry.transferred.is_set()
+        assert value["pages"] == entry.reservation.block_ids_by_group
+        assert value["tokens"] == case.tokens and value["first_token"] == plan.first_token
+        with pytest.raises(ValueError, match="no authorized chunk"):
+            await service.control(case.nodes[0], (), "complete", payload)
+        if outcome == "cancelled":
+            await service.abort(entry)
+            assert not entry.worker_release_ack.is_set()
+        assert service.cache.group_cache_reservation(request).state.value == "CONSTRUCTING"
+        if outcome == "failed":
+            raise RuntimeError("draft init failed")
+
+    service.worker = AsyncMock(side_effect=worker)
+    complete = service.control(case.nodes[0], (), "complete", payload)
+    result = asyncio.run(asyncio.wait_for(complete, 2))
+    assert result == ({"error": "draft init failed"} if outcome == "failed" else {})
+    reservation = service.cache.group_cache_reservation(request)
+    operations = [args.args[0] for args in service.worker.await_args_list]
+    if outcome == "ready":
+        assert entry.transferred.is_set() and entry.first_token == plan.first_token
+        assert reservation.state.value == "READY" and operations == ["release_write", "commit_state"]
+    else:
+        assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
+        assert reservation is None and operations == ["release_write", "commit_state", "discard_state"]
 
 
 def test_final_completion_retires_cancelled_decode():

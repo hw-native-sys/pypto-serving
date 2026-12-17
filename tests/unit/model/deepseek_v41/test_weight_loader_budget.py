@@ -25,7 +25,10 @@ from pypto_serving.model.deepseek_v41.weight_loader import _ByteBudget
 @pytest.mark.parametrize("world", [4, 8])
 @pytest.mark.parametrize("parallel_experts", [False, True])
 @pytest.mark.parametrize("native_moe", [False, True])
-def test_rank_local_decode_matches_stacked_slices(tmp_path, monkeypatch, world, parallel_experts, native_moe):
+@pytest.mark.parametrize("stack_ranks", [False, True])
+def test_rank_local_decode_matches_stacked_slices(
+    tmp_path, monkeypatch, world, parallel_experts, native_moe, stack_ranks,
+):
     text = {
         "model_type": "deepseek_v41_text", "num_hidden_layers": 40, "n_routed_experts": 2 * world,
         "vocab_size": 8, "hidden_size": 4, "num_attention_heads": 1, "max_position_embeddings": 32,
@@ -74,9 +77,18 @@ def test_rank_local_decode_matches_stacked_slices(tmp_path, monkeypatch, world, 
 
     stacked = slices()
     assert opened == list(range(world))
+    if not stack_ranks:
+        opened.clear()
+        grouped = slices(stack_ranks=False)
+        assert opened == list(range(world))
+        routed_group = next(item.value for item in grouped if item.name == "routed_w1")
+        assert isinstance(routed_group, weight_loader._RankTensorGroup)
+        reference = next(item.value for item in stacked if item.name == "routed_w1")
+        for rank in range(world):
+            assert torch.equal(routed_group[rank], reference[rank])
     for rank in (0, world - 1):
         opened.clear()
-        local = slices(ep_rank=rank, max_bundle_bytes=8 << 10)
+        local = slices(ep_rank=rank, max_bundle_bytes=8 << 10, stack_ranks=stack_ranks)
         assert opened == [rank]
         for one, all_ranks in zip(local, stacked, strict=True):
             assert (one.name, one.slot) == (all_ranks.name, all_ranks.slot)

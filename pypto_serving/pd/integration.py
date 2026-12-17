@@ -33,9 +33,10 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node, decode
+from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+                       NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
-from .service import ExecutionError, NodeUnavailable, Service
+from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
 
 
@@ -60,24 +61,29 @@ class PrefillCore(ReplicaEngineCore):
         # The scheduler accounts for pinned pages in the request's cache partition.
         pending = Counter(s.request.request_id for _, output in self._batch_queue
                           for s in output.scheduled_requests)
+        held_with_inflight_chunk = self.scheduler.held_with_inflight_chunk
+        held_with_inflight_chunk.clear()
         for request in self.scheduler.running:
             request_id = request.request_id
             entry = self.service.requests.get(request_id)
             queue = self.service.chunks.get(request_id)
-            request.scheduling_held = not (
-                entry is not None and not entry.cancelled and entry.error is None
-                and queue is not None and queue.qsize() + pending[request_id] < queue.maxsize)
+            active = entry is not None and not entry.cancelled and entry.error is None and queue is not None
+            request.scheduling_held = not active or queue.qsize() + pending[request_id] >= queue.maxsize
+            if active and request.scheduling_held and pending[request_id]:
+                held_with_inflight_chunk.add(request_id)
         dispatched = super()._try_dispatch_step()
         if dispatched:
             self.scheduler.prepare_after_dispatch()
         return dispatched
 
-    def _process_step_output(self, output, tokens, drafts=None):
+    def _process_step_output(self, output, tokens, drafts=None, *, defer_publish=False):
         # Transfer the dispatch snapshot before generic reconciliation releases
         # it: a later chunk may already have rebound the live rolling pages.
         try:
             with self.publish(output, tokens):
-                super()._process_step_output(output, tokens, drafts)
+                super()._process_step_output(
+                    output, tokens, drafts, defer_publish=defer_publish
+                )
         except BaseException:
             for scheduled in output.scheduled_requests:
                 self.scheduler.discard_scheduled_request(scheduled)
@@ -115,6 +121,7 @@ class Server(ServingServer):
     def _register_exception_handlers(self):
         super()._register_exception_handlers()
         self.app.add_exception_handler(NodeUnavailable, self.unavailable)
+        self.app.add_exception_handler(RequestCancelled, self.cancelled)
         self.app.add_exception_handler(ExecutionError, self.execution_error)
         self.app.add_exception_handler(CapacityExhausted, self.capacity_exhausted)
 
@@ -127,7 +134,11 @@ class Server(ServingServer):
 
     @staticmethod
     async def unavailable(request, exc):
-        return JSONResponse(dict(object="error", code="pd_node_unavailable", message=str(exc)), status_code=503)
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=503)
+
+    @staticmethod
+    async def cancelled(request, exc):
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=499)
 
     @staticmethod
     async def execution_error(request, exc):
@@ -210,7 +221,7 @@ class Server(ServingServer):
             if entry.error is not None:
                 raise entry.error
             if entry.cancelled:
-                raise ValueError("request cancelled")
+                raise RequestCancelled("request cancelled")
             continuation = entry.continuation
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
@@ -235,7 +246,8 @@ class Server(ServingServer):
                 async for chunk in iterator:
                     yield chunk
         except Exception as exc:
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
+            kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
+            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
             yield "data: [DONE]\n\n"
 
 
@@ -243,25 +255,17 @@ class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
-        draft_tokens = engine_config.runtime_config.num_speculative_tokens
-        if self.adapter.requires_speculative_pd and draft_tokens <= 0:
-            raise ValueError("PD deployment requires speculative decoding")
-        if self.adapter.requires_speculative_pd and role == "decode" and draft_tokens not in (5, 7):
-            raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{draft_tokens}")
+        tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
         self.config = config
         parent, channel = socket.socketpair()
         progress = Progress(parent, config.handoff_timeout, config.capacity)
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
-                                  config.handoff_timeout)
-        tokens = 0 if role == "prefill" else draft_tokens
-        capture_tail = role == "prefill" and (self.adapter.requires_speculative_pd or draft_tokens > 0)
+                                  config.handoff_timeout, role=role)
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
-            executor_kwargs={**engine_config.executor_kwargs, "num_speculative_tokens": tokens,
-                "execution_role": role,
-                **({"capture_prefill_tail": True} if capture_tail else {}),
+            executor_kwargs={**engine_config.executor_kwargs, **deployment_kwargs,
                 "runner_extension_factory": partial(self.adapter.worker_factory,
                                                       settings=settings, progress_channel=channel)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(
@@ -328,18 +332,25 @@ class Application:
         self.logs = log_context(self.config, self.service.role, self.service.endpoint.node_id)
         self.logs.__enter__()
         await self.engine.start()
-        if self.channel is not None:
-            self.channel.close()
-        engine = self.core.config
-        eplb = engine.executor_kwargs.get("eplb_config")
-        runtime_fields = ("page_size", "max_batch_size", "max_seq_len", "max_num_batched_tokens",
-                          "npu_memory_utilization", "kv_dtype", "kv_offload_bytes", "num_speculative_tokens")
-        logging.getLogger(__name__).info("[eplb] deployment %s", json.dumps(dict(
-            boot=self.boot, node_id=self.service.endpoint.node_id, role=self.service.role,
-            model_id=engine.model_id, model_dir=os.path.realpath(engine.model_dir) if engine.model_dir else None,
-            eplb=asdict(eplb) if eplb is not None else {"enabled": False},
-            runtime={name: getattr(engine.runtime_config, name) for name in runtime_fields})))
-        await self.service.start(self.boot, engine.model_id)
+        try:
+            if self.channel is not None:
+                self.channel.close()
+            engine = self.core.config
+            eplb = engine.executor_kwargs.get("eplb_config")
+            runtime_fields = ("page_size", "max_batch_size", "max_seq_len", "max_num_batched_tokens",
+                              "npu_memory_utilization", "kv_dtype", "kv_offload_bytes", "num_speculative_tokens")
+            logging.getLogger(__name__).info("[eplb] deployment %s", json.dumps(dict(
+                boot=self.boot, node_id=self.service.endpoint.node_id, role=self.service.role,
+                model_id=engine.model_id, model_dir=os.path.realpath(engine.model_dir) if engine.model_dir else None,
+                eplb=asdict(eplb) if eplb is not None else {"enabled": False},
+                runtime={name: getattr(engine.runtime_config, name) for name in runtime_fields})))
+            await self.service.start(self.boot, engine.model_id)
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logging.getLogger(__name__).exception("failed to retire PD resources after startup failure")
+            raise
 
     async def stop(self):
         # Unsafe retirement raises before registered allocations can be freed.
@@ -360,10 +371,11 @@ def run(args, engine_config, generate):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if not hasattr(os, "pidfd_open"):
-        raise ValueError("PD model nodes require Linux Python with os.pidfd_open")
-    from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-    check_buffer_exports()
+    if config.provider == "mooncake":
+        from pypto_serving.serving.utils.native_buffers import check_buffer_exports
+        if not hasattr(os, "pidfd_open"):
+            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
+        check_buffer_exports()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()

@@ -39,6 +39,7 @@ class ServingOptions:
     enable_prefix_caching: bool
     eplb: EplbConfig | None
     max_requests_explicit: bool = True
+    engram_storage: str = "host"
 
     def parallel_config(self, placement_mode: str, *, model_local_attention: bool = False) -> ParallelConfig:
         # DSpark and V4.1 manage attention DP/TP inside one EP-wide worker.
@@ -111,4 +112,8 @@ def select_model(
         from pypto_serving.model.glm53.kernel_api import configure_serving
 
         return SelectedModel(configure_serving)
+    if family == "qwen3_8_27b":
+        from pypto_serving.model.qwen3_8_27b.serving_config import configure
+
+        return SelectedModel(configure)
     return SelectedModel(_configure_qwen)

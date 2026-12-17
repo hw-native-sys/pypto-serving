@@ -42,19 +42,22 @@ class CacheCopyOwners:
             endpoint.call("ready")
 
     def register(self, tensors, groups, tp):
-        from simpler.buffer_export import BufferExportError
-
         fields = dict.fromkeys(region[0] for regions in groups.values() for region in regions)
         for name in fields:
             for rank, (endpoint, shard) in enumerate(zip(self.endpoints, tensors[name].shards, strict=True)):
-                try:
-                    exported = self.worker.export_buffer(shard, worker_id=rank)
-                except BufferExportError as error:
-                    self.exports.append(error.exported)
-                    raise
-                self.exports.append(exported)
-                endpoint.call("register", (name, asdict(exported)))
+                self._register_shard(name, rank, endpoint, shard)
         self.metadata.put(dict(groups=groups, ranks=len(self.endpoints), tp=tp))
+
+    def _register_shard(self, name, rank, endpoint, shard):
+        from simpler.buffer_export import BufferExportError
+
+        try:
+            exported = self.worker.export_buffer(shard, worker_id=rank)
+        except BufferExportError as error:
+            self.exports.append(error.exported)
+            raise
+        self.exports.append(exported)
+        endpoint.call("register", (name, asdict(exported)))
 
     def close(self):
         owners = tuple(zip(self.endpoints, self.processes))

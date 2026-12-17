@@ -21,7 +21,8 @@ from pydantic import TypeAdapter
 from starlette.requests import ClientDisconnect
 
 from pypto_serving.tools.observe import record
-from .protocol import CLOSING_HEADER, DECODE_RESERVATION, Binding, MAX_FRAME, Node, VERSION, decode
+from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, Binding, MAX_FRAME, Node,
+                       RequestCancelled, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
 from pypto_serving.router.http import (
     SESSION_HEADER, Retirement, RouterError, close_requests, error_response, failure,
@@ -55,6 +56,8 @@ def _reservation_timeout():
 
 
 def _upstream_error(response, *, before_placement):
+    if response.status_code == 499:
+        return RouterError(499, RequestCancelled.code, response.text, response)
     if before_placement and response.status_code == 503:
         try:
             body = response.json()

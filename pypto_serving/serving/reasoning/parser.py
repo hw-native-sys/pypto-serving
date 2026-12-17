@@ -25,7 +25,7 @@ from .types import (
 
 def supports_tool_calls(parser_id: str | None) -> bool:
     """Report model parser capabilities before starting a request."""
-    return parser_id in ("deepseek_v4", "qwen3")
+    return parser_id in ("deepseek_v4", "deepseek_v41", "qwen3")
 
 
 class DeepSeekV4ReasoningParser(TokenReasoningParser):
@@ -65,6 +65,10 @@ def create_output_parser(spec: OutputParserSpec | None, tokenizer) -> OutputPars
     if spec is None:
         return None
     if spec.parser_id == "deepseek_v41":
+        if spec.tool_names:
+            from .deepseek_v4_tools import DeepSeekV41ToolParser
+
+            return DeepSeekV41ToolParser(tokenizer, spec)
         return DeepSeekV4ReasoningParser(tokenizer, spec)
     if spec.parser_id == "deepseek_v4":
         if spec.tool_names:

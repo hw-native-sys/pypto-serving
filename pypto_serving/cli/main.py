@@ -105,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
     # Dtype
     parser.add_argument("--dtype", default="bfloat16", help="Weight data type (default: bfloat16).")
     parser.add_argument("--kv-cache-dtype", default="bfloat16", help="KV cache data type. 'auto' follows --dtype (default: bfloat16).")
+    parser.add_argument(
+        "--engram-storage",
+        dest="engram_storage",
+        choices=("host", "device"),
+        default="host",
+        help="Engram table lookup placement for DeepSeek V4.1 A3 (default: host).",
+    )
 
     # Runtime
     parser.add_argument("--kv-offload-bytes", type=int, default=0,
@@ -114,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv-ssd-bytes", type=int, default=0,
                         help="Local SSD prefix-cache capacity in bytes; zero disables SSD offload.")
     parser.add_argument("--kv-ssd-path", default=None,
-                        help="Existing local SSD directory for ordinary A5 V4.1 serving.")
+                        help="Existing local SSD directory for this A5 V4.1 instance.")
     parser.add_argument("--max-model-len", type=int, default=1024, help="Maximum sequence length (prompt + generated; default: 1024).")
     parser.add_argument("--block-size", type=int, default=128, help="KV cache block size (default: 128).")
     parser.add_argument(
@@ -251,6 +258,13 @@ def build_parser() -> argparse.ArgumentParser:
             "Maximum tokens per request in one chunked-prefill scheduling step. "
             "DeepSeek V4 accepts 1024, 2048, 4096, or 8192; the final prompt "
             "chunk may be smaller (default: 2048). Ignored by PD decode nodes."
+        ),
+    )
+    parser.add_argument(
+        "--enable-dplb", action=argparse.BooleanOptionalAction, default=False,
+        help=(
+            "Balance grouped DP admission by request count and KV length (default: off). "
+            "In PD mode, consider reusable prefixes on Prefill and runnable pressure on Decode."
         ),
     )
     parser.add_argument(

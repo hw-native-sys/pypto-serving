@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import warnings
 
+import numpy as np
 import torch
 
 from pypto_serving.config.types import GenerateConfig, SamplingCandidates, SamplingParams
@@ -27,12 +28,33 @@ class Sampler:
         logits: torch.Tensor,
         params: SamplingParams,
         request_id: str | None = None,
+        *,
+        allowed_token_bitmask: np.ndarray | None = None,
     ) -> int:
         """Sample one token ID from logits using the supplied sampling params."""
         logits = self._sanitize_logits(logits)
+        allowed_mask: torch.Tensor | None = None
+        if allowed_token_bitmask is not None:
+            words = np.asarray(allowed_token_bitmask, dtype=np.int32)
+            if not bool((words == -1).all()):
+                vocab_size = logits.numel()
+                bits = np.unpackbits(words.view(np.uint8), bitorder="little")[:vocab_size]
+                allowed_mask = torch.from_numpy(bits.astype(np.bool_, copy=False)).to(device=logits.device)
+                if not bool(allowed_mask.any()):
+                    raise ValueError("grammar bitmask allows no tokens")
+                logits = logits.clone()
+                logits[~allowed_mask] = float("-inf")
         if params.forbidden_token_ids:
-            logits = logits.clone()
-            logits[list(params.forbidden_token_ids)] = float("-inf")
+            forbidden = list(params.forbidden_token_ids)
+            if allowed_mask is not None:
+                remaining = allowed_mask.clone()
+                remaining[forbidden] = False
+                if bool(remaining.any()):
+                    logits = logits.clone()
+                    logits[forbidden] = float("-inf")
+            else:
+                logits = logits.clone()
+                logits[forbidden] = float("-inf")
         if params.temperature <= 0.0:
             return self._greedy_token(logits)
 

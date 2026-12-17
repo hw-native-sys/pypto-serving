@@ -21,6 +21,18 @@ CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
 
 
+class RequestCancelled(RuntimeError):
+    """An explicit request abort, not cancellation of the control task."""
+
+    code = "request_cancelled"
+
+
+class NodeUnavailable(RuntimeError):
+    """This node cannot admit new work; existing retirement remains allowed."""
+
+    code = "pd_node_unavailable"
+
+
 class CapacityExhausted(RuntimeError):
     """The receiver cannot reserve another active handoff or Decode request."""
 

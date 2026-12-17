@@ -28,6 +28,13 @@ _INVOKE_END = f"</{_DSML}invoke>"
 _INVOKE_RE = re.compile(rf'<{_DSML}invoke\s+name="([A-Za-z0-9_-]{{1,64}})"\s*>')
 _PARAM_RE = re.compile(rf'<{_DSML}parameter\s+name="([^"<>]*)"\s+string="(true|false)"\s*>')
 
+V41_TOOL_START = f"<{_DSML} calls>"
+V41_TOOL_END = f"</{_DSML} calls>"
+_V41_PARAM_END = f"</{_DSML} parameter>"
+_V41_INVOKE_END = f"</{_DSML} invoke>"
+_V41_INVOKE_RE = re.compile(rf'<{_DSML} invoke\s+name="([A-Za-z0-9_-]{{1,64}})"\s*>')
+_V41_PARAM_RE = re.compile(rf'<{_DSML} parameter\s+name="([^"<>]*)"\s+string="(true|false)"\s*>')
+
 
 @dataclass
 class _Call:
@@ -40,6 +47,14 @@ class _Call:
 
 class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
     """Split reasoning, content and DSML calls without rescanning past arguments."""
+
+    _tool_start: str = TOOL_START
+    _tool_end: str = TOOL_END
+    _param_end: str = _PARAM_END
+    _invoke_end: str = _INVOKE_END
+    _invoke_re: re.Pattern[str] = _INVOKE_RE
+    _param_re: re.Pattern[str] = _PARAM_RE
+    _strip_leading_tool_separator: bool = False
 
     def __init__(self, tokenizer, spec: OutputParserSpec) -> None:
         super().__init__(tokenizer, spec)
@@ -55,10 +70,12 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
             if text == _DSML or text.startswith((f"<{_DSML}", f"</{_DSML}"))
         }
         self._text_roots = {}
-        for text, kind in ((TOOL_START, "tool_start"), (TOOL_END, "tool_end")):
+        for text, kind in ((self._tool_start, "tool_start"), (self._tool_end, "tool_end")):
             if text in vocab:
                 terminals[vocab[text]] = kind
             else:
+                if kind == "tool_start" and self._strip_leading_tool_separator:
+                    self._text_roots[f"\n\n{text}"] = kind
                 self._text_roots[text] = kind
         self._root_pattern = (
             re.compile("|".join(re.escape(text) for text in self._text_roots))
@@ -159,31 +176,32 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
             if self._tool_state == "value":
                 # Join only the short boundary, not the entire remaining input
                 # once per parameter (which would be quadratic for a large feed).
+                param_end = self._param_end
                 if self._body_tail:
-                    prefix = text[offset:offset + len(_PARAM_END)]
+                    prefix = text[offset:offset + len(param_end)]
                     body = self._body_tail + prefix
                     old_tail_length = len(self._body_tail)
-                    end = body.find(_PARAM_END)
+                    end = body.find(param_end)
                     if end >= 0:
                         self._body_tail = ""
                         self._append_value(body[:end], deltas)
                         self._close_value(deltas)
-                        offset += end + len(_PARAM_END) - old_tail_length
+                        offset += end + len(param_end) - old_tail_length
                     else:
                         keep = self._closing_prefix_length(body)
                         self._body_tail = body[-keep:] if keep else ""
                         self._append_value(body[:-keep] if keep else body, deltas)
                         offset += len(prefix)
                     continue
-                end = text.find(_PARAM_END, offset)
+                end = text.find(param_end, offset)
                 if end < 0:
-                    keep = self._closing_prefix_length(text[max(offset, len(text) - len(_PARAM_END)):])
+                    keep = self._closing_prefix_length(text[max(offset, len(text) - len(param_end)):])
                     self._body_tail = text[-keep:] if keep else ""
                     self._append_value(text[offset:len(text) - keep], deltas)
                     return
                 self._append_value(text[offset:end], deltas)
                 self._close_value(deltas)
-                offset = end + len(_PARAM_END)
+                offset = end + len(param_end)
                 continue
 
             if not self._header_parts:
@@ -203,16 +221,16 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
             self._consume_header(header, deltas)
             offset = end + 1
 
-    @staticmethod
-    def _closing_prefix_length(text: str) -> int:
-        for size in range(min(len(text), len(_PARAM_END) - 1), 0, -1):
-            if text.endswith(_PARAM_END[:size]):
+    def _closing_prefix_length(self, text: str) -> int:
+        param_end = self._param_end
+        for size in range(min(len(text), len(param_end) - 1), 0, -1):
+            if text.endswith(param_end[:size]):
                 return size
         return 0
 
     def _consume_header(self, header: str, deltas: list[ToolCallDelta]) -> None:
         if self._tool_state == "between_calls":
-            match = _INVOKE_RE.fullmatch(header)
+            match = self._invoke_re.fullmatch(header)
             if match is None:
                 raise ValueError("expected a DSML invoke header")
             name = match.group(1)
@@ -223,10 +241,10 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
             self._append_arguments("{", deltas)
             self._tool_state = "between_params"
             return
-        if header == _INVOKE_END:
+        if header == self._invoke_end:
             self._close_call(deltas)
             return
-        match = _PARAM_RE.fullmatch(header)
+        match = self._param_re.fullmatch(header)
         if match is None:
             raise ValueError("expected a DSML parameter or invoke end")
         key, is_string = match.groups()
@@ -303,3 +321,15 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
             for call in self._calls
         ) if self._publish_tools else ()
         return replace(tail, tool_calls=calls)
+
+
+class DeepSeekV41ToolParser(DeepSeekV4ToolParser):
+    """Split DeepSeek V4.1 reasoning, content, and spaced DSML tool calls."""
+
+    _tool_start: str = V41_TOOL_START
+    _tool_end: str = V41_TOOL_END
+    _param_end: str = _V41_PARAM_END
+    _invoke_end: str = _V41_INVOKE_END
+    _invoke_re: re.Pattern[str] = _V41_INVOKE_RE
+    _param_re: re.Pattern[str] = _V41_PARAM_RE
+    _strip_leading_tool_separator: bool = True

@@ -20,6 +20,7 @@ class SamplingCapabilities:
     honor_min_tokens: bool = True
     top_p_on_device: bool = False
     supports_stochastic_speculation: bool = False
+    constraint_mode: Literal["none", "host", "device"] = "none"
 
     def stop_mask_on_device(self, phase: Literal["prefill", "decode"]) -> bool:
         return getattr(self, f"{phase}_stop_mask") == "device"
@@ -28,7 +29,9 @@ class SamplingCapabilities:
 def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> SamplingCapabilities:
     """Declare the stop-mask path for each serving executor configuration."""
     if executor_cls == "PyptoDeepSeekV4DSparkExecutor":
-        return SamplingCapabilities(prefill_stop_mask="device", decode_stop_mask="device")
+        return SamplingCapabilities(
+            prefill_stop_mask="device", decode_stop_mask="device", constraint_mode="device",
+        )
     if executor_cls == "PyptoDeepSeekV4Executor":
         # The V4 MTP fused sampler does not yet accept a stop-token mask.
         return SamplingCapabilities(honor_min_tokens=num_speculative_tokens == 0)
@@ -37,7 +40,15 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
             honor_min_tokens=num_speculative_tokens == 0,
             top_p_on_device=executor_cls == "PyptoDeepSeekV41Executor",
             supports_stochastic_speculation=num_speculative_tokens > 0,
+            constraint_mode=(
+                "host"
+                if (
+                    executor_cls == "PyptoDeepSeekV41A3Executor"
+                    or num_speculative_tokens == 0
+                )
+                else "none"
+            ),
         )
-    if executor_cls in ("PyptoQwen14BExecutor", "PyptoGlm53Executor"):
+    if executor_cls in ("PyptoQwen14BExecutor", "PyptoGlm53Executor", "PyptoQwen38Executor"):
         return SamplingCapabilities()
     raise ValueError(f"sampling capabilities are not declared for {executor_cls!r}")

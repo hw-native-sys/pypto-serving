@@ -10,15 +10,9 @@
 
 from math import prod
 
-import torch
-
 from pypto_serving.serving.memory.tiering.owners import CacheCopyOwners
 
-HISTORY_BACKINGS = {
-    "compressed_cache_pool": "compressed",
-    "index_cache_pool": "index",
-    "index_cache_scale_pool": "index",
-}
+from .cache_pools import HISTORY_BACKINGS, packed_source_span
 
 
 def history_regions(plan):
@@ -28,17 +22,9 @@ def history_regions(plan):
     for spec in plan.buffers:
         if spec.name not in HISTORY_BACKINGS:
             continue
-        shapes = plan.source_shapes(spec.name)
-        item_bytes = torch.empty((), dtype=spec.dtype).element_size()
         for name in names:
             sources = plan.group_sources[name][HISTORY_BACKINGS[spec.name]]
-            first = sources[0]
-            pages, *tail = shapes[first]
-            if sources != tuple(range(first, first + len(sources))) or any(
-                shapes[source] != shapes[first] for source in sources
-            ):
-                raise ValueError(f"{name} requires consecutive cache producers with the same page layout")
-            offset = sum(prod(shape) for shape in shapes[:first]) * item_bytes
+            offset, (pages, *tail), item_bytes = packed_source_span(plan, spec, sources)
             groups[name].append((spec.name, len(sources), pages, prod(tail) * item_bytes, offset))
     for regions in groups.values():
         if {region[0] for region in regions} != HISTORY_BACKINGS.keys():
@@ -47,13 +33,33 @@ def history_regions(plan):
 
 
 class V41CacheOffload(CacheCopyOwners):
-    def __init__(self, runner, endpoints, metadata, pool):
+    def __init__(self, runner, endpoints, metadata, pool, *, fabric_owners=()):
         super().__init__(endpoints, metadata, pool)
         self.runner = runner
+        self.fabric_owners = fabric_owners
+        self.fabric_leases = []
 
     def model_ready(self):
         resources = self.runner.resources
         cache = resources.cache
         groups = history_regions(cache.plan)
         self.start(resources.worker, self.runner.device_ids)
+        if self.fabric_owners:
+            for owner, endpoint in zip(self.fabric_owners, self.endpoints, strict=True):
+                owner.authorize((endpoint.call("fabric_pid"),))
         self.register({name: cache.full(name) for name in HISTORY_BACKINGS}, groups, tp=1)
+
+    def _register_shard(self, name, rank, endpoint, shard):
+        if not self.fabric_owners:
+            return super()._register_shard(name, rank, endpoint, shard)
+        handle = self.fabric_owners[rank].describe(shard)
+        # DDR holds its own lease, independent of PD registry retirement.
+        token, _ = self.worker._w.retain_service_buffer(shard.buffer)
+        self.fabric_leases.append(token)
+        endpoint.call("register", (name, handle, shard.nbytes))
+
+    def close(self):
+        super().close()
+        while self.fabric_leases:
+            self.worker._w.release_service_buffer(self.fabric_leases[-1])
+            self.fabric_leases.pop()

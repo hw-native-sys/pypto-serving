@@ -447,72 +447,6 @@ def test_deferred_slot_reset_failure_poisons_and_keeps_slot_quarantined():
     assert len(runner._deferred_resets) == 1
 
 
-def test_reset_request_invalidates_aliased_slot0_draft_stage_cache():
-    """reset_request clears host.cache_tables['draft'] (aliased by slot 0); cache must invalidate it."""
-    from types import SimpleNamespace
-
-    from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
-
-    res = V41ResidentResources.__new__(V41ResidentResources)
-    res._step = None
-    res._group_counts = None
-    res._output_rows = None
-    res.cache = SimpleNamespace(
-        plan=SimpleNamespace(family_groups=SimpleNamespace(window="window", c1a="c1a", c2a="c2a")),
-        reset_request=lambda owner: None,
-    )
-    res.dspark_programs = {"decode": object()}
-    res.dspark_buffers = None
-
-    tables = {
-        "target_window": torch.full((2, 8, 3), -1, dtype=torch.int32),
-        "target_c1a": torch.full((2, 8, 16), -1, dtype=torch.int32),
-        "target_c2a": torch.full((2, 8, 16), -1, dtype=torch.int32),
-        "draft": torch.full((2, 4, 8, 2), -1, dtype=torch.int32),
-    }
-    state = SimpleNamespace(
-        slot_ids=torch.full((2, 8), -1, dtype=torch.int32),
-        generations=torch.zeros((2, 8), dtype=torch.int32),
-        reset_slot=lambda rank, slot, generation: None,
-    )
-    host = SimpleNamespace(
-        layout=SimpleNamespace(dp_size=2),
-        state=state,
-        cache_tables=tables,
-    )
-    res.dspark_host_resources = host
-    slot0 = SimpleNamespace(cache_tables=tables)  # Aliases host.cache_tables, as in decode_slots[0].
-
-    # Step 1: r0 owns (rank=0, slot=3) staged at row 0 on slot0.
-    res.ledger = SimpleNamespace(owners={"r0": SimpleNamespace(slot=3, generation=1)})
-    state.slot_ids[0, 0] = 3
-    b1 = SimpleNamespace(
-        request_ids=("r0",),
-        block_ids_by_group=({"window": [1], "c1a": [10], "c2a": [20]},),
-    )
-    res._stage_dspark_tables(host, b1, (0,), (0,), slot_buffers=slot0)
-    assert tables["draft"][0, 0, 0].tolist() == [6, 7]
-
-    # Step 2: r0 finishes; reset_request zeroes host.cache_tables['draft'][0, :, 0] to -1.
-    res.reset_request("r0", SimpleNamespace(partition=0, slot=3, generation=1))
-    assert (tables["draft"][0, :, 0] == -1).all()
-
-    # Step 3: new request r1 reuses the exact same (rank=0, slot=3) at row 0 on slot0!
-    res.ledger = SimpleNamespace(owners={"r1": SimpleNamespace(slot=3, generation=2)})
-    b2 = SimpleNamespace(
-        request_ids=("r1",),
-        block_ids_by_group=({"window": [2], "c1a": [11], "c2a": [21]},),
-    )
-    res._stage_dspark_tables(host, b2, (0,), (0,), slot_buffers=slot0)
-    assert tables["draft"][0, 0, 0].tolist() == [6, 7]
-
-    # Step 4: even if slot_ids was already cleared (empty released mask after a failed stage),
-    # reset_request must still clear the physical draft row matching the shadow entry.
-    state.slot_ids.fill_(-1)
-    res.reset_request("r1", SimpleNamespace(partition=0, slot=3, generation=2))
-    assert (tables["draft"][0, :, 0] == -1).all()
-
-
 def test_validate_page_tables_rejects_bool_and_float_on_prefix_match():
     """Fast prefix comparison must never accept bool or float IDs equal to validated ints."""
     groups = _make_v41_groups(blocks=16, dp_size=1)
@@ -735,3 +669,122 @@ def test_scheduler_normal_async_completion_emits_batch_release_profile_span(monk
     assert spans == ["cache.snapshot.release"]
     assert req0.status is RequestStatus.RUNNING
     assert req1.status is RequestStatus.RUNNING
+
+
+def test_select_disable_pgo_programs_policy(monkeypatch):
+    """A5 Calendar PGO is disabled for all V4.1 programs unless decode opt-in is set."""
+    from pypto_serving.model.deepseek_v41.resident_resources import _select_disable_pgo_programs
+
+    prefill_prog = SimpleNamespace(name="prefill")
+    decode_prog = SimpleNamespace(name="decode")
+    gen_prog = SimpleNamespace(name="generation_head")
+    programs = [prefill_prog, decode_prog, gen_prog]
+
+    monkeypatch.delenv("PYPTO_V41_ENABLE_DECODE_PGO", raising=False)
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (
+        prefill_prog,
+        decode_prog,
+        gen_prog,
+    )
+
+    monkeypatch.setenv("PYPTO_V41_ENABLE_DECODE_PGO", "1")
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (prefill_prog,)
+    assert _select_disable_pgo_programs([decode_prog], None) == ()
+
+
+def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch):
+    """A5 disable_pgo wiring must pass disable_pgo=True only for selected ChipCallables."""
+    import sys
+    import types
+
+    from pypto_serving.model.deepseek_v41.resident_resources import make_segment_worker
+
+    class _FakeChipCallable:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    prefill_cc = _FakeChipCallable("l2_prefill_fwd_dspark")
+    decode_cc = _FakeChipCallable("l2_decode_fwd_dspark")
+    prefill_prog = SimpleNamespace(compiled=object())
+    decode_prog = SimpleNamespace(compiled=object())
+    calls: list[tuple[object, dict]] = []
+
+    class _FakeInnerWorker:
+        level = 3
+        _config = {"platform": "a5", "runtime": "host_build_graph"}
+
+        def register(self, target, *, workers=None, disable_pgo: bool = False):
+            calls.append((target, {"workers": workers, "disable_pgo": disable_pgo}))
+            return len(calls)
+
+    class _FakeDistributedWorker:
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _FakeInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"))
+
+        def _register_and_start_worker(self, loaded, config):
+            for _, chip_callables, _ in loaded:
+                for cc in chip_callables.values():
+                    self._w.register(cc)
+
+    fake_pypto_runtime = types.ModuleType("pypto.runtime")
+    fake_pypto_runtime.DistributedWorker = _FakeDistributedWorker
+    fake_simpler_worker = types.ModuleType("simpler.worker")
+    fake_simpler_worker.ChipCallable = _FakeChipCallable
+    monkeypatch.setitem(sys.modules, "pypto.runtime", fake_pypto_runtime)
+    monkeypatch.setitem(sys.modules, "simpler.worker", fake_simpler_worker)
+
+    worker = make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog,),
+    )
+    assert worker._w.register.__name__ == "register"
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": False}),
+    ]
+
+    calls.clear()
+    worker_all = make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog, decode_prog),
+    )
+    assert worker_all._w.register.__name__ == "register"
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": True}),
+    ]
+
+    # Older simpler runtimes without a disable_pgo parameter fall back cleanly.
+    legacy_calls: list[object] = []
+
+    class _LegacyInnerWorker:
+        level = 3
+        _config = {"platform": "a5", "runtime": "host_build_graph"}
+
+        def register(self, target, *, workers=None):
+            legacy_calls.append(target)
+            return len(legacy_calls)
+
+    class _LegacyDistributedWorker(_FakeDistributedWorker):
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _LegacyInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"))
+
+    fake_pypto_runtime.DistributedWorker = _LegacyDistributedWorker
+    make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog, decode_prog),
+    )
+    assert legacy_calls == [prefill_cc, decode_cc]

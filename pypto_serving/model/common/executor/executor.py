@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 
 import torch
 
@@ -128,6 +129,30 @@ class ModelExecutor(ABC):
         and every host-visible output alive until reclaim.
         """
         return False
+
+    @property
+    def supports_async_finished_release(self) -> bool:
+        """Return whether finished requests can be released on the output lane.
+
+        When true, the worker may dispatch a split decode step before waiting
+        for prior decode/prefill reclaims of disjoint ``finished_request_ids``
+        and defer ``release_finished_requests`` to the FIFO output lane while
+        the new decode step is already in flight.
+        """
+        return False
+
+    def can_defer_finished_release(
+        self,
+        finished_request_ids: Sequence[str],
+        batch: DecodeBatch,
+    ) -> bool:
+        """Return whether ``finished_request_ids`` may be released after dispatching ``batch``.
+
+        Executors that track physical KV page ownership must verify that no
+        page still owned by ``finished_request_ids`` is newly assigned to
+        ``batch``; otherwise the worker falls back to synchronous release.
+        """
+        return self.supports_async_finished_release
 
     def dispatch_prepared_decode(
         self,

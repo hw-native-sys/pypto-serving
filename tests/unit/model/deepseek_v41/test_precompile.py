@@ -22,8 +22,10 @@ from pypto_serving.model.deepseek_v41 import precompile as v41_precompile
 
 
 def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(monkeypatch):
+    sentinel_runtime = object()
     compiled_prog = MagicMock(spec=DistributedCompiledProgram)
     compiled_prog.output_dir = Path("/tmp/fake-artifact")
+    compiled_prog._artifact_runtime = sentinel_runtime
     rebound_prog = MagicMock(spec=DistributedCompiledProgram)
 
     seen_compile_configs = []
@@ -50,15 +52,17 @@ def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(mon
     assert rebind_calls[0][0] == Path("/tmp/fake-artifact")
     assert rebind_calls[0][1].device_ids == [2, 4, 5, 7]
     assert result.compiled is rebound_prog
+    assert vars(rebound_prog).get("_artifact_runtime") is sentinel_runtime
 
 
 def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
             self.canonicalize_devices = canonicalize_devices
+            self.warmup = warmup
 
         def compile(self, name, entry, **kwargs):
             calls.append((
@@ -66,6 +70,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
                 self.run_config.distributed_config.device_ids,
                 self.run_config.distributed_config.runtime,
                 self.run_config.ring_heap,
+                self.warmup,
             ))
             return SimpleNamespace(name=name)
 
@@ -104,9 +109,9 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     assert set(compiled) == {"decode", "prefill", "generation_head"}
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
-        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
-        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
-        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
+        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
+        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
+        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
     ]
 
 
@@ -114,7 +119,7 @@ def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
         def compile(self, name, entry, **kwargs):
@@ -146,7 +151,7 @@ def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
     imported = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
     def _fake_import(name):
