@@ -1221,6 +1221,7 @@ class PrefillMetadataResources:
             shared("full_token_requests", (world, 2, tokens), torch.int32, -1)
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
             shared("full_logit_rows", (world, 16), torch.int32, -1)
+            shared("full_sampled_ids", (world, 16, 8), torch.int32, -1)
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
