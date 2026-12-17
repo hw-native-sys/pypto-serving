@@ -46,6 +46,6 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
                 else "none"
             ),
         )
-    if executor_cls in ("PyptoQwen14BExecutor", "PyptoGlm53Executor"):
+    if executor_cls in ("PyptoQwen14BExecutor", "PyptoGlm53Executor", "PyptoQwen38Executor"):
         return SamplingCapabilities()
     raise ValueError(f"sampling capabilities are not declared for {executor_cls!r}")

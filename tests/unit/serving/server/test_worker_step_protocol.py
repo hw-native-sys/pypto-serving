@@ -31,6 +31,7 @@ from pypto_serving.serving.sched.scheduler import (
 )
 from pypto_serving.serving.server import serving_worker
 from pypto_serving.serving.server.ipc import (
+    WORKER_INIT_FAILED,
     ControlCommand,
     DecodeRequest,
     NewRequestData,
@@ -1043,11 +1044,11 @@ def test_worker_reclaims_device_accepted_tokens_after_request_cache_release():
     assert new_tokens == {"released": [7, 8]}
 
 
-@pytest.mark.parametrize("busy_loop_fails", [False, True])
+@pytest.mark.parametrize("failure_phase", [None, "init", "busy_loop"])
 @pytest.mark.parametrize("log_level, expected_level", [
     ("", logging.WARNING), (" debug ", logging.DEBUG), ("invalid", logging.WARNING),
 ])
-def test_worker_entry_always_closes_worker(monkeypatch, caplog, busy_loop_fails, log_level, expected_level):
+def test_worker_entry_always_closes_worker(monkeypatch, caplog, failure_phase, log_level, expected_level):
     calls = SimpleNamespace(close=0, ready=0)
     monkeypatch.setenv("PYPTO_SIMPLER_LOG_LEVEL", log_level)
     monkeypatch.setattr(logging, "basicConfig", lambda **_kwargs: None)
@@ -1060,10 +1061,12 @@ def test_worker_entry_always_closes_worker(monkeypatch, caplog, busy_loop_fails,
 
         def init_device_and_model(self):
             assert logging.getLogger("simpler").level == expected_level
+            if failure_phase == "init":
+                raise RuntimeError("device allocation failed")
             return 7
 
         def busy_loop(self):
-            if busy_loop_fails:
+            if failure_phase == "busy_loop":
                 raise RuntimeError("worker failed")
 
         def close(self):
@@ -1073,17 +1076,23 @@ def test_worker_entry_always_closes_worker(monkeypatch, caplog, busy_loop_fails,
     monkeypatch.setattr(signal, "signal", lambda *_args: None)
     ready_event = SimpleNamespace(set=lambda: setattr(calls, "ready", calls.ready + 1))
     cache_capacity = [0]
+    startup_errors = []
 
     serving_worker._worker_entry(
         SimpleNamespace(model_id="model", resolve_runtime_config=lambda: SimpleNamespace(kv_cache_groups=())),
         SimpleNamespace(),
-        SimpleNamespace(),
+        SimpleNamespace(put=startup_errors.append),
         ready_event,
         cache_capacity,
     )
 
-    assert cache_capacity == [7]
-    assert calls.ready >= 1
+    if failure_phase == "init":
+        assert cache_capacity == [WORKER_INIT_FAILED]
+        assert startup_errors == ["RuntimeError: device allocation failed"]
+    else:
+        assert cache_capacity == [7]
+        assert startup_errors == []
+    assert calls.ready == 1
     assert calls.close == 1
     if log_level == "invalid":
         assert "Invalid PYPTO_SIMPLER_LOG_LEVEL" in caplog.text
