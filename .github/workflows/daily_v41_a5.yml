@@ -31,7 +31,9 @@ jobs:
       - name: Fetch composite action definitions
         uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            .github/actions
+            .github/workflows
           clean: false
           persist-credentials: false
 
@@ -70,12 +72,55 @@ jobs:
           fi
           printf 'V41_DAILY_AGENTX=%s\nV41_DAILY_LONGBENCH=%s\n' "$agentx" "$longbench" >> "$GITHUB_ENV"
 
+      - name: Resolve V4.1 A5 PyPTO pin from ci.yml
+        id: pypto-pin
+        shell: bash
+        run: |
+          ci_workflow="$GITHUB_WORKSPACE/.github/workflows/ci.yml"
+          if [ ! -f "$ci_workflow" ]; then
+            echo "::error::Missing $ci_workflow; cannot resolve v41-a5-smoke pypto-revision"
+            exit 1
+          fi
+          raw_rev="$(awk '
+            { sub(/\r$/, "") }
+            /^jobs:[[:space:]]*(#.*)?$/ { in_jobs=1; next }
+            in_jobs && /^[^[:space:]#]/ { in_jobs=0; in_job=0; in_setup=0 }
+            in_jobs && /^  v41-a5-smoke:[[:space:]]*(#.*)?$/ { in_job=1; in_setup=0; next }
+            in_job && /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { in_job=0; in_setup=0 }
+            in_job && /^[[:space:]]+(-[[:space:]]+)?uses:[[:space:]].*\/\.github\/actions\/setup-ci-job([[:space:]#]|$)/ { in_setup=1; next }
+            in_setup && /^[[:space:]]+-[[:space:]]/ { in_setup=0 }
+            in_setup && /^[[:space:]]+pypto-revision:[[:space:]]*/ {
+              sub(/^[[:space:]]+pypto-revision:[[:space:]]*/, "")
+              sub(/[[:space:]]*#.*$/, "")
+              sub(/[[:space:]]+$/, "")
+              print
+              exit
+            }
+          ' "$ci_workflow")"
+          rev=""
+          expr_re='^\$[{][{][[:space:]]*inputs\.pypto-revision[[:space:]]*[|][|][[:space:]]*'\''(HEAD|[a-f0-9]{40})'\''[[:space:]]*[}][}]$'
+          plain_re='^['\''"]?(HEAD|[a-f0-9]{40})['\''"]?$'
+          if [[ "$raw_rev" =~ $expr_re ]]; then
+            rev="${BASH_REMATCH[1]}"
+          elif [[ "$raw_rev" =~ $plain_re ]]; then
+            rev="${BASH_REMATCH[1]}"
+          fi
+          if [ -z "$rev" ]; then
+            echo "::error::Could not resolve v41-a5-smoke pypto-revision from $ci_workflow (got: $raw_rev)"
+            exit 1
+          fi
+          echo "Resolved V4.1 A5 pypto-revision from ci.yml: $rev"
+          printf 'pypto-revision=%s\n' "$rev" >> "$GITHUB_OUTPUT"
+
       - name: Setup CI job
         uses: ./.github/actions/setup-ci-job
         with:
           checkout-path: v41-perf-checkout
           needs-device: 'true'
           runtime-platform: a5
+          # Read the V4.1 A5 PyPTO pin dynamically from ci.yml's v41-a5-smoke
+          # job so daily runs always track the validated smoke pin without drift.
+          pypto-revision: ${{ steps.pypto-pin.outputs.pypto-revision }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-daily
           pip-cache-name: pip-pypto-serving-v41-daily
