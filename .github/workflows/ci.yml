@@ -121,9 +121,8 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # Pin PyPTO before #3745 (ef521d9e32), which breaks DSpark's
-          # prefill_attention_csa_cp_core cmp_block_table extent check.
-          pypto-revision: ${{ inputs.pypto-revision || '21a5e46135123657e269b363b98e958eef3de36a' }}
+          # PyPTO cfab8c9 (simpler@c01d044ab, pypto#3890, pypto#3951); aligned with A5 pin.
+          pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -293,9 +292,10 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # PyPTO be1b7207 pins simpler@0a640a44 (host_build_graph bind/DFX
-          # upgrades, disable_pgo); paired with pypto-lib >= 260a29d3.
-          pypto-revision: ${{ inputs.pypto-revision || 'be1b720770973ff27ca0ea6da9cb37188626bcdd' }}
+          # PyPTO cfab8c9 pins simpler@c01d044ab (automatic AICPU scheduling #3674,
+          # A5 HBG metadata staging #3593, URMA/calendar waits #3648/#3659);
+          # paired with pypto-lib >= c13c8208.
+          pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5

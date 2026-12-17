@@ -334,7 +334,6 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                  kernels.decode_embedding.compiled,
                  kernels.final_head.compiled],
                 persistent=True,
-                reset_persistent_windows=False,
                 inherited_host_tensors=inherited,
                 config=self._run_config,
             )

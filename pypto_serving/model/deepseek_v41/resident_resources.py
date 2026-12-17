@@ -162,7 +162,7 @@ def make_segment_worker(
 
     return SegmentWorker(
         [program.compiled for program in programs], config=run_config,
-        persistent=True, reset_persistent_windows=False,
+        persistent=True,
         inherited_host_tensors=inherited_host_tensors, window_sources=window_sources, **worker_options,
     )
 
@@ -379,11 +379,8 @@ class DecodeForwardSegment:
             bound = dict(self.arguments, x_hc=state.residual, pre_mix=state.pre_mix)
             if not self.counts_are_tensor:
                 bound["attention_num_tokens"] = ctypes.c_int32(group_counts[0])
-            if not getattr(self.worker, "_persistent", False) or not hasattr(
-                    self.worker, "_reset_persistent_windows"):
+            if not getattr(self.worker, "_persistent", False):
                 raise RuntimeError("full decode requires a persistent worker")
-            previous_reset = self.worker._reset_persistent_windows
-            self.worker._reset_persistent_windows = False
             try:
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
@@ -391,8 +388,6 @@ class DecodeForwardSegment:
             except BaseException:
                 self.failed = True
                 raise
-            finally:
-                self.worker._reset_persistent_windows = previous_reset
             return state
 
 
@@ -682,12 +677,8 @@ class PrefillForwardSegment:
         with profile_span('v41.PrefillForwardSegment.run', cat='v41.host', level='verbose'):
             if self.failed:
                 raise RuntimeError("full prefill failed; recreate the worker before reuse")
-            if not getattr(self.worker, "_persistent", False) or not hasattr(
-                self.worker, "_reset_persistent_windows"
-            ):
+            if not getattr(self.worker, "_persistent", False):
                 raise RuntimeError("full prefill requires a persistent worker")
-            previous_reset = self.worker._reset_persistent_windows
-            self.worker._reset_persistent_windows = False
             try:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
@@ -699,8 +690,6 @@ class PrefillForwardSegment:
             except BaseException:
                 self.failed = True
                 raise
-            finally:
-                self.worker._reset_persistent_windows = previous_reset
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
 
     def submit(self, *, metadata=None, sampling_inputs=None, logits=None):
@@ -708,12 +697,8 @@ class PrefillForwardSegment:
         with profile_span('v41.PrefillForwardSegment.submit', cat='v41.host', level='verbose'):
             if self.failed:
                 raise RuntimeError("full prefill failed; recreate the worker before reuse")
-            if not getattr(self.worker, "_persistent", False) or not hasattr(
-                self.worker, "_reset_persistent_windows"
-            ):
+            if not getattr(self.worker, "_persistent", False):
                 raise RuntimeError("full prefill requires a persistent worker")
-            previous_reset = self.worker._reset_persistent_windows
-            self.worker._reset_persistent_windows = False
             try:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
@@ -725,8 +710,6 @@ class PrefillForwardSegment:
             except BaseException:
                 self.failed = True
                 raise
-            finally:
-                self.worker._reset_persistent_windows = previous_reset
 
     def close(self):
         for tensor in reversed(self._owned):

@@ -412,7 +412,7 @@ class Glm53ModelRunner(L3DispatchMixin, ModelRunner):
         ]
         runtime = DistributedWorker(
             [entry.compiled for entry in (*self.programs.values(), *self.auxiliary_programs.values())],
-            config=config, persistent=True, reset_persistent_windows=False,
+            config=config, persistent=True,
         )
         self._l3_worker = runtime
         self._l3_run_config = config
