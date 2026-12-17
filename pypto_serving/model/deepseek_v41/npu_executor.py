@@ -286,6 +286,11 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             runner.supports_async_prefill_reclaim for runner in self.runners.values()
         )
 
+    @property
+    def supports_async_terminal_prefill(self) -> bool:
+        return (not self._pd_extensions and self._cache_offload is None
+                and bool(self.runners) and all(r.pipelined_prefill for r in self.runners.values()))
+
     def prepare_prefill(self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0):
         return self.runners[model.config.model_id].prepare_prefill(
             model, batch, buffer_slot=buffer_slot,

@@ -691,6 +691,17 @@ class V41ModelRunner:
             and len(getattr(self.resources, "prefill_hosts", ())) >= 2
         )
 
+    @property
+    def pipelined_prefill(self) -> bool:
+        return (
+            self.supports_async_prefill_reclaim
+            and bool(getattr(self.resources, "prefill_scratch_ids", ()))
+            and getattr(self.resources.final, "device_logits", None) is not None
+            and self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+            and self.resources._draft_slot_reset is None
+            and self.resources.dspark_cache is not None
+        )
+
     def _wait_for_in_flight_prefills(self) -> None:
         cond = getattr(self, "_prefill_cond", None)
         if cond is None:
@@ -878,15 +889,25 @@ class V41ModelRunner:
     def dispatch_prepared_prefill(
         self, model, batch, prepared: V41PreparedPrefill,
     ) -> V41PendingPrefill:
-        """Submit a prepared non-terminal V4.1 prefill step asynchronously."""
+        """Submit a prepared V4.1 prefill step asynchronously."""
         with profile_span("v41.V41ModelRunner.dispatch_prepared_prefill", cat="v41.host", level="verbose"):
             if not isinstance(prepared, V41PreparedPrefill):
                 raise TypeError("dispatch_prepared_prefill requires a V41PreparedPrefill plan")
             if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
                 raise MissingCompositeInterface("V4.1 full prefill resources are not initialized")
-            self._wait_for_in_flight_prefills()
+            terminal = batch.has_terminal_chunk
+            pipeline = self.pipelined_prefill
+            if terminal and not (pipeline and batch.sampling_params):
+                raise ValueError("async terminal prefill requires device sampling")
             self._wait_for_in_flight_decodes()
-            with self._lock:
+            with self._prefill_cond:
+                # Resetting a newly admitted request performs out-of-band copy_to.
+                # Only continuations can overlap an outstanding device dispatch.
+                if self._in_flight_prefills and (
+                    not pipeline or self._deferred_resets or self.ledger is None
+                    or any(item[0] not in self.ledger.owners for item in prepared.requests)
+                ):
+                    self._wait_for_in_flight_prefills()
                 if self.failed or self.closed:
                     raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
                 if prepared.buffer_slot in self._in_flight_prefill_slots:
@@ -901,7 +922,8 @@ class V41ModelRunner:
                 step = ledger.begin_prefill(
                     prepared.requests,
                     prefix_cache_hits=dict(prepared.prefix_hits),
-                    sampling_params={},
+                    sampling_params=batch.sampling_params if terminal else {},
+                    pipelined=pipeline,
                 )
                 try:
                     for key in new_requests:
@@ -924,6 +946,9 @@ class V41ModelRunner:
                     if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
                         raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
                     raise
+                # Only a terminal ticket needs the active output rows at reclaim.
+                if pipeline and not terminal:
+                    self.resources.clear_active_step()
                 self._in_flight_prefill_slots.add(prepared.buffer_slot)
                 self._in_flight_prefills += 1
             return V41PendingPrefill(
@@ -931,7 +956,7 @@ class V41ModelRunner:
                 step=step,
                 handle=handle,
                 model_id=getattr(getattr(model, "config", None), "model_id", None),
-                wait_for_scratch=self._wait_for_in_flight_prefills,
+                wait_for_scratch=self._wait_for_in_flight_prefills if terminal or not pipeline else None,
             )
 
     def reclaim_prepared_prefill(self, pending: V41PendingPrefill) -> PrefillResult:
@@ -948,21 +973,26 @@ class V41ModelRunner:
                 result_error = exc
             with self._prefill_cond:
                 try:
-                    if self.resources is not None:
+                    if self.resources is not None and pending.wait_for_scratch and not pending.step.sampling_params:
                         self.resources.clear_active_step()
                     if result_error is not None:
                         raise result_error
                     if self.failed or self.resources is None or self.resources.failed:
                         raise RuntimeError("V4.1 runner failed before prefill reclaim")
+                    result = (self._finish_step(None, pending.step) if pending.step.sampling_params
+                              else PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32)))
                     self.ledger.commit(pending.step)
-                    return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+                    return result
                 except BaseException as exc:
                     self.failed = True
                     if self.resources is not None:
                         self.resources.failed = True
                     if self.ledger is not None:
                         try:
-                            self.ledger.abort(pending.step, self._reset_request)
+                            if self._in_flight_prefills > 1:
+                                self.ledger.poisoned = True
+                            else:
+                                self.ledger.abort(pending.step, self._reset_request)
                         except Exception:
                             self.ledger.poisoned = True
                     if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):

@@ -551,7 +551,7 @@ class PrefillForwardSegment:
     def __init__(self, worker, program, param_names, run_config, topology,
                  weights, metadata, cache, final, engram=None, *,
                  dspark_weights=None, dspark_cache=None, embedding_weight=None,
-                 rope=None):
+                 rope=None, double_buffer=False):
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
@@ -624,6 +624,22 @@ class PrefillForwardSegment:
                     draft_kv_norm_weight=dspark_weights.full("kv_norm_weight"),
                     draft_window_cache=dspark_cache.window_cache,
                 )
+            # KV is persistent across chunks. Temporary outputs are private to
+            # each in-flight slot, even when the device stream executes in FIFO order.
+            self._alternate_outputs = {}
+            if double_buffer:
+                rows = (topology.world, topology.local_capacity)
+                outputs = {
+                    "x_hc_out": ((*rows, 4, final.host.head_weight.shape[1]), torch.bfloat16),
+                    "pre_mix_out": ((*rows, 4), torch.float32),
+                    "logits": (final.host.logits.shape, final.host.logits.dtype),
+                    "dspark_target_hidden": ((*rows, DSPARK_MAIN_HIDDEN_SIZE), torch.bfloat16),
+                }
+                for name, (shape, dtype) in outputs.items():
+                    if name in self.arguments:
+                        buf = alloc_device_buffer(worker, shape, dtype, stacked=True)
+                        self._owned.append(buf)
+                        self._alternate_outputs[name] = buf
             # Keep the binding readable against one older cached prefill
             # artifact while the source tree tracks the current lib ABI.
             for name in _SAMPLING_INPUTS:
@@ -703,6 +719,8 @@ class PrefillForwardSegment:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
                 )
+                if metadata is not None and metadata is not self.metadata:
+                    arguments.update(self._alternate_outputs)
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
                                               *(arguments[name] for name in self.param_names),
@@ -1134,6 +1152,11 @@ class V41ResidentResources:
                      + (() if dspark_host_resources is None
                         else dspark_host_resources.inherited_host_tensors())
                      + (state_reset, *page_resets.values()))
+        # Keep non-terminal device writes separate from terminal sampled IDs.
+        self.prefill_scratch_ids = tuple(
+            torch.full_like(final_host.sampled_ids, -1).share_memory_() for _ in resolved_prefill_hosts
+        )
+        inherited += self.prefill_scratch_ids
         export_draft = DSPARK_DRAFT_WINDOW in exportable_cache_fields
         self._draft_slot_reset = None
         if export_draft:
@@ -1758,7 +1781,9 @@ class V41ResidentResources:
                 self.worker, program, names, run_config, topology,
                 self.weights, self.prefill_host, self.cache, self.final, self.engram,
                 dspark_weights=self.dspark_weights, dspark_cache=self.dspark_cache,
-                embedding_weight=emb_weight, rope=getattr(self, "rope", None))
+                embedding_weight=emb_weight, rope=getattr(self, "rope", None),
+                double_buffer=(len(self.prefill_hosts) == 2 and self.dspark_cache is not None
+                               and self._draft_slot_reset is None))
 
     def _activate_decode(self):
         with profile_span('v41.V41ResidentResources._activate_decode', cat='v41.host', level='verbose'):
@@ -1873,8 +1898,13 @@ class V41ResidentResources:
         logits_buffer = getattr(self.final, "device_logits", None)
         if logits_buffer is None:
             self.final.host.logits.zero_()
+        sampling = None
+        if step.sampling_params:
+            sampling = self._stage_output_sampling(step)
+        elif logits_buffer is not None:
+            sampling = {"sampled_ids": self.prefill_scratch_ids[buffer_slot]}
         handle = self._prefill_fwd.submit(
-            metadata=slot_meta, sampling_inputs=None, logits=logits_buffer,
+            metadata=slot_meta, sampling_inputs=sampling, logits=logits_buffer,
         )
         try:
             self._record_first_dispatch("prefill")

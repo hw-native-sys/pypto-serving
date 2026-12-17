@@ -1267,7 +1267,8 @@ def test_v41_prefill_device_embedding_and_host_fallback():
     assert (meta.fields["full_embedding"][0, 3:] == 0).all()
 
 
-def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
+@pytest.mark.parametrize("pipeline,new_request", [(False, False), (True, False), (True, True)])
+def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full(pipeline, new_request):
     from types import SimpleNamespace
     from pypto_serving.config.types import PrefillBatch, PrefillResult
     from pypto_serving.model.deepseek_v41.metadata import LayerState, PrefillMetadataResources
@@ -1329,6 +1330,11 @@ def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
             pass
 
     resources = _FakePrefillResources()
+    if pipeline:
+        resources.prefill_scratch_ids = (object(), object())
+        resources.final = SimpleNamespace(device_logits=object())
+        resources._draft_slot_reset = None
+        resources.dspark_cache = object()
     cache_groups = _make_cache_groups(dp_size=4, max_seq_len=64, request_slots=1)
     bindings = CompositeBindings(
         revision="test",
@@ -1354,6 +1360,7 @@ def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
     runtime = RuntimeConfig(
         device="cpu", chip_runtime="host_build_graph", page_size=128, max_seq_len=64,
         max_batch_size=4, max_num_batched_tokens=16, kv_cache_groups=cache_groups,
+        num_speculative_tokens=3 if pipeline else 0,
     )
     runner = V41ModelRunner(plan, bindings, device_ids=(0, 1, 2, 3), runtime=runtime)
     runner.preflight()
@@ -1375,6 +1382,19 @@ def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
     pending = runner.dispatch_prepared_prefill(model, b1, p1)
     assert submitted == [0]
 
+    if new_request:
+        # A new owner needs out-of-band copy_to, which cannot race a live run.
+        from dataclasses import replace
+        other = replace(b1, request_ids=["r1"], cache_partitions=[1])
+        prep = runner.prepare_prefill(model, other, buffer_slot=1)
+        assert prep is not None
+        runner._wait_for_in_flight_prefills = lambda: runner.reclaim_prepared_prefill(pending)
+        next_ticket = runner.dispatch_prepared_prefill(model, other, prep)
+        assert pending.handle.done and submitted == [0, 1]
+        runner.reclaim_prepared_prefill(next_ticket)
+        assert runner.ledger.owners["r1"].length == 4
+        return
+
     # While slot 0 is in flight, chunk 2 (terminal) prepares cleanly in slot 1.
     b2 = PrefillBatch(
         request_ids=["r0"], token_ids=torch.tensor([5, 6, 7, 0], dtype=torch.int64),
@@ -1384,6 +1404,17 @@ def test_v41_prefill_zos_prepare_overlaps_dispatch_and_defers_when_slots_full():
     )
     p2 = runner.prepare_prefill(model, b2, buffer_slot=1)
     assert p2 is not None and p2.buffer_slot == 1
+    if pipeline:
+        from pypto_serving.config.types import SamplingParams
+        b2.sampling_params = {"r0": SamplingParams(temperature=0.0, top_p=1.0)}
+        assert pending.wait_for_scratch is None
+        tail = runner.dispatch_prepared_prefill(model, b2, p2)
+        assert not pending.handle.done and submitted == [0, 1]
+        runner.reclaim_prepared_prefill(pending)
+        assert runner.ledger.owners["r0"].length == 4
+        runner.reclaim_prepared_prefill(tail)
+        assert runner.ledger.owners["r0"].length == 8
+        return
     runner.reclaim_prepared_prefill(pending)
     res2 = runner.run_prefill_in_slot(model, b2, buffer_slot=1, prepared=p2)
     assert ran_slots == [1]
@@ -1627,8 +1658,9 @@ def test_v41_prefill_device_logits_used_for_device_sampling_and_async_chunks():
         terminal_prefill=(False,),
     )
     res._step = async_step
+    res.prefill_scratch_ids = (torch.full_like(sampled_ids, -1),)
     res.submit_prefill_fwd(async_step, buffer_slot=0)
-    assert recorded[-1] == ("submit", device_logits, False)
+    assert recorded[-1] == ("submit", device_logits, True)
     assert (host_logits == 7.0).all()
 
     # 3. Host-logits prefill (no sampling_params) binds host.logits and zeroes it before dispatch.
