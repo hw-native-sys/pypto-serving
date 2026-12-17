@@ -90,16 +90,15 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
 def _select_disable_pgo_programs(programs, prefill_program):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
-    Prefill still sees dynamic outer-phase shapes and multi-second placement
-    stalls (simpler#3528, simpler#3592), so keep A5 Calendar PGO disabled for
-    prefill by default. Decode uses power-of-two request bucketing to keep its
-    Calendar PGO cache working set bounded, so enable A5 Calendar PGO for
-    decode by default; allow opting decode out via
-    PYPTO_V41_ENABLE_DECODE_PGO=0.
+    Dynamic serving hits frequent Calendar PGO cache misses and multi-second
+    phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
+    and risks cross-rank PGO ordering divergence (simpler#3567, fix pending in
+    simpler#3660). Disable A5 Calendar PGO by default for all programs; allow
+    opting decode PGO back in via PYPTO_V41_ENABLE_DECODE_PGO=1 for A/B runs.
     """
-    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "0":
-        return tuple(programs)
-    return (prefill_program,) if prefill_program is not None else ()
+    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
+        return (prefill_program,) if prefill_program is not None else ()
+    return tuple(programs)
 
 
 def make_segment_worker(
@@ -1701,7 +1700,10 @@ class V41ResidentResources:
                         )
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
-            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", "nonempty")
+            default_bucket_mode = (
+                "nonempty" if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1" else "0"
+            )
+            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", default_bucket_mode)
             if rows_by_rank and bucket_mode != "0":
                 max_slots = int(slot_buffers.slot_ids.shape[1])
                 bucket_reqs = _bucket_dspark_decode_requests(max(rows_by_rank.values()), max_slots)
