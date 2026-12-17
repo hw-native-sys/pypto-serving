@@ -1611,17 +1611,13 @@ _MOE_TOKENS_DEPENDENT_MODULES = (
 )
 
 
-def _prefill_moe_tokens(topology) -> int:
-    return (topology.local_capacity + 15) // 16 * 16
-
-
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
     decode_topology = SegmentTopology.for_decode(
         tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
     )
     load_segment_modules(lib_root, decode_topology)
-    prefill_moe_tokens = _prefill_moe_tokens(topology)
+    prefill_moe_tokens = topology.local_capacity
     config = sys.modules["config"]
     previous_moe_tokens = config.MOE_TOKENS
     package = "models.deepseek_v4_1_flash"

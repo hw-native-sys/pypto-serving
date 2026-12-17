@@ -200,7 +200,7 @@ def test_compile_prefill_fwd_decouples_moe_tokens_and_restores_decode_state(monk
         assert "dspark_drafter" not in sys.modules
         assert "--moe-tokens" not in sys.argv
         cap = int(sys.argv[sys.argv.index("--capacity") + 1])
-        moe_tokens = (cap + 15) // 16 * 16
+        moe_tokens = cap
         fake_config.set_moe_tokens(moe_tokens)
         sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         sys.modules["dspark_drafter"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
@@ -249,7 +249,7 @@ def test_compile_prefill_fwd_restores_decode_state_on_error(monkeypatch):
     from pypto_serving.model.deepseek_v41.topology import SegmentTopology
 
     topology = SegmentTopology.for_prefill(dp=4, max_tokens=4096, lm_head_tp=4)
-    assert npu_runner._prefill_moe_tokens(topology) == 4096
+    assert topology.local_capacity == 4096
 
     fake_config = SimpleNamespace(MOE_TOKENS=64)
     fake_config.set_moe_tokens = lambda value: setattr(fake_config, "MOE_TOKENS", value)
@@ -262,7 +262,7 @@ def test_compile_prefill_fwd_restores_decode_state_on_error(monkeypatch):
 
     def _fake_import(name):
         cap = int(sys.argv[sys.argv.index("--capacity") + 1])
-        moe_tokens = (cap + 15) // 16 * 16
+        moe_tokens = cap
         fake_config.set_moe_tokens(moe_tokens)
         sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         sys.modules["prefill_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
