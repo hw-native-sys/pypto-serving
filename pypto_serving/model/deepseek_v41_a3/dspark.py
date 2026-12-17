@@ -594,6 +594,7 @@ def _filtered_target_probs(
     scores = logits.float().clone()
     row_forbidden = _row_forbidden_ids(stop_mask, offset)
     scores = _apply_grammar_and_stop_masks(scores, grammar_mask_row, row_forbidden)
+    masked_logits = scores
     if temperature <= 0.0:
         probs = torch.zeros_like(scores)
         probs[int(scores.argmax().item())] = 1.0
@@ -613,7 +614,7 @@ def _filtered_target_probs(
     total = float(probs.sum().item())
     if total <= 0.0 or not torch.isfinite(probs).all():
         probs = torch.zeros_like(scores)
-        fallback = scores if grammar_mask_row is not None else logits.float()
+        fallback = masked_logits if grammar_mask_row is not None else logits.float()
         probs[int(fallback.argmax().item())] = 1.0
     return probs
 

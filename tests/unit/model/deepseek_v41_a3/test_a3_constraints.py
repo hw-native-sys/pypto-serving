@@ -331,6 +331,25 @@ def test_a3_dspark_accept_verified_tokens_enforces_grammar_sign_bit_and_stop_mas
     assert acc_preserve.emitted_ids == (10, 31, 33)
 
 
+def test_a3_dspark_subnormal_temperature_fallback_respects_grammar_mask():
+    # Subnormal temperatures overflow negative logits to -inf during scaling;
+    # fallback must select from pre-scaled grammar-masked logits instead of forbidden index 0.
+    logits = torch.full((1, 64), -10.0, dtype=torch.float32)
+    logits[0, 0] = 50.0
+    logits[0, 10] = -1.0
+    logits[0, 11] = -2.0
+    mask = np.zeros((1, 2), dtype=np.int32)
+    mask[0, 0] = np.int32(np.uint32((1 << 10) | (1 << 11)))
+    acc = accept_verified_tokens(
+        [],
+        [0],
+        logits,
+        sampling_params=SamplingParams(temperature=1e-40, top_p=1.0, seed=3),
+        grammar_masks=mask,
+    )
+    assert acc.emitted_ids == (10,)
+
+
 def test_a3_runner_speculative_decode_truncates_invalid_drafts_via_constraint():
     runner = object.__new__(A3ModelRunner)
     runner.speculative = True
