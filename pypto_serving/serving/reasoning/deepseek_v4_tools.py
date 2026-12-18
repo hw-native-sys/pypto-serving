@@ -19,7 +19,7 @@ from typing import Iterable, Mapping, Sequence
 
 from .base import (
     DROP_TERMINAL, END_TERMINAL, START_TERMINAL, THINK_END, THINK_START,
-    Segment, TerminalSegment, TerminalVocabulary, TextSegment,
+    Segment, TerminalSegment, TerminalVocabulary, TextSegment, special_token_ids,
 )
 from .parser import DeepSeekV4ReasoningParser
 from .types import OutputParserSpec, ParsedDelta, ParsedToolCall, ToolCallDelta
@@ -49,7 +49,7 @@ def v41_terminal_vocabulary(tokenizer) -> TerminalVocabulary:
         word: idx for word, idx in tokenizer.get_vocab().items()
         if _DSML in word or word == THINK_START or word == THINK_END
     }
-    special_ids = dict.fromkeys(int(i) for i in getattr(tokenizer, "all_special_ids", ()))
+    special_ids = dict.fromkeys(special_token_ids(tokenizer))
     text = {i: tokenizer.decode([i], skip_special_tokens=False) for i in special_ids}
     return TerminalVocabulary(MappingProxyType(vocab), MappingProxyType(text))
 

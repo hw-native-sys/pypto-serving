@@ -358,12 +358,19 @@ class PrefillScheduler(Scheduler):
                 continue
             (_, hit, _), _, needs_load, size = candidate
             runnable = candidate[1] <= self._group_budget(partition, token_budget) and not self._ready.get(partition)
-            suffix = request.num_prefill_tokens - self._prefill_start(request, hit)
+            start = self._prefill_start(request, hit)
+            suffix = request.num_prefill_tokens - start
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
                 continue
             if self._prefer_hbm:
-                # A feasible hot group can prepare after dispatch even if it cannot join this batch.
-                score = (-hit, work[partition], offset)
+                # Prefer an idle DP over a fully replayed hit or one block saved on a
+                # full-size prompt with no fewer chunks. Keep affinity when all DPs are busy.
+                weak_hit = not start or (
+                    start <= self.config.prefill_chunk_alignment
+                    and request.num_prefill_tokens >= self._chunk
+                    and ceil(suffix / self._chunk) == ceil(request.num_prefill_tokens / self._chunk)
+                )
+                score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
                 if best_score is None or score < best_score:
                     best, best_score = candidate, score
                 continue

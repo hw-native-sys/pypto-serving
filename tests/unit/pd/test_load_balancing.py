@@ -152,6 +152,27 @@ def test_prefill_waits_for_inflight_progress_only_when_one_warm_chunk_can_finish
     assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, 0, 8192)
 
 
+@pytest.mark.parametrize("length,hit,expected", [
+    (12000, 256, 0),   # Mandatory replay consumes the entire hit.
+    (12000, 512, 0),   # Both groups need two chunks.
+    (8320, 512, 1),    # Reuse saves a chunk.
+    (16384, 8192, 1),  # Preserve long prefix affinity even when both need two chunks.
+])
+def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
+    manager = cache(enabled=False)
+    tokens = list(range(length))
+    warm(manager, tokens, hit, 1)
+    config = scheduler(manager, prefill_chunk_alignment=256, prefix_cache_replay_before_hit=True,
+                       speculative_prefix_cache_replay_tokens=256).config
+    sched = PrefillScheduler(config=config, kv_cache_manager=manager, prefer_hbm=True)
+    owner(sched, "held", 16384, 8192, 1, scheduling_held=True)
+    incoming = Request("new", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+    batch = sched.schedule()
+    assert incoming.cache_partition == expected
+    assert batch.is_empty == (expected == 1)
+
+
 @pytest.mark.parametrize("slots, expected", [(1, 0), (8, 1)])
 def test_hbm_first_can_defer_a_busy_hit_but_never_exceeds_slots(slots, expected):
     manager = cache(enabled=False, slots=slots)

@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import logging
 import threading
 
 import torch
@@ -86,6 +87,11 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
             scheduling = dict(binding_limit=16, prefer_hbm=True)
+        logging.getLogger(__name__).info(
+            "[a3-prefill] binding_limit=%d prefer_hbm=%s aligned_replay=True",
+            scheduling.get("binding_limit", engine_config.max_num_running_reqs),
+            scheduling.get("prefer_hbm", False),
+        )
         return scheduling, dict(aligned_replay=True)
 
     def contract(self, model, geometry):
@@ -373,17 +379,21 @@ class A3Extension:
         """Record completed prefill chunks; native KV pages are already in place for zero-copy RDMA."""
         checkpoint_items: list[tuple[int, int, dict[str, tuple[int, ...]], int, int, int]] = []
         ready_updates: list[tuple[str, int]] = []
-        for rid, start, end, length, tables in zip(
+        prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if self.aligned_replay else ()
+        requests = zip(
             batch.request_ids,
             batch.chunk_starts,
             batch.seq_lens,
             batch.prompt_lens,
             batch.block_ids_by_group,
             strict=True,
-        ):
+        )
+        for i, (rid, start, end, length, tables) in enumerate(requests):
             state = self.runner.request_state(rid)
             if self.cache_prefix:
-                checkpoint_items.append((state.dp, state.state_slot, tables, start, end, length))
+                # Match prepare_prefill's write mask. Replayed history still owns its checkpoint.
+                write_start = max(start, prefix_hits[i]) if prefix_hits else start
+                checkpoint_items.append((state.dp, state.state_slot, tables, write_start, end, length))
             if end == length:
                 ready_updates.append((rid, state.state_slot))
         if checkpoint_items:

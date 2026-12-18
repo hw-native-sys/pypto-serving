@@ -165,6 +165,7 @@ def test_v41_registrations_share_control_tokens_but_not_output_state():
     assert tok.reads == 1
     assert tok.decode_calls.count(((5,), False)) == tok.decode_calls.count(((6,), False)) == 1
     engine.tokenizer = Tokenizer()
+    engine.tokenizer.all_special_ids = None
     assert start("reloaded", chat).reasoning_delta == "a" and engine.tokenizer.reads == 1
     engine.tokenizer.tokenizer = object()
     assert start("new-backend", chat).reasoning_delta == "a" and engine.tokenizer.reads == 2

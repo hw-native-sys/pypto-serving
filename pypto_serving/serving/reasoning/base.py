@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .types import OutputParserSpec, ParsedDelta, ParsedOutput
 
@@ -44,6 +44,11 @@ class TerminalVocabulary:
 
     vocab: Mapping[str, int]
     special_text: Mapping[int, str]
+
+
+def special_token_ids(tokenizer) -> Iterable[int]:
+    ids = getattr(tokenizer, "all_special_ids", None)
+    return () if ids is None else map(int, ids)
 
 
 class TokenTerminalScanner:
@@ -217,8 +222,8 @@ class TokenReasoningParser:
         }
         terminals.update(self._extra_terminals(vocab))
         if vocabulary is None:
-            for raw_token_id in getattr(tokenizer, "all_special_ids", ()):
-                terminals.setdefault(int(raw_token_id), DROP_TERMINAL)
+            for token_id in special_token_ids(tokenizer):
+                terminals.setdefault(token_id, DROP_TERMINAL)
         self._scanner = TokenTerminalScanner(tokenizer, terminals, vocabulary)
         self._state = self._initial_state
 

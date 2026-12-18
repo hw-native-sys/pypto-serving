@@ -1796,7 +1796,9 @@ class A3ModelRunner:
                 if state.committed >= len(prefix_tokens):
                     continue
                 restored_tokens = 0
-                # A window-only restart needs fresh compressor pairs and the full draft tail.
+                # K5 caps the hit at least 256 tokens before the prompt ends and
+                # starts replay another 256 tokens before the hit. A nonzero start
+                # thus leaves >=512 tokens to rebuild compressor state and the draft tail.
                 can_restore = (
                     not getattr(self.extension, "aligned_replay", False)
                     or prompt_len - len(prefix_tokens) >= 2 * self.prefix_alignment

@@ -344,6 +344,24 @@ def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
     assert ext.restore_prefix("req-3", 0, 0, tokens, tables) is False
 
 
+@pytest.mark.parametrize("aligned", [False, True])
+def test_checkpoint_invalidation_follows_prefill_write_mask(aligned):
+    ext = A3Extension.__new__(A3Extension)
+    ext.aligned_replay = aligned
+    ext.cache_prefix = True
+    ext.runner = SimpleNamespace(
+        prefix_alignment=256, prefill_capacity=8192, request_slots=2,
+        request_state=lambda rid: SimpleNamespace(dp=0, state_slot=0),
+    )
+    ext.checkpoints = OrderedDict.fromkeys([(0, 1), (0, 3), (0, 5)], object())
+    # [256, 512) is read-only on aligned replay. [512, 768) is always overwritten.
+    ext.publish(SimpleNamespace(
+        request_ids=["branch"], chunk_starts=[256], seq_lens=[768], prompt_lens=[10240],
+        prefix_cache_hit_tokens=[512], block_ids_by_group=[{"c1a": range(6), "window": range(6)}],
+    ))
+    assert list(ext.checkpoints) == ([(0, 1), (0, 3)] if aligned else [(0, 1)])
+
+
 def test_async_decode_two_slot_ping_pong_and_release_drain():
     from threading import Event
     from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
