@@ -717,9 +717,12 @@ class Scheduler:
             if request.num_computed_tokens >= request.num_prompt_tokens:
                 request.num_computed_tokens = max(0, request.num_prompt_tokens - 1)
 
-            def _select_cold_partition() -> tuple[int | None, int]:
+            def _select_cold_partition() -> tuple[int | None, int, dict | None]:
                 if partition_token_budgets is None:
-                    return None, self._limit_scheduled_tokens(request, token_budget)
+                    return None, self._limit_scheduled_tokens(request, token_budget), None
+                cache = self.kv_cache_manager
+                dfx = cache.dplb_dfx
+                targets = {} if dfx is not None and dfx.accepting_new_events else None
                 candidates: dict[int, int] = {}
                 for part, part_budget in partition_token_budgets.items():
                     if not self._can_admit_waiting_partition(part):
@@ -729,31 +732,36 @@ class Scheduler:
                     )
                     if candidate_new <= 0:
                         continue
-                    if self.kv_cache_manager.can_ensure_group_blocks(
-                        request.request_id,
-                        request.num_computed_tokens + candidate_new,
-                        partition=part,
-                    ):
+                    target = request.num_computed_tokens + candidate_new
+                    if targets is not None:
+                        targets[part] = target
+                    if cache.can_ensure_group_blocks(request.request_id, target, partition=part):
                         candidates[part] = candidate_new
                 if not candidates:
-                    return None, 0
-                chosen = self.kv_cache_manager.select_group_partition(
+                    return None, 0, None
+                partitions = tuple(candidates)
+                observation = None if targets is None else cache.observe_group_admission(
+                    request.request_id, request.num_prompt_tokens, partitions, targets,
+                )
+                chosen = cache.select_group_partition(
                     request.request_id,
                     request.num_computed_tokens + 1,
-                    partitions=tuple(candidates),
+                    partitions=partitions,
                     load_tokens=request.num_prompt_tokens,
+                    observation=observation,
                 )
                 if chosen is None:
-                    return None, 0
-                return chosen, candidates[chosen]
+                    return None, 0, None
+                return chosen, candidates[chosen], observation
 
+            observation = None
             if partition_token_budgets is not None and request.cache_partition is not None:
                 waiting_budget = min(
                     token_budget, partition_token_budgets.get(request.cache_partition, 0),
                 )
                 num_new = self._limit_scheduled_tokens(request, waiting_budget)
             elif partition_token_budgets is not None:
-                chosen_partition, num_new = _select_cold_partition()
+                chosen_partition, num_new, observation = _select_cold_partition()
                 request.cache_partition = chosen_partition
             else:
                 num_new = self._limit_scheduled_tokens(request, token_budget)
@@ -769,20 +777,23 @@ class Scheduler:
                 continue
 
             scheduled = ScheduledRequest(request, num_new, True)
-            allocated = num_new > 0 and self._try_allocate_request_blocks(request, num_new, scheduled=scheduled)
+            allocated = num_new > 0 and self._try_allocate_request_blocks(
+                request, num_new, scheduled=scheduled, placement_observation=observation,
+            )
             if not allocated and grouped_prefix_hit:
                 # A grouped hit is rank-local. If its partition is busy or
                 # cannot hold the suffix, release the hit and try an idle
                 # partition from the beginning of the prompt.
                 hit_partition = request.cache_partition
                 self._release_waiting_prefix_blocks(request, reason="prefix_fallback")
-                cold_partition, cold_num_new = _select_cold_partition()
+                cold_partition, cold_num_new, observation = _select_cold_partition()
                 request.cache_partition = cold_partition
                 if cold_num_new > 0:
                     allocated = self._try_allocate_request_blocks(
                         request,
                         cold_num_new,
                         scheduled=scheduled,
+                        placement_observation=observation,
                     )
                     if allocated:
                         logger.info(

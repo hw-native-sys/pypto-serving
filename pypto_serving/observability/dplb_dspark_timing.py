@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -48,11 +47,11 @@ def enable_single_pass_capture(config) -> None:
         run_pass(call_config)
         pending.raw = True
 
-    def collect_capture(compiled):
+    def collect_capture(compiled, *args, **kwargs):
         if getattr(pending, "raw", False):
             pending.raw = False
             return
-        collect_default(compiled)
+        collect_default(compiled, *args, **kwargs)
 
     distributed_runner._run_l3_swimlane_two_pass = run_capture
     distributed_runner._collect_program_swimlane = collect_capture
@@ -60,22 +59,23 @@ def enable_single_pass_capture(config) -> None:
 
 def _retain(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(source, target)
-    except OSError:
-        shutil.copy2(source, target)
+    shutil.copy2(source, target)
 
 
-def retain_capture(root: Path, compiled, invocation, prepared_decode: dict | None = None) -> None:
-    from pypto.runtime._artifact_runtime import runtime_output_directory
+def retain_capture(
+    root: Path, compiled, invocation, prepared_decode: dict | None = None,
+    *, capture_directory: Path | None = None,
+) -> None:
+    if capture_directory is None:
+        from pypto.runtime._artifact_runtime import runtime_output_directory
 
-    runtime_root = Path(runtime_output_directory(compiled)) / "dfx_outputs"
+        capture_directory = Path(runtime_output_directory(compiled)) / "dfx_outputs"
     root.mkdir(parents=True, exist_ok=True)
     name = f"step-{invocation.step_id}-{invocation.pipeline_generation}"
     with tempfile.TemporaryDirectory(dir=root, prefix=f".{name}-") as staging:
         destination = Path(staging) / name
         destination.mkdir()
-        _retain_artifacts(runtime_root, Path(compiled.output_dir), destination)
+        _retain_artifacts(capture_directory, Path(compiled.output_dir), destination)
         (destination / "invocation.json").write_text(
             json.dumps(
                 {
@@ -223,8 +223,24 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
     if not marker.is_file():
         marker = dispatch / "dispatch_identity.json"
     identity = json.loads(marker.read_text())
+    metadata = raw["metadata"]
+    loss_fields = (
+        "not_received_buffers", "unpublished_loss", "transport_retired",
+        "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
+    )
+    collection = metadata.get("collection") or {}
+    coverage_issues = [key for key in loss_fields if collection.get(key) or metadata.get(key)]
+    coverage_issues.extend(
+        key for key in ("processing_complete", "metadata_complete")
+        if collection.get(key, metadata.get(key)) is False
+    )
+    if collection.get("recorded_window"):
+        coverage_issues.append("recorded_window")
+    if collection.get("verdict") not in (None, "published"):
+        coverage_issues.append("verdict")
+    reliable = not coverage_issues
     rows = raw["aicore_tasks"]
-    if not rows or raw["metadata"]["runtime"] != "tensormap_and_ringbuffer":
+    if not rows or metadata["runtime"] != "tensormap_and_ringbuffer":
         raise ValueError("expected one timed DSpark task-ring launch")
     epochs = {row[6] for row in rows}
     if len(epochs) != 1 or identity.get("run_id") not in epochs or min(epochs) <= 0:
@@ -286,25 +302,28 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
         "run_epoch": epoch,
         "clock_freq_hz": raw_frequency,
         "records": len(rows),
-        "record_coverage": "observed",
+        "record_coverage": "observed" if reliable else "partial",
+        "coverage_issues": coverage_issues,
         "scope_error": scope_error,
         "attention_kind_us": {
-            kind: us(interval_union_cycles(times[kind])) if scope_error is None else None
+            kind: us(interval_union_cycles(times[kind])) if reliable and scope_error is None else None
             for kind in ATTENTION_KINDS
         },
         "attention_kind_aicore_records": {kind: len(value) for kind, value in times.items()},
-        "attention_busy_us": us(interval_union_cycles(attention_times)) if scope_error is None else None,
-        "device_window_us": us(envelope),
-        "device_busy_us": us(all_busy),
-        "in_window_idle_us": us(envelope - all_busy),
-        "dispatch_to_start_us": us(interval_union_cycles(waits)) if scheduler_matches else None,
+        "attention_busy_us": us(interval_union_cycles(attention_times)) if reliable and scope_error is None else None,
+        "device_window_us": us(envelope) if reliable else None,
+        "device_busy_us": us(all_busy) if reliable else None,
+        "in_window_idle_us": us(envelope - all_busy) if reliable else None,
+        "dispatch_to_start_us": us(interval_union_cycles(waits)) if reliable and scheduler_matches else None,
         "dispatch_to_start_matched_records": scheduler_matches,
         "dispatch_to_start_status": (
-            "observed"
+            "partial"
+            if not reliable
+            else "observed"
             if scheduler_matches == len(rows)
             else "partial"
             if scheduler_matches
             else "unavailable"
         ),
-        "receive_to_start_us": us(interval_union_cycles(received_waits)),
+        "receive_to_start_us": us(interval_union_cycles(received_waits)) if reliable else None,
     }

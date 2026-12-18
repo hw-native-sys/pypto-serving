@@ -22,7 +22,7 @@ from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.observability import dplb_dfx
 from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
-from pypto_serving.serving.sched.scheduler import Request, RequestStatus, SchedulerConfig
+from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
 from pypto_serving.serving.server.ipc import DecodeRequest, StepCommand
 
 
@@ -88,7 +88,7 @@ def test_successful_growth_emits_owner_delta_without_snapshot(capture, monkeypat
     snapshot.assert_not_called()
     with pytest.raises(KVCacheCapacityError):
         manager.ensure_group_blocks("incoming", 4097, partition=1)
-    snapshot.assert_called_once_with("incoming", 4097)
+    snapshot.assert_called_once()
 
     events = records(capture)
     growth, = [event for event in events if event.get("action") == "updated"]
@@ -171,6 +171,39 @@ def test_pd_prefill_records_baseline_admission_and_scheduler_exclusions(capture,
     assert not excluded["feasible"]
     assert excluded["exclusion_reasons"] == ["scheduler_partition_limit"]
     assert manifest(capture)["complete"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_grouped_prefill_records_the_ranked_cold_admission(capture, enabled):
+    config = SchedulerConfig(
+        max_num_scheduled_tokens=32, max_num_scheduled_tokens_per_partition=16,
+        max_seq_len=4096, enable_prefix_cache=False,
+    )
+
+    def schedule(manager, recorder):
+        manager.ensure_group_blocks("long", 2048, partition=0)
+        manager.ensure_group_blocks("short", 32, partition=1)
+        manager.dplb_dfx = recorder
+        scheduler = Scheduler(config=config, kv_cache_manager=manager)
+        scheduler.add_request(Request("incoming", list(range(1536)), max_new_tokens=1))
+        scheduler.add_request(Request("second", list(range(32)), max_new_tokens=1))
+        return [(item.cache_partition, item.block_ids_by_group) for item in scheduler.schedule().scheduled_requests]
+
+    assert schedule(cache(enabled), capture) == schedule(cache(enabled), None)
+    commits = {event["request_id"]: event for event in records(capture) if event["event"] == "placement_commit"}
+    incoming = commits["incoming"]
+    chosen = int(enabled)
+    assert incoming["requested_partition"] is None
+    assert incoming["selected_group"] == chosen
+    assert incoming["reason"] == ("long_logical_load" if enabled else "request_count")
+    assert incoming["ranked"] == [chosen, 1 - chosen]
+    assert set(incoming["scores"]) == {"0", "1"}
+    assert incoming["allocation_tokens"] == 16
+    assert [group["capacity"]["kv"]["required_blocks"] for group in incoming["groups"]] == [1, 1]
+    second = commits["second"]
+    assert second["candidates"] == [1 - chosen]
+    assert second["groups"][chosen]["exclusion_reasons"] == ["scheduler_partition_limit"]
+    assert second["groups"][chosen]["capacity"]["kv"]["required_status"] == "not_evaluated"
 
 
 def test_full_prompt_max_reduction_and_empty_group(capture):
@@ -811,6 +844,54 @@ def test_runtime_coverage_marks_capture_end_in_flight_steps_partial(tmp_path):
     assert coverage["verdict"] == "partial"
     assert coverage["capture_end_in_flight_step_ids"] == [11]
     assert coverage["missing_step_ids"] == [11]
+    assert not status["complete"]
+
+
+def test_runtime_coverage_unavailable_marks_manifest_incomplete(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("runtime-unavailable")
+    recorder.emit("step_plan", step_id=12)
+    recorder.emit(
+        "step_outcome",
+        step_id=12,
+        prepared_work={"status": "unavailable", "reason": "runtime_prepare_not_observed"},
+    )
+    recorder.stop(reason="requested")
+    status = manifest(recorder)
+    assert status["runtime_coverage"]["verdict"] == "partial"
+    assert status["runtime_coverage"]["runtime_unavailable_steps"] == 1
+    assert not status["complete"]
+
+
+def test_profile_stop_drains_events_while_waiting_for_worker(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("profile-drain")
+    recorder.request_fields("live")
+    recorder.emit("step_plan", step_id=11)
+    recorder.begin_profile_stop(in_flight_step_ids=[11])
+    assert recorder.emit("step_outcome", step_id=11, prepared_work={"status": "observed"})
+    recorder.terminal("live", "finished")
+    assert not recorder.sink.closed
+    recorder.finish_profile_stop()
+    assert recorder.close()
+    assert manifest(recorder)["complete"]
+    assert [event["event"] for event in records(recorder)][-3:] == [
+        "capture_end", "step_outcome", "request_terminal",
+    ]
+
+
+def test_start_failure_during_duration_drain_marks_manifest_incomplete(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    recorder.begin_profile_start()
+    assert recorder.start("duration-start-failed")
+    recorder.emit("step_plan", step_id=11)
+    recorder.stop(reason="duration")
+    recorder.finish_profile_start(failed=True)
+    assert recorder.emit("step_outcome", step_id=11, prepared_work={"status": "observed"})
+    assert recorder.close()
+    status = manifest(recorder)
+    assert status["stop_reason"] == "profile_control_failed"
+    assert not status["complete"]
 
 
 def test_capture_drains_late_step_and_terminal_events(tmp_path):

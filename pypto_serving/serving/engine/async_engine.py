@@ -1007,6 +1007,7 @@ class ReplicaEngineCore:
                 if context["capture_id"] == capture_id
             ),
             counters_start=self._dfx_counters(),
+            counter_snapshot=self._dfx_counters,
         )
         if started:
             self.kv_cache_manager.dfx_baseline()
@@ -1810,6 +1811,7 @@ class ReplicaEngineCore:
         pipeline_generation = generations.get(execution_slot, 0) + 1
         generations[execution_slot] = pipeline_generation
         instance_id = getattr(self, "_dispatch_instance_id", "legacy")
+        dfx = getattr(self, "_dplb_dfx", None)
         return StepCommand(
             new_requests=new_requests,
             prefill_requests=prefill_requests,
@@ -1819,6 +1821,7 @@ class ReplicaEngineCore:
             invocation_id=f"{instance_id}:{step_id}",
             execution_slot=execution_slot,
             pipeline_generation=pipeline_generation,
+            collect_prepared_work=dfx is not None and dfx.accepting_new_events,
         )
 
     async def _flush_pending_frees(self) -> None:

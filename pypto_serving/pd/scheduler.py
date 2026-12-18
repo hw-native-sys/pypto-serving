@@ -9,6 +9,7 @@
 """Assign Prefill requests globally and run ready work in partition order."""
 
 from collections import defaultdict, deque
+from copy import deepcopy
 from dataclasses import replace
 from enum import Enum, auto
 from itertools import chain, islice
@@ -279,15 +280,17 @@ class PrefillScheduler(Scheduler):
             return None
         return match, chunk, needs_load, size
 
-    def _resident_placement(self, request, token_budget, full, work, headroom, partitions):
+    def _resident_placement(self, request, token_budget, full, work, headroom, partitions, observation=None):
         boundary = request.group_checkpoint_boundary
         eligible = tuple(p for p in partitions if (not work[p] and not self._ready.get(p)
                                                   and self._group_budget(p, token_budget)))
         if not eligible:
             return None
+        # Keep a rejected HBM probe from overwriting the later DDR decision.
+        resident_observation = deepcopy(observation) if observation is not None else None
         match = self.kv_cache_manager.select_group_prefix_blocks(
             request.group_block_hashes, max_cache_hit_tokens=boundary, partitions=eligible,
-            load_tokens=request.num_prompt_tokens,
+            load_tokens=request.num_prompt_tokens, observation=resident_observation,
         )
         _, hit, partition = match
         if hit < self._chunk:
@@ -303,6 +306,8 @@ class PrefillScheduler(Scheduler):
         plan = self._candidate(request, match, token_budget, full, headroom[partition],
                                occupied=False, resident=True)
         if plan is not None and plan[1] <= self._group_budget(partition, token_budget):
+            if observation is not None:
+                observation.update(resident_observation, placement_path="resident_hbm")
             return plan
         return None
 
@@ -322,7 +327,9 @@ class PrefillScheduler(Scheduler):
         if (boundary and tiering is not None and tiering.has_offloaded_pages
                 and request.request_id not in self._hbm_fallback):
             if token_budget and not wait_for_prefix and not finish_only:
-                resident = self._resident_placement(request, token_budget, full, work, headroom, partitions)
+                resident = self._resident_placement(
+                    request, token_budget, full, work, headroom, partitions, observation=observation,
+                )
                 if resident is not None:
                     return resident
             boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary)
@@ -393,14 +400,21 @@ class PrefillScheduler(Scheduler):
             chunks = ceil(suffix / self._chunk)
             score = (max(work[partition], copy) + chunks, -hit, size, offset)
             if not runnable and not needs_load:
-                if not cache.enable_dplb and (deferred_score is None or score < deferred_score):
+                # Re-evaluate a fresh placement once compute budget is available.
+                if not cache.enable_dplb and token_budget > 0 and (deferred_score is None or score < deferred_score):
                     deferred, deferred_score = candidate, score
                 elif partition in wait_for_prefix and hit and suffix <= self._chunk:
                     warm_wait = True
                 continue
+            if observation is not None:
+                row = observation["groups"][partition]
+                row.update(
+                    prefix_hit_tokens=hit,
+                    prefix_status="hit" if hit else "evaluated",
+                    restore_bytes=size,
+                )
             if scores is not None:
                 scores[partition] = score
-                observation["groups"][partition].update(prefix_hit_tokens=hit, restore_bytes=size)
             if best_score is None or score < best_score:
                 best, best_score = candidate, score
         if warm_wait:
@@ -420,17 +434,23 @@ class PrefillScheduler(Scheduler):
         tiering = cache.tiering
         if tiering is not None and tiering.tier.error:
             raise RuntimeError("DDR work is quarantined") from tiering.tier.error
-        observation = cache._dfx_prefix_observation(
-            request.group_checkpoint_boundary or 0, request.num_prompt_tokens, None, None,
-        )
-        if self._deferred_plan is not None and self._deferred_plan[0] is request and observation is None:
-            _, plan = self._deferred_plan
+        if self._deferred_plan is not None and self._deferred_plan[0] is request:
+            _, plan, observation = self._deferred_plan
             self._deferred_plan = None
-        elif not wait_for_prefix and not finish_only and observation is None:
-            plan = self._choose_placement(request, token_budget)
+            # A no-DFX deferred cold plan was evaluated before the batch was
+            # published. Do not turn it into a KV admission with no compute
+            # budget. Pending restore work may still be started here.
+            if not cache.enable_dplb and token_budget <= 0 and not plan[2]:
+                return None
         else:
-            plan = self._choose_placement(request, token_budget, wait_for_prefix=wait_for_prefix,
-                                          finish_only=finish_only, observation=observation)
+            observation = cache._dfx_prefix_observation(
+                request.group_checkpoint_boundary or 0, request.num_prompt_tokens, None, None,
+            )
+            if not wait_for_prefix and not finish_only and observation is None:
+                plan = self._choose_placement(request, token_budget)
+            else:
+                plan = self._choose_placement(request, token_budget, wait_for_prefix=wait_for_prefix,
+                                              finish_only=finish_only, observation=observation)
         if plan is _Assignment.WAIT_FOR_PREFIX:
             return plan
         if plan is None:
@@ -442,7 +462,7 @@ class PrefillScheduler(Scheduler):
             # The engine publishes the batch and resumes this pass synchronously
             # on the same thread. No cache progress can invalidate these tables.
             if self.waiting[0] is request:
-                self._deferred_plan = request, plan
+                self._deferred_plan = request, plan, observation
             return None
         request_id = request.request_id
         first = ScheduledRequest(request, chunk, True)

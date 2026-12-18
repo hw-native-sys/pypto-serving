@@ -160,6 +160,8 @@ def test_m2_validator_accepts_matching_events(smoke, scheduled_events):
 
 @pytest.mark.parametrize("fault,reason", [
     ("ordinal", "matching submitted step"),
+    ("invocation", "matching submitted step"),
+    ("late_plan", "new scheduled step after capture end"),
     ("identity", "identity mismatch"),
     ("count", "active count mismatch"),
     ("tokens", "decode token mismatch"),
@@ -174,6 +176,13 @@ def test_m2_validator_rejects_corrupted_evidence(smoke, scheduled_events, fault,
     outcome = next(event for event in events if event["event"] == "step_outcome")
     if fault == "ordinal":
         outcome["dispatch_ordinal"] += 1
+    elif fault == "invocation":
+        outcome["invocation_id"] = "other:7"
+    elif fault == "late_plan":
+        events.remove(plan)
+        events.append(plan)
+        events.remove(outcome)
+        events.append(outcome)
     elif fault == "identity":
         outcome["requests"][0]["request_uid"] = "wrong"
     elif fault == "count":

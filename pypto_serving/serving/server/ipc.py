@@ -151,6 +151,7 @@ class StepCommand(msgspec.Struct, tag="step"):
     invocation_id: str = ""
     execution_slot: int = 0
     pipeline_generation: int = 0
+    collect_prepared_work: bool = False
 
 
 class ShutdownCommand(msgspec.Struct, tag="shutdown"):

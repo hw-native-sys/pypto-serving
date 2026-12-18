@@ -654,7 +654,7 @@ class WorkerProcess:
         result.setdefault("request_ids", list(getattr(batch, "request_ids", ())))
         return result
 
-    def _describe_last_prefill_work(self, cmd: StepCommand) -> dict | None:
+    def _describe_last_prefill_work(self, scheduled: list[PrefillRequest]) -> dict | None:
         """Collect a serial prefill plan after the runner has prepared it."""
         describe = getattr(self.executor, "describe_last_prefill_work", None)
         if not callable(describe):
@@ -674,9 +674,42 @@ class WorkerProcess:
         result.setdefault("phase", "prefill")
         result.setdefault(
             "request_ids",
-            [request.request_id for request in cmd.prefill_requests],
+            [request.request_id for request in scheduled],
         )
         return result
+
+    @staticmethod
+    def _merge_serial_prefill_work(chunks: list[dict | None]) -> dict:
+        observed = [
+            (index, chunk) for index, chunk in enumerate(chunks)
+            if chunk and chunk.get("status") == "observed"
+        ]
+        if not observed:
+            return next((chunk for chunk in chunks if chunk), {})
+        counts = ("valid_rows", "physical_rows", "padded_rows")
+        groups: dict[int, dict] = {}
+        requests = []
+        for index, chunk in observed:
+            for row in chunk["group_rows"]:
+                group = row["group_id"]
+                total = groups.setdefault(group, dict(group_id=group, **dict.fromkeys(counts, 0)))
+                for count in counts:
+                    total[count] += row[count]
+            requests.extend(dict(row, chunk_index=index) for row in chunk["request_rows"])
+        complete = len(observed) == len(chunks)
+        return {
+            "status": "observed" if complete else "partial",
+            "phase": "prefill",
+            "source": "serial_prefill",
+            "chunks": len(chunks),
+            "observed_chunks": len(observed),
+            "missing_chunk_indices": sorted(set(range(len(chunks))) - {index for index, _ in observed}),
+            "request_ids": list(dict.fromkeys(row["request_id"] for row in requests)),
+            "request_rows": requests,
+            "group_rows": [groups[group] for group in sorted(groups)],
+            "physical_extent": "sum_of_per_group_extents_across_chunks",
+            **{count: sum(group[count] for group in groups.values()) if complete else None for count in counts},
+        }
 
     @staticmethod
     def _attach_prepared_work(result: StepResult, prepared_work: dict | None) -> StepResult:
@@ -687,6 +720,7 @@ class WorkerProcess:
             error=result.error,
             step_id=result.step_id,
             num_draft_tokens=result.num_draft_tokens,
+            executor_fatal=result.executor_fatal,
             prepared_work=prepared_work,
         )
 
@@ -724,7 +758,7 @@ class WorkerProcess:
                 barrier.completed.wait()
                 continue
             assert isinstance(cmd, StepCommand)
-            prepared_work = self._describe_prepared_work(cmd, prepared)
+            prepared_work = self._describe_prepared_work(cmd, prepared) if cmd.collect_prepared_work else None
             if getattr(self, "_executor_fatal_error", None) is None:
                 try:
                     self._maintain_eplb(output_work_queue)
@@ -903,10 +937,7 @@ class WorkerProcess:
                 for request in cmd.decode_requests:
                     self._last_tokens.pop(request.request_id, None)
                 result = self._step_failure(exc, cmd.step_id)
-            if cmd.prefill_requests:
-                serial_prefill_work = self._describe_last_prefill_work(cmd)
-                if serial_prefill_work is not None:
-                    prepared_work = serial_prefill_work
+            prepared_work = result.prepared_work or prepared_work
             output_work_queue.put(
                 _CompletedStepOutput(
                     result,
@@ -1386,6 +1417,7 @@ class WorkerProcess:
             step_id=cmd.step_id,
             execution_slot=cmd.execution_slot,
             pipeline_generation=cmd.pipeline_generation,
+            collect_prepared_work=cmd.collect_prepared_work,
         )
 
     def _call_batch_prefill(self, scheduled, runtime_model, new_tokens, **kwargs) -> None:
@@ -1490,6 +1522,8 @@ class WorkerProcess:
         new_tokens: dict[str, list[int]] = {}
         num_draft_tokens: dict[str, int] = {}
 
+        serial_prefill_work: list[dict | None] = []
+
         with profile_span(
             "WorkerProcess.execute_step",
             cat="worker",
@@ -1509,39 +1543,33 @@ class WorkerProcess:
                         prepared=prepared_decode,
                         invocation=invocation,
                     )
-                elif max_prefill_batch is None and max_prefill_tokens is None:
-                    if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
-                        self._call_batch_prefill(
-                            cmd.prefill_requests, runtime_model, new_tokens,
-                            prefill_slot=prepared_decode.buffer_slot, invocation=invocation,
-                        )
-                    else:
-                        self._call_batch_prefill(
-                            cmd.prefill_requests, runtime_model, new_tokens, invocation=invocation,
-                        )
                 else:
-                    if max_prefill_batch is not None and max_prefill_batch <= 0:
-                        raise ValueError("executor max_prefill_batch_size must be positive")
-                    for chunk in self._partitioned_prefill_chunks(
-                        cmd.prefill_requests,
-                        max_prefill_batch,
-                        max_requests_per_partition=getattr(
-                            self.executor, "max_prefill_requests_per_partition", 1
-                        ),
-                        max_tokens_per_partition=getattr(
-                            self.executor, "max_prefill_tokens_per_partition", None
-                        ),
-                        max_tokens=max_prefill_tokens,
-                    ):
-                        if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
+                    if max_prefill_batch is None and max_prefill_tokens is None:
+                        chunks = [cmd.prefill_requests]
+                    else:
+                        chunks = self._partitioned_prefill_chunks(
+                            cmd.prefill_requests,
+                            max_prefill_batch,
+                            max_requests_per_partition=getattr(
+                                self.executor, "max_prefill_requests_per_partition", 1
+                            ),
+                            max_tokens_per_partition=getattr(
+                                self.executor, "max_prefill_tokens_per_partition", None
+                            ),
+                            max_tokens=max_prefill_tokens,
+                        )
+                    for chunk in chunks:
+                        if prepared_decode is not None and getattr(
+                            self.executor, "supports_async_prefill_reclaim", False
+                        ):
                             self._call_batch_prefill(
                                 chunk, runtime_model, new_tokens,
                                 prefill_slot=prepared_decode.buffer_slot, invocation=invocation,
                             )
                         else:
-                            self._call_batch_prefill(
-                                chunk, runtime_model, new_tokens, invocation=invocation,
-                            )
+                            self._call_batch_prefill(chunk, runtime_model, new_tokens, invocation=invocation)
+                        if cmd.collect_prepared_work:
+                            serial_prefill_work.append(self._describe_last_prefill_work(chunk))
             if cmd.decode_requests:
                 num_draft_tokens = self._batch_decode(
                     cmd.decode_requests,
@@ -1559,7 +1587,10 @@ class WorkerProcess:
             if tokens:
                 self._record_last_tokens(req_id, tokens)
 
-        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens)
+        return StepResult(
+            new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens,
+            prepared_work=self._merge_serial_prefill_work(serial_prefill_work),
+        )
 
     def _record_last_tokens(self, request_id: str, tokens: list[int]) -> None:
         """Remember the latest sampled token for async placeholder resolution."""

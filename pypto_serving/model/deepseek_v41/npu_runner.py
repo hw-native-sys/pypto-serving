@@ -75,6 +75,7 @@ from .resident_resources import (
     V41ResidentResources,
     _log_host_memory,
     load_final_output_host_resources,
+    profile_dispatch_invocation,
 )
 from .topology import (
     LayerState,
@@ -795,7 +796,10 @@ class V41ModelRunner:
         return True
 
     def run_prefill(self, model, batch):
-        with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.run_prefill", cat="v41.host", level="verbose"),
+        ):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
@@ -1013,7 +1017,10 @@ class V41ModelRunner:
         self, model, batch, prepared: V41PreparedPrefill,
     ) -> V41PendingPrefill:
         """Submit a prepared non-terminal V4.1 prefill step asynchronously."""
-        with profile_span("v41.V41ModelRunner.dispatch_prepared_prefill", cat="v41.host", level="verbose"):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.dispatch_prepared_prefill", cat="v41.host", level="verbose"),
+        ):
             if not isinstance(prepared, V41PreparedPrefill):
                 raise TypeError("dispatch_prepared_prefill requires a V41PreparedPrefill plan")
             if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
@@ -1215,7 +1222,10 @@ class V41ModelRunner:
         """Run a terminal (or fallback) prefill step reusing an already-staged slot."""
         if prepared is None:
             return self.run_prefill(model, batch)
-        with profile_span("v41.V41ModelRunner.run_prefill_in_slot", cat="v41.host", level="verbose"):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.run_prefill_in_slot", cat="v41.host", level="verbose"),
+        ):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
@@ -1343,7 +1353,10 @@ class V41ModelRunner:
             return DecodeResult(hidden_states=None, logits=owned_logits)
 
     def run_decode(self, model, batch):
-        with profile_span('v41.V41ModelRunner.run_decode', cat='v41.host', level='verbose'):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.run_decode", cat="v41.host", level="verbose"),
+        ):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
             with self._lock:
@@ -1672,7 +1685,10 @@ class V41ModelRunner:
 
     def dispatch_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> V41PendingDecode:
         """Submit a prepared V4.1 DSpark decode step asynchronously without blocking."""
-        with profile_span("v41.V41ModelRunner.dispatch_prepared_decode", cat="v41.host", level="verbose"):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.dispatch_prepared_decode", cat="v41.host", level="verbose"),
+        ):
             if not isinstance(prepared, V41PreparedDecode):
                 raise TypeError("dispatch_prepared_decode requires a V41PreparedDecode plan")
             if self.resources is None:
@@ -1781,7 +1797,10 @@ class V41ModelRunner:
 
     def run_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> DecodeResult:
         """Synchronous fallback for executing a prepared V4.1 DSpark decode step."""
-        with profile_span("v41.V41ModelRunner.run_prepared_decode", cat="v41.host", level="verbose"):
+        with (
+            profile_dispatch_invocation(batch),
+            profile_span("v41.V41ModelRunner.run_prepared_decode", cat="v41.host", level="verbose"),
+        ):
             if not isinstance(prepared, V41PreparedDecode):
                 raise TypeError("run_prepared_decode requires a V41PreparedDecode plan")
             if self.resources is None:
@@ -1838,7 +1857,7 @@ class V41ModelRunner:
         """Lower and execute one K5 round within its request transaction."""
         if self.resources is None:
             raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
-        with self._decode_cond:
+        with profile_dispatch_invocation(batch), self._decode_cond:
             while self._in_flight_decodes:
                 self._decode_cond.wait()
             self._flush_deferred_resets_locked()

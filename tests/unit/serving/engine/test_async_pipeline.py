@@ -896,6 +896,8 @@ def test_dfx_failed_pipeline_has_error_and_discard_outcomes(observed_pipeline, t
 
 
 def test_dfx_fixed_input_replay_matches_disabled_commands_and_tokens(tmp_path):
+    from msgspec.structs import replace
+
     from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
     from pypto_serving.serving.server.ipc import encode_command
 
@@ -917,7 +919,9 @@ def test_dfx_fixed_input_replay_matches_disabled_commands_and_tokens(tmp_path):
             assert core._try_dispatch_step()
         for _ in range(2):
             assert asyncio.run(core._await_and_apply_oldest())
-        runs.append(([encode_command(cmd) for cmd in commands], list(request.output_token_ids)))
+        assert commands and all(cmd.collect_prepared_work is observed for cmd in commands)
+        execution_commands = [encode_command(replace(cmd, collect_prepared_work=False)) for cmd in commands]
+        runs.append((execution_commands, list(request.output_token_ids)))
         if recorder is not None:
             assert recorder.close()
             assert not core._dfx_step_contexts
