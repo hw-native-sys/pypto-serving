@@ -416,18 +416,42 @@ class HostEngramResources:
                 ids.fill_(-1)
                 prev_rows = [0] * topology.dp
             offsets = [0] * topology.dp
+            host_rollback = []
             try:
                 for request in step.requests:
                     start = offsets[request.partition]
-                    if request.shared_prefix_tokens and request.request_id not in self.host.history:
-                        self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
                     count = len(request.token_ids)
                     if start + count > topology.capacity:
                         raise ValueError("Engram rows must fit the current-token capacity")
                     if row_stride is not None and count > row_stride:
                         raise ValueError("Engram active rows exceed the request stride")
+                    req_id = request.request_id
+                    prev_hist = self.host.history.get(req_id)
+                    if prev_hist is None:
+                        host_rollback.append((req_id, None, None, None, False))
+                    else:
+                        prev_raw = self.host.raw_history.get(req_id)
+                        prev_raw_len = None if prev_raw is None else len(prev_raw)
+                        prev_offset = self.host.history_offsets.get(req_id)
+                        local_start = (
+                            request.start - (0 if prev_offset is None else prev_offset)
+                            if type(request.start) is int
+                            else prev_hist.numel()
+                        )
+                        if local_start < prev_hist.numel():
+                            host_rollback.append((
+                                req_id,
+                                prev_hist.clone(),
+                                None if prev_raw is None else list(prev_raw),
+                                prev_offset,
+                                True,
+                            ))
+                        else:
+                            host_rollback.append((req_id, prev_hist, prev_raw_len, prev_offset, False))
+                    if request.shared_prefix_tokens and req_id not in self.host.history:
+                        self.host.begin_replay(req_id, max(0, request.shared_prefix_tokens - 128))
                     values = self.host.hash_ids(
-                        request.token_ids, request.start, request_id=request.request_id,
+                        request.token_ids, request.start, request_id=req_id,
                     )
                     for tp_rank in range(topology.tp):
                         rank = request.partition * topology.tp + tp_rank
@@ -444,6 +468,42 @@ class HostEngramResources:
                 staged_rows[cache_key] = offsets
             except BaseException:
                 staged_rows.pop(cache_key, None)
+                bufs = getattr(self.host, "_history_buf", None)
+                for req_id, prev_hist, prev_raw_info, prev_offset, overwritten in reversed(host_rollback):
+                    if prev_hist is None:
+                        self.host.release_request(req_id)
+                    else:
+                        prev_len = prev_hist.numel()
+                        if overwritten:
+                            if bufs is not None:
+                                buf = bufs.get(req_id)
+                                if buf is not None and buf.numel() >= prev_len:
+                                    buf[:prev_len].copy_(prev_hist)
+                                    self.host.history[req_id] = buf[:prev_len]
+                                else:
+                                    bufs[req_id] = prev_hist
+                                    self.host.history[req_id] = prev_hist
+                            else:
+                                self.host.history[req_id] = prev_hist
+                            if prev_raw_info is None:
+                                self.host.raw_history.pop(req_id, None)
+                            else:
+                                self.host.raw_history[req_id] = prev_raw_info
+                        else:
+                            if bufs is not None and req_id in bufs and bufs[req_id].numel() >= prev_len:
+                                self.host.history[req_id] = bufs[req_id][:prev_len]
+                            else:
+                                self.host.history[req_id] = prev_hist
+                            if prev_raw_info is None:
+                                self.host.raw_history.pop(req_id, None)
+                            else:
+                                cur_raw = self.host.raw_history.get(req_id)
+                                if cur_raw is not None:
+                                    del cur_raw[prev_raw_info:]
+                        if prev_offset is None:
+                            self.host.history_offsets.pop(req_id, None)
+                        else:
+                            self.host.history_offsets[req_id] = prev_offset
                 raise
 
 

@@ -1837,6 +1837,8 @@ class V41ResidentResources:
                 if (self.closed or self._step is not None
                         or step.phase != "prefill" or prefill_slot in active_prefills):
                     raise RuntimeError("V4.1 worker is closed or prefill slot is already active")
+                if any(request.starts_prefill for request in step.requests):
+                    raise ValueError("cannot pipeline an initial prefill chunk")
             elif self.closed or self._step is not None or active_prefills:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
             if step.phase == "prefill" and self._prefill_binding[0] is not None:
@@ -1851,10 +1853,6 @@ class V41ResidentResources:
                     self.cache.reset_padding(partition)
             host = self.prefill_host_slot(prefill_slot) if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
-                if self._draft_slot_reset is not None:
-                    for request in step.requests:
-                        if request.starts_prefill:
-                            self.dspark_cache.clear_slot(request.partition, request.state_slot, self._draft_slot_reset)
                 if pre_staged:
                     if self.engram_host is not None:
                         self.engram_host.stage_ids(
@@ -1878,6 +1876,17 @@ class V41ResidentResources:
                         slot_sampled.fill_(-1)
                     active_prefills[prefill_slot] = step
                     return state
+                if self._draft_slot_reset is not None:
+                    try:
+                        for request in step.requests:
+                            if request.starts_prefill:
+                                self.dspark_cache.clear_slot(
+                                    request.partition, request.state_slot, self._draft_slot_reset,
+                                )
+                    except Exception as exc:
+                        if not isinstance(exc, ExecutorFatalError):
+                            raise ExecutorFatalError(f"V4.1 draft slot clear failed: {exc}") from exc
+                        raise
                 ends = [0] * host.topology.dp
                 last_rows = []
                 for request in step.requests:

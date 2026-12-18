@@ -821,7 +821,27 @@ class RequestLedger:
         # Insert at the front of the free list so LIFO prefill slot predictions remain valid.
         self.free[owner.partition].insert(0, owner.slot)
 
-    def abort(self, step, reset):
+    def cancel_unsubmitted(self, step, *, new_requests=()):
+        """Roll back a step that failed host preparation before device submission."""
+        idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
+        if idx is None:
+            raise ValueError("stale or foreign unsubmitted forward")
+        del self._in_flight[idx]
+        self._pop_in_flight_step(step)
+        if new_requests:
+            still_in_flight = self._in_flight_request_ids()
+            ordered_new = tuple(dict.fromkeys(new_requests))
+            if any(key in still_in_flight for key in ordered_new):
+                raise RuntimeError("cannot roll back a new request still referenced in flight")
+            for key in reversed(ordered_new):
+                owner = self.owners.pop(key, None)
+                if owner is None:
+                    continue
+                self._index_remove_owner(key, owner)
+                self._generations[owner.partition][owner.slot] = owner.generation
+                self.free[owner.partition].append(owner.slot)
+
+    def abort(self, step, reset, *, defer_reset: bool = False):
         idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
         if idx is None:
             raise ValueError("stale or foreign failed forward")
@@ -839,11 +859,17 @@ class RequestLedger:
             )
         # All layer/cache writes are potentially partial. Release requests no
         # longer referenced by remaining in-flight steps immediately, and defer
-        # only those still in flight while poisoning the ledger.
+        # only those still in flight while poisoning the ledger. When
+        # defer_reset is requested (e.g. another step is still executing on
+        # device), avoid issuing synchronous device resets and poison instead.
         still_in_flight = self._in_flight_request_ids()
         affected = [r.request_id for r in step.requests]
-        deferred = [key for key in affected if key in still_in_flight]
-        releasable = [key for key in affected if key not in still_in_flight]
+        if defer_reset:
+            deferred = affected
+            releasable = []
+        else:
+            deferred = [key for key in affected if key in still_in_flight]
+            releasable = [key for key in affected if key not in still_in_flight]
         if releasable:
             self.release(releasable, reset)
         if deferred:

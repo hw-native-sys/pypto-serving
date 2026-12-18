@@ -36,8 +36,10 @@ from pypto_serving.config.types import DecodeResult, ExecutorFatalError, KVCache
 from .task_args import (
     ForwardStep,
     RequestLedger,
+    RequestProgress,
     RequestSlice,
     build_cache_groups,
+    prefill_replay_start,
     validate_cache_groups,
 )
 from .dspark_resources import (
@@ -564,6 +566,7 @@ class V41PendingPrefill:
     handle: object
     model_id: str | None = None
     wait_for_scratch: Callable[[], None] | None = None
+    dispatch_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -620,6 +623,8 @@ class V41ModelRunner:
         self._prefill_cond = Condition(self._lock)
         self._in_flight_prefills = 0
         self._in_flight_prefill_slots: set[int] = set()
+        self._prefill_dispatch_seq = 0
+        self._prefill_failed_from_seq: int | None = None
         self._committed_upper_bounds: dict[str, int] = {}
         self._deferred_resets: list[tuple[object, object]] = []
         self._plans = None
@@ -887,6 +892,7 @@ class V41ModelRunner:
 
     def _can_pipeline_prefill_step(
         self, prepared: V41PreparedPrefill, new_requests: Sequence[str],
+        owners: Mapping[str, RequestProgress] | None = None,
     ) -> bool:
         if new_requests or self._prefill_pipeline_depth() < 2:
             return False
@@ -897,10 +903,33 @@ class V41ModelRunner:
             return False
         for item in prepared.requests:
             key, start = item[0], item[2]
-            shared = prepared.prefix_hits.get(key, 0)
-            if start == 0 or (shared > 0 and start == max(0, shared - 128)):
+            owner = None if owners is None else owners.get(key)
+            default_shared = 0 if owner is None else owner.shared_prefix_tokens
+            shared = prepared.prefix_hits.get(key, default_shared)
+            if start == prefill_replay_start(shared):
                 return False
         return True
+
+    def _mark_prefill_failure_locked(self, failure_seq: int | None) -> None:
+        self.failed = True
+        if self.resources is not None:
+            self.resources.failed = True
+        if failure_seq is None:
+            self._prefill_failed_from_seq = 0
+            return
+        prev = getattr(self, "_prefill_failed_from_seq", None)
+        if prev is None or failure_seq < prev:
+            self._prefill_failed_from_seq = failure_seq
+
+    def _prefill_failed_before_reclaim_locked(self, dispatch_seq: int) -> bool:
+        if self.resources is None:
+            return True
+        if not (self.failed or self.resources.failed):
+            return False
+        failed_from = getattr(self, "_prefill_failed_from_seq", None)
+        if failed_from is None or dispatch_seq <= 0:
+            return True
+        return failed_from <= dispatch_seq
 
     def dispatch_prepared_prefill(
         self, model, batch, prepared: V41PreparedPrefill,
@@ -917,7 +946,9 @@ class V41ModelRunner:
                 new_requests = tuple(
                     item[0] for item in prepared.requests if item[0] not in ledger.owners
                 )
-                can_pipeline = self._can_pipeline_prefill_step(prepared, new_requests)
+                can_pipeline = self._can_pipeline_prefill_step(
+                    prepared, new_requests, owners=ledger.owners,
+                )
                 max_in_flight = self._prefill_pipeline_depth() if can_pipeline else 1
                 if not can_pipeline or getattr(self.resources, "_step", None) is not None:
                     self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
@@ -943,18 +974,29 @@ class V41ModelRunner:
                 )
                 if new_requests and self._in_flight_prefills:
                     self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
+                    if self.failed or self.closed:
+                        raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
                     can_pipeline = False
                     max_in_flight = 1
                     self._flush_deferred_resets_locked()
+                    ledger = self._request_ledger()
+                    new_requests = tuple(
+                        item[0] for item in prepared.requests if item[0] not in ledger.owners
+                    )
                 step = ledger.begin_prefill(
                     prepared.requests,
                     prefix_cache_hits=dict(prepared.prefix_hits),
                     sampling_params={},
                     max_in_flight=max_in_flight,
                 )
+                reset_failed = False
                 try:
                     for key in new_requests:
-                        self._reset_request(key, ledger.owners[key])
+                        try:
+                            self._reset_request(key, ledger.owners[key])
+                        except BaseException:
+                            reset_failed = True
+                            raise
                     pre_staged = self._prefill_slots_match(step, prepared)
                     begin_kwargs = {
                         "prefill_slot": prepared.buffer_slot,
@@ -967,32 +1009,55 @@ class V41ModelRunner:
                     )
                 except BaseException as exc:
                     self._clear_prefill_active_step(prepared.buffer_slot)
-                    self.failed = True
-                    self.resources.failed = True
+                    if reset_failed or isinstance(exc, ExecutorFatalError):
+                        failure_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                        self._prefill_dispatch_seq = failure_seq
+                        self._mark_prefill_failure_locked(failure_seq)
+                        try:
+                            ledger.abort(
+                                step,
+                                self._reset_request,
+                                defer_reset=True,
+                            )
+                        except Exception:
+                            ledger.poisoned = True
+                        if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                            raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                        raise
                     try:
-                        ledger.abort(step, self._reset_request)
+                        ledger.cancel_unsubmitted(step, new_requests=new_requests)
                     except Exception:
+                        failure_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                        self._prefill_dispatch_seq = failure_seq
+                        self._mark_prefill_failure_locked(failure_seq)
                         ledger.poisoned = True
-                    if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
-                        raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                        raise ExecutorFatalError(
+                            f"V4.1 prefill pre-submit rollback failed: {exc}"
+                        ) from exc
                     raise
+                dispatch_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                self._prefill_dispatch_seq = dispatch_seq
                 self._in_flight_prefill_slots.add(prepared.buffer_slot)
                 self._in_flight_prefills += 1
             try:
                 handle = self.resources.submit_prefill_fwd(step, buffer_slot=prepared.buffer_slot)
             except BaseException as exc:
                 with self._prefill_cond:
-                    self._in_flight_prefill_slots.discard(prepared.buffer_slot)
-                    self._in_flight_prefills -= 1
-                    self._prefill_cond.notify_all()
-                    self._clear_prefill_active_step(prepared.buffer_slot)
-                    self.failed = True
-                    if self.resources is not None:
-                        self.resources.failed = True
                     try:
-                        ledger.abort(step, self._reset_request)
-                    except Exception:
-                        ledger.poisoned = True
+                        self._in_flight_prefill_slots.discard(prepared.buffer_slot)
+                        self._in_flight_prefills -= 1
+                        self._clear_prefill_active_step(prepared.buffer_slot)
+                        self._mark_prefill_failure_locked(dispatch_seq)
+                        try:
+                            ledger.abort(
+                                step,
+                                self._reset_request,
+                                defer_reset=bool(self._in_flight_prefills),
+                            )
+                        except Exception:
+                            ledger.poisoned = True
+                    finally:
+                        self._prefill_cond.notify_all()
                 if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
                     raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
                 raise
@@ -1002,6 +1067,7 @@ class V41ModelRunner:
                 handle=handle,
                 model_id=getattr(getattr(model, "config", None), "model_id", None),
                 wait_for_scratch=None if can_pipeline else self._wait_for_in_flight_prefills,
+                dispatch_seq=dispatch_seq,
             )
 
     def _clear_prefill_active_step(self, buffer_slot: int) -> None:
@@ -1030,17 +1096,21 @@ class V41ModelRunner:
                     self._clear_prefill_active_step(prepared.buffer_slot)
                     if result_error is not None:
                         raise result_error
-                    if self.failed or self.resources is None or self.resources.failed:
+                    if self._prefill_failed_before_reclaim_locked(pending.dispatch_seq):
                         raise RuntimeError("V4.1 runner failed before prefill reclaim")
                     self.ledger.commit(pending.step)
                     return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
                 except BaseException as exc:
-                    self.failed = True
-                    if self.resources is not None:
-                        self.resources.failed = True
+                    self._mark_prefill_failure_locked(
+                        pending.dispatch_seq if pending.dispatch_seq > 0 else None,
+                    )
                     if self.ledger is not None:
                         try:
-                            self.ledger.abort(pending.step, self._reset_request)
+                            self.ledger.abort(
+                                pending.step,
+                                self._reset_request,
+                                defer_reset=(self._in_flight_prefills > 1),
+                            )
                         except Exception:
                             self.ledger.poisoned = True
                     if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
