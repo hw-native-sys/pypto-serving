@@ -21,8 +21,8 @@ from pydantic import TypeAdapter
 from starlette.requests import ClientDisconnect
 
 from pypto_serving.tools.observe import record
-from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN,
-                       Binding, MAX_FRAME, Node, RequestCancelled, VERSION, decode)
+from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, LINK_PENDING_HEADER, PREFILL_REPLAY,
+                       PREFILL_REPLAY_UNCERTAIN, Binding, MAX_FRAME, Node, RequestCancelled, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
 from .transfer import supports_link_probe
 from pypto_serving.router.http import (
@@ -121,7 +121,7 @@ class PDCoordinator:
         """
         now = monotonic()
         since = self._unresponsive_since.setdefault(name, now)
-        if name in self.nodes and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
+        if name in self.nodes and self.registry.state(name).ready and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
             logger.debug("descriptor probe of %s timed out; keeping the busy node routable", name)
             return True
         self._unresponsive_since.pop(name, None)
@@ -154,7 +154,10 @@ class PDCoordinator:
             return self._unready(spec.name)
 
         try:
-            response.raise_for_status()
+            pending = (self.link_probe_enabled and response.status_code == 503
+                       and response.headers.get(LINK_PENDING_HEADER) == "1")
+            if not pending:
+                response.raise_for_status()
             node = decode(response.json(), Node)
             if (node.node_id != spec.name or node.role != spec.role
                     or node.provider != self.config.provider or node.version != VERSION
@@ -164,11 +167,18 @@ class PDCoordinator:
             self.models.add(node.contract.model)
             self.discovered.add(spec.name)
             self.registry.set_draining(spec.name, False)
-            if not node.healthy:
+            if pending:
+                # A live engine can handshake. Keep it out of admission until the probe succeeds.
+                self.registry.set_ready(spec.name, False)
+                for pair in tuple(self.verified_links):
+                    if spec.name in pair:
+                        del self.verified_links[pair]
+                node = msgspec.structs.replace(node, healthy=True)
+            elif not node.healthy:
                 return self._unready(spec.name)
             self.nodes[spec.name] = node
             self._verify_links()
-            return True
+            return not pending
         except httpx.PoolTimeout:
             raise  # The shared HealthMonitor classifies local pool pressure.
         except httpx.ReadTimeout:
@@ -204,8 +214,10 @@ class PDCoordinator:
             reply.raise_for_status()
             if reply.json() != {"ready": True}:
                 raise ValueError("invalid PD link verification reply")
-            if self.nodes.get(p.node_id) == p and self.nodes.get(d.node_id) == d:
+            if not self.closing and self.nodes.get(p.node_id) == p and self.nodes.get(d.node_id) == d:
                 self.verified_links[pair] = p.key, d.key
+                for name in pair:
+                    self.registry.set_ready(name, True)
                 logger.info("PD link verified prefill=%s decode=%s", p.key, d.key)
                 verified = True
         except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError) as exc:

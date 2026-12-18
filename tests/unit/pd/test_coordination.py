@@ -19,8 +19,8 @@ import msgspec
 import pytest
 from starlette.requests import Request
 
-from pypto_serving.pd.protocol import (DECODE_RESERVATION, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN,
-                                      Binding, Component, Contract, Node, Topology)
+from pypto_serving.pd.protocol import (DECODE_RESERVATION, LINK_PENDING_HEADER, PREFILL_REPLAY,
+                                      PREFILL_REPLAY_UNCERTAIN, Binding, Component, Contract, Node, Topology)
 from pypto_serving.pd.reservation_queue import ReservationQueue, ReservationWaiter
 from pypto_serving.router.app import ServingRouter
 from pypto_serving.router.config import ReplicaSpec, RouterConfig
@@ -267,6 +267,30 @@ def test_health_cycle_is_bounded_when_a_probe_hangs(monkeypatch):
         await router.health.probe_once()
         assert asyncio.get_event_loop().time() - started < 1.0
 
+    asyncio.run(run())
+
+
+def test_pending_descriptors_allow_verification_but_not_admission():
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        verified = False
+
+        async def handle(req):
+            if req.url.path.endswith("/link"):
+                return httpx.Response(200 if verified else 503, json={"ready": verified})
+            node = msgspec.structs.replace(peers.nodes[req.url.host], healthy=False)
+            return httpx.Response(503, headers={LINK_PENDING_HEADER: "1"}, json=msgspec.to_builtins(node))
+
+        peers.handle = handle
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            await asyncio.gather(*router.proxy.link_checks.values())
+            assert not router.proxy.pairs() and not any(s.ready for s in router.registry.states)
+            verified = True
+            await router.health.probe_once()
+            await asyncio.gather(*router.proxy.link_checks.values())
+            assert len(router.proxy.pairs()) == 1
     asyncio.run(run())
 
 

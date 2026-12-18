@@ -115,6 +115,7 @@ class Service:
         self.link_lock = asyncio.Lock()
         self.link_probe = None
         self.probe_stops = {}
+        self.verified_peers = set()
         self.preflight = None
 
     async def worker(self, operation, value=None):
@@ -143,6 +144,7 @@ class Service:
         self.geometry = tuple(decode(g, Geometry) for g in self.registry["geometry"])
         contract = self.adapter.contract(model, self.geometry)
         topology = decode(self.registry["topology"], Topology)
+        self.verified_peers.clear()
         self.node = Node(self.endpoint.node_id, self.role, boot, contract, digest(self.registry),
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
@@ -385,6 +387,7 @@ class Service:
         async with self.link_lock:
             if not self.is_ready() or self.node.key != expected or not self.node.compatible(peer):
                 raise NodeUnavailable("PD identities changed before link verification")
+            self.verified_peers.discard(peer.node_id)
             pending = self.probe_stops.get(peer.node_id)
             if pending is not None:
                 identity, plan_digest = pending
@@ -410,7 +413,7 @@ class Service:
             plan_digest = digest(plan)
             key = "out:" + plan_digest
             stopped = True
-            begin_sent = False
+            begin_sent = verified = False
             try:
                 if not (await self.worker("reserve_write", dict(key=key)))["admitted"]:
                     raise NodeUnavailable("Prefill transfer lane is busy")
@@ -421,27 +424,32 @@ class Service:
                 job = await self.worker("submit", plan)
                 completion = await self.progress.wait(job)
                 completion.check(plan_digest, ())
-                stopped = True
+                stopped = verified = True
             except TransferError as exc:
                 stopped = stopped or not exc.uncertain
                 raise
             finally:
                 try:
                     if stopped:
+                        released = False
                         try:
+                            await self.worker("release_write", dict(key=key))
+                            released = True
+                        finally:
                             if begin_sent:
                                 self.probe_stops[peer.node_id] = (peer.key, plan_digest)
-                                await self._send_probe_stop(peer, session, plan_digest)
-                        finally:
-                            await self.worker("release_write", dict(key=key))
+                                await self._send_probe_stop(peer, session, plan_digest, verified=verified and released)
                     else:
                         # Retain both permits while the native stop is unknown.
                         self.gated = True
                 finally:
                     await session.close()
 
-    async def _send_probe_stop(self, peer, session, plan_digest):
-        await asyncio.wait_for(session.call("link_end", dict(plan_digest=plan_digest)),
+            self.verified_peers.add(peer.node_id)
+
+    async def _send_probe_stop(self, peer, session, plan_digest, *, verified=False):
+        # A stop also retires a failed write. Only a checked completion proves connectivity.
+        await asyncio.wait_for(session.call("link_end", dict(plan_digest=plan_digest, verified=verified)),
                                self.config.handoff_timeout)
         self.probe_stops.pop(peer.node_id)
 
@@ -456,10 +464,15 @@ class Service:
                 if self.link_probe == owner:
                     await self.worker("release_write", permit)
                     self.link_probe = None
+                    if payload.get("verified") is True:
+                        self.verified_peers.add(peer.node_id)
+                elif payload.get("verified") is True:
+                    raise ValueError("link completion does not match the active probe")
                 return
             if closed.is_set() or not self.is_ready() or self.link_probe is not None:
                 raise NodeUnavailable("Decode link probe buffer is unavailable")
             # Remember the identity before reserve_write can yield or lose its reply.
+            self.verified_peers.discard(peer.node_id)
             self.link_probe = owner
             try:
                 admitted = (await self.worker("reserve_write", permit))["admitted"]
