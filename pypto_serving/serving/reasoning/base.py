@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .types import OutputParserSpec, ParsedDelta, ParsedOutput
 
@@ -38,16 +38,27 @@ class TerminalSegment:
 Segment = TextSegment | TerminalSegment
 
 
+@dataclass(frozen=True)
+class TerminalVocabulary:
+    """Read-only control tokens for one tokenizer, independent of request state."""
+
+    vocab: Mapping[str, int]
+    special_text: Mapping[int, str]
+
+
 class TokenTerminalScanner:
     """Align token-ID terminals with context-dependent detokenizer text."""
 
-    def __init__(self, tokenizer, terminals: dict[int, str]) -> None:
+    def __init__(
+        self, tokenizer, terminals: dict[int, str], vocabulary: TerminalVocabulary | None = None,
+    ) -> None:
         self._tokenizer = tokenizer
-        self._terminals = dict(terminals)
-        self._terminal_text = {
-            token_id: tokenizer.decode([token_id], skip_special_tokens=False)
-            for token_id in terminals
-        }
+        self._terminals = terminals
+        # Whole root tags may be ordinary vocabulary entries. Only the tool
+        # parser treats those as terminals, so never add them to the shared map.
+        cached = vocabulary.special_text if vocabulary is not None else {}
+        missing = {i: tokenizer.decode([i], skip_special_tokens=False) for i in terminals if i not in cached}
+        self._terminal_text = {**cached, **missing} if missing else cached
         self._pending_token_ids: list[int] = []
         self._pending_text = ""
 
@@ -65,7 +76,7 @@ class TokenTerminalScanner:
         self._pending_token_ids = []
         self._pending_text = ""
 
-        if not any(token_id in self._terminals for token_id in token_ids):
+        if not any(token_id in self._terminal_text for token_id in token_ids):
             return [TextSegment(effective_text)] if effective_text else []
 
         decoded = self._decode_segments(token_ids)
@@ -120,11 +131,11 @@ class TokenTerminalScanner:
                 decoded.append(TextSegment(text))
 
         for token_id in token_ids:
-            terminal = self._terminals.get(token_id)
-            if terminal is None:
+            if token_id not in self._terminal_text:
                 ordinary_ids.append(token_id)
                 continue
             flush_ordinary()
+            terminal = self._terminals.get(token_id, DROP_TERMINAL)
             terminal_text = self._terminal_text[token_id]
             if terminal != DROP_TERMINAL or terminal_text:
                 decoded.append(TerminalSegment(terminal, terminal_text))
@@ -188,11 +199,13 @@ class TokenTerminalScanner:
 class TokenReasoningParser:
     """Base class for parsers driven by token-level reasoning terminals."""
 
-    def __init__(self, tokenizer, spec: OutputParserSpec) -> None:
+    def __init__(
+        self, tokenizer, spec: OutputParserSpec, *, vocabulary: TerminalVocabulary | None = None,
+    ) -> None:
         self._tokenizer = tokenizer
         self._initial_state = spec.initial_state
         self._include_reasoning = spec.include_reasoning
-        vocab = tokenizer.get_vocab()
+        vocab = tokenizer.get_vocab() if vocabulary is None else vocabulary.vocab
         think_start_id = self._require_terminal(vocab, THINK_START)
         think_end_id = self._require_terminal(vocab, THINK_END)
         if think_start_id == think_end_id:
@@ -203,16 +216,17 @@ class TokenReasoningParser:
             think_end_id: END_TERMINAL,
         }
         terminals.update(self._extra_terminals(vocab))
-        for raw_token_id in getattr(tokenizer, "all_special_ids", ()):
-            terminals.setdefault(int(raw_token_id), DROP_TERMINAL)
-        self._scanner = TokenTerminalScanner(tokenizer, terminals)
+        if vocabulary is None:
+            for raw_token_id in getattr(tokenizer, "all_special_ids", ()):
+                terminals.setdefault(int(raw_token_id), DROP_TERMINAL)
+        self._scanner = TokenTerminalScanner(tokenizer, terminals, vocabulary)
         self._state = self._initial_state
 
-    def _extra_terminals(self, vocab: dict[str, int]) -> dict[int, str]:
+    def _extra_terminals(self, vocab: Mapping[str, int]) -> dict[int, str]:
         return {}
 
     @staticmethod
-    def _require_terminal(vocab: dict[str, int], terminal: str) -> int:
+    def _require_terminal(vocab: Mapping[str, int], terminal: str) -> int:
         token_id = vocab.get(terminal)
         if type(token_id) is not int or token_id < 0:
             raise ValueError(f"tokenizer does not expose reasoning terminal {terminal!r}")

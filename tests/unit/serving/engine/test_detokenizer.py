@@ -136,6 +136,55 @@ def test_detokenizer_engine_skips_redundant_plain_detok_and_coalesces_parser_bur
     assert all(skip is False for _, skip in tok.decode_calls)
 
 
+def test_v41_registrations_share_control_tokens_but_not_output_state():
+    class Tokenizer(_WordTokenizer):
+        all_special_ids = (5, 6)
+        reads = 0
+
+        def get_vocab(self):
+            self.reads += 1
+            return super().get_vocab()
+
+    tok = Tokenizer()
+    engine = DetokenizerEngine(tok)
+    chat = OutputParserSpec("deepseek_v41", "reasoning")
+    tools = OutputParserSpec("deepseek_v41", "content", tool_names=("lookup",), tool_choice="auto")
+
+    def start(rid, spec):
+        return engine.process_batch(DetokStepBatch(
+            registrations=(DetokRegistration(rid, True, (), 0, 4, spec),),
+            items=(DetokTokenItem(rid, 1, 1, False, ""),),
+        )).outputs[0]
+
+    assert start("raw", None).text_delta == "a" and tok.reads == 0
+    assert start("first", chat).reasoning_delta == "a"
+    assert start("tool", tools).text_delta == "a"
+    assert start("second", chat).reasoning_delta == "a"
+    engine.release("first")
+    assert start("first", tools).text_delta == "a"
+    assert tok.reads == 1
+    assert tok.decode_calls.count(((5,), False)) == tok.decode_calls.count(((6,), False)) == 1
+    engine.tokenizer = Tokenizer()
+    assert start("reloaded", chat).reasoning_delta == "a" and engine.tokenizer.reads == 1
+    engine.tokenizer.tokenizer = object()
+    assert start("new-backend", chat).reasoning_delta == "a" and engine.tokenizer.reads == 2
+
+
+@pytest.mark.parametrize("vocab", [{"<think>": 5}, {"<think>": 5, "</think>": 5}])
+def test_v41_invalid_terminals_do_not_block_raw_registration(vocab):
+    tok = _WordTokenizer()
+    tok.get_vocab = lambda: vocab
+    engine = DetokenizerEngine(tok)
+    chat = OutputParserSpec("deepseek_v41", "reasoning")
+    failed, raw = engine.process_batch(DetokStepBatch(
+        registrations=(DetokRegistration("chat", True, (), 0, 4, chat, generation=9),
+                       DetokRegistration("raw", True, (), 0, 4)),
+        items=(DetokTokenItem("raw", 1, 1, False, ""),),
+    )).outputs
+    assert failed.parser_error and failed.generation == 9 and not failed.emit
+    assert raw.text_delta == "a" and not raw.parser_error
+
+
 def test_detokenizer_engine_non_streaming_coalesces_without_leaking_unemitted_delta() -> None:
     tok = _WordTokenizer()
     engine = DetokenizerEngine(tok)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from .base import END_TERMINAL, START_TERMINAL, Segment, TextSegment, TokenReasoningParser
+from .base import END_TERMINAL, START_TERMINAL, Segment, TerminalVocabulary, TextSegment, TokenReasoningParser
 from .types import (
     OutputParser,
     OutputParserSpec,
@@ -60,16 +60,38 @@ class DeepSeekV4ReasoningParser(TokenReasoningParser):
         )
 
 
-def create_output_parser(spec: OutputParserSpec | None, tokenizer) -> OutputParser | None:
+class ParserVocabularyCache:
+    """One detokenizer's reusable vocabulary. Parsers always belong to individual requests."""
+
+    def __init__(self) -> None:
+        self._tokenizer = None
+        self._backend = None
+        self._vocabulary = None
+
+    def v41_vocabulary(self, tokenizer) -> TerminalVocabulary:
+        backend = getattr(tokenizer, "tokenizer", None)
+        if self._vocabulary is None or self._tokenizer is not tokenizer or self._backend is not backend:
+            from .deepseek_v4_tools import v41_terminal_vocabulary
+
+            self._vocabulary = v41_terminal_vocabulary(tokenizer)
+            self._tokenizer = tokenizer
+            self._backend = backend
+        return self._vocabulary
+
+
+def create_output_parser(
+    spec: OutputParserSpec | None, tokenizer, *, cache: ParserVocabularyCache | None = None,
+) -> OutputParser | None:
     """Create one request-local parser from a normalized Serving contract."""
     if spec is None:
         return None
     if spec.parser_id == "deepseek_v41":
+        vocabulary = cache.v41_vocabulary(tokenizer) if cache is not None else None
         if spec.tool_names:
             from .deepseek_v4_tools import DeepSeekV41ToolParser
 
-            return DeepSeekV41ToolParser(tokenizer, spec)
-        return DeepSeekV4ReasoningParser(tokenizer, spec)
+            return DeepSeekV41ToolParser(tokenizer, spec, vocabulary=vocabulary)
+        return DeepSeekV4ReasoningParser(tokenizer, spec, vocabulary=vocabulary)
     if spec.parser_id == "deepseek_v4":
         if spec.tool_names:
             from .deepseek_v4_tools import DeepSeekV4ToolParser

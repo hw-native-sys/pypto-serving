@@ -14,13 +14,18 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Iterable, Sequence
+from types import MappingProxyType
+from typing import Iterable, Mapping, Sequence
 
-from .base import DROP_TERMINAL, END_TERMINAL, START_TERMINAL, Segment, TerminalSegment, TextSegment
+from .base import (
+    DROP_TERMINAL, END_TERMINAL, START_TERMINAL, THINK_END, THINK_START,
+    Segment, TerminalSegment, TerminalVocabulary, TextSegment,
+)
 from .parser import DeepSeekV4ReasoningParser
 from .types import OutputParserSpec, ParsedDelta, ParsedToolCall, ToolCallDelta
 
 _DSML = "\uff5cDSML\uff5c"
+_DSML_PREFIXES = (f"<{_DSML}", f"</{_DSML}")
 TOOL_START = f"<{_DSML}tool_calls>"
 TOOL_END = f"</{_DSML}tool_calls>"
 _PARAM_END = f"</{_DSML}parameter>"
@@ -34,6 +39,19 @@ _V41_PARAM_END = f"</{_DSML} parameter>"
 _V41_INVOKE_END = f"</{_DSML} invoke>"
 _V41_INVOKE_RE = re.compile(rf'<{_DSML} invoke\s+name="([A-Za-z0-9_-]{{1,64}})"\s*>')
 _V41_PARAM_RE = re.compile(rf'<{_DSML} parameter\s+name="([^"<>]*)"\s+string="(true|false)"\s*>')
+
+
+def v41_terminal_vocabulary(tokenizer) -> TerminalVocabulary:
+    """Keep only control words and reusable single-token text, never the full vocabulary."""
+    # Only a handful of entries can contain the sentinel. Leave exact DSML
+    # matching to the tool parser, including its fallback for split root tags.
+    vocab = {
+        word: idx for word, idx in tokenizer.get_vocab().items()
+        if _DSML in word or word == THINK_START or word == THINK_END
+    }
+    special_ids = dict.fromkeys(int(i) for i in getattr(tokenizer, "all_special_ids", ()))
+    text = {i: tokenizer.decode([i], skip_special_tokens=False) for i in special_ids}
+    return TerminalVocabulary(MappingProxyType(vocab), MappingProxyType(text))
 
 
 @dataclass
@@ -56,18 +74,20 @@ class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
     _param_re: re.Pattern[str] = _PARAM_RE
     _strip_leading_tool_separator: bool = False
 
-    def __init__(self, tokenizer, spec: OutputParserSpec) -> None:
-        super().__init__(tokenizer, spec)
+    def __init__(
+        self, tokenizer, spec: OutputParserSpec, *, vocabulary: TerminalVocabulary | None = None,
+    ) -> None:
+        super().__init__(tokenizer, spec, vocabulary=vocabulary)
         self._publish_tools = spec.tool_choice != "none"
         self._reset()
 
-    def _extra_terminals(self, vocab: dict[str, int]) -> dict[int, str]:
+    def _extra_terminals(self, vocab: Mapping[str, int]) -> dict[int, str]:
         # Checkpoints may expose whole root tags or only the inner DSML sentinel
         # as special tokens. As in vLLM, use token boundaries where available and
         # bounded text matching for roots that are not individual vocab entries.
         terminals = {
             token_id: "dsml_text" for text, token_id in vocab.items()
-            if text == _DSML or text.startswith((f"<{_DSML}", f"</{_DSML}"))
+            if text == _DSML or text.startswith(_DSML_PREFIXES)
         }
         self._text_roots = {}
         for text, kind in ((self._tool_start, "tool_start"), (self._tool_end, "tool_end")):
