@@ -17,12 +17,14 @@ from multiprocessing import resource_tracker
 import os
 from pathlib import Path
 import signal
+from threading import Thread
 import time
 
 logger = logging.getLogger(__name__)
 PR_SET_CHILD_SUBREAPER = 36
-# The driver can take several seconds to retire chip owners after SIGKILL.
-PD_WORKER_REAP_TIMEOUT_SECONDS = 30.0
+# Driver teardown on a fully loaded node can outlast the first 30 seconds.
+PD_WORKER_REAP_TIMEOUT_SECONDS = 90.0
+PD_TRACKER_STOP_TIMEOUT_SECONDS = 30.0
 
 
 def adopt_orphan_workers():
@@ -87,12 +89,26 @@ def _kill_workers():
         time.sleep(.02)
 
 
+def _stop_tracker():
+    # os._exit bypasses interpreter cleanup. Close the last local writer
+    # and reap our tracker before a container's PID 1 inherits it.
+    tracker = resource_tracker._resource_tracker
+    if tracker._pid is None:
+        return
+    stop = Thread(target=tracker._stop, daemon=True)
+    stop.start()
+    stop.join(PD_TRACKER_STOP_TIMEOUT_SECONDS)
+    if stop.is_alive() or tracker._pid is not None:
+        raise RuntimeError("local PD resource tracker did not exit")
+
+
 def _exit_node(application):
     try:
         application.service.closing = True
         _kill_workers()
         if application.core._cache_tiering is not None:
             application.core._cache_tiering.release_storage()
+        _stop_tracker()
         logger.info("PD signal stop complete with local workers and DDR backing retired")
     except Exception:
         logger.exception("PD signal stop incomplete")
