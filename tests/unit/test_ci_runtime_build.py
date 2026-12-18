@@ -340,3 +340,90 @@ def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
     assert all(step.get("name") != "Checkout validated DSpark kernels" for step in steps)
     guard = next(step for step in steps if step["name"] == guard_name)
     assert "dspark-lib" not in guard["run"]
+
+
+def test_daily_v41_a5_resolves_pypto_pin_from_v41_smoke(tmp_path):
+    smoke_rev = CALLERS[("ci.yml", "v41-a5-smoke")]["with"]["pypto-revision"]
+    match = re.fullmatch(
+        r"\$\{\{ inputs\.pypto-revision \|\| '(HEAD|[a-f0-9]{40})' \}\}",
+        smoke_rev,
+    )
+    assert match is not None
+    expected_rev = match.group(1)
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/daily_v41_a5.yml").read_text())
+    steps = workflow["jobs"]["v41-performance"]["steps"]
+    checkout = next(
+        step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+    )
+    sparse_paths = set(checkout["with"]["sparse-checkout"].split())
+    assert {".github/actions", ".github/workflows"} <= sparse_paths
+
+    pin_step = next(step for step in steps if step.get("id") == "pypto-pin")
+    daily_rev = CALLERS[("daily_v41_a5.yml", "v41-performance")]["with"]["pypto-revision"]
+    assert daily_rev == "${{ steps.pypto-pin.outputs.pypto-revision }}"
+
+    def run_pin(workspace):
+        output_file = tmp_path / f"github_output_{workspace.name}"
+        output_file.write_text("")
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", pin_step["run"]],
+            env={
+                "PATH": os.defpath,
+                "GITHUB_WORKSPACE": str(workspace),
+                "GITHUB_OUTPUT": str(output_file),
+            },
+            capture_output=True, text=True, timeout=15,
+        )
+        return result, output_file.read_text().splitlines()
+
+    result, lines = run_pin(ROOT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert lines == [f"pypto-revision={expected_rev}"]
+
+    # Verify the parser isolates v41-a5-smoke from adjacent jobs and accepts HEAD.
+    for smoke_pin in ("HEAD", "b" * 40):
+        synth = tmp_path / f"synth_{smoke_pin}"
+        workflows_dir = synth / ".github/workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "ci.yml").write_text(
+            "jobs:\n"
+            "  unit-tests:\n"
+            "    steps:\n"
+            "      - uses: ./serving-ci/.github/actions/setup-ci-job\n"
+            "        with:\n"
+            f"          pypto-revision: ${{{{ inputs.pypto-revision || '{'a' * 40}' }}}}\n"
+            "  v41-a5-smoke:\n"
+            "    steps:\n"
+            "      - uses: ./serving-ci/.github/actions/setup-ci-job\n"
+            "        with:\n"
+            f"          pypto-revision: ${{{{ inputs.pypto-revision || '{smoke_pin}' }}}}\n"
+            "  other-job:\n"
+            "    steps:\n"
+            "      - uses: ./serving-ci/.github/actions/setup-ci-job\n"
+            "        with:\n"
+            f"          pypto-revision: ${{{{ inputs.pypto-revision || '{'c' * 40}' }}}}\n"
+        )
+        result, lines = run_pin(synth)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert lines == [f"pypto-revision={smoke_pin}"]
+
+    # Missing pypto-revision in v41-a5-smoke must fail loudly rather than read another job.
+    missing = tmp_path / "missing_pin"
+    (missing / ".github/workflows").mkdir(parents=True)
+    (missing / ".github/workflows/ci.yml").write_text(
+        "jobs:\n"
+        "  v41-a5-smoke:\n"
+        "    steps:\n"
+        "      - uses: ./serving-ci/.github/actions/setup-ci-job\n"
+        "        with:\n"
+        "          runtime-platform: a5\n"
+        "  other-job:\n"
+        "    steps:\n"
+        "      - uses: ./serving-ci/.github/actions/setup-ci-job\n"
+        "        with:\n"
+        f"          pypto-revision: ${{{{ inputs.pypto-revision || '{'c' * 40}' }}}}\n"
+    )
+    result, lines = run_pin(missing)
+    assert result.returncode != 0
+    assert lines == []

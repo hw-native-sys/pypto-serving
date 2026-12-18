@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import math
 import struct
+import sys
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -36,11 +38,24 @@ class KVCacheCapacityError(RuntimeError):
     """Raised when a cache allocation cannot fit in the physical pools."""
 
 
+_NEEDS_BYTESWAP = sys.byteorder == "little"
+_ARRAY_Q_IS_8 = array.array("q").itemsize == 8
+
+
 def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
     """Return a stable chained digest suitable for cross-process identity."""
     digest = hashlib.sha256()
     digest.update(parent_hash)
     digest.update(struct.pack(">I", len(token_ids)))
+    if _ARRAY_Q_IS_8 and token_ids:
+        try:
+            buf = array.array("q", token_ids)
+            if _NEEDS_BYTESWAP:
+                buf.byteswap()
+            digest.update(buf.tobytes())
+            return digest.digest()
+        except (TypeError, OverflowError):
+            pass
     digest.update(struct.pack(f">{len(token_ids)}q", *map(int, token_ids)))
     return digest.digest()
 
@@ -269,6 +284,7 @@ class KvCacheManager:
         self.request_blocks: dict[str, list[KVCacheBlock]] = {}
         self._group_pools: dict[str, _GroupBlockPool] = {}
         self._group_pool_names: frozenset[str] = frozenset()
+        self._has_checkpoint_state_groups: bool = False
         self._group_request_partitions: dict[str, int] = {}
         self._request_pin_tokens: dict[str, _RequestPinToken] = {}
         self._group_revisions: list[int] = []
@@ -799,6 +815,14 @@ class KvCacheManager:
                 free_queues=free_queues,
             )
         self._group_pool_names = frozenset(self._group_pools)
+        self._has_checkpoint_state_groups = any(
+            pool.spec.is_checkpoint_state for pool in self._group_pools.values()
+        )
+
+    @property
+    def has_checkpoint_state_groups(self) -> bool:
+        """Return whether any configured cache group publishes checkpoint state."""
+        return self._has_checkpoint_state_groups
 
     def required_group_block_counts(self, token_count: int) -> dict[str, int]:
         """Return the per-group allocation size needed for ``token_count``."""
@@ -873,20 +897,28 @@ class KvCacheManager:
         if len(selected) != len(set(selected)) or set(selected) - set(self._group_pools):
             raise ValueError("prefix hash groups must be unique configured cache groups")
         hashes = {}
+        computed_by_kind: dict[tuple[bool, int], list[bytes]] = {}
         for name in selected:
             pool = self._group_pools[name]
+            kind = (pool.spec.is_eagle_group, pool.spec.spec.token_capacity)
+            cached = computed_by_kind.get(kind)
+            if cached is not None:
+                hashes[name] = list(cached)
+                continue
             iterator = (
                 self._iter_eagle_token_block_hashes
                 if pool.spec.is_eagle_group
                 else self._iter_token_block_hashes
             )
-            hashes[name] = [
+            group_hashes = [
                 block_hash
                 for _, block_hash in iterator(
                     token_ids,
                     pool.spec.spec.token_capacity,
                 )
             ]
+            computed_by_kind[kind] = group_hashes
+            hashes[name] = group_hashes
         return hashes
 
     def group_history_prefix_hit(self, block_hashes, max_tokens):
@@ -962,7 +994,7 @@ class KvCacheManager:
             pool.request_blocks[request_id] = list(owned)
             pool.request_partitions[request_id] = partition
             pool.request_logical_blocks[request_id] = boundary // pool.spec.spec.token_capacity
-            if pool.spec.sliding_window is None and all(block is not None for block in owned):
+            if all(block is not None for block in owned):
                 pool.request_local_ids[request_id] = [pool.local_block_id(block) for block in owned]
             else:
                 pool.request_local_ids.pop(request_id, None)
@@ -1606,12 +1638,12 @@ class KvCacheManager:
         """
         if not self.enable_prefix_cache:
             return dict(already_cached)
-        if set(block_hashes) - set(self._group_pools):
+        if not (block_hashes.keys() <= self._group_pool_names):
             raise ValueError("Grouped prefix hashes contain an unknown cache group")
-        if set(block_ids_by_group) != set(self._group_pools):
+        if block_ids_by_group.keys() != self._group_pool_names:
             raise ValueError("Grouped block snapshot does not match configured cache groups")
 
-        cached_counts = dict(already_cached)
+        cached_counts: dict[str, int] | None = None
         for name, pool in self._group_pools.items():
             hashes = block_hashes.get(name, ())
             block_ids = block_ids_by_group[name]
@@ -1626,7 +1658,10 @@ class KvCacheManager:
                 if checkpoint_boundary is None:
                     continue
                 completed = min(completed, checkpoint_boundary // pool.spec.spec.token_capacity)
-            start = min(cached_counts.get(name, 0), completed)
+            prev_cached = already_cached.get(name, 0)
+            if completed == prev_cached:
+                continue
+            start = min(prev_cached, completed)
             if pool.spec.is_checkpoint_state:
                 start = max(start, max(0, checkpoint_boundary - pool.spec.sliding_window)
                             // pool.spec.spec.token_capacity)
@@ -1655,7 +1690,11 @@ class KvCacheManager:
                     )
                 block = pool.block_from_local_id(partition, block_ids[slot])
                 self._cache_group_block(pool, partition, block, hashes[index])
+            if cached_counts is None:
+                cached_counts = dict(already_cached)
             cached_counts[name] = completed
+        if cached_counts is None:
+            return already_cached
         if cached_counts != already_cached:
             self._protect_group_checkpoint(request_id, block_hashes, num_computed_tokens, partition,
                                            valid_from, checkpoint_boundary)
@@ -2070,7 +2109,9 @@ class KvCacheManager:
                 return False
             if not 0 <= partition < self.group_partition_count:
                 return False
-            return partition in self._candidate_group_partitions(request_id, token_count)
+            return partition in self._candidate_group_partitions(
+                request_id, token_count, partitions=(partition,),
+            )
         return bool(self._candidate_group_partitions(request_id, token_count))
 
     def ensure_group_blocks(
@@ -2101,6 +2142,34 @@ class KvCacheManager:
             raise ValueError(
                 f"Request {request_id!r} is assigned to cache partition {assigned}, got {partition}"
             )
+        if (
+            assigned is not None
+            and (partitions is None or assigned in partitions)
+        ):
+            fast_ok = True
+            for name, pool in self._group_pools.items():
+                saved_local = pool.request_local_ids.get(request_id)
+                target = logical_counts[name]
+                required_table = (
+                    min(target, pool.spec.max_blocks_per_seq)
+                    if pool.spec.sliding_window is not None
+                    else target
+                )
+                if (
+                    saved_local is None
+                    or len(saved_local) < required_table
+                    or target > pool.request_logical_blocks.get(request_id, 0)
+                ):
+                    fast_ok = False
+                    break
+            if fast_ok:
+                self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
+                if self._group_checkpoints is not None:
+                    self._maintain_group_checkpoints()
+                return {
+                    name: pool.request_local_ids[request_id].copy()
+                    for name, pool in self._group_pools.items()
+                }
         selected = (
             partition
             if partition is not None
@@ -2134,6 +2203,7 @@ class KvCacheManager:
             )
 
         self._group_request_partitions.setdefault(request_id, selected)
+        result = {}
         for name, pool in self._group_pools.items():
             owned = pool.request_blocks.setdefault(request_id, [])
             pool.request_partitions.setdefault(request_id, selected)
@@ -2143,14 +2213,27 @@ class KvCacheManager:
                 if pool.spec.sliding_window is not None
                 else target
             )
-            owned.extend([None] * (table_size - len(owned)))
+            local_ids = pool.request_local_ids.get(request_id)
+            old_len = len(owned)
+            if table_size > old_len:
+                owned.extend([None] * (table_size - old_len))
+                if local_ids is not None:
+                    local_ids.extend([-1] * (table_size - old_len))
             initialized = set()
-            # Prefix lookup leaves irrelevant rolling slots empty. Materialize
-            # them without copying any cached KV before exposing the table.
-            for slot in range(table_size):
-                if owned[slot] is None:
-                    owned[slot] = self._take_group_block(pool, selected)
+            if local_ids is not None:
+                # Existing entries [0, old_len) are guaranteed populated; only fill newly extended tail.
+                for slot in range(old_len, table_size):
+                    block = self._take_group_block(pool, selected)
+                    owned[slot] = block
+                    local_ids[slot] = pool.local_block_id(block)
                     initialized.add(slot)
+            else:
+                # Prefix lookup may leave irrelevant rolling slots empty. Materialize
+                # them without copying any cached KV before exposing the table.
+                for slot in range(table_size):
+                    if owned[slot] is None:
+                        owned[slot] = self._take_group_block(pool, selected)
+                        initialized.add(slot)
 
             previous = pool.request_logical_blocks.get(request_id, 0)
             if pool.spec.sliding_window is not None and pool.spec.prefix_cacheable:
@@ -2173,23 +2256,24 @@ class KvCacheManager:
                     # page returns through the same eviction policy as pins;
                     # unassociated working pages may be reused immediately.
                     self._release_group_blocks(pool, selected, (block,))
-                    owned[slot] = self._take_group_block(pool, selected)
+                    new_block = self._take_group_block(pool, selected)
+                    owned[slot] = new_block
+                    if local_ids is not None:
+                        local_ids[slot] = pool.local_block_id(new_block)
             pool.request_logical_blocks[request_id] = max(previous, target)
+            if local_ids is None:
+                local_ids = []
+                for block in owned:
+                    if block is None:
+                        raise RuntimeError(
+                            f"KV cache group {name!r} has an unallocated table slot"
+                        )
+                    local_ids.append(pool.local_block_id(block))
+                pool.request_local_ids[request_id] = local_ids
+            result[name] = local_ids.copy()
 
         self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
         self._maintain_group_checkpoints()
-        result = {}
-        for name, pool in self._group_pools.items():
-            block_ids = []
-            for block in pool.request_blocks.get(request_id, ()):
-                if block is None:
-                    raise RuntimeError(
-                        f"KV cache group {name!r} has an unallocated table slot"
-                    )
-                block_ids.append(pool.local_block_id(block))
-            if pool.spec.sliding_window is None:
-                pool.request_local_ids[request_id] = block_ids.copy()
-            result[name] = block_ids
         return result
 
     def release_all_group_requests(self, request_id: str) -> None:

@@ -27,7 +27,11 @@ from pypto_serving.model.deepseek_v41.encoding import parse_thinking_option
 from pypto_serving.model.model_family import read_model_config
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
-from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, TokenOutput
+from pypto_serving.serving.engine.async_engine import (
+    AsyncLLMEngine,
+    TokenOutput,
+    run_in_tokenize_pool,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec, ToolCallDelta, supports_tool_calls
 from pypto_serving.serving.sampling.capabilities import sampling_capabilities
 from pypto_serving.tools.profile import (
@@ -684,19 +688,89 @@ class ServingServer:
             )
             return JSONResponse(response.model_dump())
 
+    @staticmethod
+    def _estimate_payload_chars(obj: Any, limit: int) -> int:
+        """Estimate serialized character volume up to ``limit`` without full JSON encoding."""
+        total = 0
+        stack: list[Any] = [obj]
+        while stack and total < limit:
+            item = stack.pop()
+            if item is None:
+                continue
+            if isinstance(item, str):
+                total += len(item)
+            elif isinstance(item, dict):
+                for key, val in item.items():
+                    if isinstance(key, str):
+                        total += len(key)
+                    stack.append(val)
+            elif isinstance(item, (list, tuple)):
+                stack.extend(item)
+            else:
+                fn = getattr(item, "function", None)
+                if fn is not None:
+                    stack.append(fn)
+                else:
+                    for attr in ("name", "description", "arguments", "parameters"):
+                        val = getattr(item, attr, None)
+                        if val is not None:
+                            stack.append(val)
+        return total
+
+    @classmethod
+    def _estimate_chat_template_chars(cls, request, *, limit: int = 4096) -> int:
+        total = 0
+        for m in request.messages:
+            content = m.content
+            if isinstance(content, str):
+                total += len(content)
+            elif content:
+                total += cls._estimate_payload_chars(content, limit - total)
+            if total >= limit:
+                return total
+            for field in (m.reasoning, m.reasoning_content):
+                if isinstance(field, str):
+                    total += len(field)
+            if total >= limit:
+                return total
+            if m.tool_calls:
+                total += cls._estimate_payload_chars(m.tool_calls, limit - total)
+            if total >= limit:
+                return total
+            if m.function_call:
+                total += cls._estimate_payload_chars(m.function_call, limit - total)
+            if total >= limit:
+                return total
+        if request.tools:
+            total += cls._estimate_payload_chars(request.tools, limit - total)
+        if total < limit and request.response_format:
+            total += cls._estimate_payload_chars(request.response_format, limit - total)
+        return total
+
     async def prepare_chat(self, request):
         output_parser_spec = self._output_parser_spec(request)
         constraint_spec = self._constraint_spec(request, output_parser_spec)
         if constraint_spec is not None:
             await self._preflight_constraint(constraint_spec)
-        prompt = self._apply_chat_template(
-            request.messages,
-            request.chat_template_kwargs,
-            reasoning_effort=request.reasoning_effort,
-            thinking=request.thinking,
-            tools=request.tools,
-            response_format=request.response_format,
-        )
+        if self._estimate_chat_template_chars(request, limit=4096) >= 4096:
+            prompt = await run_in_tokenize_pool(
+                self._apply_chat_template,
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                thinking=request.thinking,
+                tools=request.tools,
+                response_format=request.response_format,
+            )
+        else:
+            prompt = self._apply_chat_template(
+                request.messages,
+                request.chat_template_kwargs,
+                reasoning_effort=request.reasoning_effort,
+                thinking=request.thinking,
+                tools=request.tools,
+                response_format=request.response_format,
+            )
         config = self._resolve_generate_config(request)
 
         return prompt, config, output_parser_spec, constraint_spec
