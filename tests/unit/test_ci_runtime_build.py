@@ -10,6 +10,7 @@
 """Exercise the shared CI setup steps in temporary job environments."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from zipfile import ZipFile
 
 import pytest
@@ -29,6 +31,8 @@ BUILD = next(step for step in ACTION["runs"]["steps"]
              if step.get("name") == "Build and install pypto and simpler")
 CHECK = next(step for step in ACTION["runs"]["steps"]
              if step.get("name") == "Check runner config and derive cache paths")
+PREPARE_RDMA = next(step for step in ACTION["runs"]["steps"]
+                    if step.get("name") == "Prepare A2/A3 RDMA headers for Simpler")
 EXPECTED = {
     ("ci.yml", "unit-tests"): "a2a3",
     ("ci.yml", "v41-a5-smoke"): "a5",
@@ -340,3 +344,190 @@ def test_dspark_guards_use_submodule_kernels(ci_job, guard_name):
     assert all(step.get("name") != "Checkout validated DSpark kernels" for step in steps)
     guard = next(step for step in steps if step["name"] == guard_name)
     assert "dspark-lib" not in guard["run"]
+
+
+def test_setup_delegates_pto_isa_to_simpler():
+    step_names = [step.get("name") for step in ACTION["runs"]["steps"]]
+    assert "Clone pto-isa repository (pinned)" not in step_names
+    assert "Scope ccache to pto-isa version" in step_names
+    for path in (ROOT / ".github/workflows").glob("*.yml"):
+        workflow = yaml.safe_load(path.read_text())
+        for job in workflow["jobs"].values():
+            assert "PTO_ISA_ROOT" not in (job.get("env") or {}), path.name
+
+
+def _build_fake_rdma_tarball(path: Path, revision: str) -> None:
+    members = [
+        f"rdma-core-{revision}/libibverbs/verbs.h",
+        f"rdma-core-{revision}/libibverbs/verbs_api.h",
+        f"rdma-core-{revision}/kernel-headers/rdma/ib_user_ioctl_verbs.h",
+        f"rdma-core-{revision}/kernel-headers/rdma/ib_user_verbs.h",
+    ]
+    with tarfile.open(path, "w:gz") as archive:
+        for member in members:
+            payload = f"/* {member} */\n".encode()
+            info = tarfile.TarInfo(name=member)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+
+
+def _parse_github_env(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        key, value = line.split("=", 1)
+        env[key] = value
+    return env
+
+
+def test_a2a3_rdma_headers_cached_and_bounded(tmp_path):
+    revision = "91392a91eb41affee3bd75dc7d03eb86b4854aea"
+    digest = "ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64"
+    hcomm_pin = "ea61c6da51dcba379ae8c4423b87622d15e2e8f4"
+    expected_id = hashlib.sha256(f"{hcomm_pin}-{digest}".encode()).hexdigest()[:12]
+
+    pypto_src = tmp_path / "pypto"
+    runtime_dir = pypto_src / "runtime"
+    (runtime_dir / "tools/ci").mkdir(parents=True)
+    (runtime_dir / "hcomm.pin").write_text(hcomm_pin + "\n")
+
+    tarball = tmp_path / "fixture-rdma-core.tar.gz"
+    _build_fake_rdma_tarball(tarball, revision)
+
+    prep_script = runtime_dir / "tools/ci/prepare_a2a3_rdma.sh"
+    prep_script.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAIL_ON_NETWORK:-0}" = "1" ]; then
+  echo "unexpected prepare_a2a3_rdma.sh invocation" >&2
+  exit 99
+fi
+mkdir -p build/ci-rdma/hcomm/src/hccp
+printf '/* hccp */\n' > build/ci-rdma/hcomm/src/hccp/hccp_common.h
+printf 'export PTO_HCCP_INCLUDE_DIR=%q\n' "$PWD/build/ci-rdma/hcomm/src/hccp" > build/ci-rdma/env.sh
+"""
+    )
+    prep_script.chmod(0o755)
+
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    calls = tmp_path / "calls.jsonl"
+
+    (tool_dir / "timeout").write_text(
+        f"#!{sys.executable}\n"
+        """import json, os, subprocess, sys
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(json.dumps(["timeout", *sys.argv[1:]]) + "\\n")
+args = sys.argv[1:]
+idx = 0
+while idx < len(args) and args[idx].startswith("-"):
+    idx += 2 if args[idx] in ("-k", "--kill-after", "-s", "--signal") else 1
+sys.exit(subprocess.run(args[idx + 1:], check=False).returncode)
+"""
+    )
+    (tool_dir / "curl").write_text(
+        f"#!{sys.executable}\n"
+        """import json, os, shutil, sys
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(json.dumps(["curl", *sys.argv[1:]]) + "\\n")
+if os.environ.get("FAIL_ON_NETWORK") == "1":
+    sys.exit(98)
+out = sys.argv[sys.argv.index("-o") + 1]
+shutil.copyfile(os.environ["FAKE_TARBALL"], out)
+"""
+    )
+    (tool_dir / "sha256sum").write_text(
+        f"#!{sys.executable}\n"
+        """import hashlib, sys
+if "-c" in sys.argv[1:]:
+    sys.exit(0)
+data = sys.stdin.buffer.read()
+print(f"{hashlib.sha256(data).hexdigest()}  -")
+"""
+    )
+    (tool_dir / "git").write_text(
+        f"#!{sys.executable}\n"
+        """import os, sys
+if "rev-parse" in sys.argv and "HEAD" in sys.argv:
+    print(os.environ["HCOMM_PIN"])
+    sys.exit(0)
+sys.exit(1)
+"""
+    )
+    for tool in tool_dir.iterdir():
+        tool.chmod(0o755)
+
+    cache_root = tmp_path / "ci-cache"
+    github_env_miss = tmp_path / "github_env_miss"
+    github_env_miss.write_text("")
+    base_env = {
+        "PATH": str(tool_dir) + os.pathsep + os.defpath,
+        "PYPTO_SRC": str(pypto_src),
+        "CI_CACHE_ROOT": str(cache_root),
+        "GITHUB_ENV": str(github_env_miss),
+        "CALLS": str(calls),
+        "FAKE_TARBALL": str(tarball),
+        "HCOMM_PIN": hcomm_pin,
+    }
+
+    # 1. Cache miss: prepares with `timeout -k`, downloads, and publishes to cache.
+    miss = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
+        env=base_env, capture_output=True, text=True, timeout=15,
+    )
+    assert miss.returncode == 0, miss.stdout + miss.stderr
+    slot = cache_root / "ci-rdma" / f"rdma-{hcomm_pin}-{expected_id}"
+    assert (slot / ".ok").is_file()
+    assert (slot / "hccp/hccp_common.h").is_file()
+    assert (slot / "include/infiniband/verbs.h").is_file()
+    assert (slot / "include/infiniband/ib_user_ioctl_verbs.h").is_file()
+    assert (slot / "include/rdma/ib_user_verbs.h").is_file()
+    assert not (runtime_dir / "build/ci-rdma").exists()
+    miss_env = _parse_github_env(github_env_miss)
+    assert miss_env == {
+        "PTO_HCCP_INCLUDE_DIR": str(slot / "hccp"),
+        "CMAKE_INCLUDE_PATH": str(slot / "include"),
+        "SIMPLER_RDMA_ID": expected_id,
+    }
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    timeout_calls = [call for call in recorded if call[0] == "timeout"]
+    assert timeout_calls == [["timeout", "-k", "10", "420", "bash", "tools/ci/prepare_a2a3_rdma.sh"]]
+
+    # 2. Cache hit: neither prepare_a2a3_rdma.sh nor curl runs.
+    calls.unlink()
+    github_env_hit = tmp_path / "github_env_hit"
+    github_env_hit.write_text("")
+    hit = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
+        env={**base_env, "GITHUB_ENV": str(github_env_hit), "FAIL_ON_NETWORK": "1"},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert hit.returncode == 0, hit.stdout + hit.stderr
+    assert not calls.exists()
+    assert _parse_github_env(github_env_hit) == miss_env
+
+    # 3. Degraded cache (CI_CACHE_ROOT unset): stages locally under runtime/build/ci-rdma.
+    github_env_local = tmp_path / "github_env_local"
+    github_env_local.write_text("")
+    local_env = {k: v for k, v in base_env.items() if k != "CI_CACHE_ROOT"}
+    local_env["GITHUB_ENV"] = str(github_env_local)
+    local = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
+        env=local_env, capture_output=True, text=True, timeout=15,
+    )
+    assert local.returncode == 0, local.stdout + local.stderr
+    parsed_local = _parse_github_env(github_env_local)
+    assert parsed_local["PTO_HCCP_INCLUDE_DIR"] == str(runtime_dir / "build/ci-rdma/hcomm/src/hccp")
+    assert parsed_local["CMAKE_INCLUDE_PATH"] == str(runtime_dir / "build/ci-rdma/include")
+    assert parsed_local["SIMPLER_RDMA_ID"] == expected_id
+
+    # 4. Older PyPTO ref without prepare_a2a3_rdma.sh exits cleanly without writing GITHUB_ENV.
+    prep_script.unlink()
+    github_env_skip = tmp_path / "github_env_skip"
+    github_env_skip.write_text("")
+    skip = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
+        env={**base_env, "GITHUB_ENV": str(github_env_skip), "FAIL_ON_NETWORK": "1"},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert skip.returncode == 0, skip.stdout + skip.stderr
+    assert github_env_skip.read_text() == ""

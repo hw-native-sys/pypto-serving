@@ -2,18 +2,21 @@ name: Setup CI job (pypto-serving)
 description: >-
   Shared setup for every self-hosted pypto-serving job (ci.yml `unit-tests`).
   It runs directly on the host, as the same user: resilient checkout into a
-  per-job dir, toolchain resolution from a cached pypto source, ptoas + pto-isa
-  install, a per-job venv + activate.sh, a from-source build/install of pypto +
-  simpler, and the serving repo's own editable install.
+  per-job dir, toolchain resolution from a cached pypto source, ptoas install,
+  a per-job venv + activate.sh, a from-source build/install of pypto + simpler,
+  and the serving repo's own editable install. Simpler's own installer resolves
+  the pinned pto-isa checkout (pypto's runtime/pto_isa.pin is the single source
+  of truth), so this action never clones it.
 
   Like pypto-lib — and unlike pypto, which builds itself — pypto-serving builds
   against a separate pypto clone kept in a per-job
   ci-cache/pypto-src-<build-namespace>-<runner> dir (concurrent jobs must not
   share one build tree; see build-namespace). The toolchain pins (ptoas
   version/sha, pto-isa commit) are read from that same clone, so the installed
-  pypto and the pins always match. pypto-lib itself is not built: it is a git
-  submodule of this repo and its kernels are consumed as source, resolved
-  relative to the checkout root.
+  pypto and the pins always match. The pto-isa commit only namespaces ccache
+  and keys the simpler wheel cache; it does not select a checkout. pypto-lib
+  itself is not built: it is a git submodule of this repo and its kernels are
+  consumed as source, resolved relative to the checkout root.
 
   Each host describes its own layout in the runner's `.env` (the file in the
   runner application's root dir, which the runner service loads into every job it
@@ -53,9 +56,9 @@ description: >-
   into an isolated venv at PTOAS_ROOT, which keeps the PTOAS_ROOT/bin/ptoas
   layout pypto's discovery already accepts.
 
-  The calling job must define the PTOAS_ROOT, PTO_ISA_ROOT, CMAKE_* and the
-  non-path CCACHE_* (MAXSIZE / UMASK) environment variables; they are read from
-  the job environment here. PTOAS_VERSION, PTOAS_SHA256, PTO_ISA_COMMIT and
+  The calling job must define the PTOAS_ROOT, CMAKE_* and the non-path
+  CCACHE_* (MAXSIZE / UMASK) environment variables; they are read from the job
+  environment here. PTOAS_VERSION, PTOAS_SHA256, PTO_ISA_COMMIT and
   CCACHE_NAMESPACE are resolved and exported by this action, as is every cache
   path (CCACHE_DIR, PIP_CACHE_DIR, PTOAS_CACHE_DIR, PYPTO_SRC) — they derive from
   CI_CACHE_ROOT and so cannot live in the caller's static job-level `env:` block.
@@ -284,7 +287,9 @@ runs:
       # Sync the cached pypto checkout ONCE here; the Build step below reuses it,
       # so the toolchain pins and the installed pypto are always the same
       # revision. pypto owns ptoas (toolchain/versions.env) and pins pto-isa via
-      # its runtime submodule (runtime/pto_isa.pin); read both.
+      # its runtime submodule (runtime/pto_isa.pin); read both — the pto-isa pin
+      # only keys ccache and the simpler wheel cache, since simpler resolves the
+      # checkout from it itself.
       shell: bash
       env:
         PYPTO_REPOSITORY: ${{ inputs.pypto-repository }}
@@ -363,8 +368,9 @@ runs:
           | cut -d= -f2 | tr -d '[:space:]')
         # Both pins are checked here for the same reason the sha above is: empty
         # is not detected where it is used. An empty version makes the release URL
-        # .../download//ptoas-... and 404s; an empty pin makes the pto-isa step
-        # run `git checkout ""`. Neither failure names the pin it came from.
+        # .../download//ptoas-... and 404s; an empty pin weakens the ccache
+        # namespace and simpler wheel cache key. Neither failure names the pin
+        # it came from.
         if [ -z "$PTOAS_VERSION" ]; then
           echo "::error::no PTOAS_VERSION= line in pypto's toolchain/versions.env"
           exit 1
@@ -435,37 +441,6 @@ runs:
     - name: Scope ccache to pto-isa version
       shell: bash
       run: echo "CCACHE_NAMESPACE=pto-isa-${PTO_ISA_COMMIT}" >> "$GITHUB_ENV"
-
-    - name: Clone pto-isa repository (pinned)
-      shell: bash
-      run: |
-        # PTO_ISA_ROOT belongs to the calling job's env: block, so this action
-        # cannot assume it arrived. Unset, the `rm -rf` below takes an empty path
-        # and the clone fails on an empty destination — neither of which points
-        # back at the missing variable.
-        if [ -z "${PTO_ISA_ROOT:-}" ]; then
-          echo "::error::PTO_ISA_ROOT is not set — the calling job must define it"
-          exit 1
-        fi
-        # Each composite step is a fresh shell, so re-declare the retry helper
-        # here to wrap the clone in the same transient-TLS backoff as the sync
-        # step above (a single network blip must not fail the whole job).
-        retry() {
-          local attempt=0
-          until "$@"; do
-            attempt=$((attempt + 1))
-            if [ "$attempt" -ge 4 ]; then
-              echo "'$*' failed after $attempt attempts"; return 1
-            fi
-            echo "'$*' attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
-          done
-        }
-        rm -rf "$PTO_ISA_ROOT"
-        retry timeout 60 git clone https://github.com/hw-native-sys/pto-isa.git "$PTO_ISA_ROOT" \
-          || { rm -rf "$PTO_ISA_ROOT"; retry timeout 300 git clone https://gitcode.com/luohuan40/pto-isa.git "$PTO_ISA_ROOT"; }
-        cd "$PTO_ISA_ROOT"
-        git checkout "$PTO_ISA_COMMIT"
 
     - name: Bootstrap conda + per-job venv + write activate.sh
       if: ${{ inputs.toolchain == 'conda' }}
@@ -637,14 +612,97 @@ runs:
         if [[ ! -f tools/ci/prepare_a2a3_rdma.sh ]]; then
           exit 0
         fi
-        bash tools/ci/prepare_a2a3_rdma.sh
-        source build/ci-rdma/env.sh
 
         # Match PyPTO's rdma-core v44.0 headers without changing runner packages.
-        rdma_dir="$PWD/build/ci-rdma"
         revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
         digest=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
-        curl --fail --location --retry 3 --max-time 120 \
+
+        rdma_slot_ready() {
+          [ -f "$1/.ok" ] &&
+            [ -f "$1/hccp/hccp_common.h" ] &&
+            [ -f "$1/include/infiniband/verbs.h" ] &&
+            [ -f "$1/include/infiniband/verbs_api.h" ] &&
+            [ -f "$1/include/infiniband/ib_user_ioctl_verbs.h" ] &&
+            [ -f "$1/include/rdma/ib_user_verbs.h" ]
+        }
+
+        export_rdma_env() {  # <hccp-dir> <include-dir> <rdma-id>
+          {
+            printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$1"
+            printf 'CMAKE_INCLUDE_PATH=%s\n' "$2${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+            printf 'SIMPLER_RDMA_ID=%s\n' "$3"
+          } >> "$GITHUB_ENV"
+        }
+
+        # Cache staged HCOMM + rdma-core headers under $CI_CACHE_ROOT/ci-rdma so
+        # warm runs avoid re-fetching from GitHub and retries purging runtime/build
+        # never delete the active include dirs. SIMPLER_RDMA_ID matches PyPTO's
+        # wheel-cache key schema byte for byte.
+        hcomm_pin=""
+        if [[ -r hcomm.pin ]]; then
+          hcomm_pin="$(tr -d '[:space:]' < hcomm.pin)"
+        fi
+        rdma_cache=""
+        rdma_slot=""
+        rdma_id=""
+        if [[ -n "${CI_CACHE_ROOT:-}" && "$hcomm_pin" =~ ^[0-9a-f]{40}$ ]]; then
+          rdma_id="$(printf '%s-%s' "$hcomm_pin" "$digest" | sha256sum | cut -c1-12)"
+          rdma_cache="$CI_CACHE_ROOT/ci-rdma"
+          rdma_slot="$rdma_cache/rdma-${hcomm_pin}-${rdma_id}"
+          if rdma_slot_ready "$rdma_slot"; then
+            touch "$rdma_slot" 2>/dev/null || true
+            echo "RDMA header cache hit: $rdma_slot"
+            export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$rdma_id"
+            exit 0
+          fi
+        fi
+
+        lock_held=0
+        if [[ -n "$rdma_cache" ]]; then
+          _old_umask="$(umask)"
+          umask 000
+          if mkdir -p "$rdma_cache" 2>/dev/null; then
+            find "$rdma_cache" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+            find "$rdma_cache" -mindepth 1 -maxdepth 1 -type d -name '.tmp-*' -mmin +180 -exec rm -rf {} + 2>/dev/null || true
+            find "$rdma_cache" -mindepth 1 -maxdepth 1 -type f -name '.lock-*' -mtime +14 -delete 2>/dev/null || true
+            _lock="$rdma_cache/.lock-rdma-${hcomm_pin}-${rdma_id}"
+            if touch "$_lock" 2>/dev/null; then
+              exec 9>"$_lock"
+              if flock -w 300 9; then
+                lock_held=1
+              else
+                echo "::warning::RDMA header cache lock wait timed out — staging locally"
+                exec 9>&-
+              fi
+            fi
+          fi
+          umask "$_old_umask"
+        fi
+
+        release_lock() {
+          if [ "$lock_held" -eq 1 ]; then
+            flock -u 9 2>/dev/null || true
+            exec 9>&- 2>/dev/null || true
+            lock_held=0
+          fi
+        }
+        trap release_lock EXIT
+
+        if [[ -n "$rdma_slot" ]] && rdma_slot_ready "$rdma_slot"; then
+          touch "$rdma_slot" 2>/dev/null || true
+          echo "RDMA header cache hit (after wait): $rdma_slot"
+          export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$rdma_id"
+          exit 0
+        fi
+
+        # Bound prepare_a2a3_rdma.sh with -k so a wedged inner `timeout 180 git`
+        # (which lacks --kill-after) is force-killed rather than hanging the job.
+        timeout -k 10 420 bash tools/ci/prepare_a2a3_rdma.sh
+        source build/ci-rdma/env.sh
+
+        rdma_dir="$PWD/build/ci-rdma"
+        curl --fail --location --retry 3 --retry-all-errors \
+          --connect-timeout 30 --speed-limit 1000 --speed-time 60 --max-time 180 \
           "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$revision" \
           -o "$rdma_dir/rdma-core.tar.gz"
         echo "$digest  $rdma_dir/rdma-core.tar.gz" | sha256sum -c -
@@ -656,11 +714,34 @@ runs:
         mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
 
         hcomm_revision="$(git -C "$rdma_dir/hcomm" rev-parse HEAD)"
-        {
-          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR"
-          printf 'CMAKE_INCLUDE_PATH=%s\n' "$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
-          printf 'SIMPLER_RDMA_ID=%s\n' "$(printf '%s-%s' "$hcomm_revision" "$digest" | sha256sum | cut -c1-12)"
-        } >> "$GITHUB_ENV"
+        actual_rdma_id="$(printf '%s-%s' "$hcomm_revision" "$digest" | sha256sum | cut -c1-12)"
+
+        if [[ -n "$rdma_slot" && "$hcomm_revision" == "$hcomm_pin" && -w "$rdma_cache" ]]; then
+          _old_umask="$(umask)"
+          umask 000
+          _tmp=""
+          if _tmp="$(mktemp -d "$rdma_cache/.tmp-XXXXXX" 2>/dev/null)" &&
+             mkdir -p "$_tmp/hccp" "$_tmp/include" 2>/dev/null &&
+             cp -R "$PTO_HCCP_INCLUDE_DIR/." "$_tmp/hccp/" 2>/dev/null &&
+             cp -R "$rdma_dir/include/." "$_tmp/include/" 2>/dev/null &&
+             touch "$_tmp/.ok" 2>/dev/null; then
+            mv -T "$_tmp" "$rdma_slot" 2>/dev/null || rm -rf "$_tmp"
+          else
+            if [ -n "$_tmp" ]; then
+              rm -rf "$_tmp"
+            fi
+            echo "::warning::could not publish RDMA headers to $rdma_cache — using local staging"
+          fi
+          umask "$_old_umask"
+        fi
+
+        if [[ -n "$rdma_slot" ]] && rdma_slot_ready "$rdma_slot"; then
+          rm -rf "$rdma_dir"
+          echo "RDMA header cache published: $rdma_slot"
+          export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$actual_rdma_id"
+        else
+          export_rdma_env "$PTO_HCCP_INCLUDE_DIR" "$rdma_dir/include" "$actual_rdma_id"
+        fi
 
     - name: Build and install pypto and simpler
       # Reuses the pypto source synced by the resolve step above (same revision
@@ -980,7 +1061,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.checkout-path }}
       run: |
-        # Like PTO_ISA_ROOT, this is the caller's job env rather than ours.
+        # This belongs to the caller's job env rather than ours.
         # Checked before the `rm -rf` below, which unset would aim at nothing.
         if [ -z "${PTOAS_ROOT:-}" ]; then
           echo "::error::PTOAS_ROOT is not set — the calling job must define it"
@@ -1005,6 +1086,7 @@ runs:
           local tmp
           tmp="$(mktemp "$PTOAS_CACHE_DIR/.ptoas-${PTOAS_ARCH}.XXXXXX")"
           curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 30 --speed-limit 1000 --speed-time 60 --max-time 600 \
             "https://github.com/hw-native-sys/PTOAS/releases/download/${PTOAS_VERSION}/${PTOAS_WHEEL_NAME}" \
             -o "$tmp"
           echo "${PTOAS_SHA256}  $tmp" | sha256sum -c -
