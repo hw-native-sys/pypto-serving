@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash Deployment
 
+This page documents Prefill/Decode disaggregated deployment for DeepSeek V4.1 Flash. See [Prefill/decode disaggregation](../../user-guide/pd-disaggregation.md) for the shared PD mechanism, configuration and lifecycle.
+
 ## DeepSeek V4.1 Flash on A3
 
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with

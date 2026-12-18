@@ -113,7 +113,7 @@ It includes cache/state replay, rolling boundaries, cancellation, streaming
 and non-streaming APIs, and inputs through 1048320 tokens. Legal input/output
 boundaries of 1048575+1 and 1048560+16 are also covered. Other layouts and
 capacity/concurrency combinations require their own validation. These historical
-checks apply to their tested snapshots; consult the linked PR for candidate-specific
+checks apply to their tested snapshots; consult the [DDR offload PR validation](https://github.com/hw-native-sys/pypto-serving/pull/319) for candidate-specific
 topologies, revisions and limits. Repeat
 compilation and hardware validation after SDK or model-kernel changes.
 
@@ -208,6 +208,8 @@ control delivered 349.76 and 336.62 output tokens/s. Each configuration ran
 once. The throughput difference before migration limits what these measurements
 can establish about the effect of the new layout.
 
+### PD EPLB
+
 For example, add the following options to the appropriate node command:
 
 ```bash
@@ -217,6 +219,9 @@ For example, add the following options to the appropriate node command:
 # D: pure rearrangement, Decode-only load collection.
 --enable-eplb --eplb-config '{"num_redundant_experts":0,"max_migration_bytes":8589934592}'
 ```
+
+These examples require EP8 on P. At EP16, a nonzero redundant count must also
+be divisible by 16.
 
 By default the planner uses the last 128 successful selected steps in each
 interval of 1,024. The executor skips device counter writes and host readback

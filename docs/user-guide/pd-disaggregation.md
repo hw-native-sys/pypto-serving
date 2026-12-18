@@ -44,6 +44,7 @@ Model-specific Prefill/Decode launch commands and constraints live in each model
 
 See the [PD EPLB design assessment](../developer-guide/pd-eplb.md) for the
 maintenance transaction, capacity policy and remaining acceptance gates.
+DSpark launch options and the integration check are in [DSpark deployment](../models/deepseek-v4/dspark.md#expert-load-balancing).
 
 ## Configure and start
 
