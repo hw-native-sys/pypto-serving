@@ -35,6 +35,13 @@ from .task_args import (
     plan_decoder_replay_batch,
 )
 from .engram import EngramWindowSources, HostEngram
+from .engram_gather import (
+    ENGRAM_K,
+    ENGRAM_PREFILL_SLOTS,
+    ENGRAM_SCALE_K,
+    PrefillEngramGatherer,
+    is_prefill_gathered_enabled,
+)
 from .dspark_resources import (
     DSPARK_DRAFT_LAYERS,
     DSPARK_DRAFT_PAGES_PER_SLOT,
@@ -523,27 +530,73 @@ class HostEngramResources:
 
 
 class ResidentEngramWeights:
-    def __init__(self, worker, host, *, external_domain=False):
+    def __init__(self, worker, host, *, external_domain=False, prefill_capacity=None):
         self.worker = worker
         self.host = host
         self._owned = []
         self._domain = None
+        self._prefill_gather_domain = None
         self.scales = None
         self.payload = None
+        self.prefill_scales = None
+        self.prefill_payload = None
+        self.prefill_gatherer = None
         try:
             for value in (host.wkv, host.wkv_scale, host.weight):
                 self._owned.append(worker.alloc_stacked_tensor(value))
             if external_domain:
-                with host.window_sources.open() as sources:
+                storage = os.environ.get("PYPTO_V41_ENGRAM_STORAGE", "host").strip().lower()
+                if storage not in ("host", "device"):
+                    raise ValueError(f"unsupported PYPTO_V41_ENGRAM_STORAGE: {storage!r}")
+                if storage == "device":
                     self._domain = worker.create_comm_domain(
                         members=tuple(range(host.window_sources.ranks)),
                         buffers=host.window_sources.domain_buffer_specs(),
-                        memory_source="host",
+                        memory_source="device",
                         workspace_engines=(),
-                        window_sources=sources,
+                        window_sources=None,
                     )
+                else:
+                    with host.window_sources.open() as sources:
+                        self._domain = worker.create_comm_domain(
+                            members=tuple(range(host.window_sources.ranks)),
+                            buffers=host.window_sources.domain_buffer_specs(),
+                            memory_source="host",
+                            workspace_engines=(),
+                            window_sources=sources,
+                        )
                 self.scales = self._domain.tensor("engram_scales")
                 self.payload = self._domain.tensor("engram_payload")
+                if storage == "host" and is_prefill_gathered_enabled() and prefill_capacity:
+                    from pypto import DataType
+                    from pypto.runtime import DomainBufferSpec
+
+                    ranks = host.window_sources.ranks
+                    gather_rows = ENGRAM_PREFILL_SLOTS * 2 * int(prefill_capacity)
+                    zero_scales = torch.zeros((gather_rows, ENGRAM_SCALE_K), dtype=torch.uint8)
+                    zero_payload = torch.zeros((gather_rows, ENGRAM_K), dtype=torch.uint8)
+                    self._prefill_gather_domain = worker.create_comm_domain(
+                        members=tuple(range(ranks)),
+                        buffers=(
+                            DomainBufferSpec("engram_scales", (gather_rows, ENGRAM_SCALE_K), DataType.UINT8),
+                            DomainBufferSpec("engram_payload", (gather_rows, ENGRAM_K), DataType.UINT8),
+                        ),
+                        memory_source="host",
+                        workspace_engines=(),
+                        window_sources={
+                            "engram_scales": [zero_scales] * ranks,
+                            "engram_payload": [zero_payload] * ranks,
+                        },
+                    )
+                    self.prefill_scales = self._prefill_gather_domain.tensor("engram_scales")
+                    self.prefill_payload = self._prefill_gather_domain.tensor("engram_payload")
+                    self.prefill_gatherer = PrefillEngramGatherer(
+                        self._domain,
+                        self._prefill_gather_domain,
+                        ranks=ranks,
+                        shard_rows=host.window_sources.shard_rows,
+                        capacity=int(prefill_capacity),
+                    )
         except BaseException:
             self.close()
             raise
@@ -562,6 +615,16 @@ class ResidentEngramWeights:
 
     def close(self):
         first_error = None
+        self.prefill_gatherer = None
+        if self._prefill_gather_domain is not None:
+            domain = self._prefill_gather_domain
+            self._prefill_gather_domain = None
+            self.prefill_scales = None
+            self.prefill_payload = None
+            try:
+                domain.release()
+            except BaseException as exc:
+                first_error = exc
         if self._domain is not None:
             domain = self._domain
             self._domain = None
@@ -570,7 +633,8 @@ class ResidentEngramWeights:
             try:
                 domain.release()
             except BaseException as exc:
-                first_error = exc
+                if first_error is None:
+                    first_error = exc
         for value in reversed(self._owned):
             try:
                 self.worker.free_stacked_tensor(value)
