@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -113,6 +114,97 @@ def _with_calendar_pgo_mode(run_config, role: str):
     if not hasattr(run_config, "calendar_pgo_mode"):
         return run_config
     return replace(run_config, calendar_pgo_mode=mode)
+
+
+def _needs_outer_calendar_hash(run_config) -> bool:
+    if run_config is None or not hasattr(run_config, "outer_calendar_hash"):
+        return False
+    mode = getattr(run_config, "calendar_pgo_mode", 0)
+    return mode in (0, 3, "default", "static")
+
+
+def _tensor_content_bytes(value, *, positive_mask: bool = False) -> bytes:
+    if isinstance(value, torch.Tensor):
+        arr = value.numpy() if (value.device.type == "cpu" and value.is_contiguous()) else (
+            value.detach().cpu().contiguous().numpy()
+        )
+        if positive_mask:
+            return (arr > 0).astype(np.uint8, copy=False).tobytes()
+        return arr.tobytes()
+    if isinstance(value, np.ndarray):
+        arr = (value > 0).astype(np.uint8, copy=False) if positive_mask else value
+        return np.ascontiguousarray(arr).tobytes()
+    return repr(value).encode("ascii", errors="ignore")
+
+
+_PREFILL_DYNAMIC_SHAPE_KEYS = (
+    "history_slots",
+    "main_slots",
+    "main_map",
+    "c2a_index_block_table",
+    "c1a_index_block_table",
+    "state_block_table",
+    "query_start_loc",
+    "sampling_temperatures",
+    "dspark_target_hidden",
+    "draft_context_slots",
+)
+
+_DECODE_DYNAMIC_SHAPE_KEYS = (
+    "draft_head_hidden",
+    "target_window_table",
+    "target_c2a_table",
+    "target_c1a_table",
+    "c2a_index_block_table",
+    "c1a_index_block_table",
+    "draft_table",
+)
+
+
+def _compute_prefill_outer_calendar_hash(arguments: dict[str, object]) -> int:
+    """Compute a 64-bit outer Calendar bucket hash matching l3_prefill_fwd's orchestration topology."""
+    hasher = hashlib.blake2b(digest_size=8, person=b"v41pref0")
+    counts = arguments.get("counts")
+    if counts is not None:
+        hasher.update(_tensor_content_bytes(counts))
+    draft_num_tokens = arguments.get("draft_num_tokens")
+    if draft_num_tokens is not None:
+        hasher.update(b"|d|")
+        hasher.update(_tensor_content_bytes(draft_num_tokens, positive_mask=True))
+    for name in _PREFILL_DYNAMIC_SHAPE_KEYS:
+        val = arguments.get(name)
+        shape = getattr(val, "shape", None)
+        if shape is not None:
+            hasher.update(b"|")
+            hasher.update(repr(tuple(int(d) for d in shape)).encode("ascii"))
+    return int.from_bytes(hasher.digest(), "little")
+
+
+def _compute_dspark_decode_outer_calendar_hash(
+    bound_args: tuple[object, ...],
+    param_indices: dict[str, int],
+) -> int:
+    """Compute a 64-bit outer Calendar bucket hash matching l3_decode_fwd_dspark's topology."""
+    hasher = hashlib.blake2b(digest_size=8, person=b"v41dec00")
+    for key in ("attention_num_tokens", "moe_num_tokens"):
+        idx = param_indices.get(key)
+        if idx is not None:
+            hasher.update(b"|")
+            hasher.update(_tensor_content_bytes(bound_args[idx]))
+    for key in _DECODE_DYNAMIC_SHAPE_KEYS:
+        idx = param_indices.get(key)
+        if idx is not None:
+            shape = getattr(bound_args[idx], "shape", None)
+            if shape is not None:
+                hasher.update(b"|")
+                hasher.update(repr(tuple(int(d) for d in shape)).encode("ascii"))
+    return int.from_bytes(hasher.digest(), "little")
+
+
+def _with_outer_calendar_hash(run_config, outer_hash: int | None):
+    if outer_hash is None or not _needs_outer_calendar_hash(run_config):
+        return run_config
+    return replace(run_config, outer_calendar_hash=outer_hash)
 
 
 def _select_disable_pgo_programs(programs, prefill_program):
@@ -741,10 +833,15 @@ class PrefillForwardSegment:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
                 )
+                dispatch_cfg = getattr(self, "_dispatch_run_config", self.run_config)
+                if _needs_outer_calendar_hash(dispatch_cfg):
+                    dispatch_cfg = _with_outer_calendar_hash(
+                        dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
+                    )
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
-                                    config=getattr(self, "_dispatch_run_config", self.run_config))
+                                    config=dispatch_cfg)
             except BaseException:
                 self.failed = True
                 raise
@@ -762,10 +859,15 @@ class PrefillForwardSegment:
                     metadata=metadata, sampling_inputs=sampling_inputs,
                     logits=logits, sampled_ids=sampled_ids,
                 )
+                dispatch_cfg = getattr(self, "_dispatch_run_config", self.run_config)
+                if _needs_outer_calendar_hash(dispatch_cfg):
+                    dispatch_cfg = _with_outer_calendar_hash(
+                        dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
+                    )
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
                                               *(arguments[name] for name in self.param_names),
-                                              config=getattr(self, "_dispatch_run_config", self.run_config))
+                                              config=dispatch_cfg)
             except BaseException:
                 self.failed = True
                 raise
@@ -2142,9 +2244,17 @@ class V41ResidentResources:
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config) if stage == "decode" else self.run_config
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                bound_tuple = tuple(bound[name] for name in param_names)
+                param_idx = {name: i for i, name in enumerate(param_names)
+                             if name in ("attention_num_tokens", "moe_num_tokens", *_DECODE_DYNAMIC_SHAPE_KEYS)}
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg, _compute_dspark_decode_outer_calendar_hash(bound_tuple, param_idx),
+                )
             with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                 self.worker.run(program.compiled,
-                                *(bound[name] for name in param_names), config=self.run_config)
+                                *(bound[name] for name in param_names), config=dispatch_cfg)
 
     def _dspark_decode_cache_key(self):
         return (
@@ -2247,6 +2357,16 @@ class V41ResidentResources:
             bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
             return ranks, rows, bound_args
 
+    def _dspark_decode_hash_indices(self) -> dict[str, int]:
+        cached = getattr(self, "_dspark_decode_hash_idx_cache", None)
+        param_names = self.dspark_param_names.get("decode")
+        if cached is not None and cached[0] == param_names:
+            return cached[1]
+        keys = frozenset(("attention_num_tokens", "moe_num_tokens", *_DECODE_DYNAMIC_SHAPE_KEYS))
+        idx_map = {name: i for i, name in enumerate(param_names or ()) if name in keys}
+        self._dspark_decode_hash_idx_cache = (param_names, idx_map)
+        return idx_map
+
     def submit_dspark_decode(self, bound_args: tuple[object, ...]):
         """Submit one pre-bound DSpark decode L3 run asynchronously."""
         with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
@@ -2256,8 +2376,14 @@ class V41ResidentResources:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config)
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg,
+                    _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
+                )
             handle = self.worker.submit(
-                program.compiled, *bound_args, config=getattr(self, "_decode_run_config", self.run_config),
+                program.compiled, *bound_args, config=dispatch_cfg,
             )
             try:
                 self._record_first_dispatch("DSpark decode")
@@ -2274,8 +2400,14 @@ class V41ResidentResources:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config)
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg,
+                    _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
+                )
             self.worker.run(
-                program.compiled, *bound_args, config=getattr(self, "_decode_run_config", self.run_config),
+                program.compiled, *bound_args, config=dispatch_cfg,
             )
             self._record_first_dispatch("DSpark decode")
 
