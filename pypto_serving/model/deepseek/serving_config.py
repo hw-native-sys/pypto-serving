@@ -60,7 +60,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     tokens = runtime.num_speculative_tokens
     expert_slots = options.moe_offload_expert_slots
     cache_bytes = options.moe_offload_cache_bytes
-    if type(expert_slots) is not int or type(cache_bytes) is not int:
+    if any(type(v) is not int or v < 0 for v in (expert_slots, cache_bytes)):
         raise ValueError("MoE offload slots and bytes must be nonnegative integers")
     offload = bool(expert_slots or cache_bytes)
     if offload and tokens > 0:

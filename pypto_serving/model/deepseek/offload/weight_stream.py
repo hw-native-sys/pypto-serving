@@ -32,6 +32,8 @@ class ExpertShardStream(io.RawIOBase):
     ) -> None:
         super().__init__()
         self._raw: dict[str, torch.Tensor] = {}
+        self._packed_index: int | None = None
+        self._packed: torch.Tensor | None = None
         self._layer_bytes = len(ids) * field.expert_bytes
         self._nbytes = layers * self._layer_bytes
         self._position = 0
@@ -61,10 +63,18 @@ class ExpertShardStream(io.RawIOBase):
             raise ValueError("Invalid expert shard seek origin")
         if offset < 0:
             raise ValueError("Negative expert shard offset")
+        if offset // self._field.expert_bytes != self._packed_index:
+            self._clear_packed()
         self._position = offset
         return offset
 
+    def _clear_packed(self) -> None:
+        self._packed = None
+        self._packed_index = None
+
     def _pack(self, index: int) -> torch.Tensor:
+        if self._packed_index == index and self._packed is not None:
+            return self._packed
         layer, local = divmod(index, len(self._ids))
         prefix = f"layers.{layer}"
         name = f"{prefix}.ffn.experts.{self._ids[local]}.{self._field.rule.source}"
@@ -78,7 +88,9 @@ class ExpertShardStream(io.RawIOBase):
         if tuple(tensor.shape) != self._field.tail_shape:
             raise ValueError(f"{name} has shape {tuple(tensor.shape)}, expected {self._field.tail_shape}")
         tensor = tensor.to(device="cpu", dtype=self._field.rule.dtype)
-        return pack_nz(tensor) if self._field.rule.pack_nz else tensor.contiguous()
+        self._packed = pack_nz(tensor) if self._field.rule.pack_nz else tensor.contiguous()
+        self._packed_index = index
+        return self._packed
 
     def readinto(self, buffer) -> int:
         start = self.tell()
@@ -91,12 +103,15 @@ class ExpertShardStream(io.RawIOBase):
                     dest = self._position - start
                     target[dest:dest + count] = packed[offset:offset + count]
                 self._position += count
+                if self._position % self._field.expert_bytes == 0:
+                    self._clear_packed()
                 if self._position % self._layer_bytes == 0:
                     self._raw.clear()
         return self._position - start
 
     def close(self) -> None:
         self._raw.clear()
+        self._clear_packed()
         super().close()
 
 
