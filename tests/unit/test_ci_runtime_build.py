@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -457,19 +458,25 @@ sys.exit(1)
         tool.chmod(0o755)
 
     cache_root = tmp_path / "ci-cache"
+    runner_temp_miss = tmp_path / "runner-temp-miss"
+    runner_temp_miss.mkdir()
     github_env_miss = tmp_path / "github_env_miss"
     github_env_miss.write_text("")
     base_env = {
         "PATH": str(tool_dir) + os.pathsep + os.defpath,
         "PYPTO_SRC": str(pypto_src),
         "CI_CACHE_ROOT": str(cache_root),
+        "RUNNER_TEMP": str(runner_temp_miss),
         "GITHUB_ENV": str(github_env_miss),
         "CALLS": str(calls),
         "FAKE_TARBALL": str(tarball),
         "HCOMM_PIN": hcomm_pin,
     }
 
-    # 1. Cache miss: prepares with `timeout -k`, downloads, and publishes to cache.
+    assert 'touch -c "$rdma_slot"' in PREPARE_RDMA["run"]
+    assert 'touch "$rdma_slot"' not in PREPARE_RDMA["run"]
+
+    # 1. Cache miss: prepares with `timeout -k`, downloads, stages privately, and publishes shared cache.
     miss = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
         env=base_env, capture_output=True, text=True, timeout=15,
@@ -482,43 +489,76 @@ sys.exit(1)
     assert (slot / "include/infiniband/ib_user_ioctl_verbs.h").is_file()
     assert (slot / "include/rdma/ib_user_verbs.h").is_file()
     assert not (runtime_dir / "build/ci-rdma").exists()
+
+    # Published slot must be traversable/readable across CI users (not mktemp's 0700)
+    # and never world-writable.
+    cache_mode = stat.S_IMODE((cache_root / "ci-rdma").stat().st_mode) & 0o777
+    slot_mode = stat.S_IMODE(slot.stat().st_mode) & 0o777
+    header_mode = stat.S_IMODE((slot / "hccp/hccp_common.h").stat().st_mode) & 0o777
+    assert cache_mode & 0o002 == 0, oct(cache_mode)
+    assert slot_mode == 0o775, oct(slot_mode)
+    assert header_mode & 0o004 != 0 and header_mode & 0o002 == 0, oct(header_mode)
+
+    job_rdma_miss = runner_temp_miss / "ci-rdma"
     miss_env = _parse_github_env(github_env_miss)
     assert miss_env == {
-        "PTO_HCCP_INCLUDE_DIR": str(slot / "hccp"),
-        "CMAKE_INCLUDE_PATH": str(slot / "include"),
+        "PTO_HCCP_INCLUDE_DIR": str(job_rdma_miss / "hccp"),
+        "CMAKE_INCLUDE_PATH": str(job_rdma_miss / "include"),
         "SIMPLER_RDMA_ID": expected_id,
     }
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     timeout_calls = [call for call in recorded if call[0] == "timeout"]
     assert timeout_calls == [["timeout", "-k", "10", "420", "bash", "tools/ci/prepare_a2a3_rdma.sh"]]
 
-    # 2. Cache hit: neither prepare_a2a3_rdma.sh nor curl runs.
+    # 2. Cache hit: copies into per-job dir without network; concurrent pruning of slot keeps job headers intact.
     calls.unlink()
+    runner_temp_hit = tmp_path / "runner-temp-hit"
+    runner_temp_hit.mkdir()
     github_env_hit = tmp_path / "github_env_hit"
     github_env_hit.write_text("")
     hit = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
-        env={**base_env, "GITHUB_ENV": str(github_env_hit), "FAIL_ON_NETWORK": "1"},
+        env={
+            **base_env,
+            "RUNNER_TEMP": str(runner_temp_hit),
+            "GITHUB_ENV": str(github_env_hit),
+            "FAIL_ON_NETWORK": "1",
+        },
         capture_output=True, text=True, timeout=15,
     )
     assert hit.returncode == 0, hit.stdout + hit.stderr
     assert not calls.exists()
-    assert _parse_github_env(github_env_hit) == miss_env
+    job_rdma_hit = runner_temp_hit / "ci-rdma"
+    hit_env = _parse_github_env(github_env_hit)
+    assert hit_env == {
+        "PTO_HCCP_INCLUDE_DIR": str(job_rdma_hit / "hccp"),
+        "CMAKE_INCLUDE_PATH": str(job_rdma_hit / "include"),
+        "SIMPLER_RDMA_ID": expected_id,
+    }
+    shutil.rmtree(slot)
+    assert (Path(hit_env["PTO_HCCP_INCLUDE_DIR"]) / "hccp_common.h").is_file()
+    assert (Path(hit_env["CMAKE_INCLUDE_PATH"]) / "infiniband/verbs.h").is_file()
 
-    # 3. Degraded cache (CI_CACHE_ROOT unset): stages locally under runtime/build/ci-rdma.
+    # 3. Degraded cache (CI_CACHE_ROOT unset): still stages into RUNNER_TEMP outside runtime/build.
+    runner_temp_local = tmp_path / "runner-temp-local"
+    runner_temp_local.mkdir()
     github_env_local = tmp_path / "github_env_local"
     github_env_local.write_text("")
     local_env = {k: v for k, v in base_env.items() if k != "CI_CACHE_ROOT"}
+    local_env["RUNNER_TEMP"] = str(runner_temp_local)
     local_env["GITHUB_ENV"] = str(github_env_local)
     local = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", PREPARE_RDMA["run"]],
         env=local_env, capture_output=True, text=True, timeout=15,
     )
     assert local.returncode == 0, local.stdout + local.stderr
-    parsed_local = _parse_github_env(github_env_local)
-    assert parsed_local["PTO_HCCP_INCLUDE_DIR"] == str(runtime_dir / "build/ci-rdma/hcomm/src/hccp")
-    assert parsed_local["CMAKE_INCLUDE_PATH"] == str(runtime_dir / "build/ci-rdma/include")
-    assert parsed_local["SIMPLER_RDMA_ID"] == expected_id
+    assert not (runtime_dir / "build/ci-rdma").exists()
+    job_rdma_local = runner_temp_local / "ci-rdma"
+    assert _parse_github_env(github_env_local) == {
+        "PTO_HCCP_INCLUDE_DIR": str(job_rdma_local / "hccp"),
+        "CMAKE_INCLUDE_PATH": str(job_rdma_local / "include"),
+        "SIMPLER_RDMA_ID": expected_id,
+    }
 
     # 4. Older PyPTO ref without prepare_a2a3_rdma.sh exits cleanly without writing GITHUB_ENV.
     prep_script.unlink()

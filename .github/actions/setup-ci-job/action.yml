@@ -634,10 +634,32 @@ runs:
           } >> "$GITHUB_ENV"
         }
 
+        # Stage active headers in a per-job directory outside runtime/build so
+        # concurrent cache pruning and build retries (rm -rf runtime/build) can
+        # never revoke headers that this job has already selected.
+        if [[ -n "${RUNNER_TEMP:-}" ]]; then
+          job_rdma="$RUNNER_TEMP/ci-rdma"
+        else
+          job_rdma="$(mktemp -d "${TMPDIR:-/tmp}/ci-rdma-XXXXXX")"
+        fi
+
+        stage_from_slot() {  # <slot-dir>
+          rdma_slot_ready "$1" || return 1
+          if rm -rf "$job_rdma" &&
+             mkdir -p "$job_rdma/hccp" "$job_rdma/include" &&
+             cp -R "$1/hccp/." "$job_rdma/hccp/" 2>/dev/null &&
+             cp -R "$1/include/." "$job_rdma/include/" 2>/dev/null &&
+             touch "$job_rdma/.ok" &&
+             rdma_slot_ready "$job_rdma"; then
+            return 0
+          fi
+          rm -rf "$job_rdma" 2>/dev/null || true
+          return 1
+        }
+
         # Cache staged HCOMM + rdma-core headers under $CI_CACHE_ROOT/ci-rdma so
-        # warm runs avoid re-fetching from GitHub and retries purging runtime/build
-        # never delete the active include dirs. SIMPLER_RDMA_ID matches PyPTO's
-        # wheel-cache key schema byte for byte.
+        # warm runs avoid re-fetching from GitHub. SIMPLER_RDMA_ID matches
+        # PyPTO's wheel-cache key schema byte for byte.
         hcomm_pin=""
         if [[ -r hcomm.pin ]]; then
           hcomm_pin="$(tr -d '[:space:]' < hcomm.pin)"
@@ -649,10 +671,10 @@ runs:
           rdma_id="$(printf '%s-%s' "$hcomm_pin" "$digest" | sha256sum | cut -c1-12)"
           rdma_cache="$CI_CACHE_ROOT/ci-rdma"
           rdma_slot="$rdma_cache/rdma-${hcomm_pin}-${rdma_id}"
-          if rdma_slot_ready "$rdma_slot"; then
-            touch "$rdma_slot" 2>/dev/null || true
+          if stage_from_slot "$rdma_slot"; then
+            touch -c "$rdma_slot" 2>/dev/null || true
             echo "RDMA header cache hit: $rdma_slot"
-            export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$rdma_id"
+            export_rdma_env "$job_rdma/hccp" "$job_rdma/include" "$rdma_id"
             exit 0
           fi
         fi
@@ -660,9 +682,9 @@ runs:
         lock_held=0
         if [[ -n "$rdma_cache" ]]; then
           _old_umask="$(umask)"
-          umask 000
+          umask 002
           if mkdir -p "$rdma_cache" 2>/dev/null; then
-            find "$rdma_cache" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+            find "$rdma_cache" -mindepth 1 -maxdepth 1 -type d -name 'rdma-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
             find "$rdma_cache" -mindepth 1 -maxdepth 1 -type d -name '.tmp-*' -mmin +180 -exec rm -rf {} + 2>/dev/null || true
             find "$rdma_cache" -mindepth 1 -maxdepth 1 -type f -name '.lock-*' -mtime +14 -delete 2>/dev/null || true
             _lock="$rdma_cache/.lock-rdma-${hcomm_pin}-${rdma_id}"
@@ -688,10 +710,10 @@ runs:
         }
         trap release_lock EXIT
 
-        if [[ -n "$rdma_slot" ]] && rdma_slot_ready "$rdma_slot"; then
-          touch "$rdma_slot" 2>/dev/null || true
+        if [[ -n "$rdma_slot" ]] && stage_from_slot "$rdma_slot"; then
+          touch -c "$rdma_slot" 2>/dev/null || true
           echo "RDMA header cache hit (after wait): $rdma_slot"
-          export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$rdma_id"
+          export_rdma_env "$job_rdma/hccp" "$job_rdma/include" "$rdma_id"
           exit 0
         fi
 
@@ -716,32 +738,38 @@ runs:
         hcomm_revision="$(git -C "$rdma_dir/hcomm" rev-parse HEAD)"
         actual_rdma_id="$(printf '%s-%s' "$hcomm_revision" "$digest" | sha256sum | cut -c1-12)"
 
+        rm -rf "$job_rdma"
+        mkdir -p "$job_rdma/hccp" "$job_rdma/include"
+        cp -R "$PTO_HCCP_INCLUDE_DIR/." "$job_rdma/hccp/"
+        cp -R "$rdma_dir/include/." "$job_rdma/include/"
+        touch "$job_rdma/.ok"
+        rm -rf "$rdma_dir"
+
         if [[ -n "$rdma_slot" && "$hcomm_revision" == "$hcomm_pin" && -w "$rdma_cache" ]]; then
           _old_umask="$(umask)"
-          umask 000
+          umask 002
           _tmp=""
           if _tmp="$(mktemp -d "$rdma_cache/.tmp-XXXXXX" 2>/dev/null)" &&
              mkdir -p "$_tmp/hccp" "$_tmp/include" 2>/dev/null &&
-             cp -R "$PTO_HCCP_INCLUDE_DIR/." "$_tmp/hccp/" 2>/dev/null &&
-             cp -R "$rdma_dir/include/." "$_tmp/include/" 2>/dev/null &&
-             touch "$_tmp/.ok" 2>/dev/null; then
-            mv -T "$_tmp" "$rdma_slot" 2>/dev/null || rm -rf "$_tmp"
+             cp -R "$job_rdma/hccp/." "$_tmp/hccp/" 2>/dev/null &&
+             cp -R "$job_rdma/include/." "$_tmp/include/" 2>/dev/null &&
+             touch "$_tmp/.ok" 2>/dev/null &&
+             chmod -R a+rX,ug+w,o-w "$_tmp" 2>/dev/null; then
+            if mv -T "$_tmp" "$rdma_slot" 2>/dev/null; then
+              echo "RDMA header cache published: $rdma_slot"
+            else
+              rm -rf "$_tmp"
+            fi
           else
             if [ -n "$_tmp" ]; then
               rm -rf "$_tmp"
             fi
-            echo "::warning::could not publish RDMA headers to $rdma_cache — using local staging"
+            echo "::warning::could not publish RDMA headers to $rdma_cache — using per-job staging"
           fi
           umask "$_old_umask"
         fi
 
-        if [[ -n "$rdma_slot" ]] && rdma_slot_ready "$rdma_slot"; then
-          rm -rf "$rdma_dir"
-          echo "RDMA header cache published: $rdma_slot"
-          export_rdma_env "$rdma_slot/hccp" "$rdma_slot/include" "$actual_rdma_id"
-        else
-          export_rdma_env "$PTO_HCCP_INCLUDE_DIR" "$rdma_dir/include" "$actual_rdma_id"
-        fi
+        export_rdma_env "$job_rdma/hccp" "$job_rdma/include" "$actual_rdma_id"
 
     - name: Build and install pypto and simpler
       # Reuses the pypto source synced by the resolve step above (same revision
