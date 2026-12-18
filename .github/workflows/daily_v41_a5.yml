@@ -19,7 +19,6 @@ jobs:
     env:
       DEVICE_COUNT: '8'
       PTOAS_ROOT: ${{ github.workspace }}/v41-perf-checkout/ptoas-bin
-      PTO_ISA_ROOT: ${{ github.workspace }}/v41-perf-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -100,11 +99,10 @@ jobs:
           printf -v model_q '%q' "$PYPTO_DSV41_MODEL_DIR"
           printf -v output_q '%q' "$output"
           printf -v source_q '%q' "$PYPTO_SRC"
-          printf -v pto_isa_q '%q' "$PTO_ISA_ROOT"
           printf -v ptoas_q '%q' "$PTOAS_ROOT"
           printf -v cache_q '%q' "$cache_dir_raw"
           run_cmd="cd $checkout_q && source activate.sh"
-          run_cmd="$run_cmd && PYPTO_SRC=$source_q PTO_ISA_ROOT=$pto_isa_q PTOAS_ROOT=$ptoas_q"
+          run_cmd="$run_cmd && PYPTO_SRC=$source_q PTOAS_ROOT=$ptoas_q"
           run_cmd="$run_cmd PYTHONPATH=$checkout_q:\${PYTHONPATH:-}"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=3600 PYPTO_LOG_LEVEL=error PYPTO_RUNTIME_LOG=error"
           run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_q"

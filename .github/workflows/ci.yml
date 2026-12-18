@@ -62,7 +62,6 @@ jobs:
     timeout-minutes: 420
     env:
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
-      PTO_ISA_ROOT: ${{ github.workspace }}/dist-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -199,10 +198,9 @@ jobs:
           # precompile and the task-submit child shell.
           printf -v checkout_q '%q' "$GITHUB_WORKSPACE/dist-checkout"
           printf -v ptoas_root_q '%q' "$PTOAS_ROOT"
-          printf -v pto_isa_root_q '%q' "$PTO_ISA_ROOT"
           jit_env_init="cd $checkout_q"
-          jit_env_init="$jit_env_init && unset LD_LIBRARY_PATH PYTHONPATH PTOAS_PYTHON PYTHONHOME PYTHONUSERBASE PYTHONNOUSERSITE PYTHONSAFEPATH PYTHONOPTIMIZE LC_CTYPE SOURCE_DATE_EPOCH PYTHONHASHSEED CCACHE_CC CCACHE_COMPILER CCACHE_CONFIGPATH CCACHE_DISABLE CCACHE_NODISABLE CCACHE_PREFIX CCACHE_PREFIX_CPP"
-          jit_env_init="$jit_env_init && export LANG=C.UTF-8 LC_ALL=C.UTF-8 PTOAS_ROOT=$ptoas_root_q PTO_ISA_ROOT=$pto_isa_root_q"
+          jit_env_init="$jit_env_init && unset LD_LIBRARY_PATH PYTHONPATH PTOAS_PYTHON PTO_ISA_ROOT PYTHONHOME PYTHONUSERBASE PYTHONNOUSERSITE PYTHONSAFEPATH PYTHONOPTIMIZE LC_CTYPE SOURCE_DATE_EPOCH PYTHONHASHSEED CCACHE_CC CCACHE_COMPILER CCACHE_CONFIGPATH CCACHE_DISABLE CCACHE_NODISABLE CCACHE_PREFIX CCACHE_PREFIX_CPP"
+          jit_env_init="$jit_env_init && export LANG=C.UTF-8 LC_ALL=C.UTF-8 PTOAS_ROOT=$ptoas_root_q"
           jit_env_init="$jit_env_init && source activate.sh"
           jit_env_init="$jit_env_init && export PYTHONPATH=$checkout_q\${PYTHONPATH:+:\$PYTHONPATH}"
           # Precompile DSpark K=7 programs on CPU into the shared JIT cache
@@ -250,7 +248,6 @@ jobs:
     env:
       PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics
       PTOAS_ROOT: ${{ github.workspace }}/dist-checkout/ptoas-bin
-      PTO_ISA_ROOT: ${{ github.workspace }}/dist-checkout/pto-isa
       CMAKE_BUILD_PARALLEL_LEVEL: 16
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -315,10 +312,9 @@ jobs:
           # precompile and the task-submit child shell.
           printf -v checkout_q '%q' "$GITHUB_WORKSPACE/dist-checkout"
           printf -v ptoas_root_q '%q' "$PTOAS_ROOT"
-          printf -v pto_isa_root_q '%q' "$PTO_ISA_ROOT"
           jit_env_init="cd $checkout_q"
-          jit_env_init="$jit_env_init && unset LD_LIBRARY_PATH PYTHONPATH PTOAS_PYTHON PYTHONHOME PYTHONUSERBASE PYTHONNOUSERSITE PYTHONSAFEPATH PYTHONOPTIMIZE LC_CTYPE SOURCE_DATE_EPOCH PYTHONHASHSEED CCACHE_CC CCACHE_COMPILER CCACHE_CONFIGPATH CCACHE_DISABLE CCACHE_NODISABLE CCACHE_PREFIX CCACHE_PREFIX_CPP"
-          jit_env_init="$jit_env_init && export LANG=C.UTF-8 LC_ALL=C.UTF-8 PTOAS_ROOT=$ptoas_root_q PTO_ISA_ROOT=$pto_isa_root_q"
+          jit_env_init="$jit_env_init && unset LD_LIBRARY_PATH PYTHONPATH PTOAS_PYTHON PTO_ISA_ROOT PYTHONHOME PYTHONUSERBASE PYTHONNOUSERSITE PYTHONSAFEPATH PYTHONOPTIMIZE LC_CTYPE SOURCE_DATE_EPOCH PYTHONHASHSEED CCACHE_CC CCACHE_COMPILER CCACHE_CONFIGPATH CCACHE_DISABLE CCACHE_NODISABLE CCACHE_PREFIX CCACHE_PREFIX_CPP"
+          jit_env_init="$jit_env_init && export LANG=C.UTF-8 LC_ALL=C.UTF-8 PTOAS_ROOT=$ptoas_root_q"
           jit_env_init="$jit_env_init && source activate.sh"
           jit_env_init="$jit_env_init && export PYTHONPATH=$checkout_q\${PYTHONPATH:+:\$PYTHONPATH}"
           # Precompile V4.1 programs on CPU into the shared JIT cache before
