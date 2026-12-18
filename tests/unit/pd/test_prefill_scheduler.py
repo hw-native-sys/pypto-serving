@@ -71,6 +71,20 @@ def test_prefill_waiting_uses_budget_remaining_after_running():
     ]
 
 
+def test_single_dispatch_holds_binding_until_handoff():
+    cache = manager(partitions=4, slots=8)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=32, enable_chunk_prefill=False)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=16)
+    requests = [add(sched, str(i), [i]) for i in range(17)]
+    output = sched.schedule()
+    assert [step.request for step in output.scheduled_requests] == requests[:16]
+    sched.update_from_output(output, {req.request_id: [11] for req in requests[:16]})
+    assert sched.schedule().is_empty and requests[-1].cache_partition is None
+    sched.finish_prefilled_request(requests[0].request_id)
+    step, = sched.schedule().scheduled_requests
+    assert step.request is requests[-1]
+
+
 def test_binding_limit_applies_after_dispatch_and_releases_on_cancel():
     cache = manager(enabled=False, partitions=1, slots=4)
     config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=4, max_num_scheduled_tokens=64,

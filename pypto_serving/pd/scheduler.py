@@ -75,8 +75,13 @@ class PrefillScheduler(Scheduler):
         # A pending send can free pages even with no compute batch in flight.
         return super()._schedule(output, allow_reject_stalled=False)
 
+    def _available_bindings(self):
+        return self._binding_limit - len(self.running) - len(self._prepared)
+
     def _can_admit_waiting(self):
-        return any(self._can_admit_waiting_partition(p) for p in range(len(self._remaining)))
+        return self._available_bindings() > 0 and any(
+            self._can_admit_waiting_partition(p) for p in range(len(self._remaining))
+        )
 
     def _can_admit_waiting_partition(self, partition):
         return self._remaining[partition] > 0 and self._rows[partition] > 0 and partition not in self._continuing
@@ -151,7 +156,7 @@ class PrefillScheduler(Scheduler):
         )
 
     def _assign_waiting(self, token_budget, *, output=None, wait_for_prefix=None):
-        while self.waiting and len(self.running) + len(self._prepared) < self._binding_limit:
+        while self.waiting and self._available_bindings() > 0:
             head = self.waiting[0]
             self._track_waiting_head(head)
             busy_prefix_partitions = self._busy_prefix_partitions(output) if wait_for_prefix is None else wait_for_prefix
@@ -174,7 +179,7 @@ class PrefillScheduler(Scheduler):
                     token_budget = self._take_ready(output, token_budget)
                 continue
             finish_only = admission is _Assignment.WAIT_FOR_PREFIX
-            if finish_only and len(self.running) + len(self._prepared) + 1 >= self._binding_limit:
+            if finish_only and self._available_bindings() <= 1:
                 # A finished Prefill keeps its slot until handoff completes.
                 if output is not None and not output.scheduled_requests:
                     self._blocked = admission_state
