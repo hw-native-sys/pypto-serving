@@ -20,6 +20,7 @@ from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir
 from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
 from pypto_serving.model.deepseek_v41_a3.npu_runner import (
     _compressed_slots,
+    _prefill_window_indices,
     _select_decode_capacity,
     _window_slots_and_indices,
 )
@@ -1015,6 +1016,41 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
         release=Mock(),
     )
     return runner
+
+
+def test_contiguous_prefill_indexing_preserves_causal_rows_across_owners():
+    positions = list(range(129)) + list(range(384, 640))
+    tables = [(7, 1), (4, 11, 2)]
+    expected = _window_slots_and_indices(positions, [0] * 129 + [1] * 256, tables)
+    actual = _prefill_window_indices(positions, [129, len(positions)], tables)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="allocation"):
+        _prefill_window_indices([128], [1], [(-1, 3)])
+
+
+@pytest.mark.parametrize("tail", [1, 127, 128, 129])
+def test_pd_prefill_projects_all_and_only_chunks_intersecting_draft_tail(tail):
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillBatch
+
+    runner = _make_lightweight_prefill_runner()
+    runner.extension = SimpleNamespace(aligned_replay=True)
+    length = 512 + tail
+    tables = dict(window=(2, 0, 1), c1a=tuple(range(6)), c2a=(1, 2, 3))
+    projected = set()
+    for index, (start, count) in enumerate(((0, 256), (256, 256), (512, tail))):
+        batch = PrefillBatch(request_ids=["r"], token_ids=torch.arange(count), input_embeddings=None,
+                             seq_lens=[start + count], chunk_starts=[start], chunk_lens=[count],
+                             chunk_offsets=[0], prompt_lens=[length], block_ids=[],
+                             block_ids_by_group=[tables], cache_partitions=[0])
+        prepared = runner.prepare_prefill(batch, buffer_slot=index % 2)
+        assert bool(prepared.tap_plans) == (start + count > length - 128)
+        if prepared.tap_plans:
+            projected.update(prepared.tap_plans[0][-1])
+        else:
+            assert runner._prefill_host_slots[index % 2]["tap_row_indices"].eq(-1).all()
+    assert set(range(length - 128, length)) <= projected
 
 
 def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():

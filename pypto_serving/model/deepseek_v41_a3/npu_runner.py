@@ -294,6 +294,37 @@ def _window_slots_and_indices(
     return slots, indices.masked_fill(~valid, -1).to(torch.int32)
 
 
+def _prefill_window_indices(positions, query_ends, window_tables):
+    """Map each contiguous prompt segment once, then slide a causal view over its physical slots."""
+    slots = torch.empty(len(positions), dtype=torch.int64)
+    reads = torch.empty((len(positions), BLOCK_SIZE), dtype=torch.int32)
+    begin = 0
+    for end, ring in zip(query_ends, window_tables, strict=True):
+        if end == begin:
+            continue
+        if not ring:
+            raise ValueError("A3 window block table must not be empty")
+        start, count = positions[begin], end - begin
+        absolute = torch.arange(max(0, start - BLOCK_SIZE + 1), start + count)
+        blocks = torch.tensor(ring, dtype=torch.int64)[(absolute // BLOCK_SIZE) % len(ring)]
+        if (blocks < 0).any():
+            raise ValueError("A3 window block has no physical allocation")
+        stream = blocks * BLOCK_SIZE + absolute % BLOCK_SIZE
+        slots[begin:end].copy_(stream[-count:])
+        # Rows before the first full window have valid columns on the left.
+        short = min(count, max(0, BLOCK_SIZE - 1 - start))
+        if short:
+            width = start + short
+            rows = reads[begin:begin + short]
+            rows.fill_(-1)
+            rows[:, :width].copy_(stream[:width])
+            rows[:, :width].masked_fill_(torch.arange(width)[None, :] > torch.arange(start, width)[:, None], -1)
+        if short < count:
+            reads[begin + short:end].copy_(stream.int().unfold(0, BLOCK_SIZE, 1))
+        begin = end
+    return slots, reads
+
+
 def _compressed_slots(
     positions: list[int],
     owners: list[int],
@@ -1607,7 +1638,7 @@ class A3ModelRunner:
                 c1a_bt = torch.full((self.request_slots, self.c1a_table_pages), -1, dtype=torch.int32)
 
                 shared_history = []
-                for local_req, (rid, row_idx, start, _prompt_len, chunk, tables, is_terminal) in enumerate(group):
+                for local_req, (rid, row_idx, start, prompt_len, chunk, tables, is_terminal) in enumerate(group):
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
                     if prefix_hits and prefix_hits[row_idx] > start:
@@ -1627,7 +1658,9 @@ class A3ModelRunner:
                     if is_terminal:
                         logit_rows[logit_idx] = len(all_tokens) - 1
                         logit_idx += 1
-                    if getattr(self, "has_draft_cache", False) and chunk_len > 0:
+                    # A short terminal chunk still needs the previous chunk's part of the final window.
+                    needs_taps = not aligned_replay or start + chunk_len > prompt_len - DSPARK_CONTEXT_ROWS
+                    if getattr(self, "has_draft_cache", False) and chunk_len > 0 and needs_taps:
                         tail_len = min(chunk_len, DSPARK_CONTEXT_ROWS)
                         tail_row_start = req_row_start + (chunk_len - tail_len)
                         tap_offset = local_req * DSPARK_CONTEXT_ROWS
@@ -1646,7 +1679,10 @@ class A3ModelRunner:
                 token_tensor = torch.tensor(all_tokens, dtype=torch.int64)
                 use_device_embed = bool(getattr(self, "device_embedding", False))
                 emb = None if use_device_embed else self.weights.lookup_rows(token_tensor)
-                w_slots, w_indices = _window_slots_and_indices(positions, owners, window_tables)
+                if aligned_replay:
+                    w_slots, w_indices = _prefill_window_indices(positions, query_ends, window_tables)
+                else:
+                    w_slots, w_indices = _window_slots_and_indices(positions, owners, window_tables)
                 c2a_slots = _compressed_slots(
                     positions, owners, c2a_tables, ratio=2, publish_only_complete=True
                 )
@@ -1785,6 +1821,7 @@ class A3ModelRunner:
                         tables,
                         start_pos=restored_tokens,
                         replay_slot=replay_slot,
+                        prompt_len=prompt_len,
                     )
 
             for dp, group in prepared.dp_groups.items():
@@ -1918,6 +1955,7 @@ class A3ModelRunner:
         *,
         start_pos: int = 0,
         replay_slot: int = PREFILL_REPLAY_SLOT,
+        prompt_len: int | None = None,
     ) -> None:
         """Recompute missing rolling window/state/draft_cache by replaying prefix tail chunks synchronously."""
         if replay_slot < PIPELINE_SLOTS or replay_slot >= len(self._prefill_host_slots):
@@ -1939,7 +1977,8 @@ class A3ModelRunner:
                 chunk_starts=[start],
                 chunk_lens=[len(chunk)],
                 chunk_offsets=[0],
-                prompt_lens=[total + 1],  # non-terminal so no logits required
+                # The synthetic non-terminal length alone cannot locate the actual draft tail.
+                prompt_lens=[max(total + 1, prompt_len or 0)],
                 prefix_cache_hit_tokens=[total],
                 block_ids=[],
                 block_ids_by_group=[tables],
