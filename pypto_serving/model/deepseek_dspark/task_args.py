@@ -33,7 +33,6 @@ from pypto_serving.model.common.runner.buffer_set import Placement, Slot
 from pypto_serving.model.common.runner.task_args import TaskArgs
 from pypto_serving.model.deepseek_dspark.npu_runner import (
     DSPARK_DECODE_CMP_C4_TABLE_BLOCKS,
-    DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS,
     DSPARK_DECODE_HCA_STATE_TABLE_BLOCKS,
     DSPARK_DECODE_IDX_TABLE_BLOCKS,
     DSPARK_BLOCK_SIZE,
@@ -257,6 +256,13 @@ def prefill_task_args(runner: DSparkModelRunner, *, embedding: Callable[[], Any]
     return ta
 
 
+def materialize_prefill_scratch(runner: DSparkModelRunner, task_args: TaskArgs) -> None:
+    """Reserve device scratch before sizing KV pools and accepting requests."""
+    for name, allocate in _prefill_scratch_sources(runner).items():
+        if name in task_args.names and name not in task_args.tensors:
+            allocate()
+
+
 def _decode_slots(layout) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
     """Host-shared decode slot name -> (dtype, full shape)."""
     ranks = layout.ranks
@@ -311,7 +317,7 @@ def _decode_slots(layout) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
             torch.int32, (ranks, group_batch, DSPARK_DECODE_HCA_STATE_TABLE_BLOCKS),
         ),
         "hca_cmp_block_table": (
-            torch.int32, (ranks, local_batch, DSPARK_DECODE_HCA_CMP_TABLE_BLOCKS),
+            torch.int32, (ranks, local_batch, layout.hca_cmp_table_blocks),
         ),
         "hca_ori_slot_mapping": (torch.int64, (ranks, group_tokens)),
         "hca_window_swa_indices": (torch.int32, (ranks, local_tokens, *window)),
