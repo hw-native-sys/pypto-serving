@@ -402,6 +402,9 @@ def _bind_engram_window_arguments(arguments, param_names, engram, *, phase):
         raise MissingCompositeInterface(
             f"V4.1 {phase} requires shared external Engram Host windows"
         )
+    if phase == "prefill" and getattr(engram, "prefill_payload", None) is not None:
+        arguments.update(engram_scales=engram.prefill_scales, engram_payload=engram.prefill_payload)
+        return
     arguments.update(engram_scales=engram.scales, engram_payload=engram.payload)
 
 
@@ -1490,8 +1493,16 @@ class V41ResidentResources:
             else:
                 self._decode_head_arguments = {}
             engram_started = time.perf_counter()
+            prefill_cap = (
+                resolved_prefill_hosts[0].topology.capacity
+                if resolved_prefill_hosts and resolved_prefill_hosts[0] is not None
+                else None
+            )
             self.engram = (None if engram_host is None else self._own(
-                ResidentEngramWeights(self.worker, engram_host, external_domain=use_external_engram)))
+                ResidentEngramWeights(
+                    self.worker, engram_host, external_domain=use_external_engram,
+                    prefill_capacity=prefill_cap,
+                )))
             if use_external_engram:
                 _LOG.info("V4.1 engram host domain %.2fs", time.perf_counter() - engram_started)
                 _log_host_memory("engram host domain")
@@ -2062,7 +2073,7 @@ class V41ResidentResources:
 
     def begin_step(
         self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False,
-        engram_commits=None, allow_pipelined_prefill: bool = False,
+        engram_commits=None, engram_pre_gathered: bool = False, allow_pipelined_prefill: bool = False,
     ):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
             active_prefills = getattr(self, "_active_prefill_steps", None)
@@ -2099,6 +2110,7 @@ class V41ResidentResources:
                             self.engram_host.stage_ids(
                                 host.fields["engram_ids"], dispatch_step, host.topology,
                             )
+                            engram_pre_gathered = False
                     counts = host._last_group_counts
                 else:
                     if self.supports_device_prefill_embedding:
@@ -2110,6 +2122,15 @@ class V41ResidentResources:
                         counts = host.stage_full(dispatch_step, None, self.engram_host)
                     else:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
+                    engram_pre_gathered = False
+                if (
+                    self.engram is not None
+                    and getattr(self.engram, "prefill_gatherer", None) is not None
+                    and not engram_pre_gathered
+                ):
+                    self.engram.prefill_gatherer.gather(
+                        host.fields["engram_ids"], dispatch_step, host.topology, slot=prefill_slot,
+                    )
                 state = None
                 if allow_pipelined_prefill:
                     slot_sampled = host.fields.get("full_sampled_ids")

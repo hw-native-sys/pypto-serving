@@ -554,6 +554,7 @@ class V41PreparedPrefill:
     embeddings: torch.Tensor | None
     device_embedding: bool
     engram_commits: tuple | None = None
+    engram_pre_gathered: bool = False
 
 
 @dataclass(frozen=True)
@@ -914,6 +915,7 @@ class V41ModelRunner:
             slot_host = self.resources.prefill_host_slot(buffer_slot)
             slot_host.stage_full(preview_step, stage_embeddings, None)
             engram_commits = None
+            engram_pre_gathered = False
             if engram_tails is not None and engram_host is not None:
                 engram_commits = engram_host.stage_ids_preview(
                     slot_host.fields["engram_ids"],
@@ -921,6 +923,15 @@ class V41ModelRunner:
                     slot_host.topology,
                     engram_tails,
                 )
+                engram_res = getattr(self.resources, "engram", None)
+                if engram_res is not None and getattr(engram_res, "prefill_gatherer", None) is not None:
+                    engram_res.prefill_gatherer.gather(
+                        slot_host.fields["engram_ids"],
+                        preview_step,
+                        slot_host.topology,
+                        slot=buffer_slot,
+                    )
+                    engram_pre_gathered = True
                 width = engram_host.host.layout.max_ngram_size - 1
                 with self._lock:
                     preview_tails = getattr(self, "_engram_preview_tails", None)
@@ -944,6 +955,7 @@ class V41ModelRunner:
                 embeddings=stage_embeddings,
                 device_embedding=use_device_emb,
                 engram_commits=engram_commits,
+                engram_pre_gathered=engram_pre_gathered,
             )
 
     def _prefill_slots_match(self, step: ForwardStep, prepared: V41PreparedPrefill) -> bool:
@@ -1040,6 +1052,8 @@ class V41ModelRunner:
                     }
                     if pre_staged and prepared.engram_commits is not None:
                         begin_kwargs["engram_commits"] = prepared.engram_commits
+                    if pre_staged and prepared.engram_pre_gathered:
+                        begin_kwargs["engram_pre_gathered"] = True
                     if can_pipeline:
                         begin_kwargs["allow_pipelined_prefill"] = True
                     self.resources.begin_step(
