@@ -304,6 +304,13 @@ class TieredCache:
     def _page_needs_block(self, partition, page):
         return (partition, *page.key) not in self.loads if isinstance(page, _OFFLOADED) else not page.ref_cnt
 
+    def observe_prefix(self, hashes, *, maximum):
+        """Read the best device or offloaded prefix without starting a restore."""
+        _, hit, _ = self.match_prefix(hashes, maximum, score=False)
+        if hit:
+            return hit
+        return self.cache.observe_group_prefix(hashes, max_cache_hit_tokens=maximum).cached_tokens
+
     def prepare(self, request, hashes, tokens, *, maximum, groups=None, partition=None,
                 partitions=None, allocation_tokens=None, prefill_target=None,
                 probe_slot_blocked_prefixes=False, candidate_filter=None) -> tuple[bool, int | None]:
