@@ -25,8 +25,13 @@ class _Assignment(Enum):
 
 
 class PrefillScheduler(Scheduler):
-    def __init__(self, *, config, kv_cache_manager, waiting_window=5):
+    def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
+        # Limit early placement, not the physical slots or the ready/continuation queues.
+        if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
+            raise ValueError("Prefill binding limit must be a positive integer")
+        self._binding_limit = min(config.max_num_running_reqs, binding_limit or config.max_num_running_reqs)
+        self._prefer_hbm = prefer_hbm
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
@@ -146,7 +151,7 @@ class PrefillScheduler(Scheduler):
         )
 
     def _assign_waiting(self, token_budget, *, output=None, wait_for_prefix=None):
-        while self.waiting and len(self.running) + len(self._prepared) < self.config.max_num_running_reqs:
+        while self.waiting and len(self.running) + len(self._prepared) < self._binding_limit:
             head = self.waiting[0]
             self._track_waiting_head(head)
             busy_prefix_partitions = self._busy_prefix_partitions(output) if wait_for_prefix is None else wait_for_prefix
@@ -169,7 +174,7 @@ class PrefillScheduler(Scheduler):
                     token_budget = self._take_ready(output, token_budget)
                 continue
             finish_only = admission is _Assignment.WAIT_FOR_PREFIX
-            if finish_only and len(self.running) + len(self._prepared) + 1 >= self.config.max_num_running_reqs:
+            if finish_only and len(self.running) + len(self._prepared) + 1 >= self._binding_limit:
                 # A finished Prefill keeps its slot until handoff completes.
                 if output is not None and not output.scheduled_requests:
                     self._blocked = admission_state
@@ -350,6 +355,12 @@ class PrefillScheduler(Scheduler):
             runnable = candidate[1] <= self._group_budget(partition, token_budget) and not self._ready.get(partition)
             suffix = request.num_prefill_tokens - self._prefill_start(request, hit)
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
+                continue
+            if self._prefer_hbm:
+                # A feasible hot group can prepare after dispatch even if it cannot join this batch.
+                score = (-hit, work[partition], offset)
+                if best_score is None or score < best_score:
+                    best, best_score = candidate, score
                 continue
             # LOAD can run while earlier chunks execute. At this scale one
             # compute round is about 700 ms and copy throughput is 6.6 GB/s.

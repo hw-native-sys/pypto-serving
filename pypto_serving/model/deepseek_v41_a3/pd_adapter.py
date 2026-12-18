@@ -24,6 +24,8 @@ from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import BLOCK_SIZE
 from .device_views import await_all_results
+from .dspark import DSPARK_SPEC_TOKENS
+from .serving_config import A3_MAX_PREFILL_TOKENS
 
 _MIN_PREFIX_CHECKPOINTS = 512
 _PREFIX_CHECKPOINTS_PER_SLOT = 8
@@ -66,6 +68,25 @@ DSPARK_DRAFT_KV_ROWS = 3 * 384
 class DeepSeekV41A3(MooncakeAdapter):
     partial_pages = True
     needs_prompt_history = True
+
+    def prefill_options(self, engine_config):
+        runtime = engine_config.runtime_config
+        options = engine_config.executor_kwargs
+        if (
+            not engine_config.enable_prefix_cache or engine_config.resolve_dplb() or runtime.kv_offload_bytes
+            or runtime.num_speculative_tokens != DSPARK_SPEC_TOKENS or not runtime.prefix_cache_replay_before_hit
+            or runtime.prefill_chunk_alignment != _C2A_BLOCK_TOKENS
+            or runtime.speculative_prefix_cache_replay_tokens != _C2A_BLOCK_TOKENS
+        ):
+            return {}, {}
+        scheduling = {}
+        if (
+            options.get("dp_size") == 4 and engine_config.max_num_running_reqs == 32
+            and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
+            and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
+        ):
+            scheduling = dict(binding_limit=16, prefer_hbm=True)
+        return scheduling, {}
 
     def contract(self, model, geometry):
         by_name = {g.name: g for g in geometry}

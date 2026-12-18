@@ -82,6 +82,26 @@ def _options(
     )
 
 
+def test_pd_prefill_options_require_aligned_k5_and_local_hbm():
+    from dataclasses import replace
+    from pypto_serving.pd.adapter import select_adapter
+    from pypto_serving.serving.engine.async_engine import EngineConfig
+
+    options = _options(pd_role="prefill", max_batch_size=32, max_num_batched_tokens=8192,
+                       long_prefill_token_threshold=8192, enable_prefix_caching=True)
+    cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
+    settings = select_adapter(cfg.executor_cls).prefill_options
+    assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), {})
+    assert not settings(replace(engine, max_num_running_reqs=8))[0]
+    assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
+    for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
+                replace(engine, runtime_config=replace(cfg.runtime, kv_offload_bytes=1024)),
+                replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
+                replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
+        assert settings(opt) == ({}, {})
+
+
 def test_select_model_a3_raises_default_token_budget():
     selected = select_model("deepseek_v41", None, None, platform="a2a3")
     assert selected.default_token_budget == 4096
