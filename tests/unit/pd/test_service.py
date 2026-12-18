@@ -399,7 +399,7 @@ def test_explicit_abort_survives_control_and_http_without_poisoning_the_session(
 
     async def run():
         receiver, p, d = service()
-        sender = service()[0]
+        sender = Service(receiver.config, receiver.config.prefill[0], "prefill", Mock(), receiver.core, AsyncMock())
         receiver.config = sender.config = replace(receiver.config, provider=provider)
         registry = msgspec.msgpack.decode(msgspec.msgpack.encode(dict(geometry=[], topology=p.topology)))
         receiver.registry = sender.registry = registry
@@ -432,10 +432,22 @@ def test_explicit_abort_survives_control_and_http_without_poisoning_the_session(
                 await cleanup.call("link_end", payload)
                 await cleanup.close()
                 assert receiver.link_probe is None
-        if provider == "fabric_v2":
-            receiver.worker.assert_awaited_once_with("install", dict(node_id=p.node_id, registry=registry))
-        else:
-            assert [call.args[0] for call in receiver.worker.await_args_list] == ["reserve_write", "release_write"]
+                assert [c.args[0] for c in receiver.worker.await_args_list] == ["reserve_write", "release_write"]
+                sender.adapter.mapping.return_value = ((0, 0),)
+                sender.worker.side_effect = lambda op, arg: arg if op == "submit" else {"admitted": True}
+                sender.progress.wait.side_effect = TransferError("probe failed")
+                with pytest.raises(TransferError):
+                    await sender.verify_link(sender.node.key, receiver.node)
+                for node in (sender, receiver):
+                    response = await Server.descriptor(SimpleNamespace(service=node))
+                    assert response.status_code == 503 and not msgspec.json.decode(response.body)["healthy"]
+                sender.progress.wait.side_effect = lambda plan: Completion(digest(plan), ())
+                await sender.verify_link(sender.node.key, receiver.node)
+            else:
+                receiver.worker.assert_awaited_once_with("install", dict(node_id=p.node_id, registry=registry))
+            for node in (sender, receiver):
+                response = await Server.descriptor(SimpleNamespace(service=node))
+                assert response.status_code == 200 and msgspec.json.decode(response.body)["healthy"]
 
     asyncio.run(run())
 

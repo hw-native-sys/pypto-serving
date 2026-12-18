@@ -513,9 +513,18 @@ stale request reuse. Worker release confirmation is separate from the cache leas
 and `RELEASED` does not imply prefix eviction. Cross-process observations are not
 an atomic global snapshot. The Router does not cache or aggregate these records.
 
-Node health and descriptors share the Engine-loop/worker readiness and existing
-gate/closing checks. New HTTP, begin and plan operations recheck readiness;
-unavailable HTTP admission returns 503 with `pd_node_unavailable`. Existing
+The node's `/health` reports local engine and worker readiness, including
+gate and shutdown checks. This allows P and D to start before the Router.
+For Mooncake, `/internal/pd/descriptor` also requires a verified peer. Until
+then a locally ready node returns HTTP 503 with `healthy=false`, its identity
+and `x-pypto-pd-link-pending: 1`. The Router can use that identity to run
+`/internal/pd/link`. A failed probe or a stop acknowledgement alone does
+not establish readiness. Each route still requires verification of the
+specific P/D boot and registry pair. A working pair can serve requests
+while another peer is unavailable.
+
+New HTTP, begin and plan operations recheck local readiness.
+Unavailable HTTP admission returns 503 with `pd_node_unavailable`. Existing
 completion, abort and stop-confirmation handling does not require a functioning
 compute engine, but still validates identity, plans and native stop proofs.
 

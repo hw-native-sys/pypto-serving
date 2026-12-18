@@ -33,7 +33,7 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding,
+from .protocol import (CLOSING_HEADER, LINK_PENDING_HEADER, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding,
                        CapacityExhausted, Continuation, Node, NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, PrefillReplay, Service
@@ -174,8 +174,13 @@ class Server(ServingServer):
         headers = {CLOSING_HEADER: "1"} if self.service.closing else None
         if node is None:
             return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
-        return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(
-            node, healthy=self.service.is_ready())), headers=headers)
+        ready = self.service.is_ready()
+        if ready and supports_link_probe(node.provider) and not self.service.verified_peers:
+            # Keep the identity discoverable so the Router can initiate the first probe.
+            headers = {LINK_PENDING_HEADER: "1"}
+            ready = False
+        return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(node, healthy=ready)),
+                            status_code=200 if ready else 503, headers=headers)
 
     async def abort(self, request: HTTPRequest):
         binding = decode(await request.json(), Binding)
