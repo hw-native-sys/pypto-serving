@@ -2137,6 +2137,39 @@ class V41ResidentResources:
                     if slot_sampled is not None:
                         slot_sampled.fill_(-1)
                     active_prefills[prefill_slot] = step
+                    active_locs = getattr(self, "_active_prefill_output_locations", None)
+                    if active_locs is None:
+                        active_locs = {}
+                        self._active_prefill_output_locations = active_locs
+                    active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
+                    if active_sampling is None:
+                        active_sampling = {}
+                        self._active_prefill_sampling_inputs = active_sampling
+                    if step.sampling_params:
+                        if self._prefill_fwd is None or not all(
+                            name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS
+                        ):
+                            raise MissingCompositeInterface(
+                                "V4.1 pipelined terminal prefill requires lib sampling inputs"
+                            )
+                        per_rank = [0] * host.topology.world
+                        locations = []
+                        for request in step.requests:
+                            rank = request.partition
+                            slot_idx = per_rank[rank]
+                            if slot_idx >= 16:
+                                raise ValueError(
+                                    "full prefill supports at most 16 output requests per rank"
+                                )
+                            per_rank[rank] = slot_idx + 1
+                            locations.append((rank, slot_idx))
+                        active_locs[prefill_slot] = tuple(locations)
+                        active_sampling[prefill_slot] = self._stage_slot_output_sampling(
+                            host, step, locations,
+                        )
+                    else:
+                        active_locs.pop(prefill_slot, None)
+                        active_sampling.pop(prefill_slot, None)
                     return state
                 ends = [0] * host.topology.dp
                 last_rows = []
@@ -2190,9 +2223,15 @@ class V41ResidentResources:
         if logits_buffer is None:
             self.final.host.logits.zero_()
         sampled_ids = slot_meta.fields.get("full_sampled_ids") if pipelined else None
+        active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
+        sampling_inputs = (
+            active_sampling.get(buffer_slot)
+            if pipelined and active_sampling is not None
+            else None
+        )
         submit_kwargs = {
             "metadata": slot_meta,
-            "sampling_inputs": None,
+            "sampling_inputs": sampling_inputs,
             "logits": logits_buffer,
         }
         if sampled_ids is not None:
@@ -2204,17 +2243,46 @@ class V41ResidentResources:
             _LOG.debug("Ignoring first-dispatch log error after prefill submit", exc_info=True)
         return handle
 
+    def finish_pipelined_prefill(self, step, *, buffer_slot: int = 0) -> PrefillResult:
+        """Read per-slot sampled token IDs for an async prefill after handle completion."""
+        if not step.sampling_params:
+            return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+        active_locs = getattr(self, "_active_prefill_output_locations", None) or {}
+        locations = active_locs.get(buffer_slot)
+        if locations is None:
+            raise ValueError("pipelined terminal prefill is missing output slot locations")
+        slot_meta = self.prefill_host_slot(buffer_slot)
+        slot_sampled = slot_meta.fields.get("full_sampled_ids")
+        if slot_sampled is None:
+            raise ValueError("pipelined terminal prefill requires per-slot full_sampled_ids")
+        sampled = torch.stack([slot_sampled[rank, row, 0] for rank, row in locations])
+        vocab_size = self.final.host.logits.shape[-1]
+        active = sampled[torch.tensor(step.terminal_prefill)]
+        if bool(((active < 0) | (active >= vocab_size)).any()):
+            raise ValueError("V4.1 prefill returned an invalid sampled token")
+        return PrefillResult(last_hidden=None, logits=None, sampled_token_ids=sampled)
+
     def clear_active_step(self, *, prefill_slot: int | None = None):
         active_prefills = getattr(self, "_active_prefill_steps", None)
+        active_locs = getattr(self, "_active_prefill_output_locations", None)
+        active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
         if prefill_slot is not None:
             if active_prefills is not None:
                 active_prefills.pop(prefill_slot, None)
+            if active_locs is not None:
+                active_locs.pop(prefill_slot, None)
+            if active_sampling is not None:
+                active_sampling.pop(prefill_slot, None)
             if self._step is not None and getattr(self, "_active_prefill_slot", 0) == prefill_slot:
                 self._step = self._group_counts = self._output_rows = None
             return
         self._step = self._group_counts = self._output_rows = None
         if active_prefills is not None:
             active_prefills.clear()
+        if active_locs is not None:
+            active_locs.clear()
+        if active_sampling is not None:
+            active_sampling.clear()
 
     def _record_first_dispatch(self, phase):
         if phase not in self._first_dispatches:
@@ -2231,6 +2299,22 @@ class V41ResidentResources:
         inputs["sampling_seeds"].zero_()
         inputs["sampling_positions"].zero_()
         for request, (rank, row) in zip(step.requests, self._output_rows.locations, strict=True):
+            params = step.sampling_params.get(request.request_id)
+            if params is not None:
+                _stage_sampling(inputs, rank, slice(row, row + 1), request.request_id, params,
+                                position=request.end, width=1, vocab_size=vocab_size)
+        return inputs
+
+    def _stage_slot_output_sampling(self, host, step, locations):
+        """Stage sampling controls into pre-fork per-slot buffers for async terminal prefill."""
+        vocab_size = self.final.host.logits.shape[-1]
+        inputs = {name: host.fields["full_" + name] for name in _SAMPLING_INPUTS}
+        inputs["sampling_temperatures"].fill_(SAMPLING_EPS)
+        inputs["sampling_top_ks"].fill_(-1)
+        inputs["sampling_top_ps"].fill_(1.0)
+        inputs["sampling_seeds"].zero_()
+        inputs["sampling_positions"].zero_()
+        for request, (rank, row) in zip(step.requests, locations, strict=True):
             params = step.sampling_params.get(request.request_id)
             if params is not None:
                 _stage_sampling(inputs, rank, slice(row, row + 1), request.request_id, params,

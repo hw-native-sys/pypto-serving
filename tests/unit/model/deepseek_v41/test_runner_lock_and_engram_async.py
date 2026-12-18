@@ -591,3 +591,125 @@ def test_run_prefill_in_slot_forwards_engram_commits_and_pre_gathered():
     assert captured["pre_staged"] is True
     assert captured["engram_commits"] == commits
     assert captured["engram_pre_gathered"] is True
+
+
+def test_async_terminal_prefill_dispatch_and_reclaim_uses_slot_buffers():
+    from pypto_serving.config.types import SamplingParams
+    from pypto_serving.model.deepseek_v41.npu_runner import (
+        V41ModelRunner,
+        V41PreparedPrefill,
+    )
+    from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
+    from pypto_serving.model.deepseek_v41.topology import _SAMPLING_INPUTS
+
+    # Build minimal stub resources using real V41ResidentResources pipelined terminal helpers.
+    world = 2
+    vocab = 128
+
+    def _make_slot():
+        return SimpleNamespace(
+            topology=SimpleNamespace(world=world, dp=world, tp=1, local_capacity=16),
+            _last_group_counts=(1, 1),
+            fields={
+                "full_sampled_ids": torch.full((world, 16, 8), -1, dtype=torch.int32),
+                "full_sampling_temperatures": torch.full((world, 16), 1e-5, dtype=torch.float32),
+                "full_sampling_top_ks": torch.full((world, 16), -1, dtype=torch.int32),
+                "full_sampling_top_ps": torch.ones((world, 16), dtype=torch.float32),
+                "full_sampling_seeds": torch.zeros((world, 16), dtype=torch.int64),
+                "full_sampling_positions": torch.zeros((world, 16), dtype=torch.int32),
+            },
+        )
+
+    slots = (_make_slot(), _make_slot())
+    submitted = []
+
+    class _StubHandle:
+        def __init__(self, slot_idx, tok_id):
+            self.slot_idx = slot_idx
+            self.tok_id = tok_id
+
+        def result(self):
+            slots[self.slot_idx].fields["full_sampled_ids"][0, 0, 0] = self.tok_id
+
+    class _StubPrefillFwd:
+        arguments = {name: None for name in _SAMPLING_INPUTS}
+
+        def submit(self, **kwargs):
+            submitted.append(kwargs)
+            slot_idx = 0 if kwargs["metadata"] is slots[0] else 1
+            return _StubHandle(slot_idx, 42 + slot_idx)
+
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.closed = False
+    res.failed = False
+    res._step = None
+    res._group_counts = None
+    res._output_rows = None
+    res._active_prefill_slot = 0
+    res._active_prefill_steps = {}
+    res._first_dispatches = {"prefill"}
+    res.prefill_hosts = slots
+    res.engram_host = None
+    res.engram = None
+    res._draft_slot_reset = None
+    res._prefill_fwd = _StubPrefillFwd()
+    res._prefill_binding = (True,)
+    res.final = SimpleNamespace(
+        device_logits="dev_logits",
+        host=SimpleNamespace(logits=torch.zeros((world, 16, vocab), dtype=torch.float32)),
+    )
+    res._activate_prefill = lambda: None
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner._lock = threading.Lock()
+    runner._prefill_cond = threading.Condition(runner._lock)
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._in_flight_decodes = 0
+    runner._deferred_resets = []
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 8
+    runner.runtime = SimpleNamespace(num_speculative_tokens=0)
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=world, sliding_groups=("window",))
+    runner.resources = res
+    runner._reset_request = lambda key, owner: None
+
+    assert runner.supports_async_terminal_prefill is True
+
+    prepared = V41PreparedPrefill(
+        buffer_slot=1,
+        requests=(("req1", 0, 0, (1, 2), 2, {"window": (0,)}),),
+        prefix_hits=MappingProxyType({}),
+        predicted_slots=MappingProxyType({"req1": (0, 0)}),
+        embeddings=None,
+        device_embedding=True,
+    )
+    batch = PrefillBatch(
+        request_ids=["req1"],
+        token_ids=torch.tensor([1, 2], dtype=torch.long),
+        input_embeddings=None,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        chunk_offsets=[0],
+        chunk_starts=[0],
+        chunk_lens=[2],
+        prompt_lens=[2],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": (0,)}],
+        cache_partitions=[0],
+        sampling_params={"req1": SamplingParams(temperature=0.0, top_p=1.0)},
+    )
+    pending = runner.dispatch_prepared_prefill(
+        SimpleNamespace(config=SimpleNamespace(model_id="m")), batch, prepared,
+    )
+    assert len(submitted) == 1
+    assert submitted[0]["sampled_ids"] is slots[1].fields["full_sampled_ids"]
+    assert submitted[0]["sampling_inputs"]["sampling_temperatures"] is slots[1].fields["full_sampling_temperatures"]
+    assert submitted[0]["logits"] == "dev_logits"
+
+    out = runner.reclaim_prepared_prefill(pending)
+    assert out.sampled_token_ids is not None
+    assert int(out.sampled_token_ids[0].item()) == 43
+    assert 1 not in res._active_prefill_steps
+    assert runner._in_flight_prefills == 0
