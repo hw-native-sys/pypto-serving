@@ -13,10 +13,12 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -205,6 +207,54 @@ def _with_outer_calendar_hash(run_config, outer_hash: int | None):
     if outer_hash is None or not _needs_outer_calendar_hash(run_config):
         return run_config
     return replace(run_config, outer_calendar_hash=outer_hash)
+
+
+_PREFILL_SWIMLANE_MATCHES = 0
+_PREFILL_SWIMLANE_CAPTURED = False
+
+
+def _maybe_enable_prefill_swimlane(run_config, arguments: dict[str, object]):
+    """Optionally enable one-shot L2 chip swimlane capture on a matching prefill dispatch."""
+    global _PREFILL_SWIMLANE_MATCHES, _PREFILL_SWIMLANE_CAPTURED
+    if _PREFILL_SWIMLANE_CAPTURED or run_config is None:
+        return run_config, False
+    target_raw = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_STEP", "").strip()
+    if not target_raw:
+        return run_config, False
+    target_step = int(target_raw)
+    if target_step <= 0:
+        return run_config, False
+    min_tokens = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_TOKENS", "0") or "0")
+    min_ranks = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_RANKS", "0") or "0")
+    counts = arguments.get("counts")
+    if counts is not None and (min_tokens > 0 or min_ranks > 0):
+        arr = counts.detach().cpu().numpy() if isinstance(counts, torch.Tensor) else np.asarray(counts)
+        active_tokens = arr[:, 1] if arr.ndim >= 2 and arr.shape[1] >= 2 else arr.reshape(-1)
+        n_active_ranks = int(np.sum(active_tokens > 0))
+        min_rank_tok = int(np.min(active_tokens)) if active_tokens.size else 0
+        if n_active_ranks < min_ranks or min_rank_tok < min_tokens:
+            return run_config, False
+    _PREFILL_SWIMLANE_MATCHES += 1
+    if _PREFILL_SWIMLANE_MATCHES != target_step:
+        return run_config, False
+    _PREFILL_SWIMLANE_CAPTURED = True
+    level = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_LEVEL", "1") or "1")
+    return replace(run_config, enable_chip_swimlane=level), True
+
+
+def _preserve_swimlane_capture(handle) -> None:
+    """Copy a captured swimlane directory out of the transient DFX session if requested."""
+    out_dir = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_OUT", "").strip()
+    capture_dir = getattr(handle, "capture_directory", None)
+    if not out_dir or capture_dir is None:
+        return
+    src = Path(capture_dir)
+    if not src.exists():
+        return
+    dst = Path(out_dir)
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
 
 
 def _select_disable_pgo_programs(programs, prefill_program):
@@ -864,10 +914,14 @@ class PrefillForwardSegment:
                     dispatch_cfg = _with_outer_calendar_hash(
                         dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
                     )
+                dispatch_cfg, captured_swimlane = _maybe_enable_prefill_swimlane(dispatch_cfg, arguments)
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
-                    return self.worker.submit(self.program.compiled,
-                                              *(arguments[name] for name in self.param_names),
-                                              config=dispatch_cfg)
+                    handle = self.worker.submit(self.program.compiled,
+                                                *(arguments[name] for name in self.param_names),
+                                                config=dispatch_cfg)
+                if captured_swimlane:
+                    _preserve_swimlane_capture(handle)
+                return handle
             except BaseException:
                 self.failed = True
                 raise
