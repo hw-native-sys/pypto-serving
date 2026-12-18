@@ -87,6 +87,34 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
     return max_slots
 
 
+def _v41_calendar_pgo_mode(role: str) -> str | None:
+    """Return configured A5 HBG calendar_pgo_mode for 'prefill' or 'decode'."""
+    if role == "prefill":
+        raw = os.environ.get("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "").strip().lower()
+        return raw or None
+    if role == "decode":
+        raw = os.environ.get("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "").strip().lower()
+        if raw:
+            return raw
+        if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
+            return "default"
+        return None
+    return None
+
+
+def _is_calendar_pgo_active(mode: str | None) -> bool:
+    return mode is not None and mode not in ("", "disabled", "2", "off", "0_off")
+
+
+def _with_calendar_pgo_mode(run_config, role: str):
+    mode = _v41_calendar_pgo_mode(role)
+    if mode is None or run_config is None:
+        return run_config
+    if not hasattr(run_config, "calendar_pgo_mode"):
+        return run_config
+    return replace(run_config, calendar_pgo_mode=mode)
+
+
 def _select_disable_pgo_programs(programs, prefill_program):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
@@ -94,11 +122,20 @@ def _select_disable_pgo_programs(programs, prefill_program):
     phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
     and risks cross-rank PGO ordering divergence (simpler#3567, fix pending in
     simpler#3660). Disable A5 Calendar PGO by default for all programs; allow
-    opting decode PGO back in via PYPTO_V41_ENABLE_DECODE_PGO=1 for A/B runs.
+    enabling online or static Calendar caching per role via
+    PYPTO_V41_PREFILL_CALENDAR_PGO_MODE / PYPTO_V41_DECODE_CALENDAR_PGO_MODE
+    (or legacy PYPTO_V41_ENABLE_DECODE_PGO=1).
     """
-    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
-        return (prefill_program,) if prefill_program is not None else ()
-    return tuple(programs)
+    prefill_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("prefill"))
+    decode_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("decode"))
+    disabled = []
+    for prog in programs:
+        if prefill_program is not None and prog is prefill_program:
+            if not prefill_active:
+                disabled.append(prog)
+        elif not decode_active:
+            disabled.append(prog)
+    return tuple(disabled)
 
 
 def make_segment_worker(
@@ -573,6 +610,7 @@ class PrefillForwardSegment:
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
+        self._dispatch_run_config = _with_calendar_pgo_mode(run_config, "prefill")
         self._uses_device_embedding = (
             "embedding_weight" in self.param_names and embedding_weight is not None
         )
@@ -706,7 +744,7 @@ class PrefillForwardSegment:
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
-                                    config=self.run_config)
+                                    config=getattr(self, "_dispatch_run_config", self.run_config))
             except BaseException:
                 self.failed = True
                 raise
@@ -727,7 +765,7 @@ class PrefillForwardSegment:
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
                                               *(arguments[name] for name in self.param_names),
-                                              config=self.run_config)
+                                              config=getattr(self, "_dispatch_run_config", self.run_config))
             except BaseException:
                 self.failed = True
                 raise
@@ -1194,6 +1232,7 @@ class V41ResidentResources:
         except Exception:  # noqa: BLE001
             pass
         self.run_config = run_config
+        self._decode_run_config = _with_calendar_pgo_mode(run_config, "decode")
         self.host_resources = (decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
@@ -1705,7 +1744,7 @@ class V41ResidentResources:
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
             default_bucket_mode = (
-                "nonempty" if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1" else "0"
+                "nonempty" if _is_calendar_pgo_active(_v41_calendar_pgo_mode("decode")) else "0"
             )
             bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", default_bucket_mode)
             if rows_by_rank and bucket_mode != "0":
@@ -2227,7 +2266,9 @@ class V41ResidentResources:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
-            handle = self.worker.submit(program.compiled, *bound_args, config=self.run_config)
+            handle = self.worker.submit(
+                program.compiled, *bound_args, config=getattr(self, "_decode_run_config", self.run_config),
+            )
             try:
                 self._record_first_dispatch("DSpark decode")
             except Exception:
@@ -2243,7 +2284,9 @@ class V41ResidentResources:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
-            self.worker.run(program.compiled, *bound_args, config=self.run_config)
+            self.worker.run(
+                program.compiled, *bound_args, config=getattr(self, "_decode_run_config", self.run_config),
+            )
             self._record_first_dispatch("DSpark decode")
 
     def consume_dspark_decode_outputs(
