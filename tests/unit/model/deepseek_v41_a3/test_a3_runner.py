@@ -410,6 +410,22 @@ def test_host_engram_commit_tokens_does_not_rehash_accepted_tokens():
     assert list(engram._history_storage["req"]) == [1, 2, 3, 4, 5]
 
 
+def test_host_engram_long_prompt_is_private_validated_and_rewindable():
+    engram = object.__new__(HostEngram)
+    engram.token_map = torch.arange(257, dtype=torch.int64) % 17
+    engram._history_storage = {}
+    prompt = tuple(range(257))
+    engram.commit_tokens(prompt, request_id="a")
+    engram.commit_tokens(prompt, request_id="b")
+    for bad in (-1, 257, 2.5):
+        with pytest.raises(ValueError):
+            engram.commit_tokens((*prompt[:-1], bad), request_id="a")
+    assert list(engram._history_storage["a"]) == engram.token_map.tolist()
+    engram.commit_tokens([33, 34], start_pos=127, request_id="a")
+    assert list(engram._history_storage["a"]) == engram.token_map[:127].tolist() + [16, 0]
+    assert list(engram._history_storage["b"]) == engram.token_map.tolist()
+
+
 def test_a3_vectorized_page_metadata_matches_ring_contract():
     tables = [(10, 11, 12), (20, 21)]
     positions = [0, 127, 128, 255, 256, 383]

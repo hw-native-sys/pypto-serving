@@ -321,6 +321,21 @@ class HostEngram:
     def commit_tokens(self, token_ids, start_pos: int = 0, *, request_id: object = 0) -> None:
         """Commit accepted tokens without recomputing hash rows."""
         with profile_span("a3.HostEngram.commit_history", cat="a3.engram", level="verbose"):
+            storage = getattr(self, "_history_storage", None)
+            # Initial PD history arrives as a full prompt. Avoid boxing every mapped
+            # int64 in a Python list before appending it to the request's array.
+            if (type(start_pos) is int and start_pos == 0 and storage is not None
+                    and isinstance(token_ids, (tuple, list)) and len(token_ids) >= 128
+                    and self.token_map.device.type == "cpu" and self.token_map.dtype == torch.int64):
+                prompt = np.asarray(token_ids)
+                history = array("q")
+                if prompt.ndim == 1 and prompt.dtype in (np.int32, np.int64) and history.itemsize == 8:
+                    if prompt.min() < 0 or prompt.max() >= self.token_map.numel():
+                        raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
+                    history.frombytes(memoryview(self.token_map.numpy()[prompt]).cast("B"))
+                    storage[request_id] = history
+                    return
+
             ids = torch.as_tensor(token_ids, device="cpu")
             if ids.numel() and ids.dtype not in (torch.int32, torch.int64):
                 raise ValueError("Engram token IDs must have an integer dtype")
@@ -328,7 +343,6 @@ class HostEngram:
             if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
                 raise ValueError("Engram requires a one-dimensional sequence of valid token IDs")
 
-            storage = getattr(self, "_history_storage", None)
             if storage is None:
                 self._compute_hashes(ids, start_pos, request_id=request_id, commit=True)
                 return
