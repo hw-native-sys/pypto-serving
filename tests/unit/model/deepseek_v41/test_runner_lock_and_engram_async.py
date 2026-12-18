@@ -523,3 +523,71 @@ def test_commit_pre_hashed_initializes_history_bufs_when_missing():
     host.commit_pre_hashed("r_init", 0, tokens, comp)
     assert hasattr(host, "_history_buf") and "r_init" in host._history_buf
     assert host.history["r_init"].numel() == 4
+
+
+def test_run_prefill_in_slot_forwards_engram_commits_and_pre_gathered():
+    from pypto_serving.config.types import PrefillResult
+    from pypto_serving.model.deepseek_v41.npu_runner import (
+        V41ModelRunner,
+        V41PreparedPrefill,
+    )
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner._lock = threading.Lock()
+    runner._prefill_cond = threading.Condition(runner._lock)
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_decodes = 0
+    runner._deferred_resets = []
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 8
+    runner.runtime = SimpleNamespace(num_speculative_tokens=0)
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=1, sliding_groups=("window",))
+    runner.bindings = SimpleNamespace(wait=lambda res: None)
+    runner._reset_request = lambda key, owner: None
+
+    captured = {}
+
+    class _StubResources:
+        failed = False
+        closed = False
+
+        def begin_step(self, embeddings, step, **kwargs):
+            captured.update(kwargs)
+
+        def run_prefill_fwd(self, step):
+            return "state"
+
+    runner.resources = _StubResources()
+    runner._finish_step = lambda state, step: PrefillResult(last_hidden=None, logits=torch.zeros((1, 4)))
+
+    commits = (("req1", 0, (1, 2), torch.tensor([1, 2], dtype=torch.int64), 0),)
+    prepared = V41PreparedPrefill(
+        buffer_slot=1,
+        requests=(("req1", 0, 0, (1, 2), 2, {"window": (0,)}),),
+        prefix_hits=MappingProxyType({}),
+        predicted_slots=MappingProxyType({"req1": (0, 0)}),
+        embeddings=None,
+        device_embedding=True,
+        engram_commits=commits,
+        engram_pre_gathered=True,
+    )
+    batch = PrefillBatch(
+        request_ids=["req1"],
+        token_ids=torch.tensor([1, 2], dtype=torch.long),
+        input_embeddings=None,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        chunk_offsets=[0],
+        chunk_starts=[0],
+        chunk_lens=[2],
+        prompt_lens=[2],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": (0,)}],
+        cache_partitions=[0],
+    )
+    runner.run_prefill_in_slot(None, batch, buffer_slot=1, prepared=prepared)
+    assert captured["prefill_slot"] == 1
+    assert captured["pre_staged"] is True
+    assert captured["engram_commits"] == commits
+    assert captured["engram_pre_gathered"] is True

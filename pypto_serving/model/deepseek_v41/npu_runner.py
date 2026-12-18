@@ -1171,10 +1171,16 @@ class V41ModelRunner:
                     for key in new_requests:
                         self._reset_request(key, ledger.owners[key])
                     pre_staged = self._prefill_slots_match(step, prepared)
+                    begin_kwargs = {
+                        "prefill_slot": prepared.buffer_slot,
+                        "pre_staged": pre_staged,
+                    }
+                    if pre_staged and prepared.engram_commits is not None:
+                        begin_kwargs["engram_commits"] = prepared.engram_commits
+                    if pre_staged and prepared.engram_pre_gathered:
+                        begin_kwargs["engram_pre_gathered"] = True
                     self.resources.begin_step(
-                        prepared.embeddings, step,
-                        prefill_slot=prepared.buffer_slot,
-                        pre_staged=pre_staged,
+                        prepared.embeddings, step, **begin_kwargs,
                     )
                     state = self.resources.run_prefill_fwd(step)
                     result = self._finish_step(state, step)

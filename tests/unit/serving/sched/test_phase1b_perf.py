@@ -225,3 +225,100 @@ def test_admit_prefilled_removes_request_when_finished_on_first_token():
     assert req.status.is_finished
     assert "pd-done-1" not in sched.requests
     assert req not in sched.running
+
+
+def test_prefix_affinity_waits_for_large_hit_when_partition_transiently_busy():
+    mgr = _make_grouped_manager(num_partitions=2)
+    # Seed a 512-token prefix (>= 2x per-partition chunk budget of 256) on partition 0.
+    prompt = list(range(100, 100 + 640))
+    hashes = mgr.compute_group_block_hashes(prompt)
+    mgr.ensure_group_blocks("seed", 512, partition=0)
+    mgr.cache_group_blocks("seed", hashes, 512, {})
+    mgr.release_all_group_requests("seed")
+
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=4,
+            max_num_scheduled_tokens=512,
+            max_num_scheduled_tokens_per_partition=256,
+            long_prefill_token_threshold=256,
+            max_prefill_tokens_per_request=256,
+            max_seq_len=2048,
+            enable_prefix_cache=True,
+            prefix_cache_affinity_max_wait_steps=2,
+        ),
+        mgr,
+    )
+    # Occupy partition 0's 256-token budget on step 1 with an unrelated running prefill.
+    busy_req = Request(
+        request_id="busy-p0",
+        prompt_token_ids=list(range(2000, 2000 + 512)),
+        max_new_tokens=4,
+    )
+    sched.add_request(busy_req)
+    out0 = sched.schedule()
+    assert out0.scheduled_requests[0].cache_partition == 0
+    sched.update_from_output(out0, {})
+
+    # Now add a warm request hitting 512 tokens on partition 0 plus a cold request.
+    warm_req = Request(request_id="warm-p0", prompt_token_ids=prompt, max_new_tokens=4)
+    cold_req = Request(request_id="cold-other", prompt_token_ids=list(range(5000, 5256)), max_new_tokens=4)
+    sched.add_request(warm_req)
+    sched.add_request(cold_req)
+
+    # Step 2: busy-p0 uses partition 0's 256-token budget; warm-p0 must wait (not fall back
+    # to partition 1), while cold-other is still admitted onto idle partition 1.
+    out1 = sched.schedule()
+    scheduled_ids = {s.request.request_id: s for s in out1.scheduled_requests}
+    assert "busy-p0" in scheduled_ids and scheduled_ids["busy-p0"].cache_partition == 0
+    assert "cold-other" in scheduled_ids and scheduled_ids["cold-other"].cache_partition == 1
+    assert "warm-p0" not in scheduled_ids
+    assert warm_req.prefix_cache_wait_steps == 1
+    sched.update_from_output(out1, {"busy-p0": [1], "cold-other": [2]})
+
+    # Step 3: partition 0 is now free; warm-p0 gets admitted on partition 0 WITH its 512-token hit!
+    out2 = sched.schedule()
+    warm_sched = [s for s in out2.scheduled_requests if s.request.request_id == "warm-p0"]
+    assert len(warm_sched) == 1
+    assert warm_sched[0].cache_partition == 0
+    assert warm_sched[0].num_computed_tokens == 512
+    assert warm_req.prefix_cache_wait_steps == 0
+
+
+def test_grouped_cache_phase_respects_decode_and_prefill_bursts():
+    mgr = _make_grouped_manager(num_partitions=1)
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=4,
+            max_num_scheduled_tokens=512,
+            max_seq_len=1024,
+            requires_homogeneous_prefill_decode=True,
+            grouped_decode_burst=3,
+            grouped_prefill_burst=2,
+        ),
+        mgr,
+    )
+    dec = Request(
+        request_id="dec",
+        prompt_token_ids=[1, 2, 3, 4],
+        max_new_tokens=10,
+        num_computed_tokens=4,
+        output_token_ids=[99],
+        status=RequestStatus.RUNNING,
+    )
+    pre = Request(
+        request_id="pre",
+        prompt_token_ids=[5] * 256,
+        max_new_tokens=4,
+        status=RequestStatus.RUNNING,
+    )
+    sched.running = [dec, pre]
+    sched.requests = {"dec": dec, "pre": pre}
+
+    phases = [sched._grouped_cache_phase() for _ in range(10)]
+    assert phases == [
+        "decode", "decode", "decode",
+        "prefill", "prefill",
+        "decode", "decode", "decode",
+        "prefill", "prefill",
+    ]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -66,7 +67,10 @@ class SchedulerConfig:
     speculative_prefix_cache_replay_tokens: int = 0
     prefix_cache_replay_before_hit: bool = False
     prefix_cache_retention_interval: int = 8192
+    prefix_cache_affinity_max_wait_steps: int = 8
     requires_homogeneous_prefill_decode: bool = False
+    grouped_decode_burst: int = 1
+    grouped_prefill_burst: int = 1
     # Async (pipelined) scheduling: schedule step N+1 before step N's sampled
     # token returns, advancing request state optimistically via placeholders.
     async_scheduling: bool = False
@@ -121,6 +125,13 @@ class SchedulerConfig:
         alignment = self.prefill_chunk_alignment
         if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment <= 0:
             raise ValueError("prefill_chunk_alignment must be a positive non-boolean integer")
+        wait_steps = self.prefix_cache_affinity_max_wait_steps
+        if type(wait_steps) is not int or wait_steps < 0:
+            raise ValueError("prefix_cache_affinity_max_wait_steps must be a non-negative integer")
+        if type(self.grouped_decode_burst) is not int or self.grouped_decode_burst <= 0:
+            raise ValueError("grouped_decode_burst must be a positive integer")
+        if type(self.grouped_prefill_burst) is not int or self.grouped_prefill_burst <= 0:
+            raise ValueError("grouped_prefill_burst must be a positive integer")
 
     def validate_cache_groups(self, groups: Sequence[KVCacheGroupSpec]) -> None:
         """Require enough replay to rebuild non-EAGLE rolling history."""
@@ -195,6 +206,7 @@ class Request:
     requires_initial_step: bool = False
     num_replay_tokens: int = 0
     single_prefill_prefix_retried: bool = field(default=False, init=False, repr=False, compare=False)
+    prefix_cache_wait_steps: int = field(default=0, init=False, repr=False, compare=False)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -299,6 +311,40 @@ class Scheduler:
         # chunked prefill cannot starve already-ready decode work (and vice
         # versa). Decode goes first when both kinds of work initially coexist.
         self._next_grouped_cache_phase = "decode"
+        self._grouped_cache_phase_streak = 0
+        self._grouped_decode_burst = self._resolve_positive_env_int(
+            "PYPTO_SERVING_GROUPED_DECODE_BURST", self.config.grouped_decode_burst,
+        )
+        self._grouped_prefill_burst = self._resolve_positive_env_int(
+            "PYPTO_SERVING_GROUPED_PREFILL_BURST", self.config.grouped_prefill_burst,
+        )
+        self._prefix_affinity_max_wait = self._resolve_nonneg_env_int(
+            "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT", self.config.prefix_cache_affinity_max_wait_steps,
+        )
+
+    @staticmethod
+    def _resolve_positive_env_int(env_name: str, default: int) -> int:
+        if default != 1:
+            return default
+        raw = os.environ.get(env_name)
+        if not raw:
+            return default
+        try:
+            val = int(raw)
+        except ValueError:
+            return default
+        return val if val > 0 else default
+
+    @staticmethod
+    def _resolve_nonneg_env_int(env_name: str, default: int) -> int:
+        raw = os.environ.get(env_name)
+        if raw is None or raw == "":
+            return default
+        try:
+            val = int(raw)
+        except ValueError:
+            return default
+        return val if val >= 0 else default
 
     def add_request(self, request: Request) -> None:
         prompt_len = len(request.prompt_token_ids)
@@ -755,10 +801,15 @@ class Scheduler:
             scheduled = ScheduledRequest(request, num_new, True)
             allocated = num_new > 0 and self._try_allocate_request_blocks(request, num_new, scheduled=scheduled)
             if not allocated and grouped_prefix_hit:
+                hit_partition = request.cache_partition
+                if self._should_wait_for_prefix_partition(request, hit_partition, num_new):
+                    request.prefix_cache_wait_steps += 1
+                    self._release_waiting_prefix_blocks(request)
+                    remaining_waiting.append(request)
+                    continue
                 # A grouped hit is rank-local. If its partition is busy or
                 # cannot hold the suffix, release the hit and try an idle
                 # partition from the beginning of the prompt.
-                hit_partition = request.cache_partition
                 self._release_waiting_prefix_blocks(request)
                 cold_partition, cold_num_new = _select_cold_partition()
                 request.cache_partition = cold_partition
@@ -818,6 +869,7 @@ class Scheduler:
 
         request.status = RequestStatus.RUNNING
         request.single_prefill_prefix_retried = False
+        request.prefix_cache_wait_steps = 0
         self.running.append(request)
         scheduled.num_computed_tokens = request.num_computed_tokens
         scheduled.block_ids = request.cached_block_ids + request.allocated_block_ids
@@ -829,6 +881,32 @@ class Scheduler:
         self._on_scheduled(scheduled)
         output.num_prefill_tokens += num_new
         return True
+
+    def _should_wait_for_prefix_partition(
+        self,
+        request: Request,
+        hit_partition: int | None,
+        num_new: int,
+    ) -> bool:
+        """Hold a substantial prefix-cache hit briefly when its rank is only transiently busy."""
+        max_cap = self._prefix_affinity_max_wait
+        if max_cap <= 0 or hit_partition is None or num_new > 0:
+            return False
+        chunk_unit = (
+            self.config.max_num_scheduled_tokens_per_partition
+            or self.config.max_prefill_tokens_per_request
+            or self.config.max_num_scheduled_tokens
+        )
+        if chunk_unit <= 0 or request.prefix_cache_hit_tokens < chunk_unit:
+            return False
+        max_wait = min(max_cap, max(1, request.prefix_cache_hit_tokens // chunk_unit))
+        if request.prefix_cache_wait_steps >= max_wait:
+            return False
+        return self.kv_cache_manager.can_ensure_group_blocks(
+            request.request_id,
+            request.num_computed_tokens + 1,
+            partition=hit_partition,
+        )
 
     def _can_admit_waiting(self) -> bool:
         return True
@@ -1078,15 +1156,23 @@ class Scheduler:
 
         if has_prefill and has_decode:
             phase = self._next_grouped_cache_phase
-        elif has_prefill:
-            phase = "prefill"
-        else:
-            phase = "decode"
+            burst = (
+                self._grouped_decode_burst
+                if phase == "decode"
+                else self._grouped_prefill_burst
+            )
+            self._grouped_cache_phase_streak += 1
+            if self._grouped_cache_phase_streak >= burst:
+                self._next_grouped_cache_phase = "decode" if phase == "prefill" else "prefill"
+                self._grouped_cache_phase_streak = 0
+            return phase
 
+        phase = "prefill" if has_prefill else "decode"
         # Rotate on selection rather than completion. If the selected phase
         # cannot allocate cache this pass, the other phase still gets a chance
         # on the next schedule() call.
         self._next_grouped_cache_phase = "decode" if phase == "prefill" else "prefill"
+        self._grouped_cache_phase_streak = 0
         return phase
 
     def advance_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
