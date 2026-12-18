@@ -12,7 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
+
+from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 
 from .device_views import resident_graph_argument, slice_device_tensor
 from .weights import (
@@ -235,18 +238,15 @@ class DSparkA3Weights:
             "confidence_weight": conf,
         }
 
-    def build_drafter_rank_tensors(self, rank: int) -> dict[str, torch.Tensor]:
-        """Build TP/EP-sharded drafter weights for one rank."""
+    def build_drafter_lane_tensors(self, tp_rank: int) -> dict[str, torch.Tensor]:
+        """Build TP-lane drafter weights shared across all DP ranks in one TP lane."""
         cp = self.checkpoint
         dims = self.dims
-        tp_rank = rank % self.tp_size
         local_h = dims.num_attention_heads // self.tp_size
         local_o_groups = dims.o_groups // self.tp_size
         local_o_width = local_o_groups * dims.o_lora_rank
         o_group_in = dims.num_attention_heads * dims.head_dim // dims.o_groups
         vocab_per_tp = dims.vocab_size // self.tp_size
-        local_experts = DSPARK_EXPERTS // self.ep_size
-        expert_begin = rank * local_experts
         bf16_qa = self.attention_format.input_dtype == "BF16"
 
         hc_attn_fn, hc_attn_scale, hc_attn_base = [], [], []
@@ -257,9 +257,6 @@ class DSparkA3Weights:
         wo_a_list, wo_b_list = [], []
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base = [], [], []
         ffn_norm, gate_w, gate_b = [], [], []
-        routed_w1, routed_w1_s = [], []
-        routed_w2, routed_w2_s = [], []
-        routed_w3, routed_w3_s = [], []
         shared_w13_list, shared_w1_s, shared_w3_s = [], [], []
         shared_w2_list, shared_w2_s = [], []
 
@@ -343,16 +340,6 @@ class DSparkA3Weights:
             gate_w.append(cp.tensor(f"{p}.ffn.gate.weight").float())
             gate_b.append(cp.tensor(f"{p}.ffn.gate.bias").float())
 
-            # Routed experts (ND INT8 in l3_drafter, EP-sharded).
-            for e in range(expert_begin, expert_begin + local_experts):
-                ep = f"{p}.ffn.experts.{e}"
-                routed_w1.append(cp.tensor(f"{ep}.w1.weight").to(torch.int8))
-                routed_w1_s.append(cp.tensor(f"{ep}.w1.weight_scale").float().reshape(-1))
-                routed_w2.append(cp.tensor(f"{ep}.w2.weight").to(torch.int8))
-                routed_w2_s.append(cp.tensor(f"{ep}.w2.weight_scale").float().reshape(-1))
-                routed_w3.append(cp.tensor(f"{ep}.w3.weight").to(torch.int8))
-                routed_w3_s.append(cp.tensor(f"{ep}.w3.weight_scale").float().reshape(-1))
-
             # Shared expert (optional in MTP checkpoints; exact zeros when absent as in 1017).
             sh_prefix = f"{p}.ffn.shared_experts"
             if f"{sh_prefix}.w1.weight" in cp.weight_map:
@@ -408,12 +395,6 @@ class DSparkA3Weights:
             "ffn_norm_weight": torch.cat(ffn_norm, dim=0).contiguous(),
             "gate_weight": torch.cat(gate_w, dim=0).contiguous(),
             "correction_bias": torch.cat(gate_b, dim=0).contiguous(),
-            "routed_w1": torch.stack(routed_w1, dim=0).contiguous(),
-            "routed_w1_scale": torch.stack(routed_w1_s, dim=0).contiguous(),
-            "routed_w2": torch.stack(routed_w2, dim=0).contiguous(),
-            "routed_w2_scale": torch.stack(routed_w2_s, dim=0).contiguous(),
-            "routed_w3": torch.stack(routed_w3, dim=0).contiguous(),
-            "routed_w3_scale": torch.stack(routed_w3_s, dim=0).contiguous(),
             "shared_w13": torch.stack(shared_w13_list, dim=0).contiguous(),
             "shared_w1_scale": torch.cat(shared_w1_s, dim=0).contiguous(),
             "shared_w2": torch.stack(shared_w2_list, dim=0).contiguous(),
@@ -422,6 +403,39 @@ class DSparkA3Weights:
             "final_norm_weight": final_norm,
             "lm_head_weight": lm_head,
         }
+
+    def build_drafter_routed_tensors(self, rank: int) -> dict[str, torch.Tensor]:
+        """Build EP-sharded drafter routed expert weights for one rank."""
+        cp = self.checkpoint
+        local_experts = DSPARK_EXPERTS // self.ep_size
+        expert_begin = rank * local_experts
+        routed_w1, routed_w1_s = [], []
+        routed_w2, routed_w2_s = [], []
+        routed_w3, routed_w3_s = [], []
+        for layer in range(DSPARK_DRAFT_LAYERS):
+            p = f"mtp.{layer}"
+            for e in range(expert_begin, expert_begin + local_experts):
+                ep = f"{p}.ffn.experts.{e}"
+                routed_w1.append(cp.tensor(f"{ep}.w1.weight").to(torch.int8))
+                routed_w1_s.append(cp.tensor(f"{ep}.w1.weight_scale").float().reshape(-1))
+                routed_w2.append(cp.tensor(f"{ep}.w2.weight").to(torch.int8))
+                routed_w2_s.append(cp.tensor(f"{ep}.w2.weight_scale").float().reshape(-1))
+                routed_w3.append(cp.tensor(f"{ep}.w3.weight").to(torch.int8))
+                routed_w3_s.append(cp.tensor(f"{ep}.w3.weight_scale").float().reshape(-1))
+        return {
+            "routed_w1": torch.stack(routed_w1, dim=0).contiguous(),
+            "routed_w1_scale": torch.stack(routed_w1_s, dim=0).contiguous(),
+            "routed_w2": torch.stack(routed_w2, dim=0).contiguous(),
+            "routed_w2_scale": torch.stack(routed_w2_s, dim=0).contiguous(),
+            "routed_w3": torch.stack(routed_w3, dim=0).contiguous(),
+            "routed_w3_scale": torch.stack(routed_w3_s, dim=0).contiguous(),
+        }
+
+    def build_drafter_rank_tensors(self, rank: int) -> dict[str, torch.Tensor]:
+        """Build TP/EP-sharded drafter weights for one rank."""
+        tensors = self.build_drafter_lane_tensors(rank % self.tp_size)
+        tensors.update(self.build_drafter_routed_tensors(rank))
+        return tensors
 
 
 def build_l3_context_tp(dspark_context_mod, tp_size: int):
@@ -518,6 +532,54 @@ def build_l3_markov_ep16(dspark_markov_mod):
     return l3_markov_ep16
 
 
+def _row_forbidden_ids(stop_mask, offset: int) -> tuple[int, ...]:
+    if stop_mask is None:
+        return ()
+    legacy = getattr(stop_mask, "forbidden_ids", None)
+    if legacy:
+        return tuple(int(tid) for tid in legacy)
+    stop_ids = getattr(stop_mask, "stop_token_ids", None)
+    if stop_ids:
+        remaining = int(getattr(stop_mask, "remaining_tokens", 0))
+        return blocked_token_ids(tuple(stop_ids), remaining, offset)
+    return ()
+
+
+def _apply_grammar_and_stop_masks(
+    scores: torch.Tensor,
+    grammar_mask_row: np.ndarray | None,
+    row_forbidden: tuple[int, ...],
+) -> torch.Tensor:
+    """Apply packed int32 grammar bitmask and optional stop-token mask in place on cloned scores."""
+    allowed_mask: torch.Tensor | None = None
+    if grammar_mask_row is not None:
+        vocab_size = scores.numel()
+        expected_words = (vocab_size + 31) // 32
+        words = np.ascontiguousarray(grammar_mask_row, dtype=np.int32).reshape(-1)
+        if words.size < expected_words:
+            raise ValueError(
+                f"grammar bitmask has {words.size} words, expected at least {expected_words}"
+            )
+        if not bool((words[:expected_words] == -1).all()):
+            packed = words[:expected_words].view("<u4").view(np.uint8)
+            bits = np.unpackbits(packed, bitorder="little")[:vocab_size]
+            allowed_mask = torch.from_numpy(bits.astype(np.bool_, copy=False)).to(device=scores.device)
+            if not bool(allowed_mask.any()):
+                raise ValueError("grammar bitmask allows no tokens")
+            scores[~allowed_mask] = float("-inf")
+    if row_forbidden:
+        forbidden = [tid for tid in row_forbidden if 0 <= tid < scores.numel()]
+        if forbidden:
+            if allowed_mask is not None:
+                remaining = allowed_mask.clone()
+                remaining[forbidden] = False
+                if bool(remaining.any()):
+                    scores[forbidden] = float("-inf")
+            else:
+                scores[forbidden] = float("-inf")
+    return scores
+
+
 def _filtered_target_probs(
     logits: torch.Tensor,
     *,
@@ -525,11 +587,14 @@ def _filtered_target_probs(
     top_k: int | None = None,
     top_p: float = 1.0,
     stop_mask=None,
+    grammar_mask_row: np.ndarray | None = None,
+    offset: int = 0,
 ) -> torch.Tensor:
     """Compute filtered target probabilities on CPU FP32 for stochastic rejection sampling."""
     scores = logits.float().clone()
-    if stop_mask is not None and getattr(stop_mask, "forbidden_ids", None):
-        scores[list(stop_mask.forbidden_ids)] = float("-inf")
+    row_forbidden = _row_forbidden_ids(stop_mask, offset)
+    scores = _apply_grammar_and_stop_masks(scores, grammar_mask_row, row_forbidden)
+    masked_logits = scores
     if temperature <= 0.0:
         probs = torch.zeros_like(scores)
         probs[int(scores.argmax().item())] = 1.0
@@ -549,13 +614,14 @@ def _filtered_target_probs(
     total = float(probs.sum().item())
     if total <= 0.0 or not torch.isfinite(probs).all():
         probs = torch.zeros_like(scores)
-        probs[int(logits.float().argmax().item())] = 1.0
+        fallback = masked_logits if grammar_mask_row is not None else logits.float()
+        probs[int(fallback.argmax().item())] = 1.0
     return probs
 
 
 @dataclass(frozen=True)
 class VerifiedAcceptance:
-    """Result of verifying zero or five drafts for one request."""
+    """Result of verifying zero or up to five drafts for one request."""
 
     matched_drafts: int
     emitted_ids: tuple[int, ...]
@@ -569,22 +635,34 @@ def accept_verified_tokens(
     *,
     sampling_params=None,
     stop_mask=None,
+    grammar_masks: np.ndarray | None = None,
     anchor_pos: int = 0,
 ) -> VerifiedAcceptance:
     """Accept matching drafts plus one bonus token (greedy fast-path or lossless stochastic rejection)."""
-    if len(drafts) not in (0, DSPARK_SPEC_TOKENS):
-        raise ValueError(f"DSpark verification expects 0 or {DSPARK_SPEC_TOKENS} drafts, got {len(drafts)}")
+    if not 0 <= len(drafts) <= DSPARK_SPEC_TOKENS:
+        raise ValueError(
+            f"DSpark verification expects 0..{DSPARK_SPEC_TOKENS} drafts, got {len(drafts)}"
+        )
     if len(target_sampled_ids) != len(drafts) + 1:
         raise ValueError("target_sampled_ids must cover the anchor row plus each draft row")
+    if grammar_masks is not None and len(grammar_masks) != len(drafts) + 1:
+        raise ValueError("grammar_masks must cover the anchor row plus each draft row")
 
     temperature = float(getattr(sampling_params, "temperature", 0.0) or 0.0)
     top_k = getattr(sampling_params, "top_k", None)
     top_p = float(getattr(sampling_params, "top_p", 1.0) or 1.0)
     seed = getattr(sampling_params, "seed", None)
-    has_stop_mask = stop_mask is not None and bool(getattr(stop_mask, "forbidden_ids", None))
+    has_stop_mask = stop_mask is not None and (
+        bool(getattr(stop_mask, "forbidden_ids", None))
+        or (
+            bool(getattr(stop_mask, "stop_token_ids", None))
+            and int(getattr(stop_mask, "remaining_tokens", 0)) > 0
+        )
+    )
+    has_grammar_mask = grammar_masks is not None
 
     # Fast greedy path: exact match against device-sampled greedy target IDs.
-    if temperature <= 0.0 and not has_stop_mask:
+    if temperature <= 0.0 and not has_stop_mask and not has_grammar_mask:
         matched = 0
         while matched < len(drafts) and int(drafts[matched]) == int(target_sampled_ids[matched]):
             matched += 1
@@ -592,7 +670,9 @@ def accept_verified_tokens(
         return VerifiedAcceptance(matched_drafts=matched, emitted_ids=emitted, committed_rows=len(emitted))
 
     if target_logits is None:
-        raise ValueError("Stochastic or stop-masked DSpark verification requires host FP32 target logits")
+        raise ValueError(
+            "Stochastic, stop-masked, or constrained DSpark verification requires host FP32 target logits"
+        )
 
     generator = None
     if seed is not None:
@@ -605,7 +685,7 @@ def accept_verified_tokens(
     def _sample_from(probs: torch.Tensor) -> int:
         total = float(probs.sum().item())
         if total <= 0.0:
-            return int(target_sampled_ids[0])
+            return int(probs.argmax().item()) if has_grammar_mask else int(target_sampled_ids[0])
         return int(torch.multinomial(probs / total, 1, generator=generator).item())
 
     matched = 0
@@ -616,6 +696,8 @@ def accept_verified_tokens(
             top_k=top_k,
             top_p=top_p,
             stop_mask=stop_mask,
+            grammar_mask_row=grammar_masks[idx] if grammar_masks is not None else None,
+            offset=idx,
         )
         p_draft = float(p[draft_token].item())
         if _draw_uniform() < p_draft:
@@ -634,6 +716,8 @@ def accept_verified_tokens(
         top_k=top_k,
         top_p=top_p,
         stop_mask=stop_mask,
+        grammar_mask_row=grammar_masks[len(drafts)] if grammar_masks is not None else None,
+        offset=len(drafts),
     )
     bonus = _sample_from(p_bonus)
     emitted = tuple(int(t) for t in drafts) + (bonus,)
@@ -701,6 +785,9 @@ class A3DSparkEngine:
         self._context_resident: dict[str, object] = {}
         self._drafter_resident: dict[str, object] = {}
         self._markov_resident: dict[str, object] = {}
+        self._context_shards: dict[str, list] = {}
+        self._drafter_shards: dict[str, list] = {}
+        self._markov_shards: dict[str, list] = {}
         self._drafter_device_outputs: dict[str, object] = {}
 
     def inherited_host_tensors(self) -> list[torch.Tensor]:
@@ -772,69 +859,109 @@ class A3DSparkEngine:
         self._rope_sin_cpu = rope_sin_cpu[0]
         worker_ids = list(range(self.ep_size))
 
-        # Upload context weights (replicated across all 16 ranks).
+        # Upload context weights (replicated across all 16 ranks in parallel).
         ctx_tensors = self.weights.build_context_tensors()
         ctx_meta = _param_meta(self.programs["dspark_context"].compiled)
-        for name, host_tensor in ctx_tensors.items():
-            shards = [
-                worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, init=host_tensor, worker_id=rank)
-                for rank in range(self.ep_size)
-            ]
-            self._context_resident[name] = resident_graph_argument(shards, worker_ids, ctx_meta[name])
-
-        if not self.include_drafter:
-            return
-
-        # Upload drafter weights in parallel across ranks.
-        drafter_meta = _param_meta(self.programs["dspark_drafter"].compiled)
-        per_rank_shards: list[dict[str, Any]] = [{} for _ in range(self.ep_size)]
-        for name, (shape, dtype) in self.weights.drafter_layouts.items():
-            shards = [worker.alloc_tensor(shape, dtype, worker_id=rank) for rank in range(self.ep_size)]
-            for rank, shard in enumerate(shards):
-                per_rank_shards[rank][name] = shard
-            self._drafter_resident[name] = resident_graph_argument(shards, worker_ids, drafter_meta[name])
-
-        def _upload_drafter_rank(rank: int) -> None:
-            tensors = self.weights.build_drafter_rank_tensors(rank)
-            for name, host_t in tensors.items():
-                dst = per_rank_shards[rank][name]
-                if host_t.nbytes != dst.nbytes:
-                    raise ValueError(
-                        f"DSpark drafter weight {name!r} byte mismatch: host={host_t.nbytes} dev={dst.nbytes}"
+        with ThreadPoolExecutor(
+            max_workers=min(self.ep_size, 16), thread_name_prefix="a3-dspark-bcast"
+        ) as bcast_pool:
+            for name, host_tensor in ctx_tensors.items():
+                shards = [worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, worker_id=rank) for rank in range(self.ep_size)]
+                futs = [
+                    bcast_pool.submit(
+                        worker.copy_to, shards[rank].data_ptr, host_tensor.data_ptr(), host_tensor.nbytes, worker_id=rank
                     )
-                worker.copy_to(dst.data_ptr, host_t.data_ptr(), host_t.nbytes, worker_id=rank)
+                    for rank in range(self.ep_size)
+                ]
+                for fut in futs:
+                    fut.result()
+                self._context_shards[name] = shards
+                self._context_resident[name] = resident_graph_argument(shards, worker_ids, ctx_meta[name])
 
-        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3-dspark-upload") as pool:
-            for fut in [pool.submit(_upload_drafter_rank, r) for r in range(self.ep_size)]:
-                fut.result()
+            if not self.include_drafter:
+                return
 
-        # Device-resident drafter outputs consumed directly by l3_markov_ep16 without host round-trip.
-        d = self.checkpoint.dims.hidden_size
-        v = self.checkpoint.dims.vocab_size
-        logits_shards = [
-            worker.alloc_tensor((DSPARK_MAX_LOGIT_ROWS, v), torch.float32, worker_id=rank)
-            for rank in range(self.ep_size)
-        ]
-        hidden_shards = [
-            worker.alloc_tensor((DSPARK_DRAFTER_CAPACITY, d), torch.bfloat16, worker_id=rank)
-            for rank in range(self.ep_size)
-        ]
-        self._drafter_device_outputs["logits"] = StackedDeviceTensor(
-            logits_shards, (self.ep_size, DSPARK_MAX_LOGIT_ROWS, v), worker_ids
-        )
-        self._drafter_device_outputs["draft_hidden"] = StackedDeviceTensor(
-            hidden_shards, (self.ep_size, DSPARK_DRAFTER_CAPACITY, d), worker_ids
-        )
+            # Upload drafter weights: read & NZ-pack shared TP-lane weights once per lane,
+            # then upload EP-sharded routed experts in parallel across ranks.
+            drafter_meta = _param_meta(self.programs["dspark_drafter"].compiled)
+            per_rank_shards: list[dict[str, Any]] = [{} for _ in range(self.ep_size)]
+            for name, (shape, dtype) in self.weights.drafter_layouts.items():
+                shards = [worker.alloc_tensor(shape, dtype, worker_id=rank) for rank in range(self.ep_size)]
+                for rank, shard in enumerate(shards):
+                    per_rank_shards[rank][name] = shard
+                self._drafter_shards[name] = shards
+                self._drafter_resident[name] = resident_graph_argument(shards, worker_ids, drafter_meta[name])
 
-        # Upload Markov weights (replicated across ranks for uniform EP16 StackedDeviceTensor binding).
-        markov_tensors = self.weights.build_markov_tensors()
-        markov_meta = _param_meta(self.programs["dspark_markov"].compiled)
-        for name, host_tensor in markov_tensors.items():
-            shards = [
-                worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, init=host_tensor, worker_id=rank)
+            for lane in range(self.tp_size):
+                lane_ranks = [r for r in range(self.ep_size) if r % self.tp_size == lane]
+                lane_tensors = self.weights.build_drafter_lane_tensors(lane)
+                for name, host_t in lane_tensors.items():
+                    for rank in lane_ranks:
+                        dst = per_rank_shards[rank][name]
+                        if host_t.nbytes != dst.nbytes:
+                            raise ValueError(
+                                f"DSpark drafter weight {name!r} byte mismatch: host={host_t.nbytes} dev={dst.nbytes}"
+                            )
+                    futs = [
+                        bcast_pool.submit(
+                            worker.copy_to,
+                            per_rank_shards[rank][name].data_ptr,
+                            host_t.data_ptr(),
+                            host_t.nbytes,
+                            worker_id=rank,
+                        )
+                        for rank in lane_ranks
+                    ]
+                    for fut in futs:
+                        fut.result()
+
+            def _upload_drafter_routed(rank: int) -> None:
+                tensors = self.weights.build_drafter_routed_tensors(rank)
+                for name, host_t in tensors.items():
+                    dst = per_rank_shards[rank][name]
+                    if host_t.nbytes != dst.nbytes:
+                        raise ValueError(
+                            f"DSpark drafter weight {name!r} byte mismatch: host={host_t.nbytes} dev={dst.nbytes}"
+                        )
+                    worker.copy_to(dst.data_ptr, host_t.data_ptr(), host_t.nbytes, worker_id=rank)
+
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3-dspark-routed") as pool:
+                for fut in [pool.submit(_upload_drafter_routed, r) for r in range(self.ep_size)]:
+                    fut.result()
+
+            # Device-resident drafter outputs consumed directly by l3_markov_ep16 without host round-trip.
+            d = self.checkpoint.dims.hidden_size
+            v = self.checkpoint.dims.vocab_size
+            logits_shards = [
+                worker.alloc_tensor((DSPARK_MAX_LOGIT_ROWS, v), torch.float32, worker_id=rank)
                 for rank in range(self.ep_size)
             ]
-            self._markov_resident[name] = resident_graph_argument(shards, worker_ids, markov_meta[name])
+            hidden_shards = [
+                worker.alloc_tensor((DSPARK_DRAFTER_CAPACITY, d), torch.bfloat16, worker_id=rank)
+                for rank in range(self.ep_size)
+            ]
+            self._drafter_device_outputs["logits"] = StackedDeviceTensor(
+                logits_shards, (self.ep_size, DSPARK_MAX_LOGIT_ROWS, v), worker_ids
+            )
+            self._drafter_device_outputs["draft_hidden"] = StackedDeviceTensor(
+                hidden_shards, (self.ep_size, DSPARK_DRAFTER_CAPACITY, d), worker_ids
+            )
+
+            # Upload Markov weights (replicated across ranks in parallel).
+            markov_tensors = self.weights.build_markov_tensors()
+            markov_meta = _param_meta(self.programs["dspark_markov"].compiled)
+            for name, host_tensor in markov_tensors.items():
+                shards = [worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, worker_id=rank) for rank in range(self.ep_size)]
+                futs = [
+                    bcast_pool.submit(
+                        worker.copy_to, shards[rank].data_ptr, host_tensor.data_ptr(), host_tensor.nbytes, worker_id=rank
+                    )
+                    for rank in range(self.ep_size)
+                ]
+                for fut in futs:
+                    fut.result()
+                self._markov_shards[name] = shards
+                self._markov_resident[name] = resident_graph_argument(shards, worker_ids, markov_meta[name])
 
     def publish_context(
         self,
@@ -963,6 +1090,7 @@ class A3DSparkEngine:
         worker_ids = list(range(self.ep_size))
         cache_shards: list[Any] = []
         active_dps: list[tuple[int, str, int]] = []
+        active_entries: list[tuple[int, str, int, int, int]] = []
 
         for dp in range(self.dp_size):
             owner = dp * self.tp_size
@@ -980,15 +1108,28 @@ class A3DSparkEngine:
 
             rid, state_slot, anchor_id, anchor_pos = entry
             active_dps.append((dp, rid, anchor_id))
-            query_tokens = torch.tensor(
-                [anchor_id, *([DSPARK_NOISE_TOKEN_ID] * (DSPARK_SPEC_TOKENS - 1))],
-                dtype=torch.int64,
-            )
-            emb = self.weights.lookup_drafter_embed(query_tokens).float()  # [5, D]
+            active_entries.append((dp, rid, state_slot, anchor_id, anchor_pos))
+            for rank in peers:
+                cache_shards.append(self.cache_pools.draft_cache_slot_shard(rank, state_slot))
+
+        # TP1/DP16 Decode commonly has one active request per partition.  Read
+        # all five-token embedding rows in one checkpoint gather, then fan out
+        # the small slices to each rank's shared host staging buffer.
+        query_tokens = torch.tensor(
+            [token for _dp, _rid, _slot, anchor_id, _pos in active_entries
+             for token in (anchor_id, *([DSPARK_NOISE_TOKEN_ID] * (DSPARK_SPEC_TOKENS - 1)))],
+            dtype=torch.int64,
+        )
+        embeddings = self.weights.lookup_drafter_embed(query_tokens).float().view(
+            len(active_entries), DSPARK_SPEC_TOKENS, -1
+        )
+        for entry_index, (dp, _rid, state_slot, _anchor_id, anchor_pos) in enumerate(active_entries):
+            owner = dp * self.tp_size
+            peers = range(owner, owner + self.tp_size)
+            emb = embeddings[entry_index]
             query_positions, win_slots, win_indices = self.modules["utils"].draft_metadata(anchor_pos)
             cos = self._rope_cos_cpu[query_positions.long()]
             sin = self._rope_sin_cpu[query_positions.long()]
-
             for rank in peers:
                 host["x_hc"][rank, :DSPARK_SPEC_TOKENS].copy_(emb.unsqueeze(1).expand(-1, hc_mult, -1))
                 host["x_hc"][rank, DSPARK_SPEC_TOKENS:].zero_()
@@ -1009,7 +1150,6 @@ class A3DSparkEngine:
                     )
                 else:
                     host["logit_row_indices"][rank].fill_(-1)
-                cache_shards.append(self.cache_pools.draft_cache_slot_shard(rank, state_slot))
 
         draft_cache_stacked = StackedDeviceTensor(
             cache_shards,

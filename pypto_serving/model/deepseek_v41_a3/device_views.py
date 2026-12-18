@@ -13,6 +13,21 @@ from __future__ import annotations
 import math
 
 
+def await_all_results(handles) -> None:
+    """Wait for every non-None handle/future to finish, surfacing the first failure."""
+    first_error: BaseException | None = None
+    for handle in handles:
+        if handle is None:
+            continue
+        try:
+            handle.result()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def slice_device_tensor(allocation, *, shape: tuple[int, ...], dtype, byte_offset: int = 0):
     """Create a zero-copy typed DeviceTensor view into an existing device allocation."""
     from pypto.runtime import DeviceTensor

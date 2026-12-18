@@ -33,9 +33,10 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node, decode
+from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+                       NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
-from .service import ExecutionError, NodeUnavailable, Service
+from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
 
 
@@ -60,24 +61,29 @@ class PrefillCore(ReplicaEngineCore):
         # The scheduler accounts for pinned pages in the request's cache partition.
         pending = Counter(s.request.request_id for _, output in self._batch_queue
                           for s in output.scheduled_requests)
+        held_with_inflight_chunk = self.scheduler.held_with_inflight_chunk
+        held_with_inflight_chunk.clear()
         for request in self.scheduler.running:
             request_id = request.request_id
             entry = self.service.requests.get(request_id)
             queue = self.service.chunks.get(request_id)
-            request.scheduling_held = not (
-                entry is not None and not entry.cancelled and entry.error is None
-                and queue is not None and queue.qsize() + pending[request_id] < queue.maxsize)
+            active = entry is not None and not entry.cancelled and entry.error is None and queue is not None
+            request.scheduling_held = not active or queue.qsize() + pending[request_id] >= queue.maxsize
+            if active and request.scheduling_held and pending[request_id]:
+                held_with_inflight_chunk.add(request_id)
         dispatched = super()._try_dispatch_step()
         if dispatched:
             self.scheduler.prepare_after_dispatch()
         return dispatched
 
-    def _process_step_output(self, output, tokens, drafts=None):
+    def _process_step_output(self, output, tokens, drafts=None, *, defer_publish=False):
         # Transfer the dispatch snapshot before generic reconciliation releases
         # it: a later chunk may already have rebound the live rolling pages.
         try:
             with self.publish(output, tokens):
-                super()._process_step_output(output, tokens, drafts)
+                super()._process_step_output(
+                    output, tokens, drafts, defer_publish=defer_publish
+                )
         except BaseException:
             for scheduled in output.scheduled_requests:
                 self.scheduler.discard_scheduled_request(scheduled)
@@ -115,6 +121,7 @@ class Server(ServingServer):
     def _register_exception_handlers(self):
         super()._register_exception_handlers()
         self.app.add_exception_handler(NodeUnavailable, self.unavailable)
+        self.app.add_exception_handler(RequestCancelled, self.cancelled)
         self.app.add_exception_handler(ExecutionError, self.execution_error)
         self.app.add_exception_handler(CapacityExhausted, self.capacity_exhausted)
 
@@ -127,7 +134,11 @@ class Server(ServingServer):
 
     @staticmethod
     async def unavailable(request, exc):
-        return JSONResponse(dict(object="error", code="pd_node_unavailable", message=str(exc)), status_code=503)
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=503)
+
+    @staticmethod
+    async def cancelled(request, exc):
+        return JSONResponse(dict(object="error", code=exc.code, message=str(exc)), status_code=499)
 
     @staticmethod
     async def execution_error(request, exc):
@@ -210,7 +221,7 @@ class Server(ServingServer):
             if entry.error is not None:
                 raise entry.error
             if entry.cancelled:
-                raise ValueError("request cancelled")
+                raise RequestCancelled("request cancelled")
             continuation = entry.continuation
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
@@ -235,7 +246,8 @@ class Server(ServingServer):
                 async for chunk in iterator:
                     yield chunk
         except Exception as exc:
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": "pd_execution_error"}}) + "\n\n"
+            kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
+            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
             yield "data: [DONE]\n\n"
 
 

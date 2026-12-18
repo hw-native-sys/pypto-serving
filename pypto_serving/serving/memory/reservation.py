@@ -97,6 +97,7 @@ class GroupedCacheReservations:
         prefix_hashes = prefix_block_hashes or {}
         if prefix_hashes and not shareable_group_names:
             raise ValueError("prefix hashes require explicit shareable cache groups")
+        load_tokens = prompt_tokens if self.manager.enable_dplb else None
 
         if reservation_id in self._group_reservations:
             raise ValueError("reservation identity is already in use")
@@ -125,6 +126,8 @@ class GroupedCacheReservations:
                     preferred_partition=preferred_partition,
                     partitions=partitions,
                     token_count=prompt_tokens if partitions is not None else None,
+                    load_tokens=load_tokens,
+                    allocation_tokens=load_tokens,
                 )
                 if prefix_hit_tokens:
                     # A cached page may otherwise have only this request as an
@@ -139,7 +142,9 @@ class GroupedCacheReservations:
                     owner = self.manager.select_group_partition(request_id, prompt_tokens, partitions=partitions)
                 if partitions is not None and owner not in partitions:
                     raise KVCacheCapacityError("no eligible group can hold the received prompt")
-                self.manager.ensure_group_blocks(request_id, prompt_tokens, partition=owner)
+                self.manager.ensure_group_blocks(
+                    request_id, prompt_tokens, partition=owner, load_tokens=load_tokens,
+                )
                 selected = self.manager.group_request_partition(request_id)
                 if selected is None:
                     raise RuntimeError("grouped reservation has no selected partition")

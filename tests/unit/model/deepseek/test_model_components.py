@@ -1558,13 +1558,11 @@ def test_deepseek_worker_registers_main_and_mtp_weights_for_inheritance(monkeypa
             *,
             config,
             persistent,
-            reset_persistent_windows,
             inherited_host_tensors,
         ):
             captured["compiled"] = compiled
             captured["config"] = config
             captured["persistent"] = persistent
-            captured["reset_persistent_windows"] = reset_persistent_windows
             captured["inherited"] = inherited_host_tensors
 
     monkeypatch.setattr("pypto.runtime.DistributedWorker", FakeDistributedWorker)
@@ -1592,7 +1590,6 @@ def test_deepseek_worker_registers_main_and_mtp_weights_for_inheritance(monkeypa
     assert captured["compiled"] == [compiled_program]
     assert captured["config"] is runner._l3_run_config
     assert captured["persistent"] is True
-    assert captured["reset_persistent_windows"] is False
     assert captured["inherited"] == [main_weight, mtp_weight]
 
 

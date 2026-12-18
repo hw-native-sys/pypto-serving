@@ -15,17 +15,21 @@ import dataclasses
 import importlib.util
 import json
 import logging
+import math
 import os
+import re
 import time
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from pypto_serving.config.types import GenerateConfig
+from pypto_serving.model.deepseek_v41.encoding import parse_thinking_option
 from pypto_serving.model.model_family import read_model_config
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, TokenOutput
 from pypto_serving.serving.reasoning import OutputParserSpec, ToolCallDelta, supports_tool_calls
+from pypto_serving.serving.sampling.capabilities import sampling_capabilities
 from pypto_serving.tools.profile import (
     get_profiler,
     merge_profile,
@@ -41,28 +45,227 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 
 try:
     from fastapi import FastAPI
+    from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse, Response, StreamingResponse
-    from pydantic import BaseModel, Field, model_serializer, model_validator
+    from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 except ImportError as e:
     raise ImportError(
         "Serving requires fastapi and pydantic. Install with: pip install fastapi uvicorn sse-starlette pydantic"
     ) from e
 
 
+_V41_STR_EFFORTS = frozenset({"none", "low", "high", "max"})
+_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_JSON_SCHEMA_RF_KEYS = frozenset({"name", "schema", "description", "strict"})
+
+
+def _validate_response_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate OpenAI response_format; return None for unconstrained text."""
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict) or not isinstance(response_format.get("type"), str):
+        raise ValueError("response_format must be an object with a string 'type' field")
+    rf_type = response_format["type"]
+    if rf_type == "text":
+        if set(response_format) != {"type"}:
+            raise ValueError("response_format type 'text' does not accept extra fields")
+        return None
+    if rf_type == "json_object":
+        if set(response_format) != {"type"}:
+            raise ValueError("response_format type 'json_object' does not accept extra fields")
+        return {"type": "json_object"}
+    if rf_type == "json_schema":
+        if set(response_format) != {"type", "json_schema"}:
+            raise ValueError("response_format type 'json_schema' requires only 'type' and 'json_schema'")
+        js = response_format["json_schema"]
+        if not isinstance(js, dict):
+            raise ValueError("response_format.json_schema must be an object")
+        unknown = set(js) - _JSON_SCHEMA_RF_KEYS
+        if unknown:
+            raise ValueError(f"unsupported response_format.json_schema fields: {sorted(unknown)}")
+        name = js.get("name")
+        if not isinstance(name, str) or _SCHEMA_NAME_RE.fullmatch(name) is None:
+            raise ValueError("response_format.json_schema.name must match ^[A-Za-z0-9_-]{1,64}$")
+        schema = js.get("schema")
+        if not isinstance(schema, dict) or not schema:
+            raise ValueError("response_format.json_schema.schema must be a non-empty JSON schema object")
+        try:
+            json.dumps(schema, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid response_format.json_schema.schema: {exc}") from exc
+        if "description" in js and js["description"] is not None and not isinstance(js["description"], str):
+            raise ValueError("response_format.json_schema.description must be a string")
+        if "strict" in js and js["strict"] is not None and type(js["strict"]) is not bool:
+            raise ValueError("response_format.json_schema.strict must be a boolean")
+        return {"type": "json_schema", "json_schema": dict(js)}
+    raise ValueError(
+        f"unsupported response_format type {rf_type!r}; supported types are text, json_object, json_schema"
+    )
+
+
+_NON_BOOL_NUMERIC_FIELDS = (
+    "max_tokens",
+    "max_completion_tokens",
+    "min_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "reasoning_effort",
+    "n",
+    "best_of",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_logprobs",
+)
+
+
+def _reject_bool_numeric_inputs(values: Any) -> Any:
+    if isinstance(values, dict):
+        for name in _NON_BOOL_NUMERIC_FIELDS:
+            if name in values and type(values[name]) is bool:
+                raise ValueError(f"{name} must not be a boolean")
+    return values
+
+
+def _is_strict_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_stop_value(stop: str | list[str] | None) -> None:
+    if stop is None:
+        return
+    if isinstance(stop, str):
+        if not stop:
+            raise ValueError("stop sequence must be a non-empty string")
+        return
+    if any(not isinstance(item, str) or not item for item in stop):
+        raise ValueError("stop sequences must be non-empty strings")
+
+
+def _validate_sampling_fields(request: Any) -> None:
+    if request.temperature is not None:
+        if not _is_finite_number(request.temperature) or request.temperature < 0.0:
+            raise ValueError("temperature must be a finite number >= 0")
+    if request.top_p is not None:
+        if not _is_finite_number(request.top_p) or not (0.0 < request.top_p <= 1.0):
+            raise ValueError("top_p must be a finite number in (0, 1]")
+    if request.top_k is not None:
+        if not _is_strict_int(request.top_k) or request.top_k <= 0:
+            raise ValueError("top_k must be a positive integer or null")
+    if request.seed is not None:
+        if not _is_strict_int(request.seed) or request.seed < 0:
+            raise ValueError("seed must be a non-negative integer or null")
+    _validate_stop_value(request.stop)
+
+
+def _validate_unsupported_common_fields(request: Any) -> None:
+    if request.n is not None and (not _is_strict_int(request.n) or request.n != 1):
+        raise ValueError("n must be 1; multiple completions are not supported")
+    if request.presence_penalty is not None:
+        if not _is_finite_number(request.presence_penalty):
+            raise ValueError("presence_penalty must be a finite number")
+        if request.presence_penalty != 0.0:
+            raise ValueError("presence_penalty is not supported")
+    if request.frequency_penalty is not None:
+        if not _is_finite_number(request.frequency_penalty):
+            raise ValueError("frequency_penalty must be a finite number")
+        if request.frequency_penalty != 0.0:
+            raise ValueError("frequency_penalty is not supported")
+    if request.logit_bias is not None and len(request.logit_bias) > 0:
+        raise ValueError("logit_bias is not supported")
+    if request.stream_options is not None and not request.stream:
+        raise ValueError("stream_options is only allowed when stream=True")
+
+
+def _normalize_message_content(content: str | list[dict[str, Any]] | None, *, allow_none: bool) -> str | None:
+    if content is None:
+        if allow_none:
+            return None
+        raise ValueError("message content must be text, or null for an assistant tool call")
+    if isinstance(content, str):
+        return content
+    if not content:
+        if allow_none:
+            return None
+        raise ValueError("message content array must not be empty")
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            raise ValueError("message content blocks must be objects")
+        block_type = block.get("type")
+        if block_type != "text":
+            raise ValueError(
+                f"unsupported content block type {block_type!r}; only pure-text content blocks are supported"
+            )
+        text = block.get("text")
+        if not isinstance(text, str):
+            raise ValueError("text content blocks require a string 'text' field")
+        parts.append(text)
+    return "\n\n".join(parts)
+
+
 # --- Request/Response Models ---
 
+
+class StreamOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    include_usage: bool = False
+
+
 class CompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str = ""
     prompt: str = ""
     # Sampling fields are optional: omitted fields fall back to the server's
     # default GenerateConfig (from --generate-config, else GenerateConfig()).
     max_tokens: int | None = None
+    min_tokens: int | None = None
+    ignore_eos: bool | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
     seed: int | None = None
-    stop: list[str] | None = None
+    stop: str | list[str] | None = None
     stream: bool = False
+    stream_options: StreamOptions | None = None
+    n: int | None = None
+    best_of: int | None = None
+    echo: bool | None = None
+    logprobs: int | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    logit_bias: dict[str, float] | None = None
+    user: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, values: Any) -> Any:
+        return _reject_bool_numeric_inputs(values)
+
+    @model_validator(mode="after")
+    def _validate_completion_request(self) -> CompletionRequest:
+        if self.max_tokens is not None and (not _is_strict_int(self.max_tokens) or self.max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer")
+        if self.min_tokens is not None and (not _is_strict_int(self.min_tokens) or self.min_tokens < 0):
+            raise ValueError("min_tokens must be a non-negative integer")
+        if self.max_tokens is not None and self.min_tokens is not None and self.min_tokens > self.max_tokens:
+            raise ValueError(f"min_tokens {self.min_tokens} exceeds max_tokens {self.max_tokens}")
+        _validate_sampling_fields(self)
+        _validate_unsupported_common_fields(self)
+        if self.best_of is not None and (not _is_strict_int(self.best_of) or self.best_of != 1):
+            raise ValueError("best_of must be 1; multiple candidates are not supported")
+        if self.echo:
+            raise ValueError("echo is not supported")
+        if self.logprobs is not None:
+            raise ValueError("logprobs is not supported")
+        return self
 
 
 class FunctionDefinition(BaseModel):
@@ -89,16 +292,25 @@ class ToolCall(BaseModel):
 
 
 class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: str
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
+    name: str | None = None
     reasoning: str | None = None
+    reasoning_content: str | None = None
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
+    # OpenAI SDK response round-trip compatibility fields (accepted when null/empty).
+    refusal: str | None = None
+    audio: dict[str, Any] | None = None
+    function_call: dict[str, Any] | None = None
+    annotations: list[Any] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        for key in ("tool_calls", "tool_call_id"):
+        for key in ("tool_calls", "tool_call_id", "name", "refusal", "audio", "function_call", "annotations"):
             if not data.get(key):
                 data.pop(key, None)
         return data
@@ -127,31 +339,67 @@ class ChatDelta(ChatMessage):
 
 
 class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str = ""
     messages: list[ChatMessage]
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
-    min_tokens: int | None = Field(default=None, ge=0)
+    min_tokens: int | None = None
     ignore_eos: bool | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
     seed: int | None = None
-    stop: list[str] | None = None
+    stop: str | list[str] | None = None
     stream: bool = False
-    reasoning_effort: ReasoningEffort | None = None
+    stream_options: StreamOptions | None = None
+    thinking: bool | dict[str, Any] | None = None
+    reasoning_effort: ReasoningEffort | int | None = None
     chat_template_kwargs: dict | None = None
     include_reasoning: bool = True
     tools: list[ChatTool] | None = None
     tool_choice: str | dict | None = None
     parallel_tool_calls: bool = True
+    response_format: dict[str, Any] | None = None
+    n: int | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
+    logit_bias: dict[str, float] | None = None
+    user: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, values: Any) -> Any:
+        return _reject_bool_numeric_inputs(values)
 
     @model_validator(mode="after")
     def _validate_selected_token_limit(self) -> ChatCompletionRequest:
         field = "max_completion_tokens" if self.max_completion_tokens is not None else "max_tokens"
         limit = self.max_completion_tokens if self.max_completion_tokens is not None else self.max_tokens
-        if limit is not None and limit <= 0:
+        if limit is not None and (not _is_strict_int(limit) or limit <= 0):
             raise ValueError(f"{field} must be a positive integer")
+        if self.min_tokens is not None and (not _is_strict_int(self.min_tokens) or self.min_tokens < 0):
+            raise ValueError("min_tokens must be a non-negative integer")
+        if limit is not None and self.min_tokens is not None and self.min_tokens > limit:
+            raise ValueError(f"min_tokens {self.min_tokens} exceeds {field} {limit}")
+        _validate_sampling_fields(self)
+        _validate_unsupported_common_fields(self)
+        if self.logprobs:
+            raise ValueError("logprobs is not supported")
+        if self.top_logprobs is not None:
+            raise ValueError("top_logprobs is not supported")
+        if self.thinking is not None:
+            parse_thinking_option(self.thinking, field_name="thinking")
+        if self.reasoning_effort is not None:
+            if isinstance(self.reasoning_effort, bool):
+                raise ValueError("reasoning_effort must not be a boolean")
+            if isinstance(self.reasoning_effort, int) and not (1 <= self.reasoning_effort <= 100):
+                raise ValueError("numeric reasoning_effort must be an integer in [1, 100]")
+        if self.response_format is not None:
+            _validate_response_format(self.response_format)
         return self
 
 
@@ -214,14 +462,38 @@ class ServingServer:
         self._register_routes()
 
     def _register_exception_handlers(self) -> None:
-        # Surface scheduler/engine rejections (e.g. a prompt longer than
-        # max_seq_len) as a clean HTTP 400 instead of an unhandled 500.
+        # Surface request validation and scheduler/engine rejections as a clean
+        # OpenAI-compatible HTTP 400 JSON error before any SSE headers start.
         @self.app.exception_handler(ValueError)
         async def _value_error_handler(request, exc: ValueError) -> JSONResponse:  # noqa: ANN001
-            return JSONResponse(
-                status_code=400,
-                content={"object": "error", "message": str(exc)},
-            )
+            return self._error_response(str(exc), status_code=400)
+
+        @self.app.exception_handler(RequestValidationError)
+        async def _validation_error_handler(
+            request, exc: RequestValidationError,  # noqa: ANN001
+        ) -> JSONResponse:
+            errors = exc.errors()
+            if errors:
+                first = errors[0]
+                loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+                msg = first.get("msg", "invalid request")
+                message = f"{loc}: {msg}" if loc else msg
+            else:
+                message = str(exc)
+            return self._error_response(message, status_code=400)
+
+    @staticmethod
+    def _error_response(
+        message: str, *, status_code: int = 400, error_type: str = "invalid_request_error",
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "object": "error",
+                "message": message,
+                "error": {"message": message, "type": error_type, "code": status_code},
+            },
+        )
 
     def _register_routes(self) -> None:
         self.app.add_api_route("/health", self._health, methods=["GET"])
@@ -310,7 +582,12 @@ class ServingServer:
         provided = request.model_fields_set
 
         if "stop" in provided:
-            stop = tuple(request.stop) if request.stop else ()
+            if request.stop is None:
+                stop = ()
+            elif isinstance(request.stop, str):
+                stop = (request.stop,)
+            else:
+                stop = tuple(request.stop)
         else:
             stop = defaults.stop
 
@@ -325,31 +602,41 @@ class ServingServer:
 
         min_tokens = (
             request.min_tokens
-            if isinstance(request, ChatCompletionRequest) and request.min_tokens is not None
+            if request.min_tokens is not None
             else defaults.min_tokens
         )
         config = GenerateConfig(
             max_new_tokens=max_new_tokens,
             min_tokens=min_tokens,
             temperature=request.temperature
-            if "temperature" in provided
+            if "temperature" in provided and request.temperature is not None
             else defaults.temperature,
-            top_p=request.top_p if "top_p" in provided else defaults.top_p,
+            top_p=request.top_p
+            if "top_p" in provided and request.top_p is not None
+            else defaults.top_p,
             top_k=request.top_k if "top_k" in provided else defaults.top_k,
             seed=request.seed if "seed" in provided else defaults.seed,
             stop=stop,
             stream=request.stream if "stream" in provided else defaults.stream,
             ignore_eos=(
                 request.ignore_eos
-                if isinstance(request, ChatCompletionRequest) and request.ignore_eos is not None
+                if request.ignore_eos is not None
                 else defaults.ignore_eos
             ),
         )
         return config
 
     def prepare_completion(self, request):
-        config = dataclasses.replace(self._resolve_generate_config(request), ignore_eos=True)
+        config = self._resolve_generate_config(request)
+        if request.ignore_eos is None:
+            config = dataclasses.replace(config, ignore_eos=True)
         return request.prompt, config
+
+    @staticmethod
+    def _stream_include_usage(request: CompletionRequest | ChatCompletionRequest) -> bool:
+        # Preserve terminal usage emission when stream_options is omitted so
+        # benchmark clients work by default, while honoring explicit include_usage.
+        return True if request.stream_options is None else request.stream_options.include_usage
 
     async def _completions(self, request: CompletionRequest) -> StreamingResponse | JSONResponse:
         request_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -364,7 +651,13 @@ class ServingServer:
         ):
             if request.stream:
                 return StreamingResponse(
-                    self._stream_completion(request_id, request.prompt, config, request.model or self.model_id),
+                    self._stream_completion(
+                        request_id,
+                        request.prompt,
+                        config,
+                        request.model or self.model_id,
+                        include_usage=self._stream_include_usage(request),
+                    ),
                     media_type="text/event-stream",
                 )
 
@@ -400,7 +693,9 @@ class ServingServer:
             request.messages,
             request.chat_template_kwargs,
             reasoning_effort=request.reasoning_effort,
+            thinking=request.thinking,
             tools=request.tools,
+            response_format=request.response_format,
         )
         config = self._resolve_generate_config(request)
 
@@ -427,6 +722,7 @@ class ServingServer:
                         output_parser_spec=output_parser_spec,
                         constraint_spec=constraint_spec,
                         parallel_tool_calls=request.parallel_tool_calls,
+                        include_usage=self._stream_include_usage(request),
                     ),
                     media_type="text/event-stream",
                 )
@@ -456,6 +752,7 @@ class ServingServer:
                         total_tokens=output.prompt_tokens + output.completion_tokens,
                     )
 
+            reasoning_value = full_reasoning or None
             response = ChatCompletionResponse(
                 id=request_id,
                 object="chat.completion",
@@ -465,7 +762,8 @@ class ServingServer:
                     message=ChatMessage(
                         role="assistant",
                         content=full_text or (None if tool_calls else ""),
-                        reasoning=full_reasoning or None,
+                        reasoning=reasoning_value,
+                        reasoning_content=reasoning_value,
                         tool_calls=[
                             ToolCall(id=call.id, function=FunctionCall(name=call.name, arguments=call.arguments))
                             for call in tool_calls
@@ -478,7 +776,13 @@ class ServingServer:
             return JSONResponse(response.model_dump())
 
     async def _stream_completion(
-        self, request_id: str, prompt: str, config: GenerateConfig, model: str
+        self,
+        request_id: str,
+        prompt: str,
+        config: GenerateConfig,
+        model: str,
+        *,
+        include_usage: bool = True,
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
@@ -501,20 +805,21 @@ class ServingServer:
                 if output.finished:
                     if chunk_times is not None:
                         logger.info("[decode-stream] request_id=%s chunk_times_ns=%s", request_id, chunk_times)
-                    # Terminal usage chunk (OpenAI stream_options.include_usage
-                    # shape): empty choices, authoritative counts from the engine.
-                    usage_chunk = CompletionResponse(
-                        id=request_id,
-                        created=int(time.time()),
-                        model=model,
-                        choices=[],
-                        usage=ResponseUsage(
-                            prompt_tokens=output.prompt_tokens,
-                            completion_tokens=output.completion_tokens,
-                            total_tokens=output.prompt_tokens + output.completion_tokens,
-                        ),
-                    )
-                    yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
+                    if include_usage:
+                        # Terminal usage chunk (OpenAI stream_options.include_usage
+                        # shape): empty choices, authoritative counts from the engine.
+                        usage_chunk = CompletionResponse(
+                            id=request_id,
+                            created=int(time.time()),
+                            model=model,
+                            choices=[],
+                            usage=ResponseUsage(
+                                prompt_tokens=output.prompt_tokens,
+                                completion_tokens=output.completion_tokens,
+                                total_tokens=output.prompt_tokens + output.completion_tokens,
+                            ),
+                        )
+                        yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
 
                     profile_instant(
                         "http.stream_completion.finished",
@@ -534,6 +839,7 @@ class ServingServer:
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
         parallel_tool_calls: bool = True,
+        include_usage: bool = True,
     ):
         # Once SSE headers have been sent, request-local parser failures must be
         # reported in the stream. Cancellation still propagates to engine cleanup.
@@ -541,6 +847,7 @@ class ServingServer:
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
             parallel_tool_calls=parallel_tool_calls,
+            include_usage=include_usage,
         )
         try:
             async with contextlib.aclosing(chunks):
@@ -561,6 +868,7 @@ class ServingServer:
         output_parser_spec: OutputParserSpec | None,
         constraint_spec: ConstraintSpec | None,
         parallel_tool_calls: bool,
+        include_usage: bool = True,
     ):
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
@@ -587,6 +895,7 @@ class ServingServer:
                         self._tool_delta(item) for item in output.tool_call_deltas
                         if parallel_tool_calls or item.index == 0
                     ]
+                    reasoning_value = reasoning_delta or None
 
                     chunk = ChatCompletionResponse(
                         id=request_id,
@@ -597,7 +906,8 @@ class ServingServer:
                             delta=ChatDelta(
                                 role="assistant",
                                 content=delta or (None if tool_deltas else ""),
-                                reasoning=reasoning_delta or None,
+                                reasoning=reasoning_value,
+                                reasoning_content=reasoning_value,
                                 tool_calls=tool_deltas or None,
                             ),
                             finish_reason=finish_reason,
@@ -606,19 +916,20 @@ class ServingServer:
                     yield f"data: {json.dumps(chunk.model_dump())}\n\n"
 
                     if output.finished:
-                        usage_chunk = ChatCompletionResponse(
-                            id=request_id,
-                            object="chat.completion.chunk",
-                            created=int(time.time()),
-                            model=model,
-                            choices=[],
-                            usage=ResponseUsage(
-                                prompt_tokens=output.prompt_tokens,
-                                completion_tokens=output.completion_tokens,
-                                total_tokens=output.prompt_tokens + output.completion_tokens,
-                            ),
-                        )
-                        yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
+                        if include_usage:
+                            usage_chunk = ChatCompletionResponse(
+                                id=request_id,
+                                object="chat.completion.chunk",
+                                created=int(time.time()),
+                                model=model,
+                                choices=[],
+                                usage=ResponseUsage(
+                                    prompt_tokens=output.prompt_tokens,
+                                    completion_tokens=output.completion_tokens,
+                                    total_tokens=output.prompt_tokens + output.completion_tokens,
+                                ),
+                            )
+                            yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
                         profile_instant(
                             "http.stream_chat.finished",
                             cat="request",
@@ -648,8 +959,10 @@ class ServingServer:
         messages: list[ChatMessage],
         chat_template_kwargs: dict | None = None,
         *,
-        reasoning_effort: str | None = None,
+        reasoning_effort: str | int | None = None,
+        thinking: bool | dict[str, Any] | None = None,
         tools: list[ChatTool] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> str:
         """Apply the model's official chat template, forwarding chat_template_kwargs.
 
@@ -657,39 +970,179 @@ class ServingServer:
         passed straight through to ``apply_chat_template``, mirroring vLLM so clients
         control thinking mode per request.
         """
-        hf_messages = [m.model_dump(exclude_none=True) for m in messages]
-        for original, message in zip(messages, hf_messages):
-            message["content"] = original.content
+        hf_messages: list[dict[str, Any]] = []
+        for original in messages:
+            message = original.model_dump(exclude_none=True)
+            for ignored in ("refusal", "audio", "function_call", "annotations"):
+                message.pop(ignored, None)
+            allow_none = original.role == "assistant" and bool(original.tool_calls)
+            message["content"] = _normalize_message_content(original.content, allow_none=allow_none)
+            reasoning_text = (
+                original.reasoning_content
+                if original.reasoning_content is not None
+                else original.reasoning
+            )
+            message.pop("reasoning", None)
+            message.pop("reasoning_content", None)
+            if reasoning_text is not None:
+                message["reasoning_content"] = reasoning_text
+            hf_messages.append(message)
         kwargs: dict = {"tokenize": False, "add_generation_prompt": True}
-        kwargs.update(self._chat_kwargs(chat_template_kwargs, reasoning_effort))
+        resolved_kwargs, _ = self._resolve_chat_kwargs(
+            chat_template_kwargs, reasoning_effort, thinking,
+        )
+        kwargs.update(resolved_kwargs)
         if tools:
             kwargs["tools"] = [tool.model_dump(exclude_none=True) for tool in tools]
+        parser_id = getattr(self.engine.tokenizer, "output_parser_id", None)
+        normalized_rf = _validate_response_format(response_format)
+        if normalized_rf is not None and parser_id == "deepseek_v41":
+            kwargs["response_format"] = normalized_rf
         kwargs["tokenize"] = False
         kwargs["add_generation_prompt"] = True
         return self.engine.tokenizer.apply_chat_template(hf_messages, **kwargs)
 
-    def _chat_kwargs(self, chat_template_kwargs: dict | None, reasoning_effort: str | None) -> dict:
+    @staticmethod
+    def _validate_v41_effort(effort: object, *, allow_none_str: bool = True) -> None:
+        if _is_strict_int(effort) and 1 <= effort <= 100:
+            return
+        allowed = _V41_STR_EFFORTS if allow_none_str else (_V41_STR_EFFORTS - {"none"})
+        if isinstance(effort, str) and effort in allowed:
+            return
+        expected = "none/low/high/max" if allow_none_str else "low/high/max"
+        raise ValueError(f"V4.1 reasoning_effort must be {expected} or an integer in [1, 100]")
+
+    def _resolve_chat_kwargs(
+        self,
+        chat_template_kwargs: dict | None,
+        reasoning_effort: str | int | None,
+        thinking: bool | dict[str, Any] | None = None,
+    ) -> tuple[dict, bool]:
+        top_thinking = None if thinking is None else parse_thinking_option(thinking, field_name="thinking")
+        if top_thinking is False and reasoning_effort is not None and reasoning_effort != "none":
+            raise ValueError("thinking=False conflicts with non-none reasoning_effort")
+        if top_thinking is True and reasoning_effort == "none":
+            raise ValueError("thinking=True conflicts with reasoning_effort='none'")
+
         kwargs = dict(chat_template_kwargs or {})
-        deepseek_v4 = getattr(self.engine.tokenizer, "output_parser_id", None) == "deepseek_v4"
+        parser_id = getattr(self.engine.tokenizer, "output_parser_id", None)
+
+        if parser_id == "deepseek_v41":
+            if reasoning_effort is not None:
+                self._validate_v41_effort(reasoning_effort, allow_none_str=True)
+            if top_thinking is not None or reasoning_effort is not None:
+                for key in ("thinking", "enable_thinking", "thinking_mode"):
+                    kwargs.pop(key, None)
+                if top_thinking is False or reasoning_effort == "none":
+                    kwargs.pop("reasoning_effort", None)
+                    kwargs["thinking_mode"] = "chat"
+                    return kwargs, False
+                kwargs["thinking_mode"] = "thinking"
+                if reasoning_effort is not None:
+                    kwargs["reasoning_effort"] = reasoning_effort
+                elif kwargs.get("reasoning_effort") == "none":
+                    kwargs.pop("reasoning_effort", None)
+                elif kwargs.get("reasoning_effort") is not None:
+                    self._validate_v41_effort(kwargs["reasoning_effort"], allow_none_str=False)
+                return kwargs, True
+
+            flags: list[bool] = []
+            if "thinking" in kwargs and kwargs["thinking"] is not None:
+                flags.append(parse_thinking_option(kwargs["thinking"], field_name="chat_template_kwargs.thinking"))
+            if "enable_thinking" in kwargs:
+                if type(kwargs["enable_thinking"]) is not bool:
+                    raise ValueError("V4.1 enable_thinking must be bool")
+                flags.append(kwargs["enable_thinking"])
+            if len(set(flags)) > 1:
+                raise ValueError("thinking and enable_thinking must agree")
+            if "thinking_mode" in kwargs and kwargs["thinking_mode"] is not None:
+                mode = kwargs["thinking_mode"]
+                if mode not in ("chat", "thinking"):
+                    raise ValueError("thinking_mode must be chat/thinking")
+                if flags and (mode == "thinking") != flags[0]:
+                    raise ValueError("thinking_mode conflicts with the supplied thinking flag")
+                flags.append(mode == "thinking")
+            kw_effort = kwargs.get("reasoning_effort")
+            if kw_effort == "none":
+                if flags and flags[0]:
+                    raise ValueError("reasoning_effort='none' conflicts with enabled thinking")
+                return kwargs, False
+            if kw_effort is not None:
+                self._validate_v41_effort(kw_effort, allow_none_str=False)
+                if flags and not flags[0]:
+                    raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
+                return kwargs, True
+            return kwargs, bool(flags and flags[0])
+
+        if isinstance(reasoning_effort, int):
+            raise ValueError("numeric reasoning_effort is supported only for DeepSeek V4.1")
+
+        deepseek_v4 = parser_id == "deepseek_v4"
         if deepseek_v4:
             # The V4 template only uses the boolean thinking flags.
             kwargs.pop("thinking_mode", None)
+            if top_thinking is False or reasoning_effort == "none":
+                kwargs["enable_thinking"] = False
+                kwargs["thinking"] = False
+                kwargs["reasoning_effort"] = "none"
+                return kwargs, False
+            if top_thinking is True:
+                kwargs["enable_thinking"] = True
+                kwargs["thinking"] = True
+                eff = reasoning_effort if reasoning_effort is not None else kwargs.get("reasoning_effort")
+                kwargs["reasoning_effort"] = eff if isinstance(eff, str) and eff != "none" else "high"
+                return kwargs, True
             if reasoning_effort is None:
                 template_effort = kwargs.get("reasoning_effort")
                 reasoning_effort = template_effort if isinstance(template_effort, str) else "high"
-        if reasoning_effort is not None:
             if reasoning_effort == "none":
                 kwargs["enable_thinking"] = False
                 kwargs["thinking"] = False
-            elif not deepseek_v4 or "thinking" not in kwargs:
+            elif "thinking" not in kwargs:
                 kwargs.setdefault("enable_thinking", True)
             kwargs["reasoning_effort"] = reasoning_effort
+            resolved = bool(
+                kwargs.get("thinking", False) or kwargs.get("enable_thinking", False)
+            ) and kwargs.get("reasoning_effort") != "none"
+            return kwargs, resolved
+
+        if top_thinking is False or reasoning_effort == "none":
+            kwargs["enable_thinking"] = False
+            kwargs["thinking"] = False
+            if reasoning_effort is not None:
+                kwargs["reasoning_effort"] = reasoning_effort
+            return kwargs, False
+        if top_thinking is True or reasoning_effort is not None:
+            kwargs["enable_thinking"] = True
+            if top_thinking is True:
+                kwargs["thinking"] = True
+            if reasoning_effort is not None:
+                kwargs["reasoning_effort"] = reasoning_effort
+            return kwargs, True
+        resolved = bool(
+            kwargs.get("thinking", False)
+            or kwargs.get("enable_thinking", False)
+            or kwargs.get("thinking_mode") == "thinking"
+        ) and kwargs.get("reasoning_effort") != "none"
+        return kwargs, resolved
+
+    def _chat_kwargs(
+        self,
+        chat_template_kwargs: dict | None,
+        reasoning_effort: str | int | None,
+        thinking: bool | dict[str, Any] | None = None,
+    ) -> dict:
+        kwargs, _ = self._resolve_chat_kwargs(chat_template_kwargs, reasoning_effort, thinking)
         return kwargs
 
     @staticmethod
     def _validate_chat_request(request: ChatCompletionRequest) -> str | dict:
+        if not request.messages:
+            raise ValueError("messages must not be empty")
         if "tools" in (request.chat_template_kwargs or {}):
             raise ValueError("tools must be supplied as a top-level request field")
+        if "response_format" in (request.chat_template_kwargs or {}):
+            raise ValueError("response_format must be supplied as a top-level request field")
         choice = request.tool_choice
         if choice is None:
             choice = "auto" if request.tools else "none"
@@ -710,14 +1163,35 @@ class ServingServer:
             raise ValueError("enabled tool_choice requires non-empty tools")
         if len(set(names)) != len(names):
             raise ValueError("tool function names must be unique")
+        normalized_rf = _validate_response_format(request.response_format)
+        if normalized_rf is not None and choice != "none":
+            raise ValueError("response_format cannot be combined with enabled tools")
         for message in request.messages:
+            if message.audio is not None:
+                raise ValueError("message audio is not supported")
+            if message.function_call is not None:
+                raise ValueError("legacy function_call is not supported; use tool_calls")
+            if (message.reasoning is not None or message.reasoning_content is not None) and (
+                message.role != "assistant"
+            ):
+                raise ValueError("reasoning and reasoning_content are supported only on assistant messages")
+            if (
+                message.reasoning is not None
+                and message.reasoning_content is not None
+                and message.reasoning != message.reasoning_content
+            ):
+                raise ValueError("assistant message cannot specify conflicting reasoning and reasoning_content")
             calls = message.tool_calls or ()
             if calls and message.role != "assistant":
                 raise ValueError("only assistant messages can contain tool_calls")
-            if message.content is None and not (message.role == "assistant" and calls):
-                raise ValueError("message content must be text, or null for an assistant tool call")
+            _normalize_message_content(
+                message.content,
+                allow_none=(message.role == "assistant" and bool(calls)),
+            )
             if message.role == "tool" and not message.tool_call_id:
                 raise ValueError("tool messages require tool_call_id")
+            if message.role != "tool" and message.tool_call_id is not None:
+                raise ValueError("tool_call_id is supported only on tool messages")
             if len({call.id for call in calls}) != len(calls):
                 raise ValueError("assistant tool call IDs must be unique")
             for call in calls:
@@ -728,22 +1202,54 @@ class ServingServer:
     def _constraint_spec(
         self, request: ChatCompletionRequest, parser_spec: OutputParserSpec | None,
     ) -> ConstraintSpec | None:
-        """Enable structural generation only for vLLM-compatible tool-choice cases."""
+        """Enable structural generation for constrained tools and response_format."""
         choice = self._validate_chat_request(request)
-        if choice == "none" or (
-            choice == "auto" and not any(tool.function.strict for tool in request.tools or ())
-        ):
+        response_format = _validate_response_format(request.response_format)
+        parser_id = parser_spec.parser_id if parser_spec is not None else None
+        needs_tool_constraint = choice != "none" and (
+            choice != "auto"
+            or any(tool.function.strict for tool in request.tools or ())
+            or (parser_id == "deepseek_v41" and not request.parallel_tool_calls)
+        )
+        if response_format is None and not needs_tool_constraint:
             return None
-        if parser_spec is None or parser_spec.parser_id != "deepseek_v4":
+
+        if parser_spec is None or parser_id not in ("deepseek_v4", "deepseek_v41"):
             raise ValueError("the model has no DeepSeek V4 structural-tool format")
+
         engine_config = getattr(self.engine, "config", None)
-        if getattr(engine_config, "executor_cls", None) != "PyptoDeepSeekV4DSparkExecutor":
+        executor_cls = getattr(engine_config, "executor_cls", None)
+        runtime_cfg = getattr(engine_config, "runtime_config", None)
+        num_spec = getattr(runtime_cfg, "num_speculative_tokens", 0) or 0
+
+        if parser_id == "deepseek_v41":
+            if executor_cls not in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
+                raise ValueError(
+                    "constrained generation on DeepSeek V4.1 requires "
+                    "PyptoDeepSeekV41Executor or PyptoDeepSeekV41A3Executor"
+                )
+            caps = sampling_capabilities(executor_cls, num_spec)
+            if caps.constraint_mode == "none":
+                raise ValueError(
+                    "constrained generation on DeepSeek V4.1 currently requires K0 "
+                    "(num_speculative_tokens=0); K5 device grammar_mask is not yet available"
+                )
+        elif executor_cls != "PyptoDeepSeekV4DSparkExecutor":
             raise ValueError("constrained tool generation currently requires DeepSeek V4 DSpark")
+
         if importlib.util.find_spec("xgrammar") is None:
-            raise ValueError("xgrammar is required for constrained tool generation")
+            raise ValueError("xgrammar is required for constrained generation")
+
+        if response_format is not None:
+            return ConstraintSpec(
+                provider_id="xgrammar",
+                format_id=str(parser_id),
+                reasoning=parser_spec.initial_state == "reasoning",
+                response_format=response_format,
+            )
         return ConstraintSpec(
             provider_id="xgrammar",
-            format_id="deepseek_v4",
+            format_id=str(parser_id),
             tools=tuple(tool.model_dump(mode="json", exclude_none=True) for tool in request.tools or ()),
             tool_choice=choice,
             reasoning=parser_spec.initial_state == "reasoning",
@@ -755,12 +1261,19 @@ class ServingServer:
         async with self._constraint_preflight_lock:
             try:
                 await asyncio.to_thread(self._compile_constraint_for_preflight, spec, initial_tokens)
-            except (RuntimeError, ValueError) as exc:
-                raise ValueError(f"invalid tool constraint: {exc}") from exc
+            except (RuntimeError, ValueError, TypeError) as exc:
+                label = "response_format" if spec.response_format is not None else "tool"
+                raise ValueError(f"invalid {label} constraint: {exc}") from exc
 
     def _compile_constraint_for_preflight(self, spec: ConstraintSpec, initial_tokens=()) -> None:
         if self._constraint_preflight_provider is None:
-            model_vocab_size = int(read_model_config(self.engine.config.model_dir)["vocab_size"])
+            raw_config = read_model_config(self.engine.config.model_dir)
+            vocab = raw_config.get("vocab_size")
+            if vocab is None and isinstance(raw_config.get("text_config"), dict):
+                vocab = raw_config["text_config"].get("vocab_size")
+            if vocab is None:
+                raise ValueError("model config does not define vocab_size")
+            model_vocab_size = int(vocab)
             self._constraint_preflight_provider = XGrammarProvider(
                 self.engine.tokenizer, model_vocab_size
             )
@@ -788,11 +1301,11 @@ class ServingServer:
             return None
         if not parser_id:
             return None
-        kwargs = self._chat_kwargs(request.chat_template_kwargs, request.reasoning_effort)
-        thinking = bool(
-            kwargs.get("thinking", False) or kwargs.get("enable_thinking", False)
-            or kwargs.get("thinking_mode") == "thinking"
-        ) and kwargs.get("reasoning_effort") != "none"
+        _, thinking = self._resolve_chat_kwargs(
+            request.chat_template_kwargs,
+            request.reasoning_effort,
+            request.thinking,
+        )
         return OutputParserSpec(
             parser_id=str(parser_id),
             initial_state="reasoning" if thinking else "content",

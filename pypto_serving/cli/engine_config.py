@@ -57,6 +57,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
         max_requests_explicit=args.max_num_seqs is not None,
+        engram_storage=getattr(args, "engram_storage", "host"),
     )
     model = selected.configure(options)
     first_group = model.parallel.replica_device_groups[0]
@@ -75,14 +76,13 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         max_num_scheduled_tokens=model.runtime.max_num_batched_tokens,
         long_prefill_token_threshold=options.long_prefill_token_threshold,
         enable_prefix_cache=options.enable_prefix_caching and model.supports_prefix_cache,
+        enable_dplb=args.enable_dplb,
         enable_chunk_prefill=options.enable_chunked_prefill,
         async_scheduling=args.async_scheduling if model.supports_async_scheduling else False,
     )
 
 
 def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> RuntimeConfig:
-    if args.kv_ssd_bytes and args.pd_role:
-        raise ValueError("SSD offload requires ordinary serving")
     max_requests = args.max_num_seqs
     if max_requests is None:
         max_requests = selected.default_max_requests

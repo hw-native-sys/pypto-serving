@@ -315,11 +315,26 @@ runs:
           git init -q "$PYPTO_SRC"
           git -C "$PYPTO_SRC" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
         else
+          # Remove stale git lock files (e.g. shallow.lock, index.lock, config.lock)
+          # left behind if a previous job on this runner was cancelled mid-fetch.
+          find "$PYPTO_SRC/.git" -name '*.lock' -type f -delete
           git -C "$PYPTO_SRC" remote set-url origin "https://github.com/$PYPTO_REPOSITORY.git"
         fi
         pypto_commit="$PYPTO_REVISION"
         if [ "$PYPTO_REVISION" = HEAD ] || ! git -C "$PYPTO_SRC" cat-file -e "${PYPTO_REVISION}^{commit}" 2>/dev/null; then
-          retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION" || exit 1
+          if ! retry git -C "$PYPTO_SRC" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION"; then
+            echo "Cached pypto fetch failed — retrying in a fresh staging checkout"
+            staging="${PYPTO_SRC}.staging.$$"
+            rm -rf "$staging"
+            git init -q "$staging"
+            git -C "$staging" remote add origin "https://github.com/$PYPTO_REPOSITORY.git"
+            if ! retry git -C "$staging" -c http.version=HTTP/1.1 fetch --depth=1 origin "$PYPTO_REVISION"; then
+              rm -rf "$staging"
+              exit 1
+            fi
+            rm -rf "$PYPTO_SRC"
+            mv "$staging" "$PYPTO_SRC"
+          fi
           pypto_commit=FETCH_HEAD
         fi
         git -C "$PYPTO_SRC" reset --hard "$pypto_commit"
@@ -613,6 +628,40 @@ runs:
       shell: bash
       run: ccache -s || true
 
+    - name: Prepare A2/A3 RDMA headers for Simpler
+      if: ${{ inputs.runtime-platform == 'a2a3' }}
+      shell: bash
+      run: |
+        # Older explicit PyPTO refs predate the onboard RDMA provider.
+        cd "$PYPTO_SRC/runtime"
+        if [[ ! -f tools/ci/prepare_a2a3_rdma.sh ]]; then
+          exit 0
+        fi
+        bash tools/ci/prepare_a2a3_rdma.sh
+        source build/ci-rdma/env.sh
+
+        # Match PyPTO's rdma-core v44.0 headers without changing runner packages.
+        rdma_dir="$PWD/build/ci-rdma"
+        revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
+        digest=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
+        curl --fail --location --retry 3 --max-time 120 \
+          "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$revision" \
+          -o "$rdma_dir/rdma-core.tar.gz"
+        echo "$digest  $rdma_dir/rdma-core.tar.gz" | sha256sum -c -
+        mkdir -p "$rdma_dir/include"/{infiniband,rdma}
+        tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/infiniband" --strip-components=2 \
+          "rdma-core-$revision/libibverbs/"{verbs,verbs_api}.h
+        tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/rdma" --strip-components=3 \
+          "rdma-core-$revision/kernel-headers/rdma/"{ib_user_ioctl_verbs,ib_user_verbs}.h
+        mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
+
+        hcomm_revision="$(git -C "$rdma_dir/hcomm" rev-parse HEAD)"
+        {
+          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR"
+          printf 'CMAKE_INCLUDE_PATH=%s\n' "$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+          printf 'SIMPLER_RDMA_ID=%s\n' "$(printf '%s-%s' "$hcomm_revision" "$digest" | sha256sum | cut -c1-12)"
+        } >> "$GITHUB_ENV"
+
     - name: Build and install pypto and simpler
       # Reuses the pypto source synced by the resolve step above (same revision
       # the toolchain pins were read from).
@@ -769,6 +818,9 @@ runs:
               cann_id="$cann_id-$(sha256sum "$cann_info" | cut -c1-12)"
             fi
             simpler_rt="sim-onboard-$cann_id"
+          fi
+          if [ "$RUNTIME_PLATFORM" = "a2a3" ] && [ -n "${SIMPLER_RDMA_ID:-}" ]; then
+            simpler_rt="${simpler_rt}-rdma${SIMPLER_RDMA_ID}"
           fi
           _targets_id="$(printf '%s' "$runtime_targets" | tr ';' '_' | tr -cd 'A-Za-z0-9_.-')"
           simpler_rt="${simpler_rt}-t${_targets_id}"

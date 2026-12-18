@@ -50,6 +50,26 @@ jobs:
             printf 'CANN_ROOT=%s\n' "$parent" >> "$GITHUB_ENV"
           fi
 
+      - name: Check benchmark inputs
+        shell: bash
+        env:
+          AGENTX_OVERRIDE: ${{ vars.V41_DAILY_AGENTX }}
+          LONGBENCH_OVERRIDE: ${{ vars.V41_DAILY_LONGBENCH }}
+        run: |
+          agentx="${AGENTX_OVERRIDE:-${V41_DAILY_AGENTX:-/data/disk2/datasets/agentx/cc-traces-weka-062126/traces.jsonl}}"
+          longbench="${LONGBENCH_OVERRIDE:-${V41_DAILY_LONGBENCH:-}}"
+          for path in "$agentx" "$longbench"; do
+            if [[ ! -f "$path" || ! -r "$path" ]]; then
+              echo "::error::Configure readable V41_DAILY_AGENTX and V41_DAILY_LONGBENCH fixtures on the runner"
+              exit 1
+            fi
+          done
+          agentx="$(realpath -- "$agentx")"
+          if [ -n "$longbench" ]; then
+            longbench="$(realpath -- "$longbench")"
+          fi
+          printf 'V41_DAILY_AGENTX=%s\nV41_DAILY_LONGBENCH=%s\n' "$agentx" "$longbench" >> "$GITHUB_ENV"
+
       - name: Setup CI job
         uses: ./.github/actions/setup-ci-job
         with:
@@ -67,13 +87,25 @@ jobs:
           source "$GITHUB_WORKSPACE/v41-perf-checkout/activate.sh"
           checkout="$GITHUB_WORKSPACE/v41-perf-checkout"
           output="$checkout/daily-v41-results-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
+          cache_dir_raw="$CI_CACHE_ROOT/jit-v41-daily-$RUNNER_NAME-dp$DEVICE_COUNT/$pypto_commit"
+          # Precompile V4.1 L3 programs on CPU into the shared JIT cache before
+          # acquiring 8 A5 NPU cards so cold builds do not hold devices idle.
+          PYTHONPATH="$checkout:${PYTHONPATH:-}" \
+            PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
+            python -m pypto_serving.model.deepseek_v41.precompile \
+            --platform a5 --dp "$DEVICE_COUNT" --max-num-batched-tokens 1024 \
+            --num-speculative-tokens 3 --chip-runtime host_build_graph --skip-if-uncacheable
           printf -v checkout_q '%q' "$checkout"
           printf -v model_q '%q' "$PYPTO_DSV41_MODEL_DIR"
           printf -v output_q '%q' "$output"
           printf -v source_q '%q' "$PYPTO_SRC"
-          printf -v cache_q '%q' "$CI_CACHE_ROOT/jit-v41-daily-$RUNNER_NAME-dp$DEVICE_COUNT"
+          printf -v pto_isa_q '%q' "$PTO_ISA_ROOT"
+          printf -v ptoas_q '%q' "$PTOAS_ROOT"
+          printf -v cache_q '%q' "$cache_dir_raw"
           run_cmd="cd $checkout_q && source activate.sh"
-          run_cmd="$run_cmd && PYPTO_SRC=$source_q PYTHONPATH=$checkout_q:\${PYTHONPATH:-}"
+          run_cmd="$run_cmd && PYPTO_SRC=$source_q PTO_ISA_ROOT=$pto_isa_q PTOAS_ROOT=$ptoas_q"
+          run_cmd="$run_cmd PYTHONPATH=$checkout_q:\${PYTHONPATH:-}"
           run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=3600 PYPTO_LOG_LEVEL=error PYPTO_RUNTIME_LOG=error"
           run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_q"
           sidecar_var="PYPTO_V41_DAILY_DP${DEVICE_COUNT}_PREPACKED_WEIGHTS"
@@ -81,8 +113,10 @@ jobs:
             printf -v sidecar_q '%q' "${!sidecar_var}"
             run_cmd="$run_cmd $sidecar_var=$sidecar_q"
           fi
-          run_cmd="$run_cmd python scripts/daily_serving_perf.py --profile v41-a5 --expected-device-count $DEVICE_COUNT"
-          run_cmd="$run_cmd --model $model_q --output-dir $output_q --startup-timeout 5700"
+          printf -v agentx_q '%q' "$V41_DAILY_AGENTX"
+          printf -v longbench_q '%q' "$V41_DAILY_LONGBENCH"
+          run_cmd="$run_cmd python scripts/daily_v41_long.py --agentx $agentx_q --longbench $longbench_q"
+          run_cmd="$run_cmd --model $model_q --output-dir $output_q"
           # DT's fixed eight-card sequence includes cards outside the repository whitelist.
           task-submit --device auto --device-num "$DEVICE_COUNT" --ignore-whitelist \
             --timeout 6600 --max-time 9000 --run "$run_cmd"

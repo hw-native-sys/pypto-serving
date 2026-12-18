@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '17 18 * * *'  # 02:17 Asia/Shanghai (next day UTC), away from pypto-lib's morning run.
   workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        options: [all, qwen, dspark]
+        default: all
+        description: Performance suite
 
 permissions:
   contents: read
@@ -13,7 +19,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  qwen-performance:
+    if: inputs.suite != 'dspark'
+    runs-on: [self-hosted, linux, arm64, npu]
+    timeout-minutes: 240
+    env:
+      PTOAS_ROOT: ${{ github.workspace }}/qwen-checkout/ptoas-bin
+      PTO_ISA_ROOT: ${{ github.workspace }}/qwen-checkout/pto-isa
+      CMAKE_BUILD_PARALLEL_LEVEL: 16
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 30G
+      CCACHE_UMASK: '000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          clean: false
+          persist-credentials: false
+
+      - name: Check Qwen3-14B checkpoint
+        run: test -f "${PYPTO_QWEN3_MODEL_DIR:?Missing Qwen checkpoint}/config.json"
+
+      - uses: ./.github/actions/setup-ci-job
+        with:
+          checkout-path: qwen-checkout
+          needs-device: 'true'
+          runtime-platform: a2a3
+          toolchain: bundle
+          build-namespace: pypto-serving-qwen-daily
+          pip-cache-name: pip-pypto-serving-qwen-daily
+
+      - name: Measure Qwen Program TMR and HBG on the same device
+        id: benchmark
+        env:
+          LIMITS: ${{ vars.QWEN_PROGRAM_TPOT_LIMITS_MS }}
+        run: |
+          cd "$GITHUB_WORKSPACE/qwen-checkout"
+          source activate.sh
+          printf -v checkout '%q' "$PWD"
+          printf -v model '%q' "$PYPTO_QWEN3_MODEL_DIR"
+          printf -v limits '%q' "$LIMITS"
+          printf -v source_q '%q' "$PYPTO_SRC"
+          run_cmd="cd $checkout && source activate.sh"
+          run_cmd+=' && PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" PYPTO_LIB_ROOT="$PWD/pypto-lib"'
+          run_cmd+=" PYPTO_SRC=$source_q PYPTO_LOG_LEVEL=error PYPTO_RUNTIME_LOG=error"
+          run_cmd+=" python scripts/daily_qwen_perf.py --model $model --limits $limits"
+          run_cmd+=" --output-dir qwen-results-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          task-submit --device auto --device-num 1 --timeout 0 --max-time 7200 --run "$run_cmd"
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: qwen-checkout
+
+      - name: Publish Qwen summary
+        if: ${{ always() && steps.benchmark.outcome != 'skipped' }}
+        run: |
+          cd "$GITHUB_WORKSPACE/qwen-checkout"
+          source activate.sh
+          python scripts/daily_qwen_perf.py --report qwen-results-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Qwen results
+        if: ${{ always() && steps.benchmark.outcome != 'skipped' }}
+        uses: ./.github/actions/upload-results
+        with:
+          name: qwen-program-perf-${{ github.run_attempt }}
+          path: qwen-checkout/qwen-results-${{ github.run_id }}-${{ github.run_attempt }}
+
   dspark-performance:
+    if: inputs.suite != 'qwen'
     runs-on: [self-hosted, linux, arm64, npu]
     timeout-minutes: 720
     env:

@@ -22,8 +22,10 @@ from pypto_serving.model.deepseek_v41 import precompile as v41_precompile
 
 
 def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(monkeypatch):
+    sentinel_runtime = object()
     compiled_prog = MagicMock(spec=DistributedCompiledProgram)
     compiled_prog.output_dir = Path("/tmp/fake-artifact")
+    compiled_prog._artifact_runtime = sentinel_runtime
     rebound_prog = MagicMock(spec=DistributedCompiledProgram)
 
     seen_compile_configs = []
@@ -50,15 +52,17 @@ def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(mon
     assert rebind_calls[0][0] == Path("/tmp/fake-artifact")
     assert rebind_calls[0][1].device_ids == [2, 4, 5, 7]
     assert result.compiled is rebound_prog
+    assert vars(rebound_prog).get("_artifact_runtime") is sentinel_runtime
 
 
 def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
             self.canonicalize_devices = canonicalize_devices
+            self.warmup = warmup
 
         def compile(self, name, entry, **kwargs):
             calls.append((
@@ -66,6 +70,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
                 self.run_config.distributed_config.device_ids,
                 self.run_config.distributed_config.runtime,
                 self.run_config.ring_heap,
+                self.warmup,
             ))
             return SimpleNamespace(name=name)
 
@@ -104,9 +109,9 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     assert set(compiled) == {"decode", "prefill", "generation_head"}
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
-        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
-        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
-        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0]),
+        ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
+        ("v41_dspark_decode_propose_first", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
+        ("v41_prefill_fwd_dspark", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
     ]
 
 
@@ -114,7 +119,7 @@ def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
     calls = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
         def compile(self, name, entry, **kwargs):
@@ -146,7 +151,7 @@ def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
     imported = []
 
     class _FakeCompiler:
-        def __init__(self, *, run_config, canonicalize_devices=False):
+        def __init__(self, *, run_config, canonicalize_devices=False, warmup=False):
             self.run_config = run_config
 
     def _fake_import(name):
@@ -180,25 +185,29 @@ def test_compile_prefill_fwd_decouples_moe_tokens_and_restores_decode_state(monk
 
     fake_config.set_moe_tokens = _set_moe_tokens
     original_mega_moe = SimpleNamespace(MOE_TOKENS=64)
+    original_drafter = SimpleNamespace(MOE_TOKENS=64)
     seen = {}
 
     monkeypatch.setitem(sys.modules, "config", fake_config)
     monkeypatch.setitem(sys.modules, "mega_moe", original_mega_moe)
+    monkeypatch.setitem(sys.modules, "dspark_drafter", original_drafter)
     monkeypatch.setattr(npu_runner, "load_segment_modules", lambda root, topo: None)
     monkeypatch.setattr(npu_runner, "_engram_projection_codegen", nullcontext)
-    monkeypatch.delenv("PYPTO_V41_PREFILL_MOE_TOKENS", raising=False)
 
     def _fake_import(name):
         assert name == "models.deepseek_v4_1_flash.prefill_fwd"
         assert "mega_moe" not in sys.modules
-        moe_idx = sys.argv.index("--moe-tokens")
-        moe_tokens = int(sys.argv[moe_idx + 1])
+        assert "dspark_drafter" not in sys.modules
+        assert "--moe-tokens" not in sys.argv
+        cap = int(sys.argv[sys.argv.index("--capacity") + 1])
+        moe_tokens = cap
         fake_config.set_moe_tokens(moe_tokens)
         sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
+        sys.modules["dspark_drafter"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         sys.modules["prefill_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         entry = SimpleNamespace(param_names=("x", "y"))
         return SimpleNamespace(
-            CAPACITY=4096,
+            CAPACITY=cap,
             RANKS=8,
             MOE_TOKENS=moe_tokens,
             l3_prefill_fwd=entry,
@@ -223,15 +232,16 @@ def test_compile_prefill_fwd_decouples_moe_tokens_and_restores_decode_state(monk
     assert param_names == ("x", "y")
     assert seen == {
         "name": "v41_prefill_fwd_dspark",
-        "config_moe_tokens": 1024,
-        "mega_moe_tokens": 1024,
+        "config_moe_tokens": 4096,
+        "mega_moe_tokens": 4096,
     }
     assert fake_config.MOE_TOKENS == 64
     assert sys.modules["mega_moe"] is original_mega_moe
+    assert sys.modules["dspark_drafter"] is original_drafter
     assert "prefill_moe" not in sys.modules
 
 
-def test_compile_prefill_fwd_respects_env_override_and_restores_on_error(monkeypatch):
+def test_compile_prefill_fwd_restores_decode_state_on_error(monkeypatch):
     from contextlib import nullcontext
     import sys
 
@@ -239,15 +249,8 @@ def test_compile_prefill_fwd_respects_env_override_and_restores_on_error(monkeyp
     from pypto_serving.model.deepseek_v41.topology import SegmentTopology
 
     topology = SegmentTopology.for_prefill(dp=4, max_tokens=4096, lm_head_tp=4)
-    monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", "512")
-    assert npu_runner._prefill_moe_tokens(topology) == 512
+    assert topology.local_capacity == 4096
 
-    for bad in ("0", "-16", "100"):
-        monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", bad)
-        with pytest.raises(ValueError, match="positive multiple of 16"):
-            npu_runner._prefill_moe_tokens(topology)
-
-    monkeypatch.setenv("PYPTO_V41_PREFILL_MOE_TOKENS", "512")
     fake_config = SimpleNamespace(MOE_TOKENS=64)
     fake_config.set_moe_tokens = lambda value: setattr(fake_config, "MOE_TOKENS", value)
     original_mega_moe = SimpleNamespace(MOE_TOKENS=64)
@@ -258,13 +261,14 @@ def test_compile_prefill_fwd_respects_env_override_and_restores_on_error(monkeyp
     monkeypatch.setattr(npu_runner, "_engram_projection_codegen", nullcontext)
 
     def _fake_import(name):
-        moe_tokens = int(sys.argv[sys.argv.index("--moe-tokens") + 1])
+        cap = int(sys.argv[sys.argv.index("--capacity") + 1])
+        moe_tokens = cap
         fake_config.set_moe_tokens(moe_tokens)
         sys.modules["mega_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         sys.modules["prefill_moe"] = SimpleNamespace(MOE_TOKENS=moe_tokens)
         entry = SimpleNamespace(param_names=("x",))
         return SimpleNamespace(
-            CAPACITY=4096,
+            CAPACITY=cap,
             RANKS=4,
             MOE_TOKENS=moe_tokens,
             l3_prefill_fwd=entry,

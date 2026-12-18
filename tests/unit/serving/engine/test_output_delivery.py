@@ -13,6 +13,10 @@ from pypto_serving.serving.engine.async_engine import (
     ReplicaEngineCore,
     _RequestContext,
 )
+from pypto_serving.serving.engine.detokenizer import (
+    DetokenizerEngine,
+    _DetokRequestState,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec, ParsedDelta, create_output_parser
 from pypto_serving.serving.sched.scheduler import (
     Request,
@@ -29,8 +33,6 @@ def test_incremental_detok_matches_full_decode_and_hides_partial_chars():
     by step must match tokenizer.decode(all_ids), and an incomplete multi-token
     character (rendered as U+FFFD) must be withheld until it completes.
     """
-    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
-
     class _MultiByteTokenizer:
         # tokens 6+7 together render '★'; 6 alone is an incomplete char.
         _table = {1: "He", 2: "llo", 3: " wor", 4: "ld", 5: "!"}
@@ -55,22 +57,28 @@ def test_incremental_detok_matches_full_decode_and_hides_partial_chars():
                 i += 1
             return "".join(out)
 
-    core.tokenizer = _MultiByteTokenizer()
-    ctx = _RequestContext(request=SimpleNamespace(output_token_ids=[]))
+    engine = DetokenizerEngine(_MultiByteTokenizer())
+    state = _DetokRequestState(
+        request_id="r",
+        stream=True,
+        stop_strings=(),
+        min_tokens=0,
+        prompt_tokens=0,
+    )
 
     seq = [1, 2, 3, 4, 5, 6, 7]
     cumulative = ""
     per_step = []
     for k in range(1, len(seq) + 1):
-        ctx.request.output_token_ids = seq[:k]
-        cumulative = core._detokenize_incrementally(ctx)
+        state.output_token_ids = seq[:k]
+        cumulative = engine._detokenize_incrementally(state)
         per_step.append(cumulative)
 
     # No partial char ever leaked, and the final text equals a full decode.
     assert all("�" not in text for text in per_step)
     assert per_step[4] == "Hello world!"  # step 6 (idx 5) withholds partial
     assert per_step[5] == "Hello world!"  # still withheld
-    assert cumulative == core.tokenizer.decode(seq) == "Hello world!★"
+    assert cumulative == engine.tokenizer.decode(seq) == "Hello world!★"
 
 
 def test_finalize_detok_flushes_trailing_incomplete_char_at_eos():
@@ -81,8 +89,6 @@ def test_finalize_detok_flushes_trailing_incomplete_char_at_eos():
     trailing U+FFFD forever (no later token completes it once generation ends),
     so _finalize_detokenization must fall back to a full decode.
     """
-    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
-
     class _TrailingByteTokenizer:
         # token 6 alone is an incomplete char (U+FFFD); it is the last token.
         _table = {1: "Hi", 2: "!"}
@@ -93,21 +99,27 @@ def test_finalize_detok_flushes_trailing_incomplete_char_at_eos():
                 out.append("�" if t == 6 else self._table[t])
             return "".join(out)
 
-    core.tokenizer = _TrailingByteTokenizer()
-    ctx = _RequestContext(request=SimpleNamespace(output_token_ids=[]))
+    engine = DetokenizerEngine(_TrailingByteTokenizer())
+    state = _DetokRequestState(
+        request_id="r",
+        stream=True,
+        stop_strings=(),
+        min_tokens=0,
+        prompt_tokens=0,
+    )
 
     # Drive incremental decode up to the trailing incomplete token.
     for k in range(1, 4):
-        ctx.request.output_token_ids = [1, 2, 6][:k]
-        incremental = core._detokenize_incrementally(ctx)
+        state.output_token_ids = [1, 2, 6][:k]
+        incremental = engine._detokenize_incrementally(state)
 
     # Incremental withholds the trailing U+FFFD (never emits a partial char).
     assert incremental == "Hi!"
     assert "�" not in incremental
 
     # On finish, the authoritative full decode is flushed (no truncation).
-    final = core._finalize_detokenization(ctx)
-    assert final == core.tokenizer.decode([1, 2, 6]) == "Hi!�"
+    final = engine._finalize_detokenization(state)
+    assert final == engine.tokenizer.decode([1, 2, 6]) == "Hi!�"
 
 
 def test_process_step_output_splits_reasoning_from_k7_token_burst():
@@ -321,35 +333,37 @@ def test_parser_detokenization_work_is_linear_in_generated_tokens() -> None:
                 parts.append("x")
             return "".join(parts)
 
-    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
-    core.tokenizer = _CountingTokenizer()
-    request = Request(request_id="r", prompt_token_ids=[9], max_new_tokens=128)
-    ctx = _RequestContext(
-        request=request,
+    tokenizer = _CountingTokenizer()
+    engine = DetokenizerEngine(tokenizer)
+    state = _DetokRequestState(
+        request_id="r",
         stream=True,
+        stop_strings=(),
+        min_tokens=0,
+        prompt_tokens=1,
         output_parser=create_output_parser(
             OutputParserSpec("deepseek_v4", "reasoning"),
-            core.tokenizer,
+            tokenizer,
         ),
     )
 
     token_count = 128
     for _ in range(token_count):
-        request.output_token_ids.append(1)
-        text_delta = core._detokenize_parser_incrementally(ctx)
-        new_ids = request.output_token_ids[ctx.parser_token_offset :]
-        ctx.parser_token_offset = len(request.output_token_ids)
-        ctx.output_parser.feed(text_delta, new_ids)
+        state.output_token_ids.append(1)
+        text_delta = engine._detokenize_parser_incrementally(state)
+        new_ids = state.output_token_ids[state.parser_token_offset :]
+        state.parser_token_offset = len(state.output_token_ids)
+        state.output_parser.feed(text_delta, new_ids)
 
-    tail = core._finalize_parser_detokenization(ctx)
+    tail = engine._finalize_parser_detokenization(state)
     if tail:
-        ctx.output_parser.feed(tail, ())
-    ctx.output_parser.finish()
+        state.output_parser.feed(tail, ())
+    state.output_parser.finish()
 
     # The bounded three-token detokenizer context visits at most a constant
     # number of IDs per step, plus one final full decode. A cumulative-prefix
     # parser would visit roughly N*(N+1)/2 IDs and fail this bound.
-    assert core.tokenizer.decoded_token_count <= 9 * token_count
+    assert tokenizer.decoded_token_count <= 9 * token_count
 
 
 def test_stop_string_detection_precedes_reasoning_presentation_split():

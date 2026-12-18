@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from pathlib import Path
@@ -212,17 +212,24 @@ def lookup_token_embeddings(
     by_rank = {loader.tp_rank: loader for loader in shards}
     shard_size = first.config.vocab_size // first.tp_size
     start = 0
-    while start < unique.numel():
-        token = int(unique[start])
-        rank, local_row = divmod(token, shard_size)
-        stop = start + 1
-        limit = min(unique.numel(), start + max_rows_per_read, start + shard_size - local_row)
-        while stop < limit and int(unique[stop]) == token + stop - start:
-            stop += 1
-        bundle = by_rank[rank].load_rows("embed.weight", local_row, local_row + stop - start)
-        unique_rows[start:stop].copy_(bundle.weight)
-        del bundle
-        start = stop
+    with ExitStack() as stack:
+        sessions = {
+            rank: stack.enter_context(loader.store.slice_session())
+            for rank, loader in by_rank.items()
+        }
+        while start < unique.numel():
+            token = int(unique[start])
+            rank, local_row = divmod(token, shard_size)
+            stop = start + 1
+            limit = min(unique.numel(), start + max_rows_per_read, start + shard_size - local_row)
+            while stop < limit and int(unique[stop]) == token + stop - start:
+                stop += 1
+            bundle = by_rank[rank].load_rows(
+                "embed.weight", local_row, local_row + stop - start, session=sessions[rank],
+            )
+            unique_rows[start:stop].copy_(bundle.weight)
+            del bundle
+            start = stop
     return unique_rows.index_select(0, inverse).reshape(*token_ids.shape, hidden)
 
 
@@ -1115,6 +1122,54 @@ class V41ModelRunner:
                 step = ledger.begin_decode(requests, sampling_params=sampling)
                 return self._run_transaction(step, batch.hidden_states)
 
+    def can_defer_finished_release(self, finished_request_ids, batch) -> bool:
+        """Return whether finished requests share no conflicting KV pages with ``batch``."""
+        with self._lock:
+            ledger = self.ledger
+            if ledger is None:
+                return True
+            finished_set = set(finished_request_ids)
+            live_finished = [rid for rid in finished_set if rid in ledger.owners]
+            if not live_finished:
+                return True
+            if (
+                len(batch.cache_partitions) != len(batch.request_ids)
+                or len(batch.block_ids_by_group) != len(batch.request_ids)
+            ):
+                return False
+            finished_pages: set[tuple[int, str, int]] = set()
+            for rid in live_finished:
+                owner = ledger.owners[rid]
+                for group, pages in owner.pages.items():
+                    for page in pages:
+                        finished_pages.add((owner.partition, group, page))
+            for step in ledger._in_flight:
+                for req in step.requests:
+                    if req.request_id in finished_set:
+                        for group, pages in req.pages.items():
+                            for page in pages:
+                                finished_pages.add((req.partition, group, page))
+            if not finished_pages:
+                return True
+            sliding_groups = ledger.sliding_groups
+            for req_id, partition, group_pages in zip(
+                batch.request_ids, batch.cache_partitions, batch.block_ids_by_group
+            ):
+                if partition is None or not isinstance(group_pages, Mapping):
+                    return False
+                owner = ledger.owners.get(req_id)
+                latest_pages = None if owner is None else ledger._latest_pages(req_id, owner)
+                for group, pages in group_pages.items():
+                    if group in sliding_groups:
+                        check_pages = pages
+                    else:
+                        prev_len = 0 if latest_pages is None else len(latest_pages.get(group, ()))
+                        check_pages = pages[prev_len:]
+                    for page in check_pages:
+                        if (partition, group, page) in finished_pages:
+                            return False
+            return True
+
     def release_finished_requests(self, request_ids):
         self._wait_for_in_flight_prefills()
         with self._decode_cond:
@@ -1541,31 +1596,19 @@ class V41ModelRunner:
                 raise
 
 
-_PREFILL_MOE_TOKENS_DEFAULT = 1024
 _MOE_TOKENS_DEPENDENT_MODULES = (
     "gate",
     "hc",
     "expert_routed",
     "expert_shared",
     "mega_moe",
+    "decode_moe",
+    "dspark_attn",
+    "dspark_drafter",
     "prefill_moe",
     "prefill_layer",
     "prefill_fwd",
 )
-
-
-def _prefill_moe_tokens(topology) -> int:
-    configured = os.environ.get("PYPTO_V41_PREFILL_MOE_TOKENS")
-    if configured:
-        cap = int(configured)
-        if cap <= 0 or cap % 16:
-            raise ValueError(
-                f"PYPTO_V41_PREFILL_MOE_TOKENS must be a positive multiple of 16, got {configured!r}"
-            )
-    else:
-        cap = _PREFILL_MOE_TOKENS_DEFAULT
-    aligned = (topology.local_capacity + 15) // 16 * 16
-    return min(aligned, cap)
 
 
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
@@ -1574,7 +1617,7 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
         tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
     )
     load_segment_modules(lib_root, decode_topology)
-    prefill_moe_tokens = _prefill_moe_tokens(topology)
+    prefill_moe_tokens = topology.local_capacity
     config = sys.modules["config"]
     previous_moe_tokens = config.MOE_TOKENS
     package = "models.deepseek_v4_1_flash"
@@ -1590,8 +1633,7 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
-                    "--max-requests", str(_MAX_REQUESTS_PER_DP),
-                    "--moe-tokens", str(prefill_moe_tokens)]
+                    "--max-requests", str(_MAX_REQUESTS_PER_DP)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
         if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
             raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
@@ -1775,6 +1817,7 @@ def _stream_decode_weight_slices(model_dir, layout, topology):
     try:
         slices = iter_decode_weight_slices(
             model_dir, topology, parallel_experts=True, native_moe=layout.native_moe,
+            stack_ranks=False,
         )
         with closing(_prefetch_layer_slices(slices)) as prefetched:
             for item in prefetched:
@@ -1886,12 +1929,16 @@ def make_production_bindings(
         prefill, prefill_names = compile_prefill_fwd(
             compiler, root, prefill_topology, dspark=use_dspark,
         )
-        decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
-        head_entry = getattr(decode_mod, "l3_generation_head", None)
-        if head_entry is None:
-            raise MissingCompositeInterface("V4.1 decode_fwd must export l3_generation_head")
-        decode_head_param_names = tuple(head_entry.param_names)
-        decode_head = compiler.compile("v41_generation_head", head_entry)
+        if use_dspark:
+            decode_head = None
+            decode_head_param_names = ()
+        else:
+            decode_mod = importlib.import_module("models.deepseek_v4_1_flash.decode_fwd")
+            head_entry = getattr(decode_mod, "l3_generation_head", None)
+            if head_entry is None:
+                raise MissingCompositeInterface("V4.1 decode_fwd must export l3_generation_head")
+            decode_head_param_names = tuple(head_entry.param_names)
+            decode_head = compiler.compile("v41_generation_head", head_entry)
         _LOG.info("V4.1 kernel preparation %.2fs", time.perf_counter() - startup_started)
         _log_host_memory("JIT")
 
@@ -1929,11 +1976,13 @@ def make_production_bindings(
         prefill_host_kwargs = dict(
             host_kwargs, max_requests=_MAX_REQUESTS_PER_DP, dspark_hidden_size=None,
         )
+        allocate_full_embedding = "embedding_weight" not in prefill_names
         prefill_hosts = tuple(
             PrefillMetadataResources(
                 prefill_topology, **prefill_host_kwargs,
                 full_hidden_size=plan.weights.config.hidden_size,
                 dspark_prefill=use_dspark,
+                allocate_full_embedding=allocate_full_embedding,
             )
             for _ in range(2)
         )
