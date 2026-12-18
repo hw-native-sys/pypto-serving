@@ -20,3 +20,4 @@ Tool-history argument values cannot contain the reserved `</｜DSML｜parameter>
 `min_tokens` is honored in autoregressive decoding without speculative MTP and in DSpark. Speculative MTP accepts the field but currently uses an effective minimum of zero. With DSpark structural constraints, EOS can be emitted before `min_tokens` when the grammar allows no other token, so a constrained request cannot stall on an empty token set.
 
 Implementation details are in [MTP Internals](mtp-internals.md) and [DSpark Internals](dspark-internals.md).
+For performance investigations, see [V4 Flash optimization on A3](v4-optimization.md).
