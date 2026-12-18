@@ -916,25 +916,26 @@ def prepare_swa_window_metadata(
                     active_slots = ring_slots_vec(current, allow_read_pages=False)
                 np_slots[group, section] = active_slots
                 first = max(valid_from, start - 127)
-                hist_len = max(0, start - first)
-                act_start = max(0, first - start)
-                stream = np.empty(hist_len + (count - act_start), dtype=np.int32)
-                if hist_len > 0:
-                    hist_pos = np.arange(first, start, dtype=np.int64)
-                    stream[:hist_len] = ring_slots_vec(hist_pos, allow_read_pages=True).astype(np.int32)
-                stream[hist_len:] = active_slots[act_start:].astype(np.int32)
-                left = act_start
-                short = min(count, max(left, first + 127 - start))
-                if short > left:
-                    width = start + short - first
-                    cols = np.arange(width, dtype=np.int64)
-                    lengths = current[left:short] - first + 1
-                    np_indices[group, row + left:row + short, :width] = np.where(
-                        cols < lengths[:, None], stream[:width], -1,
-                    )
-                if short < count:
-                    offset = start + short - 127 - first
-                    np_indices[group, row + short:row + count] = sliding_window_view(stream[offset:], 128)
+                if first < start + count:
+                    hist_len = max(0, start - first)
+                    act_start = max(0, first - start)
+                    stream = np.empty(hist_len + (count - act_start), dtype=np.int32)
+                    if hist_len > 0:
+                        hist_pos = np.arange(first, start, dtype=np.int64)
+                        stream[:hist_len] = ring_slots_vec(hist_pos, allow_read_pages=True).astype(np.int32)
+                    stream[hist_len:] = active_slots[act_start:].astype(np.int32)
+                    left = act_start
+                    short = min(count, max(left, first + 127 - start))
+                    if short > left:
+                        width = start + short - first
+                        cols = np.arange(width, dtype=np.int64)
+                        lengths = current[left:short] - first + 1
+                        np_indices[group, row + left:row + short, :width] = np.where(
+                            cols < lengths[:, None], stream[:width], -1,
+                        )
+                    if short < count:
+                        offset = start + short - 127 - first
+                        np_indices[group, row + short:row + count] = sliding_window_view(stream[offset:], 128)
                 continue
             position = start
             np_positions[group, row] = position
@@ -944,11 +945,12 @@ def prepare_swa_window_metadata(
             if scratch_base is not None:
                 np_restore[group, row] = ring_pos
             vis_start = max(valid_from, position - 127)
-            vis_pos = np.arange(vis_start, position + 1, dtype=np.int64)
-            addrs = ring_slots_vec(vis_pos, allow_read_pages=True).astype(np.int32)
-            if scratch_base is not None:
-                addrs[-1] = scratch_base * 128 + row
-            np_indices[group, row, :addrs.size] = addrs
+            if vis_start <= position:
+                vis_pos = np.arange(vis_start, position + 1, dtype=np.int64)
+                addrs = ring_slots_vec(vis_pos, allow_read_pages=True).astype(np.int32)
+                if scratch_base is not None:
+                    addrs[-1] = scratch_base * 128 + row
+                np_indices[group, row, :addrs.size] = addrs
         if topology.tp == 1:
             return SwaWindowMetadata(positions, slots, indices, tuple(counts), restore)
         return SwaWindowMetadata(
