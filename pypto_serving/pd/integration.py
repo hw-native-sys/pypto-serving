@@ -269,12 +269,19 @@ class Server(ServingServer):
             yield "data: [DONE]\n\n"
 
 
+def _prefill_options(adapter, engine_config, config):
+    scheduling, worker = adapter.prefill_options(engine_config)
+    if scheduling.get("prefer_hbm"):
+        scheduling.setdefault("binding_limit", config.prefill_hbm_admission_limit)
+    return scheduling, worker
+
+
 class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
-        scheduling, worker = self.adapter.prefill_options(engine_config) if role == "prefill" else ({}, {})
+        scheduling, worker = _prefill_options(self.adapter, engine_config, config) if role == "prefill" else ({}, {})
         self.config = config
         self.engine_started = False
         parent, channel = socket.socketpair()

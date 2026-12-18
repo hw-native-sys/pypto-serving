@@ -107,6 +107,12 @@ class MooncakeAdapter(ModelAdapter):
 class DeepSeekDSpark(MooncakeAdapter):
     requires_speculative_pd = True
 
+    def prefill_options(self, engine_config):
+        if (engine_config.enable_chunk_prefill and engine_config.enable_prefix_cache
+                and not engine_config.resolve_dplb() and not engine_config.runtime_config.kv_offload_bytes):
+            return dict(prefer_hbm=True, fill_gaps=True), {}
+        return {}, {}
+
     @staticmethod
     def state_slot_capacity(geometry):
         return next(region.blocks for region in geometry if region.name == "bootstrap_hidden")
