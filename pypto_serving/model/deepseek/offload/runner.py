@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from pypto_serving.config.types import ExecutorFatalError
+
 from ..npu_runner import DeepSeekV4CompiledKernels, DeepSeekV4ModelRunner
 from .config import ROUTED_FIELDS
 from .expert_pool import ExpertPool
@@ -62,12 +64,15 @@ class DeepSeekV4OffloadRunner(DeepSeekV4ModelRunner):
         # Routed sidecar tensors are mapped into Host domains after worker startup.
         return (tensor for name, tensor in weights.items() if name not in ROUTED_FIELDS)
 
+    def _routed_weight_bytes(self) -> int:
+        return self._plan.slot_bytes * self._compiled.n_routed_experts * self._plan.layers
+
     def _materialize_resident_weights(self) -> None:
         # Fail before starting a worker or uploading even the embedding table.
         if self._expert_pool is None:
             if self._compiled.expert_cache is None:
                 raise RuntimeError("DeepSeekV4 expert cache initializer is unavailable")
-            _check_shm_capacity(self._plan.slot_bytes * self._compiled.n_routed_experts * self._plan.layers)
+            _check_shm_capacity(self._routed_weight_bytes())
         super()._materialize_resident_weights()
 
     def _upload_model_weights(self, worker: Any) -> None:
@@ -77,6 +82,7 @@ class DeepSeekV4OffloadRunner(DeepSeekV4ModelRunner):
         if weights is None:
             raise RuntimeError("DeepSeekV4 stacked Host weights are not retained")
         plan = self._plan
+        routed_bytes = self._routed_weight_bytes()
         resident = {name: tensor for name, tensor in weights.items() if name not in ROUTED_FIELDS}
         state = self._compiled.expert_cache.initial_state()
 
@@ -88,6 +94,9 @@ class DeepSeekV4OffloadRunner(DeepSeekV4ModelRunner):
             # Domain initialization consumes sources synchronously. A failure
             # closing any stream must also roll back the pool and resident group.
             with open_window_sources(self._compiled.weight_store, plan, weights) as sources:
+                # Worker startup or concurrent host jobs may have reduced
+                # available /dev/shm since preflight.
+                _check_shm_capacity(routed_bytes)
                 pool = ExpertPool(worker, plan, sources, state)
                 rollback.callback(pool.close)
             self._stacked_device_weights = uploaded
@@ -100,7 +109,7 @@ class DeepSeekV4OffloadRunner(DeepSeekV4ModelRunner):
             "DeepSeekV4 MoE weights across %d ranks: resident HBM bytes uploaded=%d, "
             "Host-mapped routed bytes=%d, HBM slot pool bytes=%d",
             plan.ranks, sum(t.nbytes for t in resident.values()),
-            plan.slot_bytes * self._compiled.n_routed_experts * plan.layers,
+            routed_bytes,
             plan.ranks * plan.slot_bytes * plan.slots,
         )
 
@@ -113,15 +122,23 @@ class DeepSeekV4OffloadRunner(DeepSeekV4ModelRunner):
     def _exclusive_pool(self) -> Iterator[ExpertPool]:
         with self._expert_dispatch_lock:
             if self._dispatch_failed:
-                raise RuntimeError("DeepSeekV4 expert dispatch failed, recreate the worker before reuse")
+                raise ExecutorFatalError(
+                    "DeepSeekV4 expert dispatch failed, recreate the worker before reuse"
+                )
             yield self._require_expert_pool()
 
     def _run_l3(self, callable_spec: Any, *args: Any, config: Any = None) -> None:
         with self._exclusive_pool():
             try:
                 super()._run_l3(callable_spec, *args, config=config)
+            except Exception as exc:
+                # Slots may be partially updated. Fail closed like V4.1 and signal
+                # serving_worker to stop accepting requests on this worker.
+                self._dispatch_failed = True
+                if isinstance(exc, ExecutorFatalError):
+                    raise
+                raise ExecutorFatalError(f"DeepSeekV4 expert dispatch failed: {exc}") from exc
             except BaseException:
-                # A failed dispatch may have partially updated the shared slots.
                 self._dispatch_failed = True
                 raise
 

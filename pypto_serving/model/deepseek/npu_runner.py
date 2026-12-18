@@ -30,6 +30,7 @@ from pypto.runtime import DeviceTensor, StackedDeviceTensor
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     KVCacheGroupSpec,
     KVCacheSpec,
     ModelConfig,
@@ -2552,6 +2553,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 program = self._require_prefill_callable()
                 args = align_positional_args(program, self._prefill_task_args.names, args)
                 self._run_l3(program, *args)
+        except ExecutorFatalError:
+            raise
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed prefill dispatch failed "
@@ -3125,6 +3128,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 if callable_param_names(program):
                     args = align_positional_args(program, ta.names, args)
                 self._run_l3(program, *args)
+        except ExecutorFatalError:
+            raise
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed decode dispatch failed "

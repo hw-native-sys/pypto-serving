@@ -13,6 +13,7 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -20,10 +21,12 @@ import pytest
 import torch
 
 from pypto_serving.cli.main import build_parser, build_serving_engine_config
-from pypto_serving.config.types import DecodeBatch
+from pypto_serving.config.types import DecodeBatch, ExecutorFatalError
 from pypto_serving.model.common.compiler.l3_callable import L3Callable
-from pypto_serving.model.deepseek import npu_executor, npu_runner as npu, task_args, weight_loader
-from pypto_serving.model.deepseek.offload import config, ir_pass
+from pypto_serving.model.deepseek import (
+    npu_executor, npu_runner as npu, serving_config, task_args, weight_loader,
+)
+from pypto_serving.model.deepseek.offload import config, ir_pass, weight_stream
 from pypto_serving.model.deepseek.offload.config import EXPERT_SLOT_NAMES, ROUTED_FIELDS, ExpertOffloadPlan
 from pypto_serving.model.deepseek.offload.expert_pool import ExpertCache, ExpertPool
 from pypto_serving.model.deepseek.offload.runner import DeepSeekV4OffloadRunner
@@ -56,6 +59,8 @@ def test_capacity_bounds_and_byte_rounding(tmp_path):
 
 
 @pytest.mark.parametrize("options, message", [
+    (dict(slots=-1), "nonnegative"), (dict(budget=-1), "nonnegative"),
+    (dict(slots=-1, mtp=1), "nonnegative"), (dict(budget=-1, model_type="qwen3"), "nonnegative"),
     (dict(slots=128, budget=1), "mutually exclusive"), (dict(slots=127), "slot count"),
     (dict(slots=128, mtp=1), "only supported"), (dict(slots=128, model_type="qwen3"), "only supported"),
     (dict(slots=128, ep=3), "2, 4, or 8"),
@@ -63,6 +68,16 @@ def test_capacity_bounds_and_byte_rounding(tmp_path):
 def test_invalid_offload_options(tmp_path, options, message):
     with pytest.raises(ValueError, match=message):
         _engine(tmp_path, **options)
+
+
+@pytest.mark.parametrize("slots, budget", [(-1, 0), (0, -1), (True, 0), (0, 1.5)])
+def test_configure_validates_limits_before_mtp(slots, budget):
+    options = SimpleNamespace(
+        long_prefill_token_threshold=1024, runtime=SimpleNamespace(num_speculative_tokens=1),
+        moe_offload_expert_slots=slots, moe_offload_cache_bytes=budget,
+    )
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        serving_config.configure(options)
 
 
 def test_resident_isolation():
@@ -88,6 +103,7 @@ def test_executor_compiles_active_phases(tmp_path, monkeypatch, ep, slots):
                        compress_ratios=helpers._deepseek_flash_compress_ratios(), model_dir="", weight_map={})
     monkeypatch.setattr(npu_executor, "DeepSeekV4WeightStore", Mock())
     modules = {k: Mock() for k in ("config", "utils", "prefill_fwd", "decode_fwd", "expert_cache")}
+    modules["expert_cache"].expert_cache_shape.return_value = (130, 6)
     executor._load_kernel_modules = Mock(return_value=modules)
     executor._build_rope_tables = Mock(return_value=(None, None))
     executor._compile_l3_callable = resident = Mock()
@@ -97,7 +113,7 @@ def test_executor_compiles_active_phases(tmp_path, monkeypatch, ep, slots):
     assert (compiled.layout.ranks, compiled.lm_head_tp) == (ep, min(ep, 4))
     assert check.call_count == (1 if slots else 0) and not (resident if slots else offload).called
     if slots:
-        assert compiled.expert_cache.state_shape is modules["expert_cache"].expert_cache_shape.return_value
+        assert compiled.expert_cache.state_shape == (130, 6)
         compiled.expert_cache.initialize()
         modules["expert_cache"].initial_expert_cache.assert_called_once_with(slots, 43, 128)
         for c in offload.call_args_list:
@@ -108,6 +124,12 @@ def test_executor_compiles_active_phases(tmp_path, monkeypatch, ep, slots):
     ]
 
 
+def _initial_state():
+    state = torch.zeros(5, 6, dtype=torch.int32)
+    state[0, 0] = _PLAN.slots
+    return state
+
+
 @pytest.fixture
 def runner(request):
     ep = getattr(request, "param", 2)
@@ -116,7 +138,7 @@ def runner(request):
         model_dir="", kernel_dir="", weight_map={}, weight_store=None, kernel_contract=None,
         compress_ratios=(0, 0), layer_plan=(SimpleNamespace(compress_ratio=0),) * 2, num_hash_layers=2,
         decode=L3Callable(object(), "decode"), n_routed_experts=4, offload=_PLAN if ep == 2 else None,
-        expert_cache=ExpertCache((5, 6), lambda: torch.zeros(5, 6, dtype=torch.int32)) if ep == 2 else None,
+        expert_cache=ExpertCache((5, 6), _initial_state) if ep == 2 else None,
     )
     cls = DeepSeekV4OffloadRunner if ep == 2 else npu.DeepSeekV4ModelRunner
     with closing(cls(compiled=compiled)) as runner:
@@ -153,6 +175,28 @@ def tiny_weights(deepseek_checkpoint, monkeypatch):
         return checkpoint.store(), weight_loader._map_shared_prepacked_tensors(sidecar.fileno(), packed)
 
 
+def test_small_reads_pack_each_expert_once(tiny_weights):
+    store, packed = tiny_weights
+    data = packed["routed_w1"][0].numpy().tobytes()
+    experts = _PLAN.layers * _PLAN.local_experts
+    with open_window_sources(store, _PLAN, {}) as sources:
+        stream = sources["routed_w1"][0]
+        with patch.object(weight_stream, "pack_nz", wraps=weight_stream.pack_nz) as pack:
+            assert b"".join(iter(lambda: stream.read(13), b"")) == data
+            assert pack.call_count == experts
+        assert stream._packed is stream._packed_index is None
+        stream.seek(0)
+        assert stream.read(7) == data[:7]
+        cached = stream._packed
+        stream.seek(1)
+        assert stream._packed is cached and cached is not None
+        offset = len(data) // experts + 1
+        stream.seek(offset)
+        assert stream._packed is stream._packed_index is None
+        assert stream.read(7) == data[offset:offset + 7]
+    assert stream._packed is stream._packed_index is None and not stream._raw
+
+
 def test_window_sources_stream_and_sidecar(tiny_weights):
     store, packed = tiny_weights
     data = packed["routed_w1"][0].numpy().tobytes()
@@ -177,10 +221,33 @@ def worker():
                 copy_stacked_from=lambda handle, dst: dst.copy_(handle.data))
 
 
+@pytest.mark.parametrize("shape", [(5,), (5, 7), (3, 6)])
+def test_expert_cache_from_module_validates_state_shape(shape):
+    module = SimpleNamespace(
+        expert_cache_shape=lambda *_args: shape,
+        initial_expert_cache=lambda *_args: torch.zeros(5, 6, dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="state table"):
+        ExpertCache.from_module(module, _PLAN)
+
+
+@pytest.mark.parametrize("shape, capacity, message", [
+    ((5,), 3, "state table"), ((5, 7), 3, "state table"), ((3, 6), 3, "state table"),
+    ((5, 6), 2, "sentinel capacity"),
+])
+def test_expert_pool_rejects_incompatible_state(worker, shape, capacity, message):
+    state = torch.zeros(shape, dtype=torch.int32)
+    state.flatten()[0] = capacity
+    with pytest.raises(ValueError, match=message):
+        ExpertPool(worker, _PLAN, {}, state)
+    worker.create_comm_domain.assert_not_called()
+
+
 def test_expert_pool_lifecycle_and_rollback(worker, tiny_weights):
     with pytest.raises(ValueError, match="int32 state table"):
         ExpertCache((5, 6), lambda: torch.zeros(5, 6)).initial_state()
-    state = torch.full((5, 6), 100, dtype=torch.int32)
+    state = _initial_state()
+    state[:, 4:6] = 100  # Sentinel and directory rows must not contribute to counters.
     state[1:4, 4:6] = torch.tensor([[-1, -2], [1, 2], [3, 5]])
     store, packed = tiny_weights
     with open_window_sources(store, _PLAN, packed) as windows:
@@ -251,6 +318,24 @@ def test_runner_materialize_and_task_args_binding(runner, worker, tiny_weights, 
         assert all(bound[name] is handle for name, handle in (handles | pool.slots).items())
 
 
+def test_runner_rechecks_shm_after_resident_upload(runner, worker, monkeypatch):
+    runner._l3_worker = worker
+    runner._stacked_host_weights = {"resident": torch.ones(1)}
+    shm = SimpleNamespace(f_bavail=8 * _PLAN.slot_bytes, f_frsize=1)
+    monkeypatch.setattr("os.statvfs", lambda path: shm)
+
+    def upload(worker, weights):
+        shm.f_bavail -= 1
+        return {"resident": worker.resident}
+
+    monkeypatch.setattr(runner, "_upload_weight_group", upload)
+    with pytest.raises(RuntimeError, match="/dev/shm"):
+        runner._materialize_resident_weights()
+    worker.create_comm_domain.assert_not_called()
+    worker.free_stacked_tensor.assert_called_once_with(worker.resident)
+    assert runner._expert_pool is None
+
+
 def test_runner_failure_retire_and_close_order(runner, worker):
     runner._l3_worker, runner._expert_pool = worker, worker.pool
     worker.pool.stats.side_effect = RuntimeError("stats failed")
@@ -258,12 +343,49 @@ def test_runner_failure_retire_and_close_order(runner, worker):
         runner.expert_offload_stats()
     runner._run_l3(runner._compiled.decode)
     worker.run.side_effect = RuntimeError("dispatch failed")
-    with pytest.raises(RuntimeError, match="dispatch failed"):
+    with pytest.raises(ExecutorFatalError, match="expert dispatch failed: dispatch failed") as error:
         runner._run_l3(runner._compiled.decode)
+    assert error.value.__cause__ is worker.run.side_effect
     for operation in (lambda: runner._run_l3(runner._compiled.decode), runner.expert_offload_stats):
-        with pytest.raises(RuntimeError, match="recreate the worker"):
+        with pytest.raises(ExecutorFatalError, match="recreate the worker"):
             operation()
     worker.pool.close.side_effect = RuntimeError("pool failed")
     with pytest.raises(RuntimeError, match="pool failed"):
         runner.close()
     assert worker.mock_calls[-2:] == [call.pool.close(), call.close()]
+
+
+def test_interrupted_dispatch_retires_worker(runner, worker):
+    runner._l3_worker, runner._expert_pool = worker, worker.pool
+    worker.run.side_effect = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        runner._run_l3(runner._compiled.decode)
+    with pytest.raises(ExecutorFatalError, match="recreate the worker"):
+        runner.expert_offload_stats()
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_dispatch_wrappers_preserve_fatal_error(runner, worker, phase):
+    fatal = ExecutorFatalError("worker failed")
+    runner._l3_worker, runner._expert_pool = worker, worker.pool
+    worker.run.side_effect = fatal
+    inputs = SimpleNamespace(
+        actual_tokens=(1,), kernel_tokens=1, per_rank_counts=(1,), buffer_slot=0,
+        dispatch_args=(), actual_batch=1, ranks=(0,),
+    )
+    if phase == "prefill":
+        runner._compiled.prefill = L3Callable(object(), "prefill")
+        runner._ensure_l3_shared_buffers = Mock()
+        runner.prepare_prefill_inputs = Mock(return_value=inputs)
+        runner._stage_prefill_fwd_inputs = Mock()
+        runner._prefill_task_args = Mock(names=(), tensors={"pre_hc_hidden_out": None, "logits": None})
+        runner._prefill_fwd_args = Mock(return_value=())
+        dispatch = partial(runner.run_prefill, None, None)
+    else:
+        runner._decode_task_args = [Mock()]
+        runner._decode_fwd_args = Mock(return_value=())
+        dispatch = partial(runner._execute_main_decode, None, inputs, active_seq=1)
+
+    with pytest.raises(ExecutorFatalError) as error:
+        dispatch()
+    assert error.value is fatal

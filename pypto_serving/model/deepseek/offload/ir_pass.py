@@ -61,6 +61,8 @@ def _resident_dependencies(phase: str, moe_module: ModuleType):
     # PyPTO discovers helpers before folding the resident branch. On this
     # executor's isolated module, defer the copy path to _specialize_offload.
     name = "supply_experts" if phase == "prefill" else "expert_routed_offload_scatter"
+    if name not in vars(moe_module):
+        raise RuntimeError(f"Incompatible pypto-lib module {moe_module.__name__}: missing helper {name}")
     helper = vars(moe_module).pop(name)
     try:
         yield
@@ -271,13 +273,30 @@ def prune_moe_graph(program: ir.Program, entry: str, leaf: str) -> tuple[dict, d
     return {name: fn for name, fn in functions.items() if name in keep}, callers
 
 
+def _require_jit_symbols(owner: object, *names: str) -> None:
+    for name in names:
+        if getattr(owner, name, None) is None:
+            raise RuntimeError(f"Incompatible PyPTO internal JIT layout: missing {name}")
+
+
 def _specialize_offload(offload: JITFunction, leaf: ir.Function, slot_specs: dict) -> ir.Program:
     """Bind the native inline kernel to the resident leaf's axes and the persistent slot shapes."""
     import pypto.language as pl
     import pypto.language.distributed as pld
     from pypto import ir
-    from pypto.jit import decorator as jit
-    from pypto.jit._signature_variants import build_contexts
+
+    # TODO: Migrate to a public PyPTO signature-mode specialization API once available.
+    try:
+        import pypto.jit._signature_variants as variants
+        import pypto.jit.decorator as jit
+    except ImportError as exc:
+        raise RuntimeError(f"Incompatible PyPTO internal JIT layout: {exc}") from exc
+    _require_jit_symbols(offload, "_func")
+    _require_jit_symbols(
+        jit, "capture_namespaces", "_discover_dep_bindings", "_allocate_generated_names",
+        "_resolve_peer_func_names", "Specializer",
+    )
+    _require_jit_symbols(variants, "build_contexts")
 
     # The native kernel leaves its slot shapes open. Give the JIT a local copy of the
     # signature so different slot capacities never mutate a shared decode function.
@@ -293,12 +312,13 @@ def _specialize_offload(offload: JITFunction, leaf: ir.Function, slot_specs: dic
     annotations.update((name, pl.Tensor[spec]) for name, spec in slot_specs.items())
     bound.__annotations__ = annotations
     driver = pl.jit.inline(auto_scope=False)(bound)
+    _require_jit_symbols(driver, "_resolve_specialization", "_diagnostic_filename")
 
     # Only the copy kernel needs signature variants. W1 and W2 share constexpr
     # tiling but _copy_field must distinguish their transposed tensor shapes.
     with jit.capture_namespaces():
         spec, _ = driver._resolve_specialization((), {}, allow_signature_mode=True)
-        contexts = build_contexts(
+        contexts = variants.build_contexts(
             driver, spec.tensor_meta, spec.scalar_dtypes, spec.constexpr_values, spec.per_func_dyn,
             discover=jit._discover_dep_bindings, allocate_names=jit._allocate_generated_names,
             resolve_peers=jit._resolve_peer_func_names,

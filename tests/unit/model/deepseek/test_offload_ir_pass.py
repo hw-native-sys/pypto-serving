@@ -8,9 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Device-free tests of the expert cache ABI and specialized function import."""
 
+import sys
 from dataclasses import replace
 from functools import partial
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -161,6 +162,32 @@ def test_ir_pass_guardrails():
     variant = ir.Function("moe__2", [state], [], result, span, ir.FunctionType.Inline)
     with pytest.raises(ValueError, match="leaf variant moe__2"):
         ir_pass.prune_moe_graph(ir.Program([leaf, variant], "model", span), "moe", "moe")
+
+
+@pytest.mark.parametrize("phase, helper", [
+    ("prefill", "supply_experts"), ("decode", "expert_routed_offload_scatter"),
+])
+def test_missing_resident_dependency(phase, helper):
+    module = ModuleType(f"{phase}_moe")
+    with pytest.raises(RuntimeError, match=f"{module.__name__}.*{helper}"):
+        with ir_pass._resident_dependencies(phase, module):
+            pytest.fail("missing helper accepted")
+
+
+@pytest.mark.parametrize("module", ["pypto.jit.decorator", "pypto.jit._signature_variants"])
+def test_missing_private_jit_module(monkeypatch, module):
+    monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(RuntimeError, match="PyPTO internal JIT layout") as error:
+        ir_pass._specialize_offload(None, None, {})
+    assert isinstance(error.value.__cause__, ImportError)
+
+
+def test_missing_private_jit_symbol(monkeypatch):
+    from pypto.jit import decorator
+
+    monkeypatch.delattr(decorator, "_discover_dep_bindings")
+    with pytest.raises(RuntimeError, match="PyPTO internal JIT layout.*_discover_dep_bindings"):
+        ir_pass._specialize_offload(SimpleNamespace(_func=lambda: None), None, {})
 
 
 def test_require_offload_capabilities(monkeypatch):

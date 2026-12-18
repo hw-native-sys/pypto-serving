@@ -27,6 +27,24 @@ if TYPE_CHECKING:
     from .weight_stream import WindowSources
 
 
+# pypto-lib expert_cache stores a sentinel, one row per slot, then the expert directory.
+_STATE_COLS = 6
+_SENTINEL_ROW = 0
+_CAPACITY_COL = 0
+_SLOT_ROW_START = 1
+_COUNTER_COL_START = 4
+_COUNTER_COL_END = 6
+
+
+def _validate_state_shape(shape: tuple[int, ...], slots: int) -> tuple[int, int]:
+    if len(shape) != 2 or shape[1] != _STATE_COLS or shape[0] < _SLOT_ROW_START + slots:
+        raise ValueError(
+            f"Expected an expert state table with {_STATE_COLS} columns and room for "
+            f"{slots} slots, got shape {tuple(shape)}"
+        )
+    return (int(shape[0]), int(shape[1]))
+
+
 @dataclass(frozen=True)
 class ExpertCache:
     """State table contract shared by both compiled phases and the runtime pool."""
@@ -37,7 +55,8 @@ class ExpertCache:
     @classmethod
     def from_module(cls, module: ModuleType, plan: config.ExpertOffloadPlan) -> ExpertCache:
         args = (plan.slots, plan.layers, plan.local_experts)
-        return cls(module.expert_cache_shape(*args), partial(module.initial_expert_cache, *args))
+        shape = _validate_state_shape(tuple(module.expert_cache_shape(*args)), plan.slots)
+        return cls(shape, partial(module.initial_expert_cache, *args))
 
     def initial_state(self) -> torch.Tensor:
         state = self.initialize()
@@ -60,6 +79,11 @@ class ExpertPool:
         from pypto.runtime import DomainBufferSpec
 
         from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
+
+        _validate_state_shape(tuple(state.shape), plan.slots)
+        capacity = int(state[_SENTINEL_ROW, _CAPACITY_COL].item())
+        if capacity != plan.slots:
+            raise ValueError(f"Expert state sentinel capacity {capacity} does not match {plan.slots} slots")
 
         self._worker = worker
         self._capacity = plan.slots
@@ -95,7 +119,8 @@ class ExpertPool:
         snapshot = torch.empty(self.state.full_shape, dtype=torch.int32)
         self._worker.copy_stacked_from(self.state, snapshot)
         # The stored int32 bit patterns are wrapping unsigned counters, one pair per slot row.
-        counters = (snapshot[:, 1:self._capacity + 1, 4:6].long() & 0xFFFFFFFF).sum(dim=1).tolist()
+        slots = snapshot[:, _SLOT_ROW_START:_SLOT_ROW_START + self._capacity]
+        counters = (slots[:, :, _COUNTER_COL_START:_COUNTER_COL_END].long() & 0xFFFFFFFF).sum(dim=1).tolist()
         return {
             "slot_pool_bytes_per_rank": self._capacity * self._slot_bytes,
             "state_bytes_per_rank": snapshot[0].nbytes,
