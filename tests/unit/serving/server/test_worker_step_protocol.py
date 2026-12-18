@@ -327,7 +327,8 @@ def test_resumed_registration_preserves_retained_seeded_sampler_state():
     assert worker.sampler.sample(logits, params, "req") == control.sample(logits, params, "req")
 
 
-def test_reregistration_waits_for_older_output_policy_commit():
+@pytest.mark.parametrize("request_id", ["req", "fresh"])
+def test_only_reregistration_waits_for_older_output_policy_commit(request_id):
     model = _model(max_batch_size=1, eos_token_id=0)
     reclaim_entered, release_reclaim, published = (threading.Event() for _ in range(3))
     temperatures = []
@@ -379,15 +380,19 @@ def test_reregistration_waits_for_older_output_policy_commit():
     try:
         worker.input_queue.put(encode_command(StepCommand([], [], [DecodeRequest("req", 10, 2, [])], [], 1)))
         assert reclaim_entered.wait(5)
-        replacement = NewRequestData("req", [2], 1.0, 1.0, None)
-        worker.input_queue.put(encode_command(StepCommand([replacement], [], [], ["req"], 2)))
-        assert not published.wait(0.1), "new policy published before older output committed"
+        replacement = NewRequestData(request_id, [2], 1.0, 1.0, None)
+        finished = ["req"] if request_id == "req" else []
+        worker.input_queue.put(encode_command(StepCommand([replacement], [], [], finished, 2)))
+        if finished:
+            assert not published.wait(0.1), "new policy published before older output committed"
+        else:
+            assert published.wait(2), "fresh registration blocked behind unrelated output"
         release_reclaim.set()
         first = decode_result(worker.output_queue.get(timeout=5))
         second = decode_result(worker.output_queue.get(timeout=5))
         assert first.error is None and second.error is None
         assert temperatures == [0.0]
-        assert worker._req_cache["req"].temperature == 1.0
+        assert worker._req_cache[request_id].temperature == 1.0
     finally:
         release_reclaim.set()
         worker.input_queue.put(encode_command(ShutdownCommand()))
@@ -465,6 +470,8 @@ def test_worker_release_does_not_remove_a_later_same_id_registration():
     )
 
     assert released == ["req"]
+    # The release snapshot predates the first registration of this ID.
+    assert worker._release_finished_request_state(["req"], expected_cache_entries={}) == ["req"]
     assert worker._req_cache["req"] is replacement
     assert worker._last_tokens["req"] == [7]
 

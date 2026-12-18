@@ -1649,8 +1649,11 @@ def test_grouped_prefix_hit_falls_back_to_an_idle_partition_when_suffix_does_not
 
 
 @pytest.mark.parametrize("busy, spare", [(False, True), (True, True), (True, False)])
-def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy, spare):
+@pytest.mark.parametrize("ddr", [False, True])
+def test_pd_prefill_places_short_prefix_by_cache_mode(busy, spare, ddr):
     from pypto_serving.pd.scheduler import PrefillScheduler
+    from pypto_serving.serving.memory.tiering.cache import TieredCache
+    from tests.unit.serving.memory.test_cache_offload import Backend
 
     cache = KvCacheManager(block_size=2, enable_prefix_cache=True)
     cache.init_groups((KVCacheGroupSpec(
@@ -1662,10 +1665,12 @@ def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy
     cache.ensure_group_blocks("warm", 2, partition=0)
     cache.cache_group_blocks("warm", hashes, 2, {})
     cache.release_all_group_requests("warm")
+    if ddr:
+        cache.tiering = TieredCache(cache, Backend(), 200_000)
     scheduler = PrefillScheduler(config=SchedulerConfig(
         max_num_scheduled_tokens=8, max_prefill_tokens_per_request=4, async_scheduling=True,
         max_seq_len=16, enable_prefix_cache=True,
-    ), kv_cache_manager=cache)
+    ), kv_cache_manager=cache, prefer_hbm=not ddr)
     if busy:
         continuing = Request("continuing", list(range(10, 22)), max_new_tokens=1)
         scheduler.add_request(continuing)
@@ -1678,7 +1683,7 @@ def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy
     scheduler.add_request(Request("replay", prompt, max_new_tokens=1))
     output = scheduler.schedule()
     scheduled = [item for item in output.scheduled_requests if item.request.request_id == "replay"]
-    if spare:
+    if not busy or (ddr and spare):
         replay, = scheduled
         assert (replay.cache_partition, replay.num_computed_tokens) == ((1, 0) if busy else (0, 2))
     else:

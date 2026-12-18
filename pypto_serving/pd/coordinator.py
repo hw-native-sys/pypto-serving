@@ -21,9 +21,10 @@ from pydantic import TypeAdapter
 from starlette.requests import ClientDisconnect
 
 from pypto_serving.tools.observe import record
-from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, Binding, MAX_FRAME, Node,
-                       RequestCancelled, VERSION, decode)
+from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, LINK_PENDING_HEADER, PREFILL_REPLAY,
+                       PREFILL_REPLAY_UNCERTAIN, Binding, MAX_FRAME, Node, RequestCancelled, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
+from .transfer import supports_link_probe
 from pypto_serving.router.http import (
     SESSION_HEADER, Retirement, RouterError, close_requests, error_response, failure,
     request_headers, response_headers, resolve_session_id, send, wait_for_disconnect,
@@ -51,21 +52,30 @@ class _RouterAtCapacity(RouterError):
     pass
 
 
+class _PrefillReplay(RouterError):
+    def __init__(self, code, response):
+        super().__init__(503, code, response.text, response)
+        self.uncertain = code == PREFILL_REPLAY_UNCERTAIN
+
+
 def _reservation_timeout():
     return RouterError(503, "capacity_exhausted", "Timed out waiting for Decode reservation capacity")
 
 
-def _upstream_error(response, *, before_placement):
+def _upstream_error(response, *, before_placement, request_id):
     if response.status_code == 499:
         return RouterError(499, RequestCancelled.code, response.text, response)
-    if before_placement and response.status_code == 503:
+    if response.status_code == 503:
         try:
             body = response.json()
         except ValueError:
             body = None
-        if (isinstance(body, dict) and body.get("code") == "capacity_exhausted"
-                and body.get("stage") == DECODE_RESERVATION):
-            return _DecodeAtCapacity(503, "capacity_exhausted", response.text, response)
+        if isinstance(body, dict):
+            if before_placement and body.get("code") == "capacity_exhausted" and body.get("stage") == DECODE_RESERVATION:
+                return _DecodeAtCapacity(503, "capacity_exhausted", response.text, response)
+            code = body.get("code")
+            if code in (PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN) and body.get("request_id") == request_id:
+                return _PrefillReplay(code, response)
     return RouterError(response.status_code, "upstream_error", response.text, response)
 
 
@@ -82,6 +92,9 @@ class PDCoordinator:
         self.policy = RoundRobin()
         self.pair_ids = tuple((p.node_id, config.decode[(i + offset) % len(config.decode)].node_id)
                               for offset in range(len(config.decode)) for i, p in enumerate(config.prefill))
+        self.verified_links, self.link_checks = {}, {}
+        self.link_probe_enabled = supports_link_probe(config.provider)
+        self.link_cursor = 0
         self.active = {}
         self.reservations = ReservationQueue(config.capacity, config.reservation_retry_position)
         self.closing = False
@@ -108,7 +121,7 @@ class PDCoordinator:
         """
         now = monotonic()
         since = self._unresponsive_since.setdefault(name, now)
-        if name in self.nodes and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
+        if name in self.nodes and self.registry.state(name).ready and now - since <= PROBE_READ_TIMEOUT_GRACE_SECONDS:
             logger.debug("descriptor probe of %s timed out; keeping the busy node routable", name)
             return True
         self._unresponsive_since.pop(name, None)
@@ -141,7 +154,10 @@ class PDCoordinator:
             return self._unready(spec.name)
 
         try:
-            response.raise_for_status()
+            pending = (self.link_probe_enabled and response.status_code == 503
+                       and response.headers.get(LINK_PENDING_HEADER) == "1")
+            if not pending:
+                response.raise_for_status()
             node = decode(response.json(), Node)
             if (node.node_id != spec.name or node.role != spec.role
                     or node.provider != self.config.provider or node.version != VERSION
@@ -151,10 +167,18 @@ class PDCoordinator:
             self.models.add(node.contract.model)
             self.discovered.add(spec.name)
             self.registry.set_draining(spec.name, False)
-            if not node.healthy:
+            if pending:
+                # A live engine can handshake. Keep it out of admission until the probe succeeds.
+                self.registry.set_ready(spec.name, False)
+                for pair in tuple(self.verified_links):
+                    if spec.name in pair:
+                        del self.verified_links[pair]
+                node = msgspec.structs.replace(node, healthy=True)
+            elif not node.healthy:
                 return self._unready(spec.name)
             self.nodes[spec.name] = node
-            return True
+            self._verify_links()
+            return not pending
         except httpx.PoolTimeout:
             raise  # The shared HealthMonitor classifies local pool pressure.
         except httpx.ReadTimeout:
@@ -163,6 +187,46 @@ class PDCoordinator:
             self._unresponsive_since.pop(spec.name, None)
             return self._unready(spec.name)
 
+    def _verify_links(self):
+        if self.closing or not self.link_probe_enabled:
+            return
+        busy = {node for pair in self.link_checks for node in pair}
+        start = self.link_cursor
+        started = False
+        for pair in self.pair_ids[start:] + self.pair_ids[:start]:
+            p, d = (self.nodes.get(node) for node in pair)
+            if (p is None or d is None or not p.compatible(d) or busy.intersection(pair)
+                    or self.verified_links.get(pair) == (p.key, d.key)):
+                continue
+            task = asyncio.create_task(self._verify_link(pair, p, d))
+            self.link_checks[pair] = task
+            busy.update(pair)
+            started = True
+        if started:
+            self.link_cursor = (start + 1) % len(self.pair_ids)
+
+    async def _verify_link(self, pair, p, d):
+        verified = False
+        try:
+            url = self.registry.state(p.node_id).spec.base_url + "/internal/pd/link"
+            reply = await self.probe_client.post(url, json=dict(prefill=p.key, decode=msgspec.to_builtins(d)),
+                                                 timeout=self._timeout(self.config.handoff_timeout, control=True))
+            reply.raise_for_status()
+            if reply.json() != {"ready": True}:
+                raise ValueError("invalid PD link verification reply")
+            if not self.closing and self.nodes.get(p.node_id) == p and self.nodes.get(d.node_id) == d:
+                self.verified_links[pair] = p.key, d.key
+                for name in pair:
+                    self.registry.set_ready(name, True)
+                logger.info("PD link verified prefill=%s decode=%s", p.key, d.key)
+                verified = True
+        except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError) as exc:
+            logger.warning("PD link verification failed prefill=%s decode=%s: %s", p.key, d.key, exc)
+        finally:
+            self.link_checks.pop(pair)
+            if verified:
+                self._verify_links()
+
     def _candidates(self, model):
         result = []
         for p_id, d_id in self.pair_ids:
@@ -170,6 +234,7 @@ class PDCoordinator:
             valid = (p is not None and d is not None and p.compatible(d)
                      and p.role == "prefill" and d.role == "decode"
                      and all(self.registry.state(n).routable for n in (p_id, d_id))
+                     and (not self.link_probe_enabled or self.verified_links.get((p_id, d_id)) == (p.key, d.key))
                      and (model is None or p.contract.model == model))
             result.append((p, d) if valid else None)
         return result
@@ -177,7 +242,7 @@ class PDCoordinator:
     def pairs(self, model=None):
         return [pair for pair in self._candidates(model) if pair is not None]
 
-    def _admit(self, payload):
+    def _admit(self, payload, *, replay=False):
         """Select current immutable node snapshots and reserve counts without yielding."""
         if self.closing:
             raise RouterError(503, "router_closing", "Router is closing")
@@ -197,20 +262,18 @@ class PDCoordinator:
         if not any(pair is candidate for candidate in available):
             raise RuntimeError("policy selected an ineligible P/D pair")
         p, d = pair
-        binding = Binding.create(p, d, payload)
+        binding = Binding.create(p, d, payload, retry_prefill=replay)
         endpoints = tuple(self.registry.state(n.node_id).spec for n in (p, d))
         release = self.registry.acquire(*(endpoint.name for endpoint in endpoints))
-        self.registry.record_route(*(e.name for e in endpoints))
         record(logger, "route", request=binding.request, prefill=p.node_id, decode=d.node_id,
-               policy=self.config.policy, reason=reason, prefill_identity=p.key, decode_identity=d.key)
+               policy=self.config.policy, reason=reason, prefill_identity=p.key, decode_identity=d.key,
+               retry_prefill=replay)
         return p, d, binding, endpoints, release
 
-    async def _wait_for_admission(self, request, payload, *, expires=None):
-        """Wait on health only; no binding or counts are held while waiting."""
+    async def _wait_for_admission(self, request, payload, *, expires, replay=False):
+        """Wait for node and link readiness without holding a binding or counts."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + PROBE_TIMEOUT_SECONDS * PROBE_ATTEMPTS
-        if expires is not None:
-            deadline = min(deadline, expires)
+        deadline = min(expires, loop.time() + PROBE_TIMEOUT_SECONDS * PROBE_ATTEMPTS)
         probes = {}
         while True:
             remaining = deadline - loop.time()
@@ -221,6 +284,7 @@ class PDCoordinator:
                 if not state.ready and state.name not in probes:
                     probes[state.name] = self.probe_node(state)
             pending = {probe for probe in probes.values() if not probe.done()}
+            pending.update(self.link_checks.values())
             if not pending:
                 break
             disconnected = asyncio.create_task(wait_for_disconnect(request))
@@ -236,17 +300,22 @@ class PDCoordinator:
             # Check for a queued close after releasing the listener and before binding.
             if await request.is_disconnected():
                 raise ClientDisconnect()
-            if not done or (expires is not None and loop.time() >= expires):
+            if not done or loop.time() >= expires:
                 break
-            admission = self._admit(payload)
+            admission = self._admit(payload, replay=replay)
             if admission is not None:
                 return admission
-        if expires is not None and loop.time() >= expires:
+        if loop.time() >= expires:
             raise _reservation_timeout()
         raise RouterError(503, "no_available_backend", "No compatible healthy P/D pair is available")
 
     async def close(self):
         self.closing = True
+        checks = tuple(self.link_checks.values())
+        for task in checks:
+            task.cancel()
+        await asyncio.gather(*checks, return_exceptions=True)
+        self.link_checks.clear()
         await close_requests(self.active, self.config.handoff_timeout)
 
     async def forward(self, request: Request, path: str):
@@ -294,6 +363,14 @@ class PDCoordinator:
         deadline = loop.time() + self.config.request_timeout
         queue = self.reservations
         waiter = None
+        replay = False
+        routed = False
+
+        def record_dispatch(endpoints):
+            nonlocal routed
+            self.registry.record_route(*(endpoint.name for endpoint in endpoints), new_request=not routed)
+            routed = True
+
         try:
             if queue:
                 waiter = ReservationWaiter()
@@ -304,7 +381,24 @@ class PDCoordinator:
                     await self._wait_for_reservation(request, waiter, deadline)
                 generation = queue.generation
                 try:
-                    return await self._attempt(request, path, owner, payload, session_id, waiter, deadline)
+                    return await self._attempt(request, path, owner, payload, session_id, waiter, deadline,
+                                               replay=replay, record_dispatch=record_dispatch)
+                except _PrefillReplay as exc:
+                    if not exc.uncertain:
+                        queue.released()  # Prefill confirmed the old Decode lease was retired.
+                    if replay or self.closing or loop.time() >= deadline:
+                        raise
+                    self.active[owner] = None
+                    if await request.is_disconnected():
+                        raise ClientDisconnect()
+                    if waiter is not None:
+                        queue.leave(waiter)
+                    if queue:
+                        waiter = waiter or ReservationWaiter()
+                        queue.put(waiter)
+                    else:
+                        waiter = None
+                    replay = True
                 except _DecodeAtCapacity:
                     if loop.time() >= deadline:
                         raise _reservation_timeout() from None
@@ -344,12 +438,30 @@ class PDCoordinator:
                 await asyncio.gather(available, disconnected, return_exceptions=True)
         raise _reservation_timeout()
 
+    async def _decode_status(self, endpoint, binding, budget):
+        url = endpoint.base_url + "/internal/pd/requests/" + binding.request
+        probe = asyncio.create_task(self.probe_client.get(url, timeout=self._timeout(budget, control=True)))
+        try:
+            done, _ = await asyncio.wait((probe,), timeout=budget)
+            reply = probe.result() if done else None
+            value = reply.json() if reply is not None and reply.is_success else None
+        except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError):
+            return None
+        finally:
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        if isinstance(value, dict) and value.get("request") == binding.request:
+            node = value.get("node")
+            if (isinstance(node, dict)
+                    and tuple(node.get(field) for field in ("node_id", "boot", "registry")) == binding.decode):
+                return value
+        return None
+
     async def _watch_reservation(self, endpoint, binding, waiter, deadline):
         # Non-streaming responses have no response headers at reservation time.
         # Probe a protected head periodically, or make a final observation
         # before expiry. An inconclusive status cannot retire a dispatched POST.
         loop = asyncio.get_running_loop()
-        url = endpoint.base_url + "/internal/pd/requests/" + binding.request
         delay = (RETRY_INTERVAL if self.reservations.protected is waiter
                  else max(0, deadline - loop.time() - RETRY_INTERVAL))
         while (remaining := deadline - loop.time()) > 0:
@@ -357,22 +469,12 @@ class PDCoordinator:
             budget = min(RETRY_INTERVAL, deadline - loop.time())
             if budget <= 0:
                 break
-            probe = asyncio.create_task(self.probe_client.get(url, timeout=self._timeout(budget, control=True)))
-            try:
-                done, _ = await asyncio.wait((probe,), timeout=budget)
-                reply = probe.result() if done else None
-                value = reply.json() if reply is not None and reply.is_success else None
-            except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError):
-                value = None
-            finally:
-                probe.cancel()
-                await asyncio.gather(probe, return_exceptions=True)
+            value = await self._decode_status(endpoint, binding, budget)
             if loop.time() >= deadline:
                 break
-            if isinstance(value, dict) and value.get("request") == binding.request:
-                node, lease, worker = (value.get(field) for field in ("node", "reservation", "worker"))
-                if (all(isinstance(part, dict) for part in (node, lease, worker))
-                        and tuple(node.get(field) for field in ("node_id", "boot", "registry")) == binding.decode
+            if value is not None:
+                lease, worker = value.get("reservation"), value.get("worker")
+                if (isinstance(lease, dict) and isinstance(worker, dict)
                         and lease.get("state") in ("CONSTRUCTING", "READY", "IN_USE")
                         and worker.get("state_reservation_confirmed") is True):
                     self.reservations.leave(waiter)
@@ -381,11 +483,12 @@ class PDCoordinator:
         self.reservations.leave(waiter)
         return False
 
-    async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline):
-        admission = self._admit(payload)
+    async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline, *,
+                       replay, record_dispatch):
+        admission = self._admit(payload, replay=replay)
         if admission is None:
             admission = await self._wait_for_admission(
-                request, payload, expires=admission_deadline if waiter is not None else None)
+                request, payload, expires=admission_deadline, replay=replay)
         p, d, binding, endpoints, release = admission
         p_task = d_task = response = watch = None
         finished = False
@@ -423,16 +526,59 @@ class PDCoordinator:
 
         retirement = Retirement(self.active, owner, release_all, before_close)
 
+        async def decode_committed():
+            # Successful JSON headers already require Decode to have generated its result.
+            def completed_json():
+                return (not payload["stream"] and d_task.done() and not d_task.cancelled()
+                        and d_task.exception() is None and d_task.result().status_code == 200)
+
+            if completed_json():
+                return True
+            budget = min(PROBE_TIMEOUT_SECONDS, admission_deadline - loop.time())
+            if budget <= 0:
+                return False
+            status = await self._decode_status(endpoints[1], binding, budget)
+            if completed_json():
+                return True
+            if status is None:
+                return False
+            lease, execution = status.get("reservation"), status.get("execution")
+            return (isinstance(lease, dict) and isinstance(execution, dict)
+                    and lease.get("state") in ("READY", "IN_USE")
+                    and execution.get("source_stop_confirmed") is True
+                    and execution.get("cancelled") is False and execution.get("error", True) is None)
+
         async def ready():
-            result = await p_task
-            if result.status_code != 200:
-                raise _upstream_error(result, before_placement=not placed)
+            if not p_task.done():
+                disconnected = asyncio.create_task(wait_for_disconnect(request))
+                try:
+                    done, _ = await asyncio.wait((p_task, disconnected), return_when=asyncio.FIRST_COMPLETED,
+                                                 timeout=max(0, admission_deadline - loop.time()))
+                    if disconnected in done:
+                        disconnected.result()
+                        raise ClientDisconnect()
+                    if p_task not in done:
+                        raise RouterError(503, "pd_operation_timeout", "PD handoff confirmation timed out")
+                finally:
+                    disconnected.cancel()
+                    await asyncio.gather(disconnected, return_exceptions=True)
             try:
-                valid = result.json() == {"request": binding.request, "status": "ready"}
-            except ValueError:
-                valid = False
-            if not valid:
-                raise RouterError(503, "pd_protocol_error", "Prefill returned an invalid handoff confirmation")
+                result = await p_task
+            except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                if not await decode_committed():
+                    raise
+            else:
+                if result.status_code != 200:
+                    error = _upstream_error(result, before_placement=not placed, request_id=binding.request)
+                    if isinstance(error, _PrefillReplay) and error.uncertain and self.nodes.get(p.node_id) == p:
+                        self._unready(p.node_id)  # The current Prefill owner has gated itself.
+                    raise error
+                try:
+                    valid = result.json() == {"request": binding.request, "status": "ready"}
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise RouterError(503, "pd_protocol_error", "Prefill returned an invalid handoff confirmation")
             if waiter is not None:
                 self.reservations.leave(waiter)
 
@@ -441,23 +587,27 @@ class PDCoordinator:
                 return request_headers(request.headers, drop=("content-encoding", "content-type", "x-pd-context"),
                     extra={SESSION_HEADER: session_id,
                            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
+            loop = asyncio.get_running_loop()
+            remaining = admission_deadline - loop.time()
+            if remaining <= 0:
+                raise _reservation_timeout()
+            record_dispatch(endpoints)
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
-                json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
+                json=payload, headers=headers(d), timeout=self._timeout(remaining), stream=False))
             p_task.add_done_callback(lambda _: release(endpoints[0].name))
             d_task = asyncio.create_task(send(self.client, self.registry, endpoints[1], path,
-                json=payload, headers=headers(p), timeout=self._timeout(self.config.request_timeout)))
+                json=payload, headers=headers(p), timeout=self._timeout(remaining)))
             # JSON headers follow generation; SSE headers only acknowledge setup.
             streaming = payload["stream"]
             retrying = waiter is not None and waiter.position
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + (self.config.handoff_timeout if streaming else self.config.request_timeout)
+            header_deadline = loop.time() + self.config.handoff_timeout if streaming else admission_deadline
             pending = {p_task, d_task}
             if retrying and not streaming:
                 watch = asyncio.create_task(self._watch_reservation(endpoints[1], binding, waiter, admission_deadline))
                 pending.add(watch)
             while response is None:
-                bound_reservation = streaming and retrying and not placed and admission_deadline < deadline
-                expires = admission_deadline if bound_reservation else deadline
+                bound_reservation = streaming and retrying and not placed and admission_deadline <= header_deadline
+                expires = min(admission_deadline, header_deadline)
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED,
                                                    timeout=max(0, expires - loop.time()))
                 if not done:
@@ -479,12 +629,20 @@ class PDCoordinator:
                     d_task.result()  # Preserve the Prefill error when both peers failed.
             if response.status_code != 200:
                 await response.aread()
-                raise _upstream_error(response, before_placement=not placed)
+                error = _upstream_error(response, before_placement=not placed, request_id=binding.request)
+                if isinstance(error, _PrefillReplay):
+                    if p_task in pending:  # Decode can report the failure before Prefill confirms retirement.
+                        await ready()
+                    raise RouterError(503, "pd_protocol_error", "Decode reported a failed handoff after Prefill succeeded")
+                raise error
             if waiter is not None:
                 self.reservations.leave(waiter)
+            # Keep the response private until the handoff is confirmed.
+            # This is the last point where the whole attempt can be replayed transparently.
+            if p_task in pending:
+                await ready()
             if not streaming:
                 body = await response.aread()
-                await ready()
                 finished = True
                 result = Response(body, headers=response_headers(response, session_id, decoded=True))
                 await retirement.wait()
@@ -514,9 +672,6 @@ class PDCoordinator:
                                 raise ValueError("Decode SSE data must be a JSON object")
                             if value and value.get("error") is not None:
                                 upstream_failed = True
-                            if not upstream_failed and (terminal or (
-                                    value and any(c.get("finish_reason") for c in value.get("choices", [])))):
-                                await ready()
                             if terminal:
                                 finished = not upstream_failed
                             yield text + "\n\n"
@@ -542,6 +697,6 @@ class PDCoordinator:
                                      headers=response_headers(response, session_id, decoded=True))
         except BaseException as exc:
             await retirement.wait()
-            if isinstance(exc, _DecodeAtCapacity) and not retired:
-                raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be retired") from exc
+            if isinstance(exc, (_DecodeAtCapacity, _PrefillReplay)) and not retired:
+                raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be cancelled") from exc
             raise

@@ -148,7 +148,7 @@ class _ControlBarrier:
 
 @dataclass(frozen=True)
 class _RegistrationBarrier:
-    """Keep registration publication behind prior device and output consumers."""
+    """Drain prior consumers before replacing an existing registration."""
 
     completed: threading.Event
 
@@ -434,7 +434,7 @@ class WorkerProcess:
                     continue
                 release_cache_entries: dict[str, object] = {}
                 if isinstance(cmd, StepCommand):
-                    if cmd.new_requests:
+                    if cmd.new_requests and any(req.request_id in self._req_cache for req in cmd.new_requests):
                         barrier = _RegistrationBarrier(completed=threading.Event())
                         work_queue.put((barrier, None, {}))
                         barrier.completed.wait()
@@ -1213,10 +1213,13 @@ class WorkerProcess:
         for req_id in request_ids:
             if expected_cache_entries is not None:
                 expected = expected_cache_entries.get(req_id, _MISSING_REQUEST)
-                current = self._req_cache.get(req_id, _MISSING_REQUEST)
-                if current is not expected:
+                if expected is _MISSING_REQUEST:
+                    # A cancellation can arrive before this ID was registered.
+                    # Acknowledge it without touching a concurrent registration.
+                    released.append(req_id)
                     continue
-            self._req_cache.pop(req_id, None)
+                if self._req_cache.get(req_id) is not expected:
+                    continue
             self._last_tokens.pop(req_id, None)
             constraint_state = getattr(self, "_constraint_states", {}).pop(req_id, None)
             if constraint_state is not None:
@@ -1229,6 +1232,9 @@ class WorkerProcess:
             )
             if callable(release_sampler):
                 release_sampler([req_id])
+            # The prepare lane uses this entry to detect a previous incarnation.
+            # Keep it visible until all of that incarnation's state is retired.
+            self._req_cache.pop(req_id, None)
             released.append(req_id)
         return released
 

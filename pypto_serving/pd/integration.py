@@ -11,7 +11,7 @@
 import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -33,11 +33,14 @@ from pypto_serving.serving.server.server import ChatCompletionRequest, Completio
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+from .protocol import (CLOSING_HEADER, LINK_PENDING_HEADER, PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding,
+                       CapacityExhausted, Continuation, Node, NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
-from .service import ExecutionError, Service
+from .service import ExecutionError, PrefillReplay, Service
+from .transfer import TransferError, supports_link_probe
 from .worker import Progress, Services, WorkerSettings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,7 @@ class Server(ServingServer):
         self.app.add_exception_handler(RequestCancelled, self.cancelled)
         self.app.add_exception_handler(ExecutionError, self.execution_error)
         self.app.add_exception_handler(CapacityExhausted, self.capacity_exhausted)
+        self.app.add_exception_handler(PrefillReplay, self.prefill_replay)
 
     @staticmethod
     async def capacity_exhausted(request, exc):
@@ -145,10 +149,17 @@ class Server(ServingServer):
         return JSONResponse(dict(object="error", code="pd_execution_error", message=str(exc),
                                  request_id=exc.request_id), status_code=500)
 
+    @staticmethod
+    async def prefill_replay(request, exc):
+        code = PREFILL_REPLAY_UNCERTAIN if exc.uncertain else PREFILL_REPLAY
+        return JSONResponse(dict(object="error", code=code, message=str(exc),
+                                 request_id=exc.request_id), status_code=503)
+
     def _register_routes(self):
         super()._register_routes()
         self.app.add_api_route("/internal/pd/descriptor", self.descriptor, methods=["GET"])
         self.app.add_api_route("/internal/pd/abort", self.abort, methods=["POST"])
+        self.app.add_api_route("/internal/pd/link", self.verify_link, methods=["POST"])
         self.app.add_api_route("/internal/pd/requests/{request_id}", self.status, methods=["GET"])
 
     async def status(self, request_id: str):
@@ -163,13 +174,23 @@ class Server(ServingServer):
         headers = {CLOSING_HEADER: "1"} if self.service.closing else None
         if node is None:
             return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
-        return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(
-            node, healthy=self.service.is_ready())), headers=headers)
+        ready = self.service.is_ready()
+        if ready and supports_link_probe(node.provider) and not self.service.verified_peers:
+            # Keep the identity discoverable so the Router can initiate the first probe.
+            headers = {LINK_PENDING_HEADER: "1"}
+            ready = False
+        return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(node, healthy=ready)),
+                            status_code=200 if ready else 503, headers=headers)
 
     async def abort(self, request: HTTPRequest):
         binding = decode(await request.json(), Binding)
         await self.service.cancel_binding(binding)
         return JSONResponse(dict(accepted=True))
+
+    async def verify_link(self, request: HTTPRequest):
+        value = await request.json()
+        await self.service.verify_link(tuple(value["prefill"]), decode(value["decode"], Node))
+        return JSONResponse(dict(ready=True))
 
     async def _completions(self, request: HTTPRequest):
         return await self.handle(request, "completion")
@@ -199,6 +220,8 @@ class Server(ServingServer):
                 entry.task.add_done_callback(completed)
                 try:
                     await entry.transferred.wait()
+                    if isinstance(entry.error, TransferError) and not entry.error.uncertain:
+                        await asyncio.shield(entry.task)  # Only this task can confirm both retirements.
                     if entry.error is not None:
                         raise entry.error
                     if entry.task.done():
@@ -251,18 +274,28 @@ class Server(ServingServer):
             yield "data: [DONE]\n\n"
 
 
+def _prefill_options(adapter, engine_config, config):
+    scheduling, worker = adapter.prefill_options(engine_config)
+    if scheduling.get("prefer_hbm"):
+        scheduling.setdefault("binding_limit", config.prefill_hbm_admission_limit)
+    return scheduling, worker
+
+
 class Application:
     def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
-        scheduling, worker = self.adapter.prefill_options(engine_config) if role == "prefill" else ({}, {})
+        scheduling, worker = _prefill_options(self.adapter, engine_config, config) if role == "prefill" else ({}, {})
         self.config = config
+        self.engine_started = False
         parent, channel = socket.socketpair()
-        progress = Progress(parent, config.handoff_timeout, config.capacity)
+        # One Prefill link check can share the independent transfer lane.
+        transfer_capacity = config.capacity + int(role == "prefill" and supports_link_probe(config.provider))
+        progress = Progress(parent, config.handoff_timeout, transfer_capacity)
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
-                                  config.provider, config.capacity, len(config.prefill) + len(config.decode),
+                                  config.provider, transfer_capacity, len(config.prefill) + len(config.decode),
                                   config.handoff_timeout, role=role)
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
@@ -286,11 +319,12 @@ class Application:
 
     @asynccontextmanager
     async def lifespan(self, app):
-        await self.start()
-        try:
-            yield
-        finally:
-            await self.stop()
+        with log_context(self.config, self.service.role, self.service.endpoint.node_id):
+            await self.start()
+            try:
+                yield
+            finally:
+                await self.stop()
 
     def wrap_results(self):
         @contextmanager
@@ -331,10 +365,9 @@ class Application:
         return complete
 
     async def start(self):
-        self.logs = log_context(self.config, self.service.role, self.service.endpoint.node_id)
-        self.logs.__enter__()
-        await self.engine.start()
         try:
+            await self.engine.start()
+            self.engine_started = True
             if self.channel is not None:
                 self.channel.close()
             engine = self.core.config
@@ -351,23 +384,42 @@ class Application:
             try:
                 await self.stop()
             except Exception:
-                logging.getLogger(__name__).exception("failed to retire PD resources after startup failure")
+                logger.exception("PD startup rollback incomplete")
             raise
 
     async def stop(self):
-        # Unsafe retirement raises before registered allocations can be freed.
-        await self.service.close()
-        await self.server.close_inputs()
-        await self.engine.stop()
-        if self.progress is not None:
-            await self.progress.close()
-        self.logs.__exit__(None, None, None)
+        async with AsyncExitStack() as cleanup:
+            if self.channel is not None:
+                cleanup.callback(self.channel.close)
+            if self.progress is not None:
+                cleanup.push_async_callback(self.progress.close)
+            cleanup.push_async_callback(self.server.close_inputs)
+            if not self.engine_started:
+                return
+            try:
+                await self.service.close()
+            except BaseException:
+                decode_work = self.service.has_decode_work()
+                if decode_work or self.service.link_probe is not None:
+                    # Preserve control while Decode serves or a probe stop can still arrive.
+                    cleanup.pop_all()
+                if decode_work:
+                    raise
+                # DDR can drain independently of the registered PD memory.
+                try:
+                    await self.core.retire_cache_tiering()
+                except Exception:
+                    logger.exception("DDR retirement incomplete during PD shutdown")
+                raise
+            if not await self.engine.stop():
+                raise RuntimeError("PD engine did not retire safely")
+            self.engine_started = False
 
 
 def run(args, engine_config, generate):
-    import uvicorn
     from pypto_serving.tools.profile import configure_profiler
     from pypto_serving.serving.utils.env import configure_runtime_logging
+    from .shutdown import adopt_orphan_workers, serve
     from .transfer import provider_class
     from pypto_serving.model.tokenizer import load_tokenizer
     if args.prompt or not args.pd_config:
@@ -375,9 +427,8 @@ def run(args, engine_config, generate):
     config = Config.load(args.pd_config)
     if config.provider == "mooncake":
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-        if not hasattr(os, "pidfd_open"):
-            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
         check_buffer_exports()
+        adopt_orphan_workers()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()
@@ -387,4 +438,4 @@ def run(args, engine_config, generate):
         raise ValueError("HTTP --port must equal this node's configured port")
     application = Application(engine_config, config, args.pd_role, endpoint,
                               load_tokenizer(engine_config.model_dir), generate)
-    uvicorn.run(application.app, host=args.host, port=args.port)
+    serve(application, args.host, args.port)
