@@ -86,7 +86,7 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
             scheduling = dict(binding_limit=16, prefer_hbm=True)
-        return scheduling, {}
+        return scheduling, dict(aligned_replay=True)
 
     def contract(self, model, geometry):
         by_name = {g.name: g for g in geometry}
@@ -176,12 +176,16 @@ class A3Extension:
 
     ranks = 16
     tp = 4
+    aligned_replay = False
     _checkpoint_pool: ThreadPoolExecutor | None = None
 
-    def __init__(self, *, runner, settings, progress_channel=None):
+    def __init__(self, *, runner, settings, progress_channel=None, aligned_replay=False):
         self.runner = runner
         self.ranks = runner.ep_size
         self.tp = runner.tp_size
+        self.aligned_replay = (
+            aligned_replay and runner.capture_prefill_tail and runner.prefix_alignment == _C2A_BLOCK_TOKENS
+        )
         self.cache_prefix = False
         self.checkpoints: OrderedDict = OrderedDict()
         self._state_lock = threading.Lock()
@@ -208,63 +212,52 @@ class A3Extension:
         return self.runner.cache_pools.pd_regions
 
     def _checkpoint_images(self, dp_rank: int, state_slot: int, window_block: int, images=None):
-        """Move one rolling window page and one C2A state block between NPU and host memory."""
         saving = images is None
         if saving:
             images = {}
+        self._copy_checkpoints([(dp_rank, state_slot, window_block, images)], saving=saving)
+        return images
+
+    def _copy_checkpoints(self, items, *, saving: bool) -> None:
+        """Use the same layout in both directions, serial within a rank and parallel across ranks."""
         pools = self.runner.cache_pools
-        entries = [
-            ("window_cache", window_block),
-            ("window_scales", window_block),
-            ("state_cache", state_slot),
-        ]
-        if getattr(self.runner, "has_draft_cache", False):
-            entries.append(("draft_cache", state_slot))
+        specs = pools.layout.prefill_specs()
+        jobs = {}
+        for dp, state_slot, window_block, images in items:
+            entries = [("window_cache", window_block), ("window_scales", window_block)]
+            if not self.aligned_replay:
+                entries.append(("state_cache", state_slot))
+                if getattr(self.runner, "has_draft_cache", False):
+                    entries.append(("draft_cache", state_slot))
+            for name, block in entries:
+                layers, blocks = specs[name][0][:2]
+                size = pools.reset_templates[name].nbytes
+                for rank in range(dp * self.tp, (dp + 1) * self.tp):
+                    if saving:
+                        images[rank, name] = torch.empty((layers, size), dtype=torch.uint8)
+                    jobs.setdefault(rank, []).append((name, block, blocks, size, images[rank, name]))
+
+        def copy_rank(rank: int) -> None:
+            worker = self.worker()
+            for name, block, blocks, size, image in jobs[rank]:
+                ptr = pools.prefill_shards[name][rank].data_ptr
+                for layer in range(image.shape[0]):
+                    offset = (layer * blocks + block) * size
+                    if saving:
+                        worker.copy_from(image[layer].data_ptr(), ptr, size, worker_id=rank, src_offset=offset)
+                    else:
+                        worker.copy_to(ptr, image[layer].data_ptr(), size, worker_id=rank, dst_offset=offset)
+
         control = getattr(self.runner, "device_control", None)
         with control() if callable(control) else nullcontext():
-            ranks = range(dp_rank * self.tp, (dp_rank + 1) * self.tp)
-            specs_and_blocks = [
-                (
-                    tensor_name,
-                    block,
-                    pools.layout.prefill_specs()[tensor_name][0][0],
-                    pools.layout.prefill_specs()[tensor_name][0][1],
-                    pools.reset_templates[tensor_name].nbytes,
-                )
-                for tensor_name, block in entries
-            ]
-            if saving:
-                for tensor_name, _block, layers, _blocks, page_bytes in specs_and_blocks:
-                    for rank in ranks:
-                        images[rank, tensor_name] = torch.empty((layers, page_bytes), dtype=torch.uint8)
-
-            def _transfer_rank(rank: int) -> None:
-                worker = self.worker()
-                for tensor_name, block, layers, blocks, page_bytes in specs_and_blocks:
-                    ptr = pools.prefill_shards[tensor_name][rank].data_ptr
-                    image = images[rank, tensor_name]
-                    for layer in range(layers):
-                        offset = (layer * blocks + block) * page_bytes
-                        if saving:
-                            worker.copy_from(
-                                image[layer].data_ptr(), ptr, page_bytes, worker_id=rank, src_offset=offset
-                            )
-                        else:
-                            worker.copy_to(
-                                ptr, image[layer].data_ptr(), page_bytes, worker_id=rank, dst_offset=offset
-                            )
-
-            if self.tp <= 1 or self._checkpoint_pool is None:
-                for rank in ranks:
-                    _transfer_rank(rank)
+            if self._checkpoint_pool is not None and len(jobs) > 1:
+                await_all_results([self._checkpoint_pool.submit(copy_rank, rank) for rank in jobs])
             else:
-                futures = [self._checkpoint_pool.submit(_transfer_rank, rank) for rank in ranks]
-                await_all_results(futures)
-        return images
+                for rank in jobs:
+                    copy_rank(rank)
 
     def _checkpoint_limit(self) -> int:
         # Hold enough rolling checkpoints for high-concurrency multi-turn sessions
-        # (~17 MiB each on host RAM; 512 entries ~= 8.7 GiB).
         return max(
             _MIN_PREFIX_CHECKPOINTS,
             self.runner.request_slots * (self.ranks // self.tp) * _PREFIX_CHECKPOINTS_PER_SLOT,
@@ -334,100 +327,44 @@ class A3Extension:
         while len(self.checkpoints) > limit:
             self.checkpoints.popitem(last=False)
 
-    def _publish_checkpoint(self, dp_rank: int, state_slot: int, tables, start: int, end: int) -> None:
-        for page in range(start // 128, (end + 127) // 128):
-            self.checkpoints.pop((dp_rank, tables["c1a"][page]), None)
-        alignment = self.runner.prefix_alignment
-        if end % alignment == 0 and end > 0:
-            window_table = tables["window"]
-            window_block = window_table[(end // 128 - 1) % len(window_table)]
-            key = dp_rank, tables["c1a"][end // 128 - 1]
-            self.checkpoints[key] = self._checkpoint_images(dp_rank, state_slot, window_block)
-            limit = self._checkpoint_limit()
-            while len(self.checkpoints) > limit:
-                self.checkpoints.popitem(last=False)
-
     def _publish_checkpoints_batch(
         self, items: list[tuple[int, int, dict[str, tuple[int, ...]], int, int, int]]
     ) -> None:
-        """Save rolling prefix checkpoints across all active DPs in parallel in one device_control().
-
-        Intermediate multi-chunk boundaries more than one chunk away from ``length`` are skipped
-        so cold long prompts do not stall every 8K chunk on NPU->host copies or evict turn-end
-        checkpoints needed by multi-turn prefix reuse.
-        """
-        if not items:
-            return
+        """Invalidate reused history pages before publishing any new, fully copied images."""
         alignment = self.runner.prefix_alignment
-        chunk_cap = int(self.runner.prefill_capacity)
-        to_save: list[tuple[int, int, int, tuple[int, int]]] = []
-        for dp_rank, state_slot, tables, start, end, length in items:
+        for dp, _, tables, start, end, _ in items:
             for page in range(start // BLOCK_SIZE, (end + BLOCK_SIZE - 1) // BLOCK_SIZE):
-                self.checkpoints.pop((dp_rank, tables["c1a"][page]), None)
-            if end % alignment == 0 and end > 0 and (length - end) < chunk_cap:
-                window_table = tables["window"]
-                window_block = window_table[(end // BLOCK_SIZE - 1) % len(window_table)]
-                key = (dp_rank, tables["c1a"][end // BLOCK_SIZE - 1])
-                to_save.append((dp_rank, state_slot, window_block, key))
-        if not to_save:
+                self.checkpoints.pop((dp, tables["c1a"][page]), None)
+
+        pending = {}
+        for dp, slot, tables, start, end, length in items:
+            points = []
+            if end > 0 and end % alignment == 0 and length - end < self.runner.prefill_capacity:
+                points.append(end)
+            if self.aligned_replay and end == length:
+                # The next turn replays one alignment before its hit. Only SWA survives
+                # at this earlier point: never snapshot the terminal state/draft as its own.
+                tail = (length // alignment - 1) * alignment
+                if tail > 0:
+                    points.append(tail)
+            ring = tables["window"]
+            for pos in points:
+                page = pos // BLOCK_SIZE - 1
+                if (end + BLOCK_SIZE - 1) // BLOCK_SIZE - page > len(ring):
+                    continue  # The private ring no longer holds this absolute SWA page.
+                key = dp, tables["c1a"][page]
+                if key not in self.checkpoints and ring[page % len(ring)] >= 0:
+                    pending[key] = (dp, slot, ring[page % len(ring)], {})
+
+        if not pending:
             return
-        if len(to_save) == 1:
-            dp_rank, state_slot, window_block, key = to_save[0]
-            self.checkpoints[key] = self._checkpoint_images(dp_rank, state_slot, window_block)
+        if len(pending) == 1:
+            key, (dp, slot, block, _) = next(iter(pending.items()))
+            self.checkpoints[key] = self._checkpoint_images(dp, slot, block)
         else:
-            pools = self.runner.cache_pools
-            has_draft = bool(getattr(self.runner, "has_draft_cache", False))
-            prefill_specs = pools.layout.prefill_specs()
-            reset_templates = pools.reset_templates
-            prefill_shards = pools.prefill_shards
-            # Group tasks by rank so each NPU worker_id is driven sequentially by one thread,
-            # while all disjoint DPs and TP ranks copy concurrently inside a single device_control().
-            per_item_images: list[tuple[tuple[int, int], dict]] = []
-            rank_jobs: dict[int, list[tuple[str, int, int, int, int, torch.Tensor]]] = {}
-            for dp_rank, state_slot, window_block, key in to_save:
-                entries = [
-                    ("window_cache", window_block),
-                    ("window_scales", window_block),
-                    ("state_cache", state_slot),
-                ]
-                if has_draft:
-                    entries.append(("draft_cache", state_slot))
-                images: dict = {}
-                ranks = range(dp_rank * self.tp, (dp_rank + 1) * self.tp)
-                for tensor_name, block in entries:
-                    layers = prefill_specs[tensor_name][0][0]
-                    blocks = prefill_specs[tensor_name][0][1]
-                    page_bytes = reset_templates[tensor_name].nbytes
-                    for rank in ranks:
-                        image = torch.empty((layers, page_bytes), dtype=torch.uint8)
-                        images[rank, tensor_name] = image
-                        rank_jobs.setdefault(rank, []).append(
-                            (tensor_name, block, layers, blocks, page_bytes, image)
-                        )
-                per_item_images.append((key, images))
-
-            def _copy_rank(rank: int) -> None:
-                worker = self.worker()
-                for tensor_name, block, layers, blocks, page_bytes, image in rank_jobs[rank]:
-                    ptr = prefill_shards[tensor_name][rank].data_ptr
-                    for layer in range(layers):
-                        offset = (layer * blocks + block) * page_bytes
-                        worker.copy_from(
-                            image[layer].data_ptr(), ptr, page_bytes, worker_id=rank, src_offset=offset
-                        )
-
-            control = getattr(self.runner, "device_control", None)
-            with control() if callable(control) else nullcontext():
-                pool = getattr(self, "_checkpoint_pool", None)
-                if pool is not None and len(rank_jobs) > 1:
-                    futures = [pool.submit(_copy_rank, rank) for rank in rank_jobs]
-                    await_all_results(futures)
-                else:
-                    for rank in rank_jobs:
-                        _copy_rank(rank)
-            for key, images in per_item_images:
+            self._copy_checkpoints(pending.values(), saving=True)
+            for key, (_, _, _, images) in pending.items():
                 self.checkpoints[key] = images
-
         limit = self._checkpoint_limit()
         while len(self.checkpoints) > limit:
             self.checkpoints.popitem(last=False)

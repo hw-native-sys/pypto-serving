@@ -1545,6 +1545,8 @@ class A3ModelRunner:
             logit_counts = [0] * self.dp_size
             prefix_restores: list[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]]] = []
             tap_plans: list[tuple[str, int, int, tuple[int, ...]]] = []
+            aligned_replay = getattr(getattr(self, "extension", None), "aligned_replay", False)
+            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if aligned_replay else ()
 
             for row_idx, (rid, chunk, start, prompt_len, tables, dp) in enumerate(
                 zip(
@@ -1604,9 +1606,13 @@ class A3ModelRunner:
                 c2a_bt = torch.full((self.request_slots, self.c2a_table_pages), -1, dtype=torch.int32)
                 c1a_bt = torch.full((self.request_slots, self.c1a_table_pages), -1, dtype=torch.int32)
 
-                for local_req, (rid, _row_idx, start, _prompt_len, chunk, tables, is_terminal) in enumerate(group):
+                shared_history = []
+                for local_req, (rid, row_idx, start, _prompt_len, chunk, tables, is_terminal) in enumerate(group):
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
+                    if prefix_hits and prefix_hits[row_idx] > start:
+                        cached = min(chunk_len, prefix_hits[row_idx] - start)
+                        shared_history.append(slice(req_row_start, req_row_start + cached))
                     all_tokens.extend(chunk)
                     positions.extend(range(start, start + chunk_len))
                     owners.extend([local_req] * chunk_len)
@@ -1647,6 +1653,10 @@ class A3ModelRunner:
                 c1a_slots = _compressed_slots(
                     positions, owners, c1a_tables, ratio=1, publish_only_complete=False
                 )
+                # Replay can read these published pages but must only rebuild private SWA/state.
+                for rows in shared_history:
+                    c1a_slots[rows].fill_(-1)
+                    c2a_slots[rows].fill_(-1)
                 pos_tensor = torch.tensor(positions, dtype=torch.int32)
                 owner_tensor = torch.tensor(owners, dtype=torch.int32)
                 q_starts = torch.tensor(
@@ -1750,7 +1760,12 @@ class A3ModelRunner:
                 if state.committed >= len(prefix_tokens):
                     continue
                 restored_tokens = 0
-                if self.extension is not None:
+                # A window-only restart needs fresh compressor pairs and the full draft tail.
+                can_restore = (
+                    not getattr(self.extension, "aligned_replay", False)
+                    or prompt_len - len(prefix_tokens) >= 2 * self.prefix_alignment
+                )
+                if self.extension is not None and can_restore:
                     restored_tokens = int(
                         self.extension.restore_prefix_partial(rid, dp, state.state_slot, prefix_tokens, tables)
                     )
@@ -1925,6 +1940,7 @@ class A3ModelRunner:
                 chunk_lens=[len(chunk)],
                 chunk_offsets=[0],
                 prompt_lens=[total + 1],  # non-terminal so no logits required
+                prefix_cache_hit_tokens=[total],
                 block_ids=[],
                 block_ids_by_group=[tables],
                 cache_partitions=[dp],

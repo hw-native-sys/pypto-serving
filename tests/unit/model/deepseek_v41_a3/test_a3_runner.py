@@ -92,7 +92,7 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm():
     cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
     engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
     settings = select_adapter(cfg.executor_cls).prefill_options
-    assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), {})
+    assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), dict(aligned_replay=True))
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
@@ -1881,7 +1881,8 @@ def test_resident_weights_upload_all_broadcasts_shared_once():
     assert sorted(w for w, ptr in copied if ptr >= 200) == list(range(16))
 
 
-def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
+@pytest.mark.parametrize("aligned_replay,remaining", [(False, 4), (True, 512), (True, 4)])
+def test_prefix_partial_checkpoint_fallback_and_incremental_replay(aligned_replay, remaining):
     import threading
     from collections import OrderedDict
     from types import SimpleNamespace
@@ -1976,13 +1977,20 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
     orig_prepare = runner.prepare_prefill
 
     def spy_prepare(batch, *, buffer_slot):
+        prepared = orig_prepare(batch, buffer_slot=buffer_slot)
         if buffer_slot == 2:
             replayed_ranges.append((batch.chunk_starts[0], batch.seq_lens[0]))
-        return orig_prepare(batch, buffer_slot=buffer_slot)
+            if aligned_replay:
+                bufs = runner._prefill_host_slots[buffer_slot]
+                for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
+                    assert bufs[key].eq(-1).all()
+                assert bufs["window_slots"][0, 0, 0] >= 0
+        return prepared
 
     runner.prepare_prefill = spy_prepare
     runner.worker = SimpleNamespace(submit=fake_submit)
     runner.extension = SimpleNamespace(
+        aligned_replay=aligned_replay,
         restore_prefix_partial=lambda rid, dp, slot, toks, tbl: 1024,
         save_prefix_checkpoint=lambda dp, slot, tbl, end: saved_ckpts.append((dp, slot, end)),
         publish=lambda batch: None,
@@ -1998,7 +2006,8 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
         chunk_starts=[1536],
         chunk_lens=[4],
         chunk_offsets=[0],
-        prompt_lens=[1540],
+        prompt_lens=[1536 + remaining],
+        prefix_cache_hit_tokens=[1792 if remaining >= 512 else 1536],
         block_ids=[],
         block_ids_by_group=[small_tables],
         cache_partitions=[0],
@@ -2006,7 +2015,14 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
     )
     prepared = runner.prepare_prefill(batch, buffer_slot=0)
     pending = runner.dispatch_prepared_prefill(batch, prepared)
-    assert replayed_ranges == [(1024, 1536)]
+    expected = [(1024, 1536)]
+    if aligned_replay and remaining < 512:
+        expected.insert(0, (0, 1024))
+    assert replayed_ranges == expected
+    outer = runner._prefill_host_slots[0]
+    shared = aligned_replay and remaining >= 512
+    assert outer["c1a_compressed_slots"][0, 1].item() == (-1 if shared else 1537)
+    assert outer["c2a_compressed_slots"][0, 1].item() == (-1 if shared else 768)
     assert saved_ckpts == [(0, 0, 1536)]
     assert runner._requests["req_t2"].committed == 1536
     assert pending.buffer_slot == 0
