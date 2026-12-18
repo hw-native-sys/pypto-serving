@@ -95,6 +95,22 @@ def test_timing_joins_same_run_scopes_and_partitions_overlapping_spans(capture):
     assert timing["dispatch_to_start_status"] == "observed"
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_lost_aicore_record_is_unavailable_rather_than_zero(capture, nested):
+    path, sites, _ = capture
+    raw_path = path / "chip_swimlane_records.json"
+    raw = json.loads(raw_path.read_text())
+    raw["aicore_tasks"].pop(4)  # Remove the only HCA record.
+    metadata = raw["metadata"].setdefault("collection", {}) if nested else raw["metadata"]
+    metadata["not_received_buffers"] = 1
+    raw_path.write_text(json.dumps(raw))
+    timing = summarize_dispatch(path, sites)
+    assert timing["record_coverage"] == "partial"
+    assert timing["coverage_issues"] == ["not_received_buffers"]
+    assert timing["attention_kind_us"]["hca"] is None
+    assert timing["device_window_us"] is None
+
+
 def test_other_run_or_dropped_scope_is_unavailable(capture):
     path, sites, scope = capture
     original = scope.read_text()
@@ -133,6 +149,21 @@ def test_l3_submit_retains_its_invocation_if_next_step_is_prepared_during_submit
     assert pending.profile_args["invocation_id"] == launch.invocation_id
 
 
+def test_dspark_submit_preserves_explicit_invocation(monkeypatch):
+    from pypto_serving.model.deepseek_dspark.npu_runner import DSparkModelRunner
+
+    runner = object.__new__(DSparkModelRunner)
+    runner.runtime_extension = None
+    runner._eplb = None
+    runner._l3_run_config = None
+    monkeypatch.setattr(runner, "_shared_l3_worker", lambda: SimpleNamespace(submit=lambda *args, **kw: object()))
+    spec = SimpleNamespace(name="decode", compiled=object(), dispatch_args=(), block_dim=None, aicpu_thread_num=4)
+    invocation = DispatchInvocation("case:9", 9, 1, 5)
+    pending = runner._submit_l3(spec, invocation=invocation)
+    assert pending.invocation is invocation
+    assert pending.profile_args["invocation_id"] == invocation.invocation_id
+
+
 def test_raw_capture_executes_mutable_decode_once(monkeypatch):
     from pypto.runtime import distributed_runner
 
@@ -150,11 +181,11 @@ def test_raw_capture_executes_mutable_decode_once(monkeypatch):
 
     monkeypatch.setattr(distributed_runner, "_run_l3_swimlane_two_pass", ordinary_pass)
     monkeypatch.setattr(distributed_runner, "_make_call_config", make_config)
-    monkeypatch.setattr(distributed_runner, "_collect_program_swimlane", lambda _: actions.append("convert"))
+    monkeypatch.setattr(distributed_runner, "_collect_program_swimlane", lambda _, path: actions.append(("convert", path)))
     enable_single_pass_capture(diagnostic_config)
 
     for config in (diagnostic_config, usual_config):
         distributed_runner._run_l3_swimlane_two_pass(None, config, None, actions.append)
-        distributed_runner._collect_program_swimlane(None)
+        distributed_runner._collect_program_swimlane(None, "/capture")
 
-    assert actions == ["raw timing", "graph", "timing", "convert"]
+    assert actions == ["raw timing", "graph", "timing", ("convert", "/capture")]

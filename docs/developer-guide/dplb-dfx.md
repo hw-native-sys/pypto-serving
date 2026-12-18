@@ -56,7 +56,8 @@ The duration limit stops only the Host collector, including when no requests
 arrive. Call `/stop_profile` to stop and merge ordinary profiling as usual.
 After the Host window ends, only outcomes for recorded steps still in flight
 and releases or terminal events for tracked requests can drain into that capture.
-The capture end records the pending steps. The next capture gets its own
+An explicit stop uses the same drain. The capture end records the pending steps.
+The next capture gets its own
 baseline for requests that are still live.
 
 ## Reproduce the local DSpark NPU kernel source
@@ -86,7 +87,8 @@ time and disk use.
 Run `python examples/dfx/report_dplb_device.py CASE --output-dir REPORT` with
 `CASE` containing `profile/` and `device/`, or pass the DPLB off and on case
 directories together. The report joins the serving step to the AICore and scope records of
-the same timing run. It merges overlapping device intervals separately on each
+the same timing run. V4.1 also includes the serving invocation identity in
+its Host worker run and submit spans. The device report merges overlapping intervals separately on each
 rank, then reports the maximum rank duration per logical DP group. It reports
 dispatch-to-start wait and gaps in the observed device window separately.
 The report can also read `service.json` and before/after snapshots from
@@ -151,13 +153,19 @@ blocks, tokens per block, and table limit. `feasible` and `exclusion_reasons`
 describe existing ownership, explicit partition constraints, scheduler partition
 limits, request-slot limits, KV capacity, and table capacity. PD Prefill uses
 `scheduler_partition_limit` for groups unavailable to the current step.
-`candidates` lists the groups considered for ranking. Prefill prefix lookup uses
+`candidates` lists the groups considered for ranking. For cold Prefill with
+per-partition budgets, the capacity rows use each group's proposed chunk length
+and the commit retains the scheduler's ranking. Prefill prefix lookup uses
 `feasibility_scope=prefill_step` and checks the allocation for the current chunk
 against each group's KV capacity and scheduling limits. Each schedulable prefix
 candidate reports its own `allocation_tokens` in the group row. Decode reservation uses
 `feasibility_scope=prefix_allocation` and checks how many pages the prefix and
 remaining prompt need before acquiring ownership. `prefix_status` and
 `required_status` explicitly distinguish unexamined values from measured zero.
+A prefix row is marked `hit` when the lookup found a usable match, `evaluated`
+when the group was checked without a usable hit, and `not_evaluated` when the
+lookup skipped the group. A PD Prefill placement with `placement_path=resident_hbm`
+records the candidates and lookup order that allowed it to skip restoring a prefix from DDR.
 Diagnostics reuse the policy's ranking and prefix lookup; they do not run a
 second prefix search.
 
@@ -199,22 +207,29 @@ manifest may be unavailable and a warning is logged.
 Each manifest records per-event attempted/written counts, drop reasons,
 written/queued/peak bytes, source revision and dirty state when available,
 topology, policy, settings, open request count, stop reason, and writer error.
-Existing metrics snapshots are stored as `counters_start` and `counters_end`
-for explicitly stopped captures. The live-identity limit emits null UID/epoch
+The `counters_start` and `counters_end` snapshots and the monotonic
+`window_started_ns` and `window_ended_ns` fields mark the measurement window
+for both explicit and duration stops. The report uses token and histogram
+counter differences within that window. Output from unfinished requests counts
+as soon as Serving observes it. The ITL histogram excludes the first token and
+assigns each interval to its later token. Tokens released together by speculative
+Decode contribute zero gaps between tokens in the same output batch. Waiting after the last observed token
+is outside the ITL samples. The manifest may be written later while tracked
+requests or steps drain. The live-identity limit emits null UID/epoch
 with `identity_status=request_limit`, increments `untracked_requests`, and
 marks the capture incomplete. No unbounded identity map is created.
 
-`complete=true` means the Host capture lost no records or tracked identities;
-requests can still be open at the boundary. It does not certify full request
-execution, a complete model trace, or device timing. Use the manifest and
+`complete=true` requires the Host events to be written without loss, tracked
+requests and submitted steps to drain, and profile control to succeed. The
+runtime coverage fields describe which of those step outcomes contain prepared
+work. The device report checks rank coverage separately. Use the manifest and
 sequence gaps before analyzing any subset of the JSONL.
 
 ## Validation and scope
 
-This increment provides Host placement and ownership records for issue #325.
-Scheduled dispatch snapshots, runner/L3 and execution-slot identities, device
-attention timings, analysis reports, and formal overhead measurements are
-follow-up work. A complete Host manifest does not imply completion of the
+The Host capture provides placement, ownership and scheduled dispatch records
+for issue #325. The device report uses the recorded invocation identity to join
+those events to DSpark fused Decode timings. Host coverage is separate from the
 issue's end-to-end acceptance criteria.
 
 The grouped policy is an adapted prerequisite from PR #336. Its CLI is default
@@ -244,11 +259,12 @@ counts, terminal events for placed requests, and zero remaining logical load.
 `step_plan` is emitted after the exact `StepCommand` is accepted by the engine
 input queue. Its `requests` rows distinguish prefill and decode work, record
 logical lengths before and after the planned tokens, and expose speculative
-proposal capacity separately from returned output. `row_extent.valid_rows` and
-`padded_rows` remain null because runner preparation has not been observed yet;
-the event records that limitation instead of treating table extent as executed
-attention work. `groups` includes logical DP-group topology and TP members when
-the serving layout can prove them. `step_outcome` is paired by `step_id` and
+proposal capacity separately from returned output. When DFX load capture is
+enabled, the worker returns prepared-work rows after runner preparation. Serial
+chunked Prefill is reported per chunk and then aggregated with explicit valid,
+physical, and padded row counts; an unavailable chunk keeps runtime coverage
+partial. `groups` includes logical DP-group topology and TP members when the
+serving layout can prove them. `step_outcome` is paired by `step_id` and
 `dispatch_ordinal`, and reports worker output before scheduler truncation or
 application. It preserves the request UID, admission epoch, and cache partition
 frozen at submission, including cancelled and preempted requests. The plan's
@@ -257,16 +273,18 @@ frozen at submission, including cancelled and preempted requests. The plan's
 worker and must not be counted as client output. Late results never create new
 request identities or enter a different capture. Capture boundaries list
 in-flight step IDs so an unmatched plan at the boundary is explainable.
-No device timing is claimed.
-Execution-slot fields remain explicitly unavailable until the worker-side
-prepare/submit hooks are added.
 
-This increment still does not connect asynchronous L3 invocations, SWA/HCA/CSA
-task semantics, per-rank device cost, or a report generator. `--dplb-dfx-level
-timing` fails explicitly. NPU smoke tests and measured overhead remain required
-before making performance claims. The next device prototype must verify runtime
-invocation identity, semantic coverage and clock domains on a matched, built
-stack before enabling timing.
+The device report joins `step_plan` and `step_outcome` to DSpark fused timing
+records through the serving invocation identity. It reports per-rank and per-DP
+group SWA/HCA/CSA attention time, dispatch wait, device idle, empty groups, rank
+coverage, and the slowest comparable group. V4.1 worker submit and synchronous
+run spans are accepted as Host join points. Unsupported or incomplete records
+remain unavailable and are excluded from paired comparisons.
+
+The DFX path is still optional and the DPLB policy remains independently
+configurable. NPU smoke tests, formal overhead measurements, and controlled
+DPLB off/on performance comparisons are required before making a performance
+claim; the device report is an attribution tool, not a guarantee of improvement.
 
 The local Host checks used Python 3.10, pytest 9.0.3, msgspec 0.22.0,
 FastAPI 0.162.5, NumPy 1.26.4, and Torch 2.6.0+cpu. This environment is not an

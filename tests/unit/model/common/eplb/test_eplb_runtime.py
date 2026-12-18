@@ -151,7 +151,7 @@ def test_runner_binds_resident_output_only_for_skipped_dispatches(monkeypatch):
     control = torch.empty((4, 2), dtype=torch.int32)
     outputs = []
 
-    def submit(_runner, spec, output, control, *, config):
+    def submit(_runner, spec, output, control, *, config, invocation=None):
         outputs.append(output)
         if output is host:
             host.fill_(int(control[0, 0]))

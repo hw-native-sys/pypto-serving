@@ -503,6 +503,7 @@ class DispatchInvocation:
     step_id: int
     execution_slot: int = 0
     pipeline_generation: int = 0
+    collect_prepared_work: bool = False
 
     def as_profile_args(self) -> dict[str, object]:
         """Return scalar fields suitable for host profile span arguments."""

@@ -52,21 +52,66 @@ def compare_metrics(case: Path, finished: int, tokens: int) -> dict:
     after = find_snapshot(1 + finished, 1 + tokens)
     if before is None or after is None:
         return {}
+    return metric_delta(before, after)
+
+
+def metric_delta(before: list[dict], after: list[dict]) -> dict:
+    if not before or [row["engine"] for row in before] != [row["engine"] for row in after]:
+        return {}
+
+    def delta(section, key, field=None):
+        changes = []
+        for first, last in zip(before, after, strict=True):
+            old = first.get(section, {}).get(key)
+            new = last.get(section, {}).get(key)
+            if field is not None:
+                old, new = (old or {}).get(field), (new or {}).get(field)
+            if old is None or new is None or new < old:
+                return None
+            changes.append(new - old)
+        return sum(changes)
+
     result = {}
-    for name in ("ttft", "itl"):
-        sums = {}
-        for field in ("sum", "count"):
-            sums[field] = sum(replica["histograms"][name][field] for replica in after) - sum(
-                replica["histograms"][name][field] for replica in before
-            )
-        result[f"{name}_seconds_sum"] = sums["sum"]
-        result[f"{name}_intervals"] = sums["count"]
-        result[f"{name}_mean_ms"] = round(1000 * sums["sum"] / sums["count"], 3) if sums["count"] else None
-    for counter in ("preemptions", "prefix_cache_hits", "prefix_cache_query_tokens", "generation_tokens"):
-        result[counter] = sum(replica["counters"][counter] for replica in after) - sum(
-            replica["counters"][counter] for replica in before
-        )
+    for name, section in (("ttft", "histograms"), ("itl", "histograms"), ("queue", "vllm_histograms")):
+        total = delta(section, name, "sum")
+        count = delta(section, name, "count")
+        result[f"{name}_seconds_sum"] = total
+        result[f"{name}_intervals"] = count
+        result[f"{name}_mean_ms"] = round(1000 * total / count, 3) if total is not None and count else None
+    for counter in ("preemptions", "prefix_cache_hits", "prefix_cache_query_tokens", "generation_tokens",
+                    "requests_finished"):
+        result[counter] = delta("counters", counter)
+    queries = result["prefix_cache_query_tokens"]
+    hits = result["prefix_cache_hits"]
+    result["prefix_cache_hit_rate"] = hits / queries if hits is not None and queries else None
     return result
+
+
+def summarize_window(manifest: dict) -> dict:
+    if manifest.get("complete") is not True or manifest.get("stop_reason") == "profile_control_failed":
+        return {}
+    start, end = manifest.get("window_started_ns"), manifest.get("window_ended_ns")
+    before, after = manifest.get("counters_start"), manifest.get("counters_end")
+    if start is None or end is None or end <= start or not before or not after:
+        return {}
+    before_replicas, after_replicas = before.get("replicas", []), after.get("replicas", [])
+    metrics = metric_delta(before_replicas, after_replicas)
+    if metrics.get("generation_tokens") is None or metrics.get("requests_finished") is None:
+        return {}
+    seconds = (end - start) / 1e9
+
+    def queue_state(replicas):
+        return {key: sum(row["gauges"][key] for row in replicas) for key in ("running", "waiting")}
+
+    return {
+        "elapsed_seconds": seconds,
+        "output_tokens": metrics["generation_tokens"],
+        "output_tokens_per_second": round(metrics["generation_tokens"] / seconds, 4),
+        "requests_finished": metrics["requests_finished"],
+        "queue_start": queue_state(before_replicas),
+        "queue_end": queue_state(after_replicas),
+        "server_metrics": metrics,
+    }
 
 
 def summarize_service(case: Path) -> dict:
@@ -246,7 +291,9 @@ def analyze_case(case: Path) -> dict:
     trace_keys = {
         event.get("args", {}).get("invocation_id")
         for event in trace
-        if event.get("name") == "dspark_decode_one_l2.worker_submit"
+        if event.get("name") in {
+            "dspark_decode_one_l2.worker_submit", "v41.worker.submit", "v41.worker.run",
+        }
     }
     steps = []
     for plan in (event for event in events if event["event"] == "step_plan"):
@@ -327,6 +374,7 @@ def analyze_case(case: Path) -> dict:
         "placements": placements,
         "steps": steps,
         "service": service,
+        "window": summarize_window(manifest),
     }
 
 
@@ -400,6 +448,32 @@ def markdown(cases: list[dict], comparison: dict) -> str:
             )
             + " |"
         )
+    if any(case.get("window") for case in cases):
+        lines.extend([
+            "",
+            "The capture-window counters include all output observed by the server during the window. "
+            "ITL excludes each request's first token and uses the arrival time of the later token. "
+            "Any unobserved waiting time after the last token is excluded.",
+            "",
+            "| DPLB | Window seconds | Finished | Running / waiting at end | Output tokens | Server token/s | "
+            "TTFT ms | ITL ms | ITL sum (s) | ITL count | Queue ms | Prefix hit rate | Preemptions |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for case in cases:
+            window = case.get("window") or {}
+            metrics = window.get("server_metrics", {})
+            queue = window.get("queue_end")
+            hit_rate = metrics.get("prefix_cache_hit_rate")
+            values = (
+                case["case"], round(window["elapsed_seconds"], 3) if window else None,
+                window.get("requests_finished"), f"{queue['running']} / {queue['waiting']}" if queue else None,
+                window.get("output_tokens"), window.get("output_tokens_per_second"), metrics.get("ttft_mean_ms"),
+                metrics.get("itl_mean_ms"), round(metrics["itl_seconds_sum"], 6)
+                if metrics.get("itl_seconds_sum") is not None else None,
+                metrics.get("itl_intervals"), metrics.get("queue_mean_ms"),
+                f"{hit_rate:.2%}" if hit_rate is not None else None, metrics.get("preemptions"),
+            )
+            lines.append("| " + " | ".join(map(display, values)) + " |")
     if comparison.get("status") == "observed":
         lines.extend(
             [

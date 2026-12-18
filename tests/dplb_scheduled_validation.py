@@ -12,21 +12,33 @@
 def validate_scheduled_load(events: list[dict], topology: list[dict]) -> dict:
     plans = {}
     outcomes = {}
-    boundary = set()
+    boundary: set[int] | None = None
     returned_tokens = proposed_tokens = accepted_tokens = 0
     stages = set()
     for event in events:
         if event["event"] == "capture_end":
-            boundary.update(event.get("in_flight_step_ids", []))
+            if boundary is not None:
+                raise RuntimeError("duplicate capture end")
+            boundary = set(event.get("in_flight_step_ids", []))
+            if not boundary <= plans.keys() - outcomes.keys():
+                raise RuntimeError("capture end lists a step that was not in flight")
         if event["event"] not in {"step_plan", "step_outcome"}:
             continue
         key = event["step_id"]
+        if boundary is not None:
+            if event["event"] == "step_plan":
+                raise RuntimeError("new scheduled step after capture end")
+            if key not in boundary:
+                raise RuntimeError("outcome for a step outside the capture boundary")
         target = plans if event["event"] == "step_plan" else outcomes
         if key in target:
             raise RuntimeError("duplicate scheduled step event")
         target[key] = event
         if event["event"] == "step_outcome":
-            if key not in plans or plans[key]["dispatch_ordinal"] != event["dispatch_ordinal"]:
+            if key not in plans or any(
+                plans[key].get(field) != event.get(field)
+                for field in ("dispatch_ordinal", "invocation_id", "execution_slot", "pipeline_generation")
+            ):
                 raise RuntimeError("outcome without a matching submitted step")
             if event["status"] != "completed" or event["error"] is not None:
                 raise RuntimeError("worker step failed or was discarded")
@@ -85,7 +97,7 @@ def validate_scheduled_load(events: list[dict], topology: list[dict]) -> dict:
     if not plans or not outcomes:
         raise RuntimeError("missing M2 scheduled-load evidence")
     pending = set(plans) - set(outcomes)
-    if not pending <= boundary:
+    if not pending <= (boundary or set()):
         raise RuntimeError("scheduled step lacks outcome or boundary explanation")
     if len({event["dispatch_ordinal"] for event in plans.values()}) != len(plans):
         raise RuntimeError("duplicate dispatch ordinal")

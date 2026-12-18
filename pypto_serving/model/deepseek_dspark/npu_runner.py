@@ -1324,6 +1324,7 @@ class _DSparkPendingDecode:
     inputs: DSparkPreparedDecodeInputs
     sampled_ids: torch.Tensor
     draft_count_limits: tuple[int, ...] | None = None
+    capture_work: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -2984,7 +2985,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 self.runtime_extension.worker_ready()
         return worker
 
-    def _submit_l3(self, callable_spec, *args, config=None):
+    def _submit_l3(self, callable_spec, *args, config=None, invocation=None):
         guard = getattr(self.runtime_extension, "before_compute", None)
         if callable(guard):
             guard()
@@ -3005,7 +3006,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 if not context.record_enabled:
                     args = (*args[:load_index], self._eplb.unrecorded_output, *args[load_index + 1:])
         try:
-            dispatch = super()._submit_l3(callable_spec, *args, config=config)
+            dispatch = super()._submit_l3(callable_spec, *args, config=config, invocation=invocation)
         except BaseException:
             if context is not None:
                 self._eplb.complete(context, success=False)
@@ -3250,22 +3251,24 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             else:
                 inputs = self.prepare_prefill_inputs(model, batch)
                 self._stage_prefill_inputs(inputs, task_args=task_args)
-                self._last_serial_prefill_plan = DSparkPreparedPrefillPlan(
-                    buffer_slot=buffer_slot,
-                    inputs=inputs,
-                    request_ids=tuple(batch.request_ids),
-                    chunk_starts=tuple(batch.chunk_starts),
-                    chunk_lens=tuple(batch.chunk_lens),
-                    prompt_lens=tuple(batch.prompt_lens),
-                    token_ids=tuple(int(token) for token in batch.token_ids.tolist()),
-                    groups=tuple(batch.cache_partitions),
-                    blocks=tuple(
-                        self._normalize_group_block_ids(
-                            batch.block_ids_by_group,
-                            actual_batch=len(batch.request_ids),
-                        )
-                    ),
-                )
+                self._last_serial_prefill_plan = None
+                if batch.invocation is not None and batch.invocation.collect_prepared_work:
+                    self._last_serial_prefill_plan = DSparkPreparedPrefillPlan(
+                        buffer_slot=buffer_slot,
+                        inputs=inputs,
+                        request_ids=tuple(batch.request_ids),
+                        chunk_starts=tuple(batch.chunk_starts),
+                        chunk_lens=tuple(batch.chunk_lens),
+                        prompt_lens=tuple(batch.prompt_lens),
+                        token_ids=tuple(int(token) for token in batch.token_ids.tolist()),
+                        groups=tuple(batch.cache_partitions),
+                        blocks=tuple(
+                            self._normalize_group_block_ids(
+                                batch.block_ids_by_group,
+                                actual_batch=len(batch.request_ids),
+                            )
+                        ),
+                    )
             if self._compiled.prefill_capture is not None:
                 self._grant_prefill_generations(inputs.request_ids)
                 self._stage_prefill_capture_descriptors(inputs, buffer_slot=buffer_slot)
@@ -4472,23 +4475,39 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 f"(actual_batch={len(batch.request_ids)})"
             ) from exc
         self._track_pending_decode_dispatch(inputs.buffer_slot, dispatch)
-        capture_dir = self._dplb_device_capture_dir
-        if capture_dir is not None and dispatch.invocation is not None:
-            from pypto_serving.observability.dplb_dspark_timing import retain_capture
-
-            try:
-                retain_capture(
-                    capture_dir, self._compiled.decode.compiled, dispatch.invocation,
-                    self.describe_prepared_work(batch, inputs),
-                )
-            except (OSError, ValueError):
-                logger.exception("Cannot retain DSpark DPLB device capture for step %d", dispatch.invocation.step_id)
+        capture_work = None
+        if self._dplb_device_capture_dir is not None and dispatch.invocation is not None:
+            capture_work = self.describe_prepared_work(batch, inputs)
+            if getattr(dispatch.handle, "capture_directory", None) is None:
+                # Older PyPTO builds reuse one artifact directory between launches.
+                try:
+                    dispatch.wait()
+                except BaseException:
+                    try:
+                        self._consume_eplb_dispatch(dispatch, success=False)
+                    finally:
+                        self._forget_pending_decode_dispatch(inputs.buffer_slot, dispatch)
+                    raise
+                self._retain_decode_capture(dispatch, capture_work)
+                capture_work = None
         return _DSparkPendingDecode(
             dispatch=dispatch,
             inputs=inputs,
             sampled_ids=self._decode_task_args[inputs.buffer_slot].tensors["sampled_ids"],
             draft_count_limits=draft_count_limits,
+            capture_work=capture_work,
         )
+
+    def _retain_decode_capture(self, dispatch: PendingL3Dispatch, capture_work: dict | None) -> None:
+        from pypto_serving.observability.dplb_dspark_timing import retain_capture
+
+        try:
+            retain_capture(
+                self._dplb_device_capture_dir, self._compiled.decode.compiled, dispatch.invocation, capture_work,
+                capture_directory=getattr(dispatch.handle, "capture_directory", None),
+            )
+        except (OSError, ValueError):
+            logger.exception("Cannot retain DSpark DPLB device capture for step %d", dispatch.invocation.step_id)
 
     def _reclaim_fused_decode(self, pending: _DSparkPendingDecode) -> DecodeResult:
         """Read ping-ponged acceptance and diagnostic draft outputs."""
@@ -4502,6 +4521,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 pending.inputs.buffer_slot,
                 pending.dispatch,
             )
+        if pending.capture_work is not None:
+            self._retain_decode_capture(pending.dispatch, pending.capture_work)
         with profile_span("DSparkModelRunner.decode.reclaim", cat="executor"):
             num_draft_tokens = self._verified_draft_counts(
                 pending.inputs, pending.draft_count_limits

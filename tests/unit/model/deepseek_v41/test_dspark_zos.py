@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    DispatchInvocation,
     KVCacheGroupSpec,
     KVCacheSpec,
     ModelConfig,
@@ -28,6 +30,7 @@ from pypto_serving.config.types import (
     RuntimeModel,
     SamplingParams,
 )
+from pypto_serving.model.deepseek_v41 import resident_resources
 from pypto_serving.model.deepseek_v41.dspark_resources import (
     _DECODE_PIPELINE_SLOTS,
     _STATE_ENGRAM_HISTORY_START,
@@ -396,8 +399,16 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
     return executor, runner, res, worker, runtime_model
 
 
-def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
+def test_v41_zos_three_stage_pipeline_overlap_and_cached_args(monkeypatch):
     executor, runner, res, worker, model = _make_fake_v41_runner_and_executor()
+    worker_spans = []
+
+    def record_span(name, **fields):
+        if name == "v41.worker.submit":
+            worker_spans.append(fields["args"])
+        return nullcontext()
+
+    monkeypatch.setattr(resident_resources, "profile_span", record_span)
 
     assert executor.supports_device_decode_embedding is True
     assert executor.supports_async_decode_prepare is True
@@ -420,6 +431,7 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
         cache_partitions=[0],
     )
     worker.next_outputs.append((0, 0, 4, [11, 12], 12))
+    batch1.invocation = DispatchInvocation("step-11", 11, 0, 1)
     prep1 = executor.prepare_decode(model, batch1, buffer_slot=0)
     assert isinstance(prep1, V41PreparedDecode)
     assert executor.prepared_decode_requires_token(prep1) is False
@@ -447,10 +459,12 @@ def test_v41_zos_three_stage_pipeline_overlap_and_cached_args():
         cache_partitions=[0],
     )
     worker.next_outputs.append((0, 0, 4, [13, 14, 15], 15))
+    batch2.invocation = DispatchInvocation("step-12", 12, 1, 2)
     prep2 = executor.prepare_decode(model, batch2, buffer_slot=1)
     pending2 = executor.dispatch_prepared_decode(model, batch2, prep2)
     assert runner._in_flight_decodes == 2
     assert len(worker.submissions) == 2
+    assert worker_spans == [batch1.invocation.as_profile_args(), batch2.invocation.as_profile_args()]
 
     # Slot 0 and slot 1 submissions bound distinct Host I/O buffers.
     assert worker.submissions[0][1][0] is not worker.submissions[1][1][0]

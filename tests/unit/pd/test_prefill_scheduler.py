@@ -11,12 +11,14 @@ from dataclasses import replace
 import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
 from pypto_serving.serving.sched.scheduler import RequestStatus
 from tests.unit.serving.memory.test_cache_offload import Backend, evict, fixture, warm
+from tests.unit.serving.test_dplb_dfx import records
 from tests.unit.serving.test_grouped_prefix_cache import _prefill_scheduler, manager, prompt
 
 
@@ -172,6 +174,32 @@ def test_prefill_restores_shorter_ddr_prefix_with_first_step_capacity(cached_tok
     for _ in range((cached_tokens - 64) // 16 + 1):
         confirm(sched, sched.schedule())
     assert not sched.has_work() and not tier.loads and not tier.pending
+
+
+def test_pd_tiered_prefix_hit_records_evaluated_group_as_hit(tmp_path):
+    cache, tier, _ = fixture(1)
+    cache.enable_dplb = False
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start()
+    cache.dplb_dfx = recorder
+    tokens = prompt(1, 512)
+    assert warm(cache, tokens) > 0
+    tier.progress()
+    tier.progress()
+    evict(cache)
+    sched = scheduler(cache)
+    add(sched, "incoming", tokens)
+
+    assert sched.schedule().is_empty
+    tier.progress()
+    output = sched.schedule()
+    assert output.scheduled_requests
+    placement_events = [event for event in records(recorder) if event["event"] == "placement_commit"]
+    assert placement_events
+    group = placement_events[-1]["groups"][0]
+    assert group["prefix_hit_tokens"] > 0
+    assert group["prefix_status"] == "hit"
+    assert recorder.close()
 
 
 @pytest.mark.parametrize("partitions", [1, 2])

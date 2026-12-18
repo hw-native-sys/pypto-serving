@@ -98,7 +98,7 @@ def test_worker_can_collect_serial_prefill_work_after_execution():
         finished_request_ids=[],
         step_id=6,
     )
-    observed = worker._describe_last_prefill_work(command)
+    observed = worker._describe_last_prefill_work(command.prefill_requests)
     assert observed == {
         "status": "observed",
         "phase": "prefill",
@@ -347,6 +347,84 @@ def test_worker_uses_executor_packed_prefill_limits():
         new_requests=[], prefill_requests=requests, decode_requests=[], finished_request_ids=[],
     ))
     assert dispatched == [requests]
+
+
+@pytest.mark.parametrize("collect", [False, True])
+def test_serial_prefill_reports_all_chunks_only_inside_capture(collect):
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.model_record = SimpleNamespace(runtime_model=object())
+    work = []
+
+    def describe():
+        return work.pop(0)
+
+    worker.executor = SimpleNamespace(max_prefill_batch_size=1, describe_last_prefill_work=describe)
+
+    def prefill(chunk, _model, _tokens, *, invocation):
+        assert invocation.collect_prepared_work is collect
+        request = chunk[0]
+        valid = len(request.chunk_tokens)
+        work.append({
+            "status": "observed", "phase": "prefill",
+            "group_rows": [dict(group_id=0, valid_rows=valid, physical_rows=8, padded_rows=8 - valid)],
+            "request_rows": [dict(request_id=request.request_id, valid_rows=valid)],
+        })
+
+    worker._batch_prefill = prefill
+    step = StepCommand(
+        new_requests=[], prefill_requests=[PrefillRequest("a", [1, 2], 0, []), PrefillRequest("b", [3], 0, [])],
+        decode_requests=[], finished_request_ids=[], invocation_id="test:1", collect_prepared_work=collect,
+    )
+    result = worker._execute_step(step).prepared_work
+    if collect:
+        assert (result["valid_rows"], result["physical_rows"], result["padded_rows"]) == (3, 16, 13)
+        assert [(row["request_id"], row["chunk_index"]) for row in result["request_rows"]] == [("a", 0), ("b", 1)]
+        assert not work
+    else:
+        assert not result
+        assert len(work) == 2
+
+
+def test_serial_prefill_describes_the_current_chunk_only():
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.model_record = SimpleNamespace(runtime_model=object())
+    worker.executor = SimpleNamespace(max_prefill_batch_size=1)
+    described = []
+
+    def describe(chunk):
+        described.append([request.request_id for request in chunk])
+        return {
+            "status": "observed",
+            "group_rows": [dict(group_id=0, valid_rows=1, physical_rows=1, padded_rows=0)],
+            "request_rows": [dict(request_id=chunk[0].request_id, valid_rows=1)],
+        }
+
+    worker._describe_last_prefill_work = describe
+    worker._batch_prefill = lambda *_args, **_kwargs: None
+    command = StepCommand(
+        new_requests=[],
+        prefill_requests=[PrefillRequest("a", [1], 0, []), PrefillRequest("b", [2], 0, [])],
+        decode_requests=[],
+        finished_request_ids=[],
+        collect_prepared_work=True,
+    )
+
+    result = worker._execute_step(command).prepared_work
+
+    assert described == [["a"], ["b"]]
+    assert [row["request_id"] for row in result["request_rows"]] == ["a", "b"]
+
+
+def test_attach_prepared_work_preserves_executor_fatal():
+    result = StepResult(
+        new_tokens={}, error="executor failed", step_id=7, executor_fatal=True,
+    )
+
+    attached = WorkerProcess._attach_prepared_work(result, {"status": "observed"})
+
+    assert attached.executor_fatal
+    assert attached.error == result.error
+    assert attached.step_id == result.step_id
 
 
 def test_worker_releases_preempted_state_before_same_command_reregistration():

@@ -15,6 +15,7 @@ writer touches disk. This phase records policy load, not device execution time.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
@@ -204,7 +205,10 @@ class _Sink:
                 and self.attempted == self.written
                 and self.stop_reason != "profile_control_failed"
                 and not self.final_fields.get("untracked_requests", 0)
-                and not self.final_fields.get("open_request_count", 0),
+                and not self.final_fields.get("open_request_count", 0)
+                and not self.final_fields.get("drain_timeout", False)
+                and not self.final_fields.get("runtime_coverage", {}).get("missing_step_ids")
+                and self.final_fields.get("runtime_coverage", {}).get("verdict") != "partial",
             )
         try:
             target = self.path.with_suffix(".manifest.json")
@@ -237,6 +241,8 @@ class DplbDfxRecorder:
         self.sink: _Sink | None = None
         self._active = False
         self._profile_start_pending = False
+        self._profile_stop_pending = False
+        self._profile_failed = False
         self._pending_end: tuple[str, dict] | None = None
         self._lock = threading.RLock()
         self._timer: threading.Timer | None = None
@@ -256,6 +262,7 @@ class DplbDfxRecorder:
         self._drain_timer: threading.Timer | None = None
         self._drain_complete = threading.Event()
         self._drain_complete.set()
+        self._counter_snapshot: Callable[[], dict | None] | None = None
 
     @property
     def capturing(self) -> bool:
@@ -285,7 +292,10 @@ class DplbDfxRecorder:
         with self._lock:
             return self.capturing and (self._active or request_id in self._requests)
 
-    def start(self, capture_id: str | None = None, **metadata) -> bool:
+    def start(
+        self, capture_id: str | None = None, *,
+        counter_snapshot: Callable[[], dict | None] | None = None, **metadata,
+    ) -> bool:
         with self._lock:
             if not self.ready_for_capture:
                 return False
@@ -293,6 +303,7 @@ class DplbDfxRecorder:
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", capture_id):
                 raise ValueError("Invalid DPLB DFX capture ID")
             self.capture_id = capture_id
+            self._profile_failed = False
             self._requests.clear()
             self._sequence = self._decision_counter = self._untracked_requests = 0
             self._planned_step_ids.clear()
@@ -313,6 +324,7 @@ class DplbDfxRecorder:
                 capture_end_in_flight_step_ids=[],
             )
             self._started_ns = time.monotonic_ns()
+            self._counter_snapshot = counter_snapshot
             manifest = dict(
                 schema_version=1,
                 capture_id=capture_id,
@@ -323,6 +335,7 @@ class DplbDfxRecorder:
                 serving_source=self.source,
                 output_byte_limit=self.config.max_bytes,
                 clock_instance_id=self.clock_instance,
+                window_started_ns=self._started_ns,
                 **metadata,
             )
             path = self.output / "dplb" / capture_id / f"engine-{self.replica}-{self.instance}.jsonl"
@@ -366,10 +379,6 @@ class DplbDfxRecorder:
                 if event == "step_outcome":
                     self._maybe_complete_drain()
             return written
-
-    def _emit(self, event: str, **fields) -> bool:
-        """Emit an event while the profile-control lifecycle owns the lock."""
-        return self.emit(event, **fields)
 
     def _is_pending_event(self, event: str, fields: dict) -> bool:
         if event == "step_outcome":
@@ -507,24 +516,10 @@ class DplbDfxRecorder:
             self._requests.pop(request_id, None)
             self._maybe_complete_drain()
 
-    def _end_collection(self, **fields) -> dict:
-        self._active = False
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        final_fields = dict(
-            ended_ns=time.monotonic_ns(),
-            untracked_requests=self._untracked_requests,
-            open_request_count=len(self._requests),
-            runtime_coverage=self._coverage_snapshot(len(self._requests)),
-            **fields,
-        )
-        self._requests.clear()
-        return final_fields
-
     def _seal(self, reason: str, **fields) -> None:
         self._active = False
         self._draining = False
+        self._counter_snapshot = None
         self._draining_step_ids.clear()
         if self._timer is not None:
             self._timer.cancel()
@@ -543,20 +538,21 @@ class DplbDfxRecorder:
         self._drain_stop_reason = None
         self._drain_fields = {}
         self._drain_complete.set()
-        if self._profile_start_pending:
-            self._pending_end = (reason, final_fields)
-        else:
-            self.sink.seal(reason, **final_fields)
+        self._pending_end = (reason, final_fields)
+        self._finish_pending_end()
 
     def stop(self, *, reason: str = "requested", expected_capture_id: str | None = None, **fields) -> None:
         with self._lock:
             if expected_capture_id is not None and expected_capture_id != self.capture_id:
                 return
             if self._active:
+                if reason == "duration" and "counters_end" not in fields and self._counter_snapshot is not None:
+                    fields["counters_end"] = self._counter_snapshot()
                 pending = self._planned_step_ids - self._observed_step_ids
                 if "in_flight_step_ids" in fields:
                     pending.intersection_update(fields["in_flight_step_ids"])
                 fields["in_flight_step_ids"] = sorted(pending)
+                fields["window_ended_ns"] = time.monotonic_ns()
                 self.emit("capture_end", reason=reason, **fields)
                 self._active = False
                 self._draining_step_ids = pending
@@ -581,25 +577,27 @@ class DplbDfxRecorder:
     def finish_profile_start(self, *, failed: bool = False) -> None:
         with self._lock:
             if failed:
+                self._profile_failed = True
                 self.stop(reason="profile_control_failed")
             self._profile_start_pending = False
-            self._finish_pending_end(failed)
+            self._finish_pending_end()
 
     def begin_profile_stop(self, **fields) -> None:
-        """End Host collection now and defer the manifest until the worker reply."""
+        """Close the observation window while retaining in-flight outcomes."""
         with self._lock:
-            if self.capturing:
-                self._emit("capture_end", reason="requested", **fields)
-                self._pending_end = ("requested", self._end_collection(**fields))
+            self._profile_stop_pending = True
+            self.stop(reason="requested", **fields)
 
     def finish_profile_stop(self, *, failed: bool = False) -> None:
         with self._lock:
-            self._finish_pending_end(failed)
+            self._profile_failed |= failed
+            self._profile_stop_pending = False
+            self._finish_pending_end()
 
-    def _finish_pending_end(self, failed: bool) -> None:
-        if self._pending_end is not None:
+    def _finish_pending_end(self) -> None:
+        if self._pending_end is not None and not (self._profile_start_pending or self._profile_stop_pending):
             reason, fields = self._pending_end
-            self.sink.seal("profile_control_failed" if failed else reason, **fields)
+            self.sink.seal("profile_control_failed" if self._profile_failed else reason, **fields)
             self._pending_end = None
 
     def close(self, *, reason: str = "shutdown", timeout: float = 2.0) -> bool:

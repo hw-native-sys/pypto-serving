@@ -516,3 +516,33 @@ def test_terminal_output_waits_for_real_ack_or_reports_ddr_failure(monkeypatch, 
             assert (await asyncio.wait_for(consumer, .2)).finished
         assert not session._failure.cancelled() and not core._request_contexts
     asyncio.run(run())
+
+
+def test_dfx_records_resident_hbm_prefix_basis(tmp_path):
+    from pypto_serving.pd.scheduler import PrefillScheduler
+
+    cache, tier, backend, _ = dplb_offload_fixture((0,))
+    scheduler = PrefillScheduler(kv_cache_manager=cache, config=SchedulerConfig(
+        max_num_scheduled_tokens=64, max_prefill_tokens_per_request=32,
+        long_prefill_token_threshold=32, max_seq_len=2048, enable_prefix_cache=True,
+    ))
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("resident-hbm")
+    cache.dplb_dfx = recorder
+    scheduler.add_request(Request("incoming", list(range(33)), max_new_tokens=1))
+
+    step, = scheduler.schedule().scheduled_requests
+    assert (step.cache_partition, step.num_computed_tokens) == (1, 32)
+    assert not tier.pending and not backend.waiting
+
+    events = [event for event in records(recorder) if event.get("request_id") == "incoming"]
+    placement, = [event for event in events if event["event"] == "placement_commit"]
+    assert placement["candidates"] == [0, 1]
+    assert placement["ranked"] == [1, 0]
+    assert placement["selected_group"] == 1
+    assert placement["reason"] == "longest_prefix"
+    assert placement["placement_path"] == "resident_hbm"
+    groups = {row["group_id"]: row for row in placement["groups"]}
+    assert groups[1]["prefix_status"] == "hit"
+    assert groups[1]["prefix_hit_tokens"] == 32
+    assert groups[0]["prefix_status"] == "evaluated"
