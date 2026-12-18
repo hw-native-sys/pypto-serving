@@ -229,7 +229,7 @@ def _maybe_enable_prefill_swimlane(run_config, arguments: dict[str, object]):
     counts = arguments.get("counts")
     if counts is not None and (min_tokens > 0 or min_ranks > 0):
         arr = counts.detach().cpu().numpy() if isinstance(counts, torch.Tensor) else np.asarray(counts)
-        active_tokens = arr[:, 1] if arr.ndim >= 2 and arr.shape[1] >= 2 else arr.reshape(-1)
+        active_tokens = arr[:, 0] if arr.ndim >= 2 and arr.shape[1] >= 1 else arr.reshape(-1)
         n_active_ranks = int(np.sum(active_tokens > 0))
         min_rank_tok = int(np.min(active_tokens)) if active_tokens.size else 0
         if n_active_ranks < min_ranks or min_rank_tok < min_tokens:
@@ -762,14 +762,24 @@ class PrefillForwardSegment:
         self.failed = False
         self._owned = []
         try:
-            self.residual = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4,
-                         final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
-            self._owned.append(self.residual)
-            self.pre_mix = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4),
-                torch.float32, stacked=True)
-            self._owned.append(self.pre_mix)
+            self._uses_hidden_states_out = "hidden_states" in self.param_names
+            if self._uses_hidden_states_out:
+                self.hidden_states = alloc_device_buffer(
+                    worker, (topology.world, topology.local_capacity,
+                             final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
+                self._owned.append(self.hidden_states)
+                self.residual = self.hidden_states
+                self.pre_mix = None
+            else:
+                self.hidden_states = None
+                self.residual = alloc_device_buffer(
+                    worker, (topology.world, topology.local_capacity, 4,
+                             final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
+                self._owned.append(self.residual)
+                self.pre_mix = alloc_device_buffer(
+                    worker, (topology.world, topology.local_capacity, 4),
+                    torch.float32, stacked=True)
+                self._owned.append(self.pre_mix)
             meta_args = dict(metadata.full_arguments())
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
@@ -787,6 +797,11 @@ class PrefillForwardSegment:
             if self._uses_device_embedding:
                 meta_args.pop("embedding", None)
                 meta_args["embedding_weight"] = self._embedding_weight
+            output_args = (
+                {"hidden_states": self.hidden_states}
+                if self._uses_hidden_states_out
+                else {"x_hc_out": self.residual, "pre_mix_out": self.pre_mix}
+            )
             self.arguments = dict(
                 meta_args,
                 **{
@@ -796,7 +811,7 @@ class PrefillForwardSegment:
                 },
                 **cache.prefill_full_views(),
                 final_norm_weight=final.norm_weight, lm_head_weight=final.head_weight,
-                x_hc_out=self.residual, pre_mix_out=self.pre_mix,
+                **output_args,
                 logits=final.host.logits, sampled_ids=final.host.sampled_ids,
             )
             if ("dspark_target_hidden" in self.param_names
