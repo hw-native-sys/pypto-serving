@@ -105,6 +105,7 @@ class _PendingPrefillOutput:
     scheduled: tuple[PrefillRequest, ...]
     pending: object
     buffer_slot: int
+    batch: PrefillBatch | None = None
 
 
 @dataclass(frozen=True)
@@ -594,6 +595,7 @@ class WorkerProcess:
     ) -> None:
         """Dispatch FIFO device work without reclaiming host outputs."""
         wait_for_scratch = None
+        pending_terminal_prefill_ids: tuple[str, ...] = ()
         while True:
             cmd, prepared, release_cache_entries = work_queue.get()
             if isinstance(cmd, ShutdownCommand):
@@ -659,6 +661,15 @@ class WorkerProcess:
                              ))
                     ]
                 )
+                if pending_terminal_prefill_ids and (
+                    cmd.prefill_requests or cmd.decode_requests or cmd.finished_request_ids
+                ):
+                    # Terminal prefill reclaim runs finalize_prefill (which may issue
+                    # Worker.copy_to to seed DSpark slot state). Wait for its reclaim
+                    # before submitting the next device run while keeping prepare_prefill
+                    # / prepare_decode overlapped on the prepare thread.
+                    self._wait_for_pending_prefill_reclaims(pending_terminal_prefill_ids)
+                    pending_terminal_prefill_ids = ()
                 if not defer_finished_release:
                     self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
                     self._apply_command_lifecycle(cmd, release_cache_entries)
@@ -695,10 +706,15 @@ class WorkerProcess:
                             prepared.prefill_prepared,
                         )
                     wait_for_scratch = getattr(pending, "wait_for_scratch", None)
+                    if prepared.prefill_batch.has_terminal_chunk:
+                        pending_terminal_prefill_ids = tuple(
+                            pr.request_id for pr in cmd.prefill_requests
+                        )
                     self._track_pending_prefill_requests(cmd.prefill_requests)
                     output_work_queue.put(_PendingPrefillOutput(
                         cmd=cmd, scheduled=tuple(cmd.prefill_requests),
                         pending=pending, buffer_slot=prepared.buffer_slot,
+                        batch=prepared.prefill_batch,
                     ))
                 except Exception as exc:
                     logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
@@ -1035,20 +1051,43 @@ class WorkerProcess:
             )
 
     def _can_split_prefill_output(self, cmd: StepCommand, prepared: _PreparedDecodeWork | None) -> bool:
-        return bool(
+        if not (
             prepared is not None and prepared.error is None
             and prepared.prefill_prepared is not None and prepared.prefill_batch is not None
-            and not prepared.prefill_batch.has_terminal_chunk
             and cmd.prefill_requests and not cmd.decode_requests
             and bool(getattr(self.executor, "supports_async_prefill_reclaim", False))
+        ):
+            return False
+        batch = prepared.prefill_batch
+        if not batch.has_terminal_chunk:
+            return True
+        if not bool(getattr(self.executor, "supports_async_terminal_prefill", False)):
+            return False
+        self._bind_prefill_sampling(batch, cmd.prefill_requests)
+        return bool(
+            batch.sampling_params
+            and not batch.constraint_states
+            and not batch.stop_token_masks
         )
 
     def _reclaim_pending_prefill(self, work: _PendingPrefillOutput) -> StepResult:
         try:
             with profile_span("WorkerProcess.reclaim_prefill", cat="worker",
                               args={"step_id": work.cmd.step_id}):
-                self.executor.reclaim_prepared_prefill(work.pending)
-            return StepResult(new_tokens={}, step_id=work.cmd.step_id)
+                prefill_result = self.executor.reclaim_prepared_prefill(work.pending)
+                new_tokens: dict[str, list[int]] = {}
+                if work.batch is not None and work.batch.has_terminal_chunk:
+                    self._consume_prefill_result(
+                        work.scheduled,
+                        prefill_result,
+                        work.batch,
+                        self.model_record.runtime_model,
+                        new_tokens,
+                    )
+                    for req_id, tokens in new_tokens.items():
+                        if tokens:
+                            self._record_last_tokens(req_id, tokens)
+            return StepResult(new_tokens=new_tokens, step_id=work.cmd.step_id)
         except Exception as exc:
             logger.error("Worker prefill reclaim failed: %s", exc, exc_info=True)
             return self._step_failure(exc, work.cmd.step_id)
@@ -1568,53 +1607,65 @@ class WorkerProcess:
             else:
                 prefill_result = self.executor.run_prefill(runtime_model, batch)
 
-            # Sample only for requests whose prefill chunk completes the prompt.
-            completed_request_ids: list[str] = []
-            completed_token_ids: list[int] = []
-            completed_sampling_params: list[SamplingParams] = []
-            for i, pr in enumerate(scheduled):
-                cached = self._req_cache[pr.request_id]
-                # prompt_length is the authoritative prefill length cached on registration.
-                will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
-                if will_be_computed >= self._cached_prompt_length(cached):
-                    logits = (
-                        prefill_result.logits[i]
-                        if prefill_result.logits is not None and prefill_result.logits.dim() > 1
-                        else prefill_result.logits
-                    )
-                    params = self._sampling_params(pr.request_id)
-                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
-                    allowed_bitmask = self._host_constraint_bitmask(
-                        constraint_state, prefill_result, allow_device_greedy_sampling,
-                    )
-                    token_id = self._sample_result_row(
-                        prefill_result,
-                        logits,
-                        params,
-                        pr.request_id,
-                        i,
-                        allow_device_greedy_sampling,
-                        allow_device_topk_sampling=allow_device_topk_sampling,
-                        allowed_token_bitmask=allowed_bitmask,
-                    )
-                    new_tokens[pr.request_id] = [token_id]
-                    if constraint_state is not None:
-                        constraint_state.accept((token_id,))
-                    self._accept_output_tokens(pr.request_id, 1)
-                    completed_request_ids.append(pr.request_id)
-                    completed_token_ids.append(token_id)
-                    completed_sampling_params.append(params)
+            self._consume_prefill_result(scheduled, prefill_result, batch, runtime_model, new_tokens)
 
-            # MTP and V4.1 DSpark prefill need the first sampled output token
-            # to seed decode state without blocking first-token delivery on a
-            # separate draft proposal pass.
-            if completed_request_ids:
-                self.executor.finalize_prefill(
-                    runtime_model,
-                    completed_request_ids,
-                    completed_token_ids,
-                    completed_sampling_params,
+    def _consume_prefill_result(
+        self,
+        scheduled: list[PrefillRequest] | tuple[PrefillRequest, ...],
+        prefill_result,
+        batch: PrefillBatch,
+        runtime_model,
+        new_tokens: dict[str, list[int]],
+    ) -> None:
+        allow_device_greedy_sampling = batch.allow_device_greedy_sampling
+        allow_device_topk_sampling = batch.allow_device_topk_sampling
+        # Sample only for requests whose prefill chunk completes the prompt.
+        completed_request_ids: list[str] = []
+        completed_token_ids: list[int] = []
+        completed_sampling_params: list[SamplingParams] = []
+        for i, pr in enumerate(scheduled):
+            cached = self._req_cache[pr.request_id]
+            # prompt_length is the authoritative prefill length cached on registration.
+            will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
+            if will_be_computed >= self._cached_prompt_length(cached):
+                logits = (
+                    prefill_result.logits[i]
+                    if prefill_result.logits is not None and prefill_result.logits.dim() > 1
+                    else prefill_result.logits
                 )
+                params = self._sampling_params(pr.request_id)
+                constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
+                allowed_bitmask = self._host_constraint_bitmask(
+                    constraint_state, prefill_result, allow_device_greedy_sampling,
+                )
+                token_id = self._sample_result_row(
+                    prefill_result,
+                    logits,
+                    params,
+                    pr.request_id,
+                    i,
+                    allow_device_greedy_sampling,
+                    allow_device_topk_sampling=allow_device_topk_sampling,
+                    allowed_token_bitmask=allowed_bitmask,
+                )
+                new_tokens[pr.request_id] = [token_id]
+                if constraint_state is not None:
+                    constraint_state.accept((token_id,))
+                self._accept_output_tokens(pr.request_id, 1)
+                completed_request_ids.append(pr.request_id)
+                completed_token_ids.append(token_id)
+                completed_sampling_params.append(params)
+
+        # MTP and V4.1 DSpark prefill need the first sampled output token
+        # to seed decode state without blocking first-token delivery on a
+        # separate draft proposal pass.
+        if completed_request_ids:
+            self.executor.finalize_prefill(
+                runtime_model,
+                completed_request_ids,
+                completed_token_ids,
+                completed_sampling_params,
+            )
 
     def _resolve_decode_token(self, dr: DecodeRequest) -> int:
         """Return the decode input token, substituting from cache on placeholder.

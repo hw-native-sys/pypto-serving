@@ -53,6 +53,7 @@ from .weight_loader import (
 )
 from .weight_spec import pack_mx_scale
 from .topology import (
+    SAMPLING_EPS,
     LayerState,
     SegmentTopology,
     _LOG,
@@ -1341,6 +1342,11 @@ class PrefillMetadataResources:
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
             shared("full_logit_rows", (world, 16), torch.int32, -1)
             shared("full_sampled_ids", (world, 16, 8), torch.int32, -1)
+            shared("full_sampling_temperatures", (world, 16), torch.float32, SAMPLING_EPS)
+            shared("full_sampling_top_ks", (world, 16), torch.int32, -1)
+            shared("full_sampling_top_ps", (world, 16), torch.float32, 1.0)
+            shared("full_sampling_seeds", (world, 16), torch.int64, 0)
+            shared("full_sampling_positions", (world, 16), torch.int32, 0)
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)

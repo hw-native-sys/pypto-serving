@@ -78,6 +78,7 @@ from .topology import (
     LayerState,
     MAX_PREFILL_TOKENS_PER_DP,
     MissingCompositeInterface,
+    _SAMPLING_INPUTS,
     SegmentTopology,
     _LOG,
     _MAX_REQUESTS_PER_DP,
@@ -693,6 +694,27 @@ class V41ModelRunner:
             and len(getattr(self.resources, "prefill_hosts", ())) >= 2
         )
 
+    @property
+    def supports_async_terminal_prefill(self) -> bool:
+        if not self.supports_async_prefill_reclaim:
+            return False
+        if os.environ.get("PYPTO_V41_ASYNC_TERMINAL_PREFILL", "1").strip().lower() in (
+            "0", "false", "off", "no",
+        ):
+            return False
+        if getattr(getattr(self.resources, "final", None), "device_logits", None) is None:
+            return False
+        prefill_fwd = getattr(self.resources, "_prefill_fwd", None)
+        fwd_args = getattr(prefill_fwd, "arguments", ())
+        if not all(name in fwd_args for name in _SAMPLING_INPUTS):
+            return False
+        slot_host = self.resources.prefill_host_slot(0)
+        fields = getattr(slot_host, "fields", {})
+        return (
+            "full_sampled_ids" in fields
+            and all(("full_" + name) in fields for name in _SAMPLING_INPUTS)
+        )
+
     def _wait_for_in_flight_prefills(self) -> None:
         cond = getattr(self, "_prefill_cond", None)
         if cond is None:
@@ -1039,7 +1061,7 @@ class V41ModelRunner:
                 step = ledger.begin_prefill(
                     prepared.requests,
                     prefix_cache_hits=dict(prepared.prefix_hits),
-                    sampling_params={},
+                    sampling_params=dict(getattr(batch, "sampling_params", None) or {}),
                     max_in_flight=max_in_flight,
                 )
                 try:
@@ -1054,7 +1076,7 @@ class V41ModelRunner:
                         begin_kwargs["engram_commits"] = prepared.engram_commits
                     if pre_staged and prepared.engram_pre_gathered:
                         begin_kwargs["engram_pre_gathered"] = True
-                    if can_pipeline:
+                    if can_pipeline or bool(step.sampling_params):
                         begin_kwargs["allow_pipelined_prefill"] = True
                     self.resources.begin_step(
                         prepared.embeddings, step, **begin_kwargs,
@@ -1123,14 +1145,23 @@ class V41ModelRunner:
                 result_error = exc
             with self._prefill_cond:
                 try:
-                    self._clear_prefill_active_step(prepared.buffer_slot)
                     if result_error is not None:
                         raise result_error
                     if self.failed or self.resources is None or self.resources.failed:
                         raise RuntimeError("V4.1 runner failed before prefill reclaim")
+                    if pending.step.sampling_params:
+                        result = self.resources.finish_pipelined_prefill(
+                            pending.step, buffer_slot=prepared.buffer_slot,
+                        )
+                    else:
+                        result = PrefillResult(
+                            last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32),
+                        )
+                    self._clear_prefill_active_step(prepared.buffer_slot)
                     self.ledger.commit(pending.step)
-                    return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+                    return result
                 except BaseException as exc:
+                    self._clear_prefill_active_step(prepared.buffer_slot)
                     self.failed = True
                     if self.resources is not None:
                         self.resources.failed = True
