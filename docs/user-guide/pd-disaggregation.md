@@ -361,16 +361,26 @@ For Mooncake, the Router verifies compatible P/D pairs in the background before 
 After a confirmed stop, the original Prefill boot can resend the matching probe digest over a new control connection. Decode releases that probe's write permit after the worker acknowledges the release. A draining Decode node still accepts these stop confirmations.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
-chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
-compute work. Assignment removes the request from the global queue. A request
-that needs DDR restores its prefix asynchronously in the selected group.
-Once all its KV and state are ready, it joins the tail of that group's compute
-queue. An already-ready request joins the compute queue immediately.
+chunked Prefill, the scheduler checks page and slot capacity before choosing
+a group. Existing chunks stay with their original group.
 
-When the global queue head cannot be placed, the scheduler can assign one
-later request per round and reduces the head's remaining lookahead by one.
-When the head leaves the queue, the lookahead resets. Set the window to 1 to
-assign new Prefill requests in queue order.
+- On DeepSeek V4 Flash with DDR off, prefix caching on and DPLB off,
+  prefer the longest reusable HBM prefix. Break ties by remaining work,
+  then rotation.
+  `pd.prefill_hbm_admission_limit` (default 8) caps running plus prepared
+  requests across groups, subject to the physical limit. Unassigned requests
+  stay in the global queue without holding pages. This applies from startup.
+  V4.1 A3 keeps its model-specific limit and aligned replay policy.
+- With DDR on, compare remaining compute and restore time, including queued
+  work, even when the tier is empty. A request awaiting a restore joins its
+  group's compute queue once the KV and state are ready. The HBM-only limit
+  does not apply to DDR or to DPLB.
+
+If the head cannot be placed, at most one later request can bypass it per
+round. With V4 Flash HBM-only priority, a busy preferred group can leave a
+gap in another group. Only a request that can finish its remaining Prefill
+there this round may fill that gap. Each bypass shrinks the window by one.
+The window resets when the head changes. Set it to 1 for queue order.
 
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode
