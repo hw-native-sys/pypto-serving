@@ -46,6 +46,11 @@ back to an earlier aligned hit or a cold prefill.
 
 The checkpoint's `max_position_embeddings` must cover the requested Serving limit.
 
+In PD mode, D matches only the complete-history `cmp_c128`, `cmp_c4` and `idx` groups.
+It independently receives the current request's rolling KV, final state and
+bootstrap data, including when all complete history is shared. P and D hits
+need not agree; the Router does not query or manage physical cache.
+
 ## How the deployment maps onto the kernels
 
 `DeepSeekV4DSparkPyptoExecutor._compile_model()` loads the PyPTO programs from
@@ -154,6 +159,16 @@ The default DSpark ring heap is prefill's rebalanced profile,
 `(2, 2, 4, 8) GiB` per scope depth (pypto-lib#1073); the example command pins
 it explicitly. `PTO2_RING_*` environment variables are dead -- sizing flows
 through the per-dispatch `RunConfig` only (pypto-lib#1075).
+
+In PD mode, DSpark sizes each cache group from the tightest post-resident rank budget using
+`--npu-memory-utilization` (default `0.90`), including filler/alignment, live rings,
+in-flight replacement pages and bounded checkpoint retention. Ring periods and
+kernel table limits do not change. Maximum context is a per-request limit, not
+a promise that every concurrent request can fill it. D reserves only received
+prompt pages and final state; its logical output limit does not preallocate future
+Decode pages. Ordinary scheduling grows those tables per step. With no in-flight
+work able to free capacity, an exhausted external request fails explicitly; it
+never falls back to local Prefill recomputation.
 
 ## Weight-bank caveat
 
@@ -274,3 +289,5 @@ hook (`finalize_prefill`, which knows prompt completion from its cached
 length) validates the completed subset and dispatches the drafter in prefill
 mode (`num_sampled = 0`, the first sampled token as `next_prefill_tokens`,
 anchor at the prompt end) followed by markov, before the first decode step.
+
+In PD mode, P also captures the last 128 prompt tokens' target hidden states, without loading or running the drafter. Target-only P skips capture dispatches outside that window; a packed batch keeps the existing all-rank collective if any request needs capture. Ordinary K7 prefill is unchanged. The final asynchronous transfer includes this request-local bootstrap region, even on a complete D KV hit. D reconstructs absolute positions from the agreed prompt length and uses its own lease generation, then reuses ordinary terminal-prefill bootstrap before its first verification. This initializes D's local drafter with prompt history rather than an empty window. The fixed 128-row hidden region is 3 MiB per destination rank: 12 MiB for a TP4 cache group or 3 MiB for TP1, including short prompts. Bootstrap runs once at admission; steady-state decode keeps its existing asynchronous pipeline. The optional profiler span `pd.dspark.bootstrap` isolates this initialization cost.
