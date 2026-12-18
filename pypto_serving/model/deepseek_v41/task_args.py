@@ -480,6 +480,15 @@ class RequestLedger:
                     return request.pages
         return owner.pages
 
+    def _in_flight_prefill_end(self, request_id: str) -> int | None:
+        for step in reversed(self._in_flight):
+            if step.phase != "prefill":
+                continue
+            for request in step.requests:
+                if request.request_id == request_id:
+                    return request.end
+        return None
+
     def _validate_page_ownership(self, slices):
         """Retain full-history pages even when their owner is absent this step.
 
@@ -606,7 +615,9 @@ class RequestLedger:
                                     raise ValueError("cache page belongs to another live request")
                         batch_non_sliding.setdefault(addr, []).append((req_id, immutable, idx))
 
-    def begin_prefill(self, requests, *, prefix_cache_hits=None, sampling_params=None):
+    def begin_prefill(
+        self, requests, *, prefix_cache_hits=None, sampling_params=None, max_in_flight: int = 1,
+    ):
         """Validate the complete batch before taking ownership of any new slot.
 
         Each item is (request_id, partition, start, token_ids, prompt_length, pages,
@@ -615,8 +626,12 @@ class RequestLedger:
         """
         if self.poisoned:
             raise RuntimeError("session requires recovery after device reset failure")
-        if self._in_flight:
+        if type(max_in_flight) is not int or max_in_flight < 1:
+            raise ValueError("max_in_flight must be a positive integer")
+        if len(self._in_flight) >= max_in_flight:
             raise RuntimeError("a request batch is already in flight")
+        if any(step.phase != "prefill" for step in self._in_flight):
+            raise RuntimeError("cannot pipeline prefill behind an in-flight decode")
         if not requests or len({r[0] for r in requests}) != len(requests):
             raise ValueError("batch must contain distinct request IDs")
         available = [list(slots) for slots in self.free]
@@ -645,6 +660,8 @@ class RequestLedger:
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
             if owner is None:
+                if self._in_flight:
+                    raise RuntimeError("cannot admit a new prefill request while another prefill is in flight")
                 if start != prefill_replay_start(shared):
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
                 if not available[partition]:
@@ -656,9 +673,11 @@ class RequestLedger:
                 additions[key] = owner
             if owner.shared_prefix_tokens != shared:
                 raise ValueError("request prefix boundary changed")
-            if owner.partition != partition or owner.length != start or owner.prompt_length != prompt_length:
+            in_flight_end = self._in_flight_prefill_end(key) if self._in_flight else None
+            expected_start = owner.length if in_flight_end is None else in_flight_end
+            if owner.partition != partition or expected_start != start or owner.prompt_length != prompt_length:
                 raise ValueError("request partition, committed position or prompt length changed")
-            if owner.length == owner.prompt_length:
+            if expected_start == owner.prompt_length:
                 raise ValueError("prefill already completed")
             immutable_pages = MappingProxyType({
                 name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
@@ -802,7 +821,27 @@ class RequestLedger:
         # Insert at the front of the free list so LIFO prefill slot predictions remain valid.
         self.free[owner.partition].insert(0, owner.slot)
 
-    def abort(self, step, reset):
+    def cancel_unsubmitted(self, step, *, new_requests=()):
+        """Roll back a step that failed host preparation before device submission."""
+        idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
+        if idx is None:
+            raise ValueError("stale or foreign unsubmitted forward")
+        del self._in_flight[idx]
+        self._pop_in_flight_step(step)
+        if new_requests:
+            still_in_flight = self._in_flight_request_ids()
+            ordered_new = tuple(dict.fromkeys(new_requests))
+            if any(key in still_in_flight for key in ordered_new):
+                raise RuntimeError("cannot roll back a new request still referenced in flight")
+            for key in reversed(ordered_new):
+                owner = self.owners.pop(key, None)
+                if owner is None:
+                    continue
+                self._index_remove_owner(key, owner)
+                self._generations[owner.partition][owner.slot] = owner.generation
+                self.free[owner.partition].append(owner.slot)
+
+    def abort(self, step, reset, *, defer_reset: bool = False):
         idx = next((i for i, queued in enumerate(self._in_flight) if queued is step), None)
         if idx is None:
             raise ValueError("stale or foreign failed forward")
@@ -820,11 +859,17 @@ class RequestLedger:
             )
         # All layer/cache writes are potentially partial. Release requests no
         # longer referenced by remaining in-flight steps immediately, and defer
-        # only those still in flight while poisoning the ledger.
+        # only those still in flight while poisoning the ledger. When
+        # defer_reset is requested (e.g. another step is still executing on
+        # device), avoid issuing synchronous device resets and poison instead.
         still_in_flight = self._in_flight_request_ids()
         affected = [r.request_id for r in step.requests]
-        deferred = [key for key in affected if key in still_in_flight]
-        releasable = [key for key in affected if key not in still_in_flight]
+        if defer_reset:
+            deferred = affected
+            releasable = []
+        else:
+            deferred = [key for key in affected if key in still_in_flight]
+            releasable = [key for key in affected if key not in still_in_flight]
         if releasable:
             self.release(releasable, reset)
         if deferred:
