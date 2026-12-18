@@ -330,7 +330,8 @@ def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
     for name, tensor in native.items():
         tensor[:, 1] = torch.tensor([[1, 2], [3, 4]], dtype=torch.uint8)
 
-    ext._publish_checkpoint(0, 1, tables, 128, 256)
+    ext.runner.prefill_capacity = 8192
+    ext._publish_checkpoints_batch([(0, 1, tables, 128, 256, 256)])
     tokens = tuple(range(256))
     assert ext.restore_prefix("req-2", 0, 0, tokens, tables) is True
     for name, tensor in native.items():
@@ -339,8 +340,26 @@ def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
     ext.runner.engram.hash_ids.assert_called_once_with(tokens, request_id="req-2")
 
     # Reassigning a physical page invalidates its checkpoint -> restore returns False for replay.
-    ext._publish_checkpoint(0, 1, {"window": [1], "c1a": [1]}, 0, 1)
+    ext._publish_checkpoints_batch([(0, 1, {"window": [1], "c1a": [1]}, 0, 1, 1)])
     assert ext.restore_prefix("req-3", 0, 0, tokens, tables) is False
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_checkpoint_invalidation_follows_prefill_write_mask(aligned):
+    ext = A3Extension.__new__(A3Extension)
+    ext.aligned_replay = aligned
+    ext.cache_prefix = True
+    ext.runner = SimpleNamespace(
+        prefix_alignment=256, prefill_capacity=8192, request_slots=2,
+        request_state=lambda rid: SimpleNamespace(dp=0, state_slot=0),
+    )
+    ext.checkpoints = OrderedDict.fromkeys([(0, 1), (0, 3), (0, 5)], object())
+    # [256, 512) is read-only on aligned replay. [512, 768) is always overwritten.
+    ext.publish(SimpleNamespace(
+        request_ids=["branch"], chunk_starts=[256], seq_lens=[768], prompt_lens=[10240],
+        prefix_cache_hit_tokens=[512], block_ids_by_group=[{"c1a": range(6), "window": range(6)}],
+    ))
+    assert list(ext.checkpoints) == ([(0, 1), (0, 3)] if aligned else [(0, 1)])
 
 
 def test_async_decode_two_slot_ping_pong_and_release_drain():
@@ -554,11 +573,27 @@ def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
 
     assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
     tables = {"window": (0, 1, 2), "c2a": (0,), "c1a": (0, 1)}
-    ext._publish_checkpoint(dp_rank=1, state_slot=2, tables=tables, start=0, end=256)
+    ext.runner.prefill_capacity = 8192
+    ext._publish_checkpoints_batch([(1, 2, tables, 0, 256, 256)])
     saved_keys = set(ext.checkpoints[(1, 1)].keys())
     assert (2, "draft_cache") in saved_keys and (3, "draft_cache") in saved_keys
 
     copied.clear()
     assert ext.restore_prefix("req2", dp_rank=1, state_slot=3, tokens=tuple(range(256)), tables=tables) is True
     assert any(op == "to" and nbytes == templates["draft_cache"].nbytes for op, _w, _p, _o, nbytes in copied)
+
+    # An aligned P restart needs just the SWA page at each boundary, not the terminal state.
+    ext.aligned_replay = True
+    tables = {"window": (0, 1, 2, 3), "c1a": (0, 1, 2, 3)}
+    ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
+    expected = {(rank, part) for rank in (2, 3) for part in ("window_cache", "window_scales")}
+    assert list(ext.checkpoints) == [(1, 3), (1, 1)]
+    assert all(set(images) == expected for images in ext.checkpoints.values())
+    assert ext.restore_prefix_partial("next", 1, 3, range(256), tables) == 256
+    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
+    ext.checkpoints.clear()
+    fake_worker.copy_from = Mock(side_effect=RuntimeError("copy failed"))
+    with pytest.raises(RuntimeError, match="copy failed"):
+        ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
+    assert not ext.checkpoints
 

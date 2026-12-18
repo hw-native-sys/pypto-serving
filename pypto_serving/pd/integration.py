@@ -256,6 +256,7 @@ class Application:
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
+        scheduling, worker = self.adapter.prefill_options(engine_config) if role == "prefill" else ({}, {})
         self.config = config
         parent, channel = socket.socketpair()
         progress = Progress(parent, config.handoff_timeout, config.capacity)
@@ -267,10 +268,11 @@ class Application:
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, **deployment_kwargs,
                 "runner_extension_factory": partial(self.adapter.worker_factory,
-                                                      settings=settings, progress_channel=channel)})
+                                                      settings=settings, progress_channel=channel, **worker)})
         self.engine = AsyncLLMEngine(engine_config, tokenizer, core_factory=partial(
             PrefillCore if role == "prefill" else ReplicaEngineCore,
-            scheduler_factory=(partial(PrefillScheduler, waiting_window=config.prefill_waiting_window)
+            scheduler_factory=(partial(PrefillScheduler, waiting_window=config.prefill_waiting_window,
+                                       **scheduling)
                                if role == "prefill" else Scheduler),
             worker_factory=partial(spawn_worker, services_factory=Services)))
         self.core = self.engine.single_core()

@@ -403,6 +403,66 @@ class HostEngramResources:
     def release_request(self, request_id):
         self.host.release_request(request_id)
 
+    def _snapshot_host_request(self, req_id, start_pos):
+        prev_hist = self.host.history.get(req_id)
+        if prev_hist is None:
+            return (req_id, None, None, None, False)
+        prev_raw = self.host.raw_history.get(req_id)
+        prev_raw_len = None if prev_raw is None else len(prev_raw)
+        prev_offset = self.host.history_offsets.get(req_id)
+        local_start = (
+            start_pos - (0 if prev_offset is None else prev_offset)
+            if type(start_pos) is int
+            else prev_hist.numel()
+        )
+        if local_start < prev_hist.numel():
+            return (
+                req_id,
+                prev_hist.clone(),
+                None if prev_raw is None else list(prev_raw),
+                prev_offset,
+                True,
+            )
+        return (req_id, prev_hist, prev_raw_len, prev_offset, False)
+
+    def _restore_host_requests(self, host_rollback) -> None:
+        bufs = getattr(self.host, "_history_buf", None)
+        for req_id, prev_hist, prev_raw_info, prev_offset, overwritten in reversed(host_rollback):
+            if prev_hist is None:
+                self.host.release_request(req_id)
+            else:
+                prev_len = prev_hist.numel()
+                if overwritten:
+                    if bufs is not None:
+                        buf = bufs.get(req_id)
+                        if buf is not None and buf.numel() >= prev_len:
+                            buf[:prev_len].copy_(prev_hist)
+                            self.host.history[req_id] = buf[:prev_len]
+                        else:
+                            bufs[req_id] = prev_hist
+                            self.host.history[req_id] = prev_hist
+                    else:
+                        self.host.history[req_id] = prev_hist
+                    if prev_raw_info is None:
+                        self.host.raw_history.pop(req_id, None)
+                    else:
+                        self.host.raw_history[req_id] = prev_raw_info
+                else:
+                    if bufs is not None and req_id in bufs and bufs[req_id].numel() >= prev_len:
+                        self.host.history[req_id] = bufs[req_id][:prev_len]
+                    else:
+                        self.host.history[req_id] = prev_hist
+                    if prev_raw_info is None:
+                        self.host.raw_history.pop(req_id, None)
+                    else:
+                        cur_raw = self.host.raw_history.get(req_id)
+                        if cur_raw is not None:
+                            del cur_raw[prev_raw_info:]
+                if prev_offset is None:
+                    self.host.history_offsets.pop(req_id, None)
+                else:
+                    self.host.history_offsets[req_id] = prev_offset
+
     def stage_ids(self, target, step, topology, *, row_stride=None):
         with profile_span('v41.HostEngramResources.stage_ids', cat='v41.engram', level='verbose'):
             ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
@@ -426,28 +486,7 @@ class HostEngramResources:
                     if row_stride is not None and count > row_stride:
                         raise ValueError("Engram active rows exceed the request stride")
                     req_id = request.request_id
-                    prev_hist = self.host.history.get(req_id)
-                    if prev_hist is None:
-                        host_rollback.append((req_id, None, None, None, False))
-                    else:
-                        prev_raw = self.host.raw_history.get(req_id)
-                        prev_raw_len = None if prev_raw is None else len(prev_raw)
-                        prev_offset = self.host.history_offsets.get(req_id)
-                        local_start = (
-                            request.start - (0 if prev_offset is None else prev_offset)
-                            if type(request.start) is int
-                            else prev_hist.numel()
-                        )
-                        if local_start < prev_hist.numel():
-                            host_rollback.append((
-                                req_id,
-                                prev_hist.clone(),
-                                None if prev_raw is None else list(prev_raw),
-                                prev_offset,
-                                True,
-                            ))
-                        else:
-                            host_rollback.append((req_id, prev_hist, prev_raw_len, prev_offset, False))
+                    host_rollback.append(self._snapshot_host_request(req_id, request.start))
                     if request.shared_prefix_tokens and req_id not in self.host.history:
                         self.host.begin_replay(req_id, max(0, request.shared_prefix_tokens - 128))
                     values = self.host.hash_ids(
@@ -468,42 +507,76 @@ class HostEngramResources:
                 staged_rows[cache_key] = offsets
             except BaseException:
                 staged_rows.pop(cache_key, None)
-                bufs = getattr(self.host, "_history_buf", None)
-                for req_id, prev_hist, prev_raw_info, prev_offset, overwritten in reversed(host_rollback):
-                    if prev_hist is None:
-                        self.host.release_request(req_id)
-                    else:
-                        prev_len = prev_hist.numel()
-                        if overwritten:
-                            if bufs is not None:
-                                buf = bufs.get(req_id)
-                                if buf is not None and buf.numel() >= prev_len:
-                                    buf[:prev_len].copy_(prev_hist)
-                                    self.host.history[req_id] = buf[:prev_len]
-                                else:
-                                    bufs[req_id] = prev_hist
-                                    self.host.history[req_id] = prev_hist
-                            else:
-                                self.host.history[req_id] = prev_hist
-                            if prev_raw_info is None:
-                                self.host.raw_history.pop(req_id, None)
-                            else:
-                                self.host.raw_history[req_id] = prev_raw_info
-                        else:
-                            if bufs is not None and req_id in bufs and bufs[req_id].numel() >= prev_len:
-                                self.host.history[req_id] = bufs[req_id][:prev_len]
-                            else:
-                                self.host.history[req_id] = prev_hist
-                            if prev_raw_info is None:
-                                self.host.raw_history.pop(req_id, None)
-                            else:
-                                cur_raw = self.host.raw_history.get(req_id)
-                                if cur_raw is not None:
-                                    del cur_raw[prev_raw_info:]
-                        if prev_offset is None:
-                            self.host.history_offsets.pop(req_id, None)
-                        else:
-                            self.host.history_offsets[req_id] = prev_offset
+                self._restore_host_requests(host_rollback)
+                raise
+
+    def stage_ids_preview(self, target, step, topology, tails_by_req, *, row_stride=None):
+        """Stage Engram hash IDs into ``target`` off the device lane without mutating history."""
+        with profile_span("v41.HostEngramResources.stage_ids_preview", cat="v41.engram", level="verbose"):
+            ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
+            cache_key = (id(target), target.data_ptr(), tuple(target.shape))
+            staged_rows = getattr(self, "_staged_rows", None)
+            if staged_rows is None:
+                staged_rows = {}
+                self._staged_rows = staged_rows
+            prev_rows = staged_rows.get(cache_key)
+            if prev_rows is None or len(prev_rows) != topology.dp:
+                prev_rows = None
+            offsets = [0] * topology.dp
+            commits = []
+            try:
+                for request in step.requests:
+                    start = offsets[request.partition]
+                    count = len(request.token_ids)
+                    if start + count > topology.capacity:
+                        raise ValueError("Engram rows must fit the current-token capacity")
+                    if row_stride is not None and count > row_stride:
+                        raise ValueError("Engram active rows exceed the request stride")
+                    values, compressed_chunk = self.host.preview_hash_ids(
+                        request.token_ids,
+                        tails_by_req.get(request.request_id),
+                    )
+                    for tp_rank in range(topology.tp):
+                        rank = request.partition * topology.tp + tp_rank
+                        ids[rank, :, start:start + count].copy_(values)
+                        if row_stride is not None and count < row_stride:
+                            ids[rank, :, start + count:start + row_stride].fill_(-1)
+                    offsets[request.partition] += count if row_stride is None else row_stride
+                    commits.append((
+                        request.request_id,
+                        request.start,
+                        request.token_ids,
+                        compressed_chunk,
+                        request.shared_prefix_tokens,
+                    ))
+                for dp_rank, written in enumerate(offsets):
+                    clear_end = topology.capacity if prev_rows is None else prev_rows[dp_rank]
+                    if written < clear_end:
+                        for tp_rank in range(topology.tp):
+                            rank = dp_rank * topology.tp + tp_rank
+                            ids[rank, :, written:clear_end].fill_(-1)
+                staged_rows[cache_key] = offsets
+            except BaseException:
+                staged_rows.pop(cache_key, None)
+                raise
+            return tuple(commits)
+
+    def commit_staged_ids(self, commits) -> None:
+        """Commit pre-staged Engram chunk histories onto the device lane."""
+        with profile_span("v41.HostEngramResources.commit_staged_ids", cat="v41.engram", level="verbose"):
+            host_rollback = []
+            try:
+                for request_id, start, token_ids, compressed_chunk, shared in commits:
+                    host_rollback.append(self._snapshot_host_request(request_id, start))
+                    self.host.commit_pre_hashed(
+                        request_id,
+                        start,
+                        token_ids,
+                        compressed_chunk,
+                        shared_prefix_tokens=shared,
+                    )
+            except BaseException:
+                self._restore_host_requests(host_rollback)
                 raise
 
 

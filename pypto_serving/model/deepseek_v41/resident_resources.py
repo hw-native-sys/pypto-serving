@@ -1457,7 +1457,9 @@ class V41ResidentResources:
         cache[cache_id] = entry
         return entry
 
-    def _stage_dspark_tables(self, resources, batch, request_ranks, request_rows, *, slot_buffers=None):
+    def _stage_dspark_tables(
+        self, resources, batch, request_ranks, request_rows, *, slot_buffers=None, owner_slots=None,
+    ):
         tables = slot_buffers.cache_tables if slot_buffers is not None else resources.cache_tables
         dp_size = resources.layout.dp_size
         if not getattr(batch, "block_ids_by_group", None):
@@ -1553,7 +1555,10 @@ class V41ResidentResources:
                     c2a_state[rank][row] = c2a_pages
 
                 # Draft table follows the stable state slot, even when batch row shifts.
-                slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
+                if owner_slots is not None:
+                    slot = owner_slots[batch.request_ids[index]]
+                else:
+                    slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
                 if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP:
                     raise ValueError("DSpark draft cache slot exceeds its capacity")
                 if draft_state[rank][row] != slot:
@@ -1587,7 +1592,10 @@ class V41ResidentResources:
             self._dspark_table_stage_cache.pop(id(tables), None)
             raise
 
-    def _stage_dspark_decode(self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False):
+    def _stage_dspark_decode(
+        self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False,
+        owner_states=None, max_seq_len: int | None = None,
+    ):
         with profile_span('v41.V41ResidentResources._stage_dspark_decode', cat='v41.host', level='verbose'):
             request_ids = tuple(batch.request_ids)
             partitions = tuple(int(value) for value in batch.cache_partitions)
@@ -1636,30 +1644,41 @@ class V41ResidentResources:
             if len(tokens) != len(request_ids) or len(positions) != len(request_ids):
                 raise ValueError("DSpark decode token and position rows must match requests")
             dp_size = resources.layout.dp_size
-            ledger = self.ledger
-            max_seq_len = ledger.max_seq_len
-            owners = ledger.owners
+            if owner_states is None:
+                ledger = self.ledger
+                seq_limit = ledger.max_seq_len if max_seq_len is None else max_seq_len
+                owners = ledger.owners
+                owner_slots = None
+            else:
+                seq_limit = self.ledger.max_seq_len if max_seq_len is None else max_seq_len
+                owners = None
+                owner_slots = {rid: state[0] for rid, state in owner_states.items()}
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
                 if not 0 <= rank < dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
-                request_state = owners[request_id]
+                if owner_states is not None:
+                    slot, generation, state_length, state_anchor = owner_states[request_id]
+                else:
+                    request_state = owners[request_id]
+                    slot = request_state.slot
+                    generation = request_state.generation
+                    state_length = request_state.length
+                    state_anchor = request_state.anchor_token
                 pos = positions[index]
                 if async_mode:
-                    if not 0 <= pos < max_seq_len:
+                    if not 0 <= pos < seq_limit:
                         raise ValueError("DSpark active target rows exceed the request position limit")
                     sampling_width = DSPARK_ROWS_PER_REQUEST
                 else:
-                    if pos != request_state.length:
+                    if pos != state_length:
                         raise ValueError("DSpark scheduler position disagrees with the committed anchor")
-                    if request_state.anchor_token is not None and int(tokens[index]) != request_state.anchor_token:
+                    if state_anchor is not None and int(tokens[index]) != state_anchor:
                         raise ValueError("DSpark scheduler token disagrees with the committed anchor")
-                    width = 1 + (DSPARK_SPECULATIVE_TOKENS if request_state.length + DSPARK_SPECULATIVE_TOKENS < max_seq_len else 0)
-                    if not 0 <= pos < pos + width <= max_seq_len:
+                    width = 1 + (DSPARK_SPECULATIVE_TOKENS if state_length + DSPARK_SPECULATIVE_TOKENS < seq_limit else 0)
+                    if not 0 <= pos < pos + width <= seq_limit:
                         raise ValueError("DSpark active target rows exceed the request position limit")
                     sampling_width = width
-                slot = request_state.slot
-                generation = request_state.generation
                 np_slot_ids[rank, row] = slot
                 np_generations[rank, row] = generation
                 if sampling_params:
@@ -1679,6 +1698,10 @@ class V41ResidentResources:
                 np_attn_tok[rank] = tok_count
                 np_moe_tok[rank] = tok_count
                 if not device_state and self.engram_host is not None:
+                    if owner_states is not None:
+                        raise RuntimeError(
+                            "lockless DSpark staging with owner_states requires device_state=True"
+                        )
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
             default_bucket_mode = (
@@ -1696,7 +1719,10 @@ class V41ResidentResources:
                     for active_rank in rows_by_rank:
                         np_attn_tok[active_rank] = bucket_tokens
                         np_moe_tok[active_rank] = bucket_tokens
-            self._stage_dspark_tables(resources, batch, partitions, request_rows, slot_buffers=slot_buffers)
+            self._stage_dspark_tables(
+                resources, batch, partitions, request_rows,
+                slot_buffers=slot_buffers, owner_slots=owner_slots,
+            )
             return tuple(partitions), tuple(request_rows)
 
     def initialize_dspark_prefill(self, ledger, request_ids, sampled_token_ids):
@@ -1827,6 +1853,7 @@ class V41ResidentResources:
     def begin_step(
         self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False,
         allow_pipelined_prefill: bool = False,
+        engram_commits=None,
     ):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
             active_prefills = getattr(self, "_active_prefill_steps", None)
@@ -1855,9 +1882,12 @@ class V41ResidentResources:
             if step.phase == "prefill":
                 if pre_staged:
                     if self.engram_host is not None:
-                        self.engram_host.stage_ids(
-                            host.fields["engram_ids"], dispatch_step, host.topology,
-                        )
+                        if engram_commits is not None:
+                            self.engram_host.commit_staged_ids(engram_commits)
+                        else:
+                            self.engram_host.stage_ids(
+                                host.fields["engram_ids"], dispatch_step, host.topology,
+                            )
                     counts = host._last_group_counts
                 else:
                     if self.supports_device_prefill_embedding:
@@ -2170,7 +2200,10 @@ class V41ResidentResources:
         self._dspark_decode_arg_cache[buffer_slot] = bound_tuple
         return bound_tuple
 
-    def prepare_dspark_decode(self, *, model, batch, buffer_slot: int = 0, async_mode: bool = True):
+    def prepare_dspark_decode(
+        self, *, model, batch, buffer_slot: int = 0, async_mode: bool = True,
+        owner_states=None, max_seq_len: int | None = None,
+    ):
         """Stage per-step Host metadata into ``buffer_slot`` and return cached L3 args."""
         with profile_span("v41.V41ResidentResources.prepare_dspark_decode", cat="v41.host", level="verbose"):
             if not self.dspark_programs:
@@ -2180,6 +2213,7 @@ class V41ResidentResources:
             ranks, rows = self._stage_dspark_decode(
                 self.dspark_host_resources, batch,
                 buffer_slot=buffer_slot, async_mode=async_mode,
+                owner_states=owner_states, max_seq_len=max_seq_len,
             )
             bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
             return ranks, rows, bound_args
