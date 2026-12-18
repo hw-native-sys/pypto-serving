@@ -71,10 +71,42 @@ def test_prefill_waiting_uses_budget_remaining_after_running():
     ]
 
 
-def test_wait_for_prefix_keeps_last_slot_for_queue_head(monkeypatch):
+def test_single_dispatch_holds_binding_until_handoff():
+    cache = manager(partitions=4, slots=8)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=32, enable_chunk_prefill=False)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=16)
+    requests = [add(sched, str(i), [i]) for i in range(17)]
+    output = sched.schedule()
+    assert [step.request for step in output.scheduled_requests] == requests[:16]
+    sched.update_from_output(output, {req.request_id: [11] for req in requests[:16]})
+    assert sched.schedule().is_empty and requests[-1].cache_partition is None
+    sched.finish_prefilled_request(requests[0].request_id)
+    step, = sched.schedule().scheduled_requests
+    assert step.request is requests[-1]
+
+
+def test_binding_limit_applies_after_dispatch_and_releases_on_cancel():
+    cache = manager(enabled=False, partitions=1, slots=4)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=4, max_num_scheduled_tokens=64,
+                     max_num_scheduled_tokens_per_partition=64)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=2)
+    first, second, third = [add(sched, str(i), [i] * 64) for i in range(3)]
+    output = sched.schedule()
+    sched.advance_after_schedule(output)
+    sched.prepare_after_dispatch()
+    assert sched.running == [first] and list(sched._prepared) == ["1"]
+    assert list(sched.waiting) == [third] and "2" not in cache._group_request_partitions
+    sched.abort_request(second.request_id)
+    assert "1" not in cache._group_request_partitions
+    confirm(sched, output)
+    assert sched.schedule().scheduled_requests[0].request is third
+
+
+@pytest.mark.parametrize("physical,limit", [(2, None), (4, 2)])
+def test_wait_for_prefix_keeps_last_slot_for_queue_head(monkeypatch, physical, limit):
     cache = manager(enabled=True, partitions=1, slots=2)
-    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=2)
-    sched = PrefillScheduler(config=config, kv_cache_manager=cache, waiting_window=5)
+    config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=physical)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=limit)
     running = Request("running", [1] * 128, max_new_tokens=1,
                       status=RequestStatus.RUNNING, scheduling_held=True, cache_partition=0)
     sched.requests[running.request_id] = running

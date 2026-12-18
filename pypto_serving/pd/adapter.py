@@ -54,6 +54,10 @@ class ModelAdapter(Protocol):
                 source, destination, source.partition(mapping[0][0]), placement.partition):
             raise ValueError("invalid PD partition/TP slot mapping")
 
+    def prefill_options(self, engine_config):
+        """Return scheduler and worker-extension options for a standalone Prefill node."""
+        return {}, {}
+
     def deployment(self, engine_config, config, role): ...
     def prefix_spec(self, tokens, cache) -> Prefix: ...
     def state_ranges(self, groups, end): ...
