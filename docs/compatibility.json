@@ -2,6 +2,24 @@
   "retention_months": 1,
   "entries": [
     {
+      "verified_on": "2026-12-16",
+      "model": "DeepSeek V4.1 Flash DSpark",
+      "platform": "Ascend A5",
+      "components": {
+        "pypto_serving": "aab28aa7b0a0bb3a9beb4cd2b29b2a5c5fd51cf9",
+        "pypto_lib": "e8c4273b8ec15b77e4ba607a7aabab0eefdc8069",
+        "pypto": "e51eb8cce89bdc061647c8063cd7b7ce232d0fd3",
+        "simpler_runtime": "24b0cafb09a070ad10dd2951e7fb2e1caaef4103",
+        "pto_isa": "b226bae3f4908b808f460882563df14c4d11b01f",
+        "ptoas": {
+          "version": "v0.80",
+          "wheel_url": "https://github.com/hw-native-sys/PTOAS/releases/download/v0.80/ptoas-0.80-cp310-cp310-manylinux_2_34_aarch64.whl"
+        },
+        "pytorch": "2.10.0+cpu",
+        "cann": "9.3.0"
+      }
+    },
+    {
       "verified_on": "2026-11-25",
       "model": "DeepSeek V4 Flash DSpark",
       "platform": "Ascend A2/A3",
