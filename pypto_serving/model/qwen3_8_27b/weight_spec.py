@@ -152,6 +152,15 @@ def qwen38_staging_policy(workers: int) -> StagingPolicy:
                          pin_torch_threads=True)
 
 
+def _int8_bf16_projections(layer_id: int, raw: Mapping[str, torch.Tensor]) -> tuple[str, ...]:
+    """Identify GDN projections that need symmetric W8A8 dequantization."""
+    if layer_id not in QWEN38_GDN_LAYERS:
+        return ()
+    prefix = qwen38_layer_prefix(layer_id)
+    names = (f"{prefix}.linear_attn.{proj}.weight" for proj in ("in_proj_a", "in_proj_b", "out_proj"))
+    return tuple(name for name in names if name in raw and raw[name].dtype == torch.int8)
+
+
 def pack_qwen38_layer(
     layer_id: int,
     raw: Mapping[str, torch.Tensor],
@@ -160,6 +169,17 @@ def pack_qwen38_layer(
 ) -> dict[str, torch.Tensor]:
     """Pack one layer directly into its type-local and shared slab slices."""
     prefix = qwen38_layer_prefix(layer_id)
+
+    # Apply each output channel's scale before pairing A/B or copying to BF16.
+    projections = _int8_bf16_projections(layer_id, raw)
+    if projections:
+        raw = dict(raw)
+        for name in projections:
+            weight = raw[name]
+            scale = raw[name + "_scale"]
+            if scale.shape != (weight.shape[0], 1):
+                raise ValueError(f"{name}_scale expected shape ({weight.shape[0]}, 1), got {scale.shape}")
+            raw[name] = weight * scale.float()
 
     def paired_ab() -> torch.Tensor:
         return torch.cat((raw[f"{prefix}.linear_attn.in_proj_a.weight"],
@@ -195,7 +215,11 @@ def stage_qwen38_weights(
 ) -> dict[str, torch.Tensor]:
     """Stage 64 layers into the three type-local/global slab groups."""
     def read(layer_id: int) -> dict[str, torch.Tensor]:
-        return store.load_many(qwen38_layer_weight_names(layer_id))
+        raw = store.load_many(qwen38_layer_weight_names(layer_id))
+        scales = tuple(name + "_scale" for name in _int8_bf16_projections(layer_id, raw))
+        if scales:
+            raw.update(store.load_many(scales))
+        return raw
 
     # The template is copied into layer 0, so its shared norm/MLP values must
     # come from layer 0. Layer 3 supplies only the attention-specific shapes.
