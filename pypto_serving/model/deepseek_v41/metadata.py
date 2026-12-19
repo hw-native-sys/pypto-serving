@@ -706,7 +706,7 @@ def _prefill_shape_bucketing_enabled() -> bool:
     if raw in ("0", "false", "no", "off"):
         return False
     pgo_mode = os.environ.get("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "").strip().lower()
-    return pgo_mode not in ("", "disabled", "2", "off")
+    return pgo_mode not in ("", "off", "0_off", "none")
 
 
 def _bucket_pow2(value: int, *, min_val: int, max_val: int) -> int:

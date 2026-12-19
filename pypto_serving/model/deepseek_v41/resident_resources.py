@@ -88,15 +88,32 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
     return max_slots
 
 
+def _normalize_v41_calendar_pgo_env(raw: str) -> str | None:
+    """Normalize env string to upstream simpler CalendarPgoMode or None (off)."""
+    val = raw.strip().lower()
+    if not val or val in ("off", "0_off", "none"):
+        return None
+    if val in ("static", "3", "disabled", "2"):
+        # Upstream simpler#3737 uses CalendarPgoMode::Disabled ("disabled")
+        # for static outer + graph plan caching with zero PGO training.
+        return "disabled"
+    if val in ("default", "0"):
+        return "default"
+    if val in ("graph_only", "1"):
+        return "graph_only"
+    return val
+
+
 def _v41_calendar_pgo_mode(role: str) -> str | None:
     """Return configured A5 HBG calendar_pgo_mode for 'prefill' or 'decode'."""
     if role == "prefill":
-        raw = os.environ.get("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "").strip().lower()
-        return raw or None
+        return _normalize_v41_calendar_pgo_env(
+            os.environ.get("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "")
+        )
     if role == "decode":
-        raw = os.environ.get("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "").strip().lower()
-        if raw:
-            return raw
+        raw = os.environ.get("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "")
+        if raw.strip():
+            return _normalize_v41_calendar_pgo_env(raw)
         if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
             return "default"
         return None
@@ -104,7 +121,7 @@ def _v41_calendar_pgo_mode(role: str) -> str | None:
 
 
 def _is_calendar_pgo_active(mode: str | None) -> bool:
-    return mode is not None and mode not in ("", "disabled", "2", "off", "0_off")
+    return mode is not None and mode not in ("", "off", "0_off", "none")
 
 
 def _with_calendar_pgo_mode(run_config, role: str):
@@ -120,7 +137,7 @@ def _needs_outer_calendar_hash(run_config) -> bool:
     if run_config is None or not hasattr(run_config, "outer_calendar_hash"):
         return False
     mode = getattr(run_config, "calendar_pgo_mode", 0)
-    return mode in (0, 3, "default", "static")
+    return mode in (0, 1, 2, "default", "graph_only", "disabled")
 
 
 def _tensor_content_bytes(value, *, positive_mask: bool = False) -> bytes:
@@ -237,6 +254,7 @@ def make_segment_worker(
     *,
     window_sources=None,
     disable_pgo_programs=(),
+    enable_pgo_programs=(),
     **worker_options,
 ):
     """Retain both programs' communication windows as in the V4 runner.
@@ -254,11 +272,16 @@ def make_segment_worker(
         for program in disable_pgo_programs
         if program is not None
     )
+    enable_pgo_compiled = frozenset(
+        getattr(program, "compiled", program)
+        for program in enable_pgo_programs
+        if program is not None
+    )
 
     class SegmentWorker(DistributedWorker):
-        def _register_and_start_worker(self, loaded, config):
-            if not disable_pgo_compiled:
-                super()._register_and_start_worker(loaded, config)
+        def _register_and_start_worker(self, loaded, config, *extra_args, **extra_kwargs):
+            if not disable_pgo_compiled and not enable_pgo_compiled:
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             w = self._w
             try:
@@ -273,7 +296,7 @@ def make_segment_worker(
                 and cfg.get("platform") in ("a5", "a5sim")
                 and cfg.get("runtime") == "host_build_graph"
             ):
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             disabled_ccs = {
                 id(cc): name
@@ -282,23 +305,40 @@ def make_segment_worker(
                 for name, cc in chip_callables.items()
                 if isinstance(cc, ChipCallable)
             }
-            if not disabled_ccs:
-                super()._register_and_start_worker(loaded, config)
+            enabled_ccs = {
+                id(cc): name
+                for prog, chip_callables, _ in loaded
+                if prog in enable_pgo_compiled and prog not in disable_pgo_compiled
+                for name, cc in chip_callables.items()
+                if isinstance(cc, ChipCallable)
+            }
+            if not disabled_ccs and not enabled_ccs:
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             orig_register = w.register
 
             def _register_with_pgo_policy(target, *args, **kwargs):
-                if id(target) in disabled_ccs and "disable_pgo" not in kwargs:
+                if id(target) in disabled_ccs:
                     _LOG.info(
-                        "V4.1 disabling A5 Calendar PGO for ChipCallable %s",
+                        "V4.1 disabling A5 Calendar caching for ChipCallable %s",
                         disabled_ccs[id(target)],
                     )
-                    return orig_register(target, *args, disable_pgo=True, **kwargs)
+                    kwargs["disable_pgo"] = True
+                    return orig_register(target, *args, **kwargs)
+                if id(target) in enabled_ccs:
+                    # Override pypto#3992's automatic host-tensor opt-out because
+                    # V4.1 supplies host-tensor-aware outer_calendar_hash seeds.
+                    _LOG.info(
+                        "V4.1 enabling A5 Calendar caching for ChipCallable %s",
+                        enabled_ccs[id(target)],
+                    )
+                    kwargs["disable_pgo"] = False
+                    return orig_register(target, *args, **kwargs)
                 return orig_register(target, *args, **kwargs)
 
             w.register = _register_with_pgo_policy
             try:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
             finally:
                 w.register = orig_register
 
@@ -1322,8 +1362,13 @@ class V41ResidentResources:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             if worker_factory is make_segment_worker:
                 disable_pgo_programs = _select_disable_pgo_programs(programs, prefill_program)
+                enable_pgo_programs = tuple(
+                    prog for prog in programs if prog not in disable_pgo_programs
+                )
                 if disable_pgo_programs:
                     worker_kwargs["disable_pgo_programs"] = disable_pgo_programs
+                if enable_pgo_programs:
+                    worker_kwargs["enable_pgo_programs"] = enable_pgo_programs
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
         _LOG.info("V4.1 distributed worker startup %.2fs", time.perf_counter() - worker_started)

@@ -691,6 +691,29 @@ def test_select_disable_pgo_programs_policy(monkeypatch):
     assert _select_disable_pgo_programs(programs, prefill_prog) == (prefill_prog,)
     assert _select_disable_pgo_programs([decode_prog], None) == ()
 
+    # Upstream simpler#3737 static plan caching uses CalendarPgoMode::Disabled ("disabled").
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        _needs_outer_calendar_hash,
+        _v41_calendar_pgo_mode,
+    )
+
+    monkeypatch.delenv("PYPTO_V41_ENABLE_DECODE_PGO", raising=False)
+    monkeypatch.setenv("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "static")
+    monkeypatch.setenv("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "disabled")
+    assert _v41_calendar_pgo_mode("prefill") == "disabled"
+    assert _v41_calendar_pgo_mode("decode") == "disabled"
+    assert _select_disable_pgo_programs(programs, prefill_prog) == ()
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode="disabled"))
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode=2))
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode="graph_only"))
+    monkeypatch.setenv("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "off")
+    monkeypatch.setenv("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "off")
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (
+        prefill_prog,
+        decode_prog,
+        gen_prog,
+    )
+
 
 def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch):
     """A5 disable_pgo wiring must pass disable_pgo=True only for selected ChipCallables."""
@@ -760,6 +783,36 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
         (prefill_cc, {"workers": None, "disable_pgo": True}),
         (decode_cc, {"workers": None, "disable_pgo": True}),
     ]
+
+    # enable_pgo_programs overrides pypto#3992's automatic disable_pgo=True for host-tensor callables,
+    # and _register_and_start_worker accepts pypto#3999's extra disabled_names argument.
+    class _HostTensorDistributedWorker(_FakeDistributedWorker):
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _FakeInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"), frozenset())
+
+        def _register_and_start_worker(self, loaded, config, disabled_names=frozenset()):
+            for _, chip_callables, _ in loaded:
+                for cc in chip_callables.values():
+                    self._w.register(cc, disable_pgo=True)
+
+    calls.clear()
+    fake_pypto_runtime.DistributedWorker = _HostTensorDistributedWorker
+    make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog,),
+        enable_pgo_programs=(decode_prog,),
+    )
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": False}),
+    ]
+    fake_pypto_runtime.DistributedWorker = _FakeDistributedWorker
 
     # Older simpler runtimes without a disable_pgo parameter fall back cleanly.
     legacy_calls: list[object] = []
