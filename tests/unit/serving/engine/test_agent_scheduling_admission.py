@@ -1163,6 +1163,53 @@ def test_dspark_grouped_cache_reaches_agent_scheduling_policy(num_speculative_to
     assert admission.policy.strategy._capacity_cost(1) > 0
 
 
+@pytest.mark.parametrize(
+    ("executor_cls", "num_speculative_tokens"),
+    [
+        ("PyptoDeepSeekV41Executor", 0),
+        ("PyptoDeepSeekV41Executor", 3),
+        ("PyptoDeepSeekV41A3Executor", 0),
+        ("PyptoDeepSeekV41A3Executor", 5),
+    ],
+)
+def test_v41_grouped_cache_reaches_agent_scheduling_policy(
+    executor_cls: str, num_speculative_tokens: int,
+) -> None:
+    groups = (
+        KVCacheGroupSpec(
+            name="window",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=2, page_size_bytes=1),
+            max_blocks_per_seq=16,
+            num_blocks=32,
+            num_partitions=1,
+        ),
+    )
+    runtime = RuntimeConfig(
+        page_size=2,
+        max_seq_len=32,
+        num_speculative_tokens=num_speculative_tokens,
+        speculative_prefix_cache_replay_tokens=1 if num_speculative_tokens else 0,
+        kv_cache_groups=groups,
+    )
+    core = ReplicaEngineCore(
+        EngineConfig(
+            executor_cls=executor_cls,
+            runtime_config=runtime,
+            agent_scheduling_mode="enforce",
+        ),
+        SimpleNamespace(eos_token_id=0),
+    )
+    core.kv_cache_manager.init_groups(groups, max_batch_size=2)
+
+    admission = AgentSchedulingAdmission(
+        0, core.scheduler, core.kv_cache_manager, executor_cls=executor_cls,
+    )
+
+    assert admission.grouped
+    assert admission.policy.strategy._capacity_cost(1) > 0
+
+
 
 
 @pytest.mark.parametrize("prompt_tokens,max_new_tokens,min_tokens,error", [

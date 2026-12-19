@@ -239,6 +239,8 @@ class _RequestContext:
     # The terminal output is queued, but its worker release may still be in
     # flight. Cancellation must not schedule a second release in that window.
     terminal_output_queued: bool = False
+    # PD Prefill keeps Agent admission active until Decode reports completion.
+    defer_agent_completion: bool = False
     # When False (non-streaming), intermediate TokenOutputs are suppressed and
     # only the final one is enqueued — one queue push / one HTTP wake-up per
     # request instead of one per token. Stop-string detection still runs every
@@ -367,14 +369,26 @@ class ReplicaEngineCore:
                 and runtime.num_speculative_tokens in (0, 7)
                 and bool(runtime.kv_cache_groups)
             )
-            if not self.config.enable_prefix_cache or not (qwen or deepseek or dspark):
+            v41 = (
+                (
+                    self.config.executor_cls == "PyptoDeepSeekV41Executor"
+                    and runtime.num_speculative_tokens in (0, 3)
+                )
+                or (
+                    self.config.executor_cls == "PyptoDeepSeekV41A3Executor"
+                    and runtime.num_speculative_tokens in (0, 5)
+                )
+            ) and bool(runtime.kv_cache_groups)
+            if not self.config.enable_prefix_cache or not (qwen or deepseek or dspark or v41):
                 raise ValueError(
                     "Agent Session Scheduling enforce requires Qwen, standard DeepSeek V4 MTP K=1, "
-                    "or DeepSeek V4 DSpark K=0/K=7 with prefix caching enabled"
+                    "DeepSeek V4 DSpark K=0/K=7, or DeepSeek V4.1 K=0/K=3 (standard) "
+                    "or K=0/K=5 (A3) with prefix caching enabled"
                 )
         self._agent_scheduling_admission: AgentSchedulingAdmission | None = None
 
         self._request_contexts: dict[str, _RequestContext] = {}
+        self._deferred_agent_requests: dict[str, tuple[Request, AgentIdentity]] = {}
         self._running = False
         self._executor_fatal_error: str | None = None
         self._worker_cleanup_fatal = False
@@ -580,18 +594,18 @@ class ReplicaEngineCore:
             else:
                 await asyncio.to_thread(detok_client.close)
 
-            if self.config.agent_scheduling_mode == "enforce":
-                try:
-                    self._agent_scheduling_admission = AgentSchedulingAdmission(
-                        self.config.dp_rank,
-                        self.scheduler,
-                        self.kv_cache_manager,
-                        self.config.agent_scheduling_config,
-                        executor_cls=self.config.executor_cls,
-                    )
-                except BaseException:
-                    await asyncio.to_thread(self._shutdown_worker, timeout=5)
-                    raise
+        if self.config.agent_scheduling_mode == "enforce":
+            try:
+                self._agent_scheduling_admission = AgentSchedulingAdmission(
+                    self.config.dp_rank,
+                    self.scheduler,
+                    self.kv_cache_manager,
+                    self.config.agent_scheduling_config,
+                    executor_cls=self.config.executor_cls,
+                )
+            except BaseException:
+                await asyncio.to_thread(self._shutdown_worker, timeout=5)
+                raise
 
         if self._cache_tiering is not None:
             await self._cache_tiering.start()
@@ -772,6 +786,38 @@ class ReplicaEngineCore:
             load += prompt_remaining + generation_remaining
         return load
 
+    def complete_deferred_agent_request(
+        self, request_id: str, *, program_id: str, completion_tokens: int = 0, lifecycle: str = "unknown"
+    ) -> bool:
+        """Finish a Prefill-owned Agent request after Decode retires it."""
+        deferred_requests = getattr(self, "_deferred_agent_requests", {})
+        deferred = deferred_requests.get(request_id)
+        admission = getattr(self, "_agent_scheduling_admission", None)
+        if deferred is None or admission is None:
+            return False
+        request, identity = deferred
+        if identity.program_id != program_id:
+            return False
+        admission.complete(request, completion_tokens=completion_tokens)
+        if lifecycle == "terminal":
+            admission.observe_lifecycle(identity.program_id, request_id, lifecycle)
+        deferred_requests.pop(request_id, None)
+        return True
+
+    def cancel_deferred_agent_request(self, request_id: str, *, program_id: str | None = None) -> bool:
+        """Cancel a Prefill-owned Agent request after Decode aborts."""
+        deferred_requests = getattr(self, "_deferred_agent_requests", {})
+        deferred = deferred_requests.get(request_id)
+        admission = getattr(self, "_agent_scheduling_admission", None)
+        if deferred is None or admission is None:
+            return False
+        _, identity = deferred
+        if program_id is not None and identity.program_id != program_id:
+            return False
+        admission.cancel(request_id)
+        deferred_requests.pop(request_id, None)
+        return True
+
     def observe_agent_lifecycle(self, session_id: str, request_id: str, lifecycle: str) -> bool:
         admission = getattr(self, "_agent_scheduling_admission", None)
         return admission.observe_lifecycle(session_id, request_id, lifecycle) if admission is not None else False
@@ -788,6 +834,7 @@ class ReplicaEngineCore:
         constraint_spec: ConstraintSpec | None = None,
         agent_session_id: str | None = None,
         agent_identity: AgentIdentity | None = None,
+        defer_agent_completion: bool = False,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Add a request and yield token outputs as they are generated."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -820,6 +867,7 @@ class ReplicaEngineCore:
                 request=request,
                 stream=getattr(config, "stream", True),
                 output_parser_spec=output_parser_spec,
+                defer_agent_completion=defer_agent_completion,
             )
             self._request_contexts[request_id] = ctx
             admission = getattr(self, "_agent_scheduling_admission", None)
@@ -832,10 +880,16 @@ class ReplicaEngineCore:
                 ) else True
                 if admitted:
                     self.scheduler.add_request(request)
+                if defer_agent_completion and admission is not None and isinstance(identity, AgentIdentity):
+                    deferred_requests = getattr(self, "_deferred_agent_requests", None)
+                    if deferred_requests is None:
+                        deferred_requests = self._deferred_agent_requests = {}
+                    deferred_requests[request_id] = (request, identity)
             except BaseException:
                 self._request_contexts.pop(request_id, None)
                 if admission is not None:
                     admission.cancel(request_id)
+                getattr(self, "_deferred_agent_requests", {}).pop(request_id, None)
                 raise
             stat_logger = getattr(self, "_stat_logger", None)
             if stat_logger is not None:
@@ -905,6 +959,7 @@ class ReplicaEngineCore:
                 self._request_contexts.pop(request_id, None)
                 admission = getattr(self, "_agent_scheduling_admission", None)
                 retained = admission.cancel(request_id) if admission is not None else False
+                getattr(self, "_deferred_agent_requests", {}).pop(request_id, None)
                 if not ctx.terminal_output_queued:
                     if not retained:
                         self._schedule_detok_release(request_id)
@@ -937,6 +992,7 @@ class ReplicaEngineCore:
         ctx.terminal_output_queued = True
         admission = getattr(self, "_agent_scheduling_admission", None)
         retained = admission.cancel(request_id) if admission is not None else False
+        getattr(self, "_deferred_agent_requests", {}).pop(request_id, None)
         if not retained:
             self._schedule_detok_release(request_id)
             self.scheduler.abort_request(request_id)
@@ -1281,6 +1337,8 @@ class ReplicaEngineCore:
         if admission is not None:
             for request_id in admission.retained_request_ids:
                 self._fail_request(request_id)
+            for request_id in tuple(getattr(self, "_deferred_agent_requests", ())):
+                self.cancel_deferred_agent_request(request_id)
         self._record_scheduler_stats()
 
     async def _get_live_result(self) -> bytes:
@@ -1914,7 +1972,7 @@ class ReplicaEngineCore:
             )
             if item.finished:
                 ctx.terminal_output_queued = True
-                if admission is not None:
+                if admission is not None and not ctx.defer_agent_completion:
                     admission.complete(ctx.request)
             ctx.queue.put_nowait(token_output)
 

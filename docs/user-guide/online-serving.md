@@ -50,8 +50,10 @@ Add `--agent-scheduling-mode enforce` to enable Agent Session Scheduling in
 PyPTO Serving. The policy uses native KV cache observations to decide when to
 retain a session and when to resume queued work.
 It supports one serving replica with prefix caching: Qwen, standard DeepSeek V4
-MTP K=1, or DeepSeek V4 DSpark K=0/K=7. PD deployments, multiple replicas, and
-DeepSeek V4.1 are not supported. The default mode is `disabled`.
+MTP K=1, DeepSeek V4 DSpark K=0/K=7, or DeepSeek V4.1 K=0/K=3 on the standard
+executor and K=0/K=5 on the A3 executor. PD supports the same policy with one
+Prefill and one Decode worker. Multiple serving replicas are not supported. The
+default mode is `disabled`.
 
 Use `--agent-scheduling-config` to set optional policy bounds.
 

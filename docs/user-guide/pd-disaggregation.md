@@ -8,7 +8,7 @@ P and D require identical model weights and compatible cache layouts. The DeepSe
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. The Mooncake path uses the released SDK interfaces. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
-Control protocol version 4 adds source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
+Control protocol version 5 adds Agent Session Scheduling handoff metadata on top of the source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
@@ -341,6 +341,28 @@ handoff fraction. Every reservation counts fully toward page and slot capacity.
 
 Prefill prefix hits save computation. Decode prefix hits save transfer. The
 D-first reservation and native write completion checks govern both policies.
+
+## Agent Session Scheduling with PD
+
+The first PD integration supports `--agent-scheduling-mode enforce` with exactly
+one Prefill node and one Decode node. The Prefill node owns Agent Session
+Scheduling admission, including program ordering, parent-child blocking, prefix
+observations and TTL state. The Router continues to own P/D pair selection and
+its Decode reservation queue. Decode uses the existing Prefill handoff and local
+KV reservation path, then sends an idempotent completion or cancellation event
+back to Prefill so the Agent session is released after Decode retirement.
+
+Pass the same Agent metadata in the request sent through the PD Router. The
+metadata travels in the versioned `Continuation` and is validated again by the
+Prefill node. Prefill and Decode keep separate physical cache observations, as
+required by the normal PD flow. Agent admission does not add Decode capacity to
+the Prefill KV budget.
+
+Multi-Prefill and multi-Decode Agent scheduling is not enabled in this first
+phase because the Agent registry is local to a serving replica. Use the existing
+PD mode without Agent enforcement for those topologies until a shared or
+Program-aware session registry is added. When Agent enforcement is enabled,
+`force_resume_timeout_max_seconds` must not exceed the PD `handoff_timeout`.
 
 Start the external Router, then wait for `/health` to report `ok`:
 

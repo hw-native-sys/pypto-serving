@@ -439,8 +439,10 @@ class ChatCompletionRequest(BaseModel):
 
 
 class AgentChatCompletionRequest(ChatCompletionRequest):
-    agent_hint: AgentHint | None = None
-    vllm_xargs: dict | None = None
+    # Keep extension fields opaque at the transport layer so disabled Agent
+    # scheduling preserves the baseline Chat API validation behavior.
+    agent_hint: Any | None = None
+    vllm_xargs: Any | None = None
 
 
 class CompletionChoice(BaseModel):
@@ -515,12 +517,16 @@ class ServingServer:
             errors = exc.errors()
             if errors:
                 first = errors[0]
-                loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+                loc_parts = tuple(first.get("loc", ()))
+                loc = ".".join(str(part) for part in loc_parts if part != "body")
                 msg = first.get("msg", "invalid request")
                 message = f"{loc}: {msg}" if loc else msg
             else:
                 message = str(exc)
-            return self._error_response(message, status_code=400)
+            agent_error = request.url.path == "/v1/agent/lifecycle" or any(
+                part in {"agent_hint", "vllm_xargs"} for error in errors for part in error.get("loc", ())
+            )
+            return self._error_response(message, status_code=422 if agent_error else 400)
 
     @staticmethod
     def _error_response(
@@ -539,8 +545,12 @@ class ServingServer:
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
-        chat = self._agent_chat_completions if self._agent_scheduling_enabled() else self._chat_completions
-        self.app.add_api_route("/v1/chat/completions", chat, methods=["POST"], response_model=None)
+        # Keep the extension-aware request model on the route in both modes.
+        # Agent scheduling is evaluated per request, so disabled mode can still
+        # accept and ignore opaque client extensions.
+        self.app.add_api_route(
+            "/v1/chat/completions", self._agent_chat_completions, methods=["POST"], response_model=None,
+        )
         self.app.add_api_route("/v1/agent/lifecycle", self._agent_lifecycle, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
@@ -810,7 +820,7 @@ class ServingServer:
     ) -> StreamingResponse | JSONResponse:
         agent_identity = self._agent_identity(request, http_request)
         agent_session_id = agent_identity.program_id if agent_identity is not None else None
-        hint = request.agent_hint if isinstance(request, AgentChatCompletionRequest) else None
+        hint = self._validated_agent_hint(request)
         lifecycle_mode = hint.lifecycle_mode if hint is not None else "explicit"
 
         with profile_span(
@@ -897,6 +907,17 @@ class ServingServer:
     def _agent_scheduling_enabled(self) -> bool:
         return getattr(getattr(self.engine, "config", None), "agent_scheduling_mode", None) == "enforce"
 
+    def _validated_agent_hint(self, request: CompletionRequest | ChatCompletionRequest) -> AgentHint | None:
+        if not self._agent_scheduling_enabled() or not isinstance(request, AgentChatCompletionRequest):
+            return None
+        raw_hint = request.agent_hint
+        if raw_hint is None:
+            return None
+        try:
+            return AgentHint.model_validate(raw_hint)
+        except (ValidationError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     def _agent_identity(
         self, request: CompletionRequest | ChatCompletionRequest, http_request: Request | None,
     ) -> AgentIdentity | None:
@@ -904,9 +925,10 @@ class ServingServer:
             return None
         headers = getattr(http_request, "headers", {})
         chat_request = request if isinstance(request, AgentChatCompletionRequest) else None
-        agent_hint = chat_request.agent_hint if chat_request is not None else None
+        agent_hint = self._validated_agent_hint(request)
+        raw_xargs = chat_request.vllm_xargs if chat_request is not None else None
         has_canonical_context = (
-            chat_request is not None and bool((chat_request.vllm_xargs or {}).get("agentic_context"))
+            isinstance(raw_xargs, dict) and bool(raw_xargs.get("agentic_context"))
         )
         if (
             not has_canonical_context
@@ -920,7 +942,7 @@ class ServingServer:
             hint = agent_hint.model_dump(exclude_none=True, exclude={"lifecycle_mode", "expected_resume"})
         try:
             identity = parse_agent_identity(
-                vllm_xargs=chat_request.vllm_xargs if chat_request is not None else None,
+                vllm_xargs=raw_xargs,
                 agent_hint=hint, headers=headers,
             )
             if identity is not None:
@@ -940,7 +962,8 @@ class ServingServer:
         agent_identity: AgentIdentity | None = None,
     ):
         chunks = self._stream_completion_chunks(
-            request_id, prompt, config, model, agent_identity=agent_identity,
+            request_id, prompt, config, model,
+            include_usage=include_usage, agent_identity=agent_identity,
         )
         async with contextlib.aclosing(chunks):
             async for chunk in self._stream_sse_with_error_handling(chunks):
@@ -948,7 +971,7 @@ class ServingServer:
 
     async def _stream_completion_chunks(
         self, request_id: str, prompt: str, config: GenerateConfig, model: str,
-        *, agent_identity: AgentIdentity | None = None,
+        *, include_usage: bool = True, agent_identity: AgentIdentity | None = None,
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""

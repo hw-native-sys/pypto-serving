@@ -33,11 +33,6 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     if args.backend != "npu":
         raise ValueError(f"Only NPU backend is supported, got: {args.backend}")
     agent_mode = args.agent_scheduling_mode
-    if args.pd_role and agent_mode == "enforce":
-        raise ValueError(
-            "PD deployment does not support --agent-scheduling-mode enforce. "
-            "Use --agent-scheduling-mode disabled."
-        )
     agent_config = AgentSchedulingOptions.from_mapping(args.agent_scheduling_config)
     if args.agent_scheduling_config and agent_mode != "enforce":
         raise ValueError("--agent-scheduling-config requires --agent-scheduling-mode enforce")
@@ -45,8 +40,6 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     model_dir = model_path.resolve()
     checkpoint = read_model_config(model_dir)
     family = detect_model_family(checkpoint)
-    if agent_mode == "enforce" and family == "deepseek_v41":
-        raise ValueError("DeepSeek V4.1 does not support Agent Session Scheduling. Use --agent-scheduling-mode disabled.")
     selected = select_model(
         family,
         getattr(args, "speculative_config", None),
@@ -80,12 +73,23 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
             family == "qwen"
             or (model.executor_cls == "PyptoDeepSeekV4Executor" and tokens == 1 and prefix_cache)
             or (model.executor_cls == "PyptoDeepSeekV4DSparkExecutor" and tokens in (0, 7) and prefix_cache)
+            or (
+                model.executor_cls == "PyptoDeepSeekV41Executor"
+                and tokens in (0, 3)
+                and prefix_cache
+            )
+            or (
+                model.executor_cls == "PyptoDeepSeekV41A3Executor"
+                and tokens in (0, 5)
+                and prefix_cache
+            )
         )
         if not supported:
             raise ValueError(
                 "Agent Session Scheduling requires single-replica Qwen, standard DeepSeek V4 "
                 "with MTP K=1 and prefix caching enabled, or DSpark K=0/K=7 "
-                "with prefix caching enabled"
+                "with prefix caching enabled, or DeepSeek V4.1 K=0/K=3 (standard) "
+                "or K=0/K=5 (A3) with prefix caching enabled"
             )
     first_group = model.parallel.replica_device_groups[0]
     return EngineConfig(

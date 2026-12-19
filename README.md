@@ -1,6 +1,6 @@
 # pypto-serving
 
-PyPTO Serving is a small local inference stack for running Qwen3-14B and DeepSeek V4 generation with PyPTO kernels on Ascend NPUs. It includes an installable Python package, model executor integrations and CLI entry points.
+PyPTO Serving is a small local inference stack for running Qwen3-14B and DeepSeek V4/V4.1 generation with PyPTO kernels on Ascend NPUs. It includes an installable Python package, model executor integrations and CLI entry points.
 
 ## Documentation
 

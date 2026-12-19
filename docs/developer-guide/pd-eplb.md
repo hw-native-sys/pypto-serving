@@ -162,7 +162,7 @@ prove that native writes stopped. Uncertain transfers retain their permits and
 existing pin/quarantine ownership. Maintenance therefore postpones or fails
 instead of borrowing or releasing their regions.
 
-Control protocol version 4 carries this admission handshake. All participants
+Control protocol version 5 carries this admission handshake and Agent Session Scheduling metadata. All participants
 must use the same version. EPLB generation is deliberately absent from the
 transfer contract; PD boot, allocation and lease generations retain their own
 meaning. The PD Router uses direct internal HTTP connections, so ambient proxy

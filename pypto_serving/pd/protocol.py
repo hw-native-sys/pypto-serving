@@ -15,7 +15,7 @@ import uuid
 
 import msgspec
 
-VERSION = 4
+VERSION = 5
 MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
@@ -140,11 +140,33 @@ class Prefix(msgspec.Struct, frozen=True):
     hashes: dict[str, tuple[str, ...]]
 
 
+class AgentContext(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Agent session metadata carried from Prefill to Decode."""
+
+    program_id: str
+    task_id: str | None = None
+    parent_program_id: str | None = None
+    blocks_parent: bool | None = None
+    parent_is_inferred: bool = False
+    task_id_is_inferred: bool = False
+
+
+class AgentEvent(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Idempotent Decode-to-Prefill Agent lifecycle notification."""
+
+    binding: Binding
+    program_id: str
+    action: str
+    lifecycle: str = "unknown"
+    completion_tokens: int = 0
+
+
 class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     tokens: tuple[int, ...]
     config: dict
     parser: dict | None
     constraint: dict | None
+    agent: AgentContext | None = None
 
 
 class Placement(msgspec.Struct, frozen=True):
