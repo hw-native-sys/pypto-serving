@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import functools
+import gc
 import logging
 import queue
 import threading
@@ -101,6 +103,30 @@ LOOP_DRAIN_GRACE_SECONDS = 5.0
 _TOKENIZE_POOL_MAX_WORKERS = 4
 _TOKENIZE_EXECUTOR: ThreadPoolExecutor | None = None
 _TOKENIZE_EXECUTOR_LOCK = threading.Lock()
+_LIBC_MALLOC_TRIM = None
+_LIBC_MALLOC_TRIM_PROBED = False
+
+
+def _trim_glibc_heap() -> bool:
+    """Release free glibc multi-thread arena pages back to the OS on Linux."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED
+    if not _LIBC_MALLOC_TRIM_PROBED:
+        _LIBC_MALLOC_TRIM_PROBED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            trim_fn = getattr(libc, "malloc_trim", None)
+            if trim_fn is not None:
+                trim_fn.argtypes = [ctypes.c_size_t]
+                trim_fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = trim_fn
+        except OSError:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_LIBC_MALLOC_TRIM(0))
+    except Exception:
+        return False
 
 
 def _get_tokenize_executor() -> ThreadPoolExecutor:
@@ -438,6 +464,8 @@ class ReplicaEngineCore:
         self._detok_task: asyncio.Task | None = None
         self._detok_registered_req_ids: set[str] = set()
         self._detok_pending_releases: list[str] = []
+        self._completed_since_heap_trim = 0
+        self._last_heap_trim_monotonic = time.monotonic()
         self._detok_pending_batches: int = 0
         # In-process fallback / sync / PD detokenizer sharing the exact same
         # DetokenizerEngine implementation as the child process.
@@ -829,6 +857,9 @@ class ReplicaEngineCore:
                 cat="serving",
                 args={"request_id": request_id, "prompt_tokens": len(prompt_token_ids)},
             )
+        # Drop large prompt string and caller token-list reference before waiting on decode.
+        prompt = ""
+        prompt_token_ids = None
 
         async with contextlib.aclosing(self._iterate_request_output(ctx)) as outputs:
             async for output in outputs:
@@ -837,7 +868,7 @@ class ReplicaEngineCore:
     async def _iterate_request_output(self, ctx):
         request = ctx.request
         request_id = request.request_id
-        prompt_token_ids = request.prompt_token_ids
+        prompt_len = request.num_prompt_tokens
         finished_normally = False
         try:
             while True:
@@ -860,11 +891,12 @@ class ReplicaEngineCore:
                         ) from exc
                     finished_normally = True
                     self._request_contexts.pop(request_id, None)
+                    self._completed_since_heap_trim = getattr(self, "_completed_since_heap_trim", 0) + 1
                     e2e = time.time() - request.arrival_time
                     n_out = len(request.output_token_ids)
                     logger.info(
                         "request %s finished: prompt=%d out=%d reason=%s e2e=%.2fs (%.1f tok/s)",
-                        request_id, len(prompt_token_ids), n_out, output.finish_reason,
+                        request_id, prompt_len, n_out, output.finish_reason,
                         e2e, (n_out / e2e) if e2e > 0 else 0.0,
                     )
                     yield output
@@ -1035,6 +1067,7 @@ class ReplicaEngineCore:
                     dispatched = self._try_dispatch_step()
 
                 self._flush_deferred_publish()
+                self._maybe_trim_host_heap(idle=False)
 
                 if self._batch_queue:
                     # Block on the oldest in-flight step when the queue is full, or
@@ -1056,11 +1089,33 @@ class ReplicaEngineCore:
                     # Nothing in flight and nothing to dispatch: flush any pending
                     # frees (e.g. a just-aborted request) and idle briefly.
                     await self._flush_pending_frees()
+                    self._maybe_trim_host_heap(idle=True)
                     await asyncio.sleep(self.config.engine_loop_interval)
         finally:
             self._flush_deferred_publish()
 
         logger.info("Engine loop stopped")
+
+    def _maybe_trim_host_heap(self, *, idle: bool) -> bool:
+        """Periodically return freed multi-thread glibc arena pages to the OS."""
+        completed = getattr(self, "_completed_since_heap_trim", 0)
+        if completed <= 0:
+            return False
+        now = time.monotonic()
+        last = getattr(self, "_last_heap_trim_monotonic", 0.0)
+        elapsed = now - last
+        if idle:
+            if completed < 4 or elapsed < 10.0:
+                return False
+            gc.collect()
+        else:
+            if completed < 32 or elapsed < 60.0:
+                return False
+            gc.collect(1)
+        _trim_glibc_heap()
+        self._completed_since_heap_trim = 0
+        self._last_heap_trim_monotonic = now
+        return True
 
     def _try_dispatch_step(self) -> bool:
         """Schedule one step and dispatch it to the worker without blocking.
@@ -2380,6 +2435,8 @@ class AsyncLLMEngine:
                 prompt_token_ids=prompt_token_ids,
                 **request_options,
             )
+            prompt = ""
+            prompt_token_ids = None
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
                     if not self._core_records_metrics[replica_idx]:

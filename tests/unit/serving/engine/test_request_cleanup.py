@@ -184,3 +184,45 @@ def test_flush_pending_frees_sends_cleanup_only_step_command(monkeypatch):
     # Pending list drained; known-set no longer tracks the released id.
     assert core._pending_free_ids == []
     assert "aborted" not in core._worker_known_req_ids
+
+
+def test_maybe_trim_host_heap_respects_thresholds_and_resets_counter(monkeypatch):
+    import pypto_serving.serving.engine.async_engine as engine_mod
+
+    now = [100.0]
+    trims: list[int] = []
+    gcs: list[tuple] = []
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(engine_mod, "_trim_glibc_heap", lambda: trims.append(1) or True)
+    monkeypatch.setattr(engine_mod.gc, "collect", lambda *args: gcs.append(args) or 0)
+
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._completed_since_heap_trim = 3
+    core._last_heap_trim_monotonic = 80.0
+
+    # Below idle count threshold (3 < 4): no trim.
+    assert core._maybe_trim_host_heap(idle=True) is False
+    assert trims == []
+
+    # At idle threshold (4 >= 4 and 20s >= 10s): full GC + glibc trim.
+    core._completed_since_heap_trim = 4
+    assert core._maybe_trim_host_heap(idle=True) is True
+    assert trims == [1]
+    assert gcs == [()]
+    assert core._completed_since_heap_trim == 0
+    assert core._last_heap_trim_monotonic == 100.0
+
+    # Active load below elapsed threshold (32 completed, only 30s < 60s): no trim.
+    core._completed_since_heap_trim = 32
+    now[0] = 130.0
+    assert core._maybe_trim_host_heap(idle=False) is False
+    assert trims == [1]
+
+    # Active load meeting count and elapsed thresholds: gen-1 GC + glibc trim.
+    now[0] = 161.0
+    assert core._maybe_trim_host_heap(idle=False) is True
+    assert trims == [1, 1]
+    assert gcs == [(), (1,)]
+    assert core._completed_since_heap_trim == 0
+    assert core._last_heap_trim_monotonic == 161.0

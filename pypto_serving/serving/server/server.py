@@ -873,47 +873,50 @@ class ServingServer:
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
-            async for output in self.engine.add_request(request_id, prompt, config):
-                delta = output.text[len(prev_text):] if output.text else ""
-                prev_text = output.text or prev_text
-                finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
+            outputs = self.engine.add_request(request_id, prompt, config)
+            prompt = ""
+            async with contextlib.aclosing(outputs):
+                async for output in outputs:
+                    delta = output.text[len(prev_text):] if output.text else ""
+                    prev_text = output.text or prev_text
+                    finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
 
-                chunk = CompletionResponse(
-                    id=request_id,
-                    created=int(time.time()),
-                    model=model,
-                    choices=[CompletionChoice(text=delta, finish_reason=finish_reason)],
-                )
-                if chunk_times is not None and delta:
-                    chunk_times.append(time.perf_counter_ns())
-                yield f"data: {json.dumps(chunk.model_dump())}\n\n"
-
-                if output.finished:
-                    if chunk_times is not None:
-                        logger.info("[decode-stream] request_id=%s chunk_times_ns=%s", request_id, chunk_times)
-                    if include_usage:
-                        # Terminal usage chunk (OpenAI stream_options.include_usage
-                        # shape): empty choices, authoritative counts from the engine.
-                        usage_chunk = CompletionResponse(
-                            id=request_id,
-                            created=int(time.time()),
-                            model=model,
-                            choices=[],
-                            usage=ResponseUsage(
-                                prompt_tokens=output.prompt_tokens,
-                                completion_tokens=output.completion_tokens,
-                                total_tokens=output.prompt_tokens + output.completion_tokens,
-                            ),
-                        )
-                        yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
-
-                    profile_instant(
-                        "http.stream_completion.finished",
-                        cat="request",
-                        args={"request_id": request_id, "finish_reason": finish_reason},
+                    chunk = CompletionResponse(
+                        id=request_id,
+                        created=int(time.time()),
+                        model=model,
+                        choices=[CompletionChoice(text=delta, finish_reason=finish_reason)],
                     )
-                    yield "data: [DONE]\n\n"
-                    break
+                    if chunk_times is not None and delta:
+                        chunk_times.append(time.perf_counter_ns())
+                    yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+
+                    if output.finished:
+                        if chunk_times is not None:
+                            logger.info("[decode-stream] request_id=%s chunk_times_ns=%s", request_id, chunk_times)
+                        if include_usage:
+                            # Terminal usage chunk (OpenAI stream_options.include_usage
+                            # shape): empty choices, authoritative counts from the engine.
+                            usage_chunk = CompletionResponse(
+                                id=request_id,
+                                created=int(time.time()),
+                                model=model,
+                                choices=[],
+                                usage=ResponseUsage(
+                                    prompt_tokens=output.prompt_tokens,
+                                    completion_tokens=output.completion_tokens,
+                                    total_tokens=output.prompt_tokens + output.completion_tokens,
+                                ),
+                            )
+                            yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
+
+                        profile_instant(
+                            "http.stream_completion.finished",
+                            cat="request",
+                            args={"request_id": request_id, "finish_reason": finish_reason},
+                        )
+                        yield "data: [DONE]\n\n"
+                        break
 
     async def _stream_chat_completion(
         self,
@@ -935,6 +938,7 @@ class ServingServer:
             parallel_tool_calls=parallel_tool_calls,
             include_usage=include_usage,
         )
+        prompt = ""
         try:
             async with contextlib.aclosing(chunks):
                 async for chunk in chunks:
@@ -966,6 +970,7 @@ class ServingServer:
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
             )
+            prompt = ""
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
                     if output_parser_spec is not None:
