@@ -797,6 +797,7 @@ class ReplicaEngineCore:
         *,
         on_queued: Callable[[], None] | None = None,
         prompt_token_ids: Sequence[int] | None = None,
+        group_block_hashes: dict[str, list[bytes]] | None = None,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
@@ -823,6 +824,7 @@ class ReplicaEngineCore:
                 top_k=config.top_k,
                 seed=config.seed,
                 constraint_spec=constraint_spec,
+                group_block_hashes=group_block_hashes if group_block_hashes is not None else {},
             )
 
             if request_id in self._request_contexts:
@@ -855,6 +857,7 @@ class ReplicaEngineCore:
         # Drop large prompt string and caller token-list reference before waiting on decode.
         prompt = ""
         prompt_token_ids = None
+        group_block_hashes = None
 
         async with contextlib.aclosing(self._iterate_request_output(ctx)) as outputs:
             async for output in outputs:
@@ -2360,6 +2363,23 @@ class AsyncLLMEngine:
     def kv_cache_manager(self) -> KvCacheManager:
         return self.single_core().kv_cache_manager
 
+    def _tokenize_prompt_with_hashes(self, prompt: str) -> tuple[list[int], dict[str, list[bytes]] | None]:
+        token_ids = self._tokenize_prompt(prompt)
+        group_hashes = None
+        cores = getattr(self, "_cores", None)
+        if cores:
+            core0 = cores[0]
+            sched = getattr(core0, "scheduler", None)
+            kv_mgr = getattr(core0, "kv_cache_manager", None)
+            if (
+                sched is not None
+                and kv_mgr is not None
+                and sched.config.enable_prefix_cache
+                and kv_mgr.has_groups
+            ):
+                group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+        return token_ids, group_hashes
+
     async def add_request(
         self,
         request_id: str,
@@ -2370,6 +2390,7 @@ class AsyncLLMEngine:
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
+        group_block_hashes: dict[str, list[bytes]] | None = None
         if len(prompt) >= 4096:
             pending = getattr(self, "_pending_tokenization", None)
             aborted_set = getattr(self, "_aborted_during_tokenization", None)
@@ -2377,7 +2398,9 @@ class AsyncLLMEngine:
                 pending.add(request_id)
             aborted = False
             try:
-                prompt_token_ids = await run_in_tokenize_pool(self._tokenize_prompt, prompt)
+                prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
+                    self._tokenize_prompt_with_hashes, prompt,
+                )
             finally:
                 if pending is not None:
                     pending.discard(request_id)
@@ -2415,6 +2438,8 @@ class AsyncLLMEngine:
         try:
             core = self._cores[replica_idx]
             request_options = {}
+            if group_block_hashes is not None:
+                request_options["group_block_hashes"] = group_block_hashes
             if output_parser_spec is not None:
                 request_options["output_parser_spec"] = output_parser_spec
             if constraint_spec is not None:
@@ -2429,6 +2454,7 @@ class AsyncLLMEngine:
             )
             prompt = ""
             prompt_token_ids = None
+            group_block_hashes = None
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
                     if not self._core_records_metrics[replica_idx]:
