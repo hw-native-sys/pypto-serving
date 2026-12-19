@@ -2114,6 +2114,32 @@ class KvCacheManager:
             )
         return bool(self._candidate_group_partitions(request_id, token_count))
 
+    def can_ensure_prefix_cacheable_blocks(
+        self,
+        request_id: str,
+        token_count: int,
+        *,
+        partition: int,
+    ) -> bool:
+        """Return whether prefix-cacheable (full-history) groups on `partition` can fit `token_count`."""
+        if not self._group_pools or not 0 <= partition < self.group_partition_count:
+            return False
+        assigned = self._group_request_partitions.get(request_id)
+        if assigned is not None and assigned != partition:
+            return False
+        has_prefix_group = False
+        for pool in self._group_pools.values():
+            if not pool.spec.prefix_cacheable:
+                continue
+            has_prefix_group = True
+            logical = self._logical_group_blocks(pool, token_count)
+            if pool.spec.sliding_window is None and logical > pool.spec.max_blocks_per_seq:
+                return False
+            needed = self._additional_group_blocks(pool, request_id, token_count)
+            if needed > pool.num_free_blocks_in(partition):
+                return False
+        return has_prefix_group
+
     def ensure_group_blocks(
         self, request_id: str, token_count: int, *, partition: int | None = None,
         load_tokens: int | None = None, partitions: Sequence[int] | None = None,

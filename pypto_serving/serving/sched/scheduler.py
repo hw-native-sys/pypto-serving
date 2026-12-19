@@ -67,7 +67,7 @@ class SchedulerConfig:
     speculative_prefix_cache_replay_tokens: int = 0
     prefix_cache_replay_before_hit: bool = False
     prefix_cache_retention_interval: int = 8192
-    prefix_cache_affinity_max_wait_steps: int = 8
+    prefix_cache_affinity_max_wait_steps: int = 256
     requires_homogeneous_prefill_decode: bool = False
     grouped_decode_burst: int = 1
     grouped_prefill_burst: int = 1
@@ -527,6 +527,9 @@ class Scheduler:
         self._free_request_blocks(request)
         self.running = [r for r in self.running if r.request_id != request_id]
         self.requests.pop(request_id, None)
+        # Release large per-request prompt token/hash buffers promptly on completion.
+        request.group_block_hashes.clear()
+        request.block_hashes.clear()
 
     @property
     def num_waiting_reqs(self) -> int:
@@ -888,9 +891,14 @@ class Scheduler:
         hit_partition: int | None,
         num_new: int,
     ) -> bool:
-        """Hold a substantial prefix-cache hit briefly when its rank is only transiently busy."""
+        """Hold a substantial prefix-cache hit when its rank is only transiently busy.
+
+        Handles both transient single-step token-budget exhaustion (``num_new <= 0``)
+        and transient per-partition sliding-window slot saturation (e.g. 16/16 active
+        decode slots while full-history prefix-cacheable KV pools still have headroom).
+        """
         max_cap = self._prefix_affinity_max_wait
-        if max_cap <= 0 or hit_partition is None or num_new > 0:
+        if max_cap <= 0 or hit_partition is None:
             return False
         chunk_unit = (
             self.config.max_num_scheduled_tokens_per_partition
@@ -902,9 +910,18 @@ class Scheduler:
         max_wait = min(max_cap, max(1, request.prefix_cache_hit_tokens // chunk_unit))
         if request.prefix_cache_wait_steps >= max_wait:
             return False
-        return self.kv_cache_manager.can_ensure_group_blocks(
+        target_tokens = request.num_computed_tokens + max(1, num_new)
+        if num_new <= 0 and self.kv_cache_manager.can_ensure_group_blocks(
             request.request_id,
-            request.num_computed_tokens + 1,
+            target_tokens,
+            partition=hit_partition,
+        ):
+            return True
+        if not any(r.cache_partition == hit_partition for r in self.running):
+            return False
+        return self.kv_cache_manager.can_ensure_prefix_cacheable_blocks(
+            request.request_id,
+            target_tokens,
             partition=hit_partition,
         )
 
@@ -993,7 +1010,8 @@ class Scheduler:
         request.num_computed_tokens = self._prefill_start(request, hit)
         if hit:
             request.prefix_cache_hit_tokens = hit
-            logger.info("prefix_cache_hit request_id=%s prefix_cache_hit_tokens=%d", request.request_id, hit)
+            if request.prefix_cache_wait_steps == 0:
+                logger.info("prefix_cache_hit request_id=%s prefix_cache_hit_tokens=%d", request.request_id, hit)
 
     def _prefill_start(self, request, hit):
         if self.config.prefix_cache_replay_before_hit:
@@ -1009,6 +1027,7 @@ class Scheduler:
         request.num_computed_tokens = 0
         request.num_blocks_cached = 0
         request.num_group_blocks_cached = {}
+        request.prefix_cache_hit_tokens = 0
 
     def _prefill_chunk_limit(self) -> int | None:
         """Return the configured per-request prefill limit before step budget."""
