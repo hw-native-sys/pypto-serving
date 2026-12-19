@@ -2120,6 +2120,7 @@ class KvCacheManager:
         token_count: int,
         *,
         partition: int,
+        cached_tokens: int = 0,
     ) -> bool:
         """Return whether prefix-cacheable (full-history) groups on `partition` can fit `token_count`."""
         if not self._group_pools or not 0 <= partition < self.group_partition_count:
@@ -2135,10 +2136,32 @@ class KvCacheManager:
             logical = self._logical_group_blocks(pool, token_count)
             if pool.spec.sliding_window is None and logical > pool.spec.max_blocks_per_seq:
                 return False
-            needed = self._additional_group_blocks(pool, request_id, token_count)
+            cached_blocks = cached_tokens // pool.spec.spec.token_capacity if cached_tokens > 0 else 0
+            needed = max(0, self._additional_group_blocks(pool, request_id, token_count) - cached_blocks)
             if needed > pool.num_free_blocks_in(partition):
                 return False
         return has_prefix_group
+
+    def can_ensure_non_prefix_blocks(
+        self,
+        request_id: str,
+        token_count: int,
+        *,
+        partition: int,
+    ) -> bool:
+        """Return whether non-prefix-cacheable (e.g. sliding-window) groups on `partition` can fit."""
+        if not self._group_pools or not 0 <= partition < self.group_partition_count:
+            return False
+        assigned = self._group_request_partitions.get(request_id)
+        if assigned is not None and assigned != partition:
+            return False
+        for pool in self._group_pools.values():
+            if pool.spec.prefix_cacheable:
+                continue
+            needed = self._additional_group_blocks(pool, request_id, token_count)
+            if needed > pool.num_free_blocks_in(partition):
+                return False
+        return True
 
     def ensure_group_blocks(
         self, request_id: str, token_count: int, *, partition: int | None = None,

@@ -45,7 +45,6 @@ from .engram_gather import (
 from .dspark_resources import (
     DSPARK_DRAFT_LAYERS,
     DSPARK_DRAFT_PAGES_PER_SLOT,
-    DSPARK_MAX_BATCH_PER_DP,
     DSPARK_WINDOW,
 )
 from .weight_loader import (
@@ -1340,13 +1339,15 @@ class PrefillMetadataResources:
             shared("full_window_indices", (world, 2, tokens, 128), torch.int32, -1)
             shared("full_token_requests", (world, 2, tokens), torch.int32, -1)
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
-            shared("full_logit_rows", (world, 16), torch.int32, -1)
-            shared("full_sampled_ids", (world, 16, 8), torch.int32, -1)
-            shared("full_sampling_temperatures", (world, 16), torch.float32, SAMPLING_EPS)
-            shared("full_sampling_top_ks", (world, 16), torch.int32, -1)
-            shared("full_sampling_top_ps", (world, 16), torch.float32, 1.0)
-            shared("full_sampling_seeds", (world, 16), torch.int64, 0)
-            shared("full_sampling_positions", (world, 16), torch.int32, 0)
+            max_logit_rows = (max_requests + 15) // 16 * 16
+            self._full_logit_rows_cap = max_logit_rows
+            shared("full_logit_rows", (world, max_logit_rows), torch.int32, -1)
+            shared("full_sampled_ids", (world, max_logit_rows, 8), torch.int32, -1)
+            shared("full_sampling_temperatures", (world, max_logit_rows), torch.float32, SAMPLING_EPS)
+            shared("full_sampling_top_ks", (world, max_logit_rows), torch.int32, -1)
+            shared("full_sampling_top_ps", (world, max_logit_rows), torch.float32, 1.0)
+            shared("full_sampling_seeds", (world, max_logit_rows), torch.int64, 0)
+            shared("full_sampling_positions", (world, max_logit_rows), torch.int32, 0)
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
@@ -1400,6 +1401,7 @@ class PrefillMetadataResources:
                     step, self.topology, ratio=ratio, compressed_group=prefix,
                     cache_pages=self.compressed_pages[prefix], max_requests=self.max_requests,
                     state_blocks=self.max_requests,
+                    max_prepare_bytes=64 << 20,
                 )
                 if metadata.group_counts != swa.group_counts:
                     raise ValueError("SWA and compressed metadata token layouts disagree")
@@ -1871,8 +1873,10 @@ class PrefillMetadataResources:
                 for request in step.requests:
                     rank = request.partition
                     slot = per_rank[rank]
-                    if slot >= 16:
-                        raise ValueError("full prefill supports at most 16 output requests per rank")
+                    if slot >= self._full_logit_rows_cap:
+                        raise ValueError(
+                            f"full prefill supports at most {self._full_logit_rows_cap} output requests per rank"
+                        )
                     plan = replay_plan.request_plans[request_index] if replay_plan is not None else None
                     # Decoder rows (and therefore logits and DSpark target taps)
                     # follow replay_rows rather than the full Encoder chunk.
@@ -1884,7 +1888,7 @@ class PrefillMetadataResources:
                         if self.topology.tp != 1:
                             raise ValueError("DSpark prefill draft context KV requires TP1")
                         state_slot = request.state_slot
-                        if not 0 <= state_slot < DSPARK_MAX_BATCH_PER_DP:
+                        if not 0 <= state_slot < self.topology.decode_batch:
                             raise ValueError("DSpark prefill state slot exceeds draft cache capacity")
                         draft_rows = dspark_draft_context_rows(request, plan, row_offset)
                         if draft_rows is not None:

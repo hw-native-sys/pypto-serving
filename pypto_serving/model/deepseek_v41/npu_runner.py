@@ -236,6 +236,7 @@ def lookup_token_embeddings(
 
 def _validate_dp_capacity(
     partitions, token_counts, *, phase, dp_size, max_tokens_per_dp=MAX_PREFILL_TOKENS_PER_DP,
+    max_requests_per_dp=_MAX_REQUESTS_PER_DP,
 ):
     requests = [0] * dp_size
     tokens = [0] * dp_size
@@ -244,8 +245,8 @@ def _validate_dp_capacity(
             raise ValueError(f"requests require an explicit DP cache partition in [0, {dp_size})")
         requests[partition] += 1
         tokens[partition] += count
-    if any(count > _MAX_REQUESTS_PER_DP for count in requests):
-        raise ValueError("V4.1 lib supports at most 12 requests per DP partition")
+    if any(count > max_requests_per_dp for count in requests):
+        raise ValueError(f"V4.1 lib supports at most {max_requests_per_dp} requests per DP partition")
     if phase == "prefill" and any(count > max_tokens_per_dp for count in tokens):
         raise ValueError(
             f"V4.1 lib supports at most {max_tokens_per_dp} prefill tokens per DP partition"
@@ -393,6 +394,10 @@ def prefill_requests(batch, config, runtime, groups):
         batch.cache_partitions, batch.chunk_lens, phase="prefill",
         dp_size=groups[0].num_partitions,
         max_tokens_per_dp=runtime.max_num_batched_tokens_per_partition or MAX_PREFILL_TOKENS_PER_DP,
+        max_requests_per_dp=max(
+            _MAX_REQUESTS_PER_DP,
+            groups[0].max_requests_per_partition or _MAX_REQUESTS_PER_DP,
+        ),
     )
     pages = validate_page_tables(
         batch.block_ids_by_group, batch.cache_partitions, batch.seq_lens, groups, defer_ownership=True,
@@ -428,8 +433,14 @@ def decode_requests(batch, config, runtime, groups, *, validate_pages: bool = Tr
         raise ValueError("decode sequence length exceeds model capacity")
     if len(batch.cache_partitions) != count or len(batch.block_ids_by_group) != count:
         raise ValueError("decode requires one partition and grouped page table per request")
-    _validate_dp_capacity(batch.cache_partitions, (1 for _ in range(count)), phase="decode",
-                          dp_size=groups[0].num_partitions)
+    _validate_dp_capacity(
+        batch.cache_partitions, (1 for _ in range(count)), phase="decode",
+        dp_size=groups[0].num_partitions,
+        max_requests_per_dp=max(
+            _MAX_REQUESTS_PER_DP,
+            groups[0].max_requests_per_partition or _MAX_REQUESTS_PER_DP,
+        ),
+    )
     pages = (
         validate_page_tables(batch.block_ids_by_group, batch.cache_partitions, ends, groups,
                              defer_ownership=True)
@@ -463,8 +474,10 @@ def load_segment_modules(lib_root, topology):
         for path in (root, root / "models/deepseek_v4_1_flash"):
             if str(path) not in sys.path:
                 sys.path.insert(0, str(path))
-        sys.argv = [old_argv[0], "--cp", "1", "--lm-head-tp", str(topology.lm_head_tp),
-                    "--ep", str(topology.world)]
+        sys.argv = [
+            old_argv[0], "--cp", "1", "--lm-head-tp", str(topology.lm_head_tp),
+            "--ep", str(topology.world), "--decode-batch", str(topology.decode_batch),
+        ]
         config = existing or importlib.import_module("config")
         if Path(config.__file__).resolve() != expected:
             raise RuntimeError("import resolved to a different lib checkout")
@@ -475,6 +488,11 @@ def load_segment_modules(lib_root, topology):
             1, topology.lm_head_tp, topology.world, topology.dp
         ):
             raise ValueError("lib CP/LM-head/EP/DP topology disagrees with the serving topology")
+        if getattr(config, "DECODE_BATCH", _MAX_REQUESTS_PER_DP) != topology.decode_batch:
+            raise ValueError(
+                f"lib DECODE_BATCH ({getattr(config, 'DECODE_BATCH', None)}) "
+                f"disagrees with serving decode_batch ({topology.decode_batch})"
+            )
         if (root / "models/deepseek_v4_1_flash/engram.py").is_file():
             sys.argv.extend(("--engram-table-rows", str(max(config.FLASH.engram_num_embeddings))))
             importlib.import_module("engram")
@@ -1864,8 +1882,9 @@ _MOE_TOKENS_DEPENDENT_MODULES = (
 
 def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
+    max_requests = topology.decode_batch
     decode_topology = SegmentTopology.for_decode(
-        tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
+        tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp, max_requests=max_requests,
     )
     load_segment_modules(lib_root, decode_topology)
     prefill_moe_tokens = topology.local_capacity
@@ -1884,11 +1903,11 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--lm-head-tp", str(topology.lm_head_tp),
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
-                    "--max-requests", str(_MAX_REQUESTS_PER_DP)]
+                    "--max-requests", str(max_requests)]
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
         if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
             raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
-        if getattr(module, "PREFILL_REQUEST_CAPACITY", _MAX_REQUESTS_PER_DP) != _MAX_REQUESTS_PER_DP:
+        if getattr(module, "PREFILL_REQUEST_CAPACITY", max_requests) != max_requests:
             raise ValueError("lib prefill_fwd request capacity disagrees with the serving ABI")
         if module.MOE_TOKENS != prefill_moe_tokens:
             raise ValueError(
@@ -1921,7 +1940,7 @@ def _lib_root():
     return root
 
 
-def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
+def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None, request_slots=None):
     """Reject a lib whose import-time decode extent differs from this adapter."""
     root = _lib_root() if lib_root is None else Path(lib_root).resolve()
     config = root / "models/deepseek_v4_1_flash/config.py"
@@ -1964,7 +1983,13 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
     if dp_size not in (4, 8):
         raise ValueError("V4.1 DSpark serving supports DP4/EP4 or DP8/EP8")
     resolved_lm_head_tp = _resolve_lm_head_tp(dp_size, lm_head_tp)
-    return SegmentTopology.for_decode(tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp)
+    decode_batch = (
+        max(_MAX_REQUESTS_PER_DP, int(request_slots))
+        if request_slots is not None else _MAX_REQUESTS_PER_DP
+    )
+    return SegmentTopology.for_decode(
+        tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp, max_requests=decode_batch,
+    )
 
 
 def _revision(root):
@@ -2105,7 +2130,9 @@ def make_production_bindings(
     groups = build_cache_groups(layers, max_seq_len, dp_size=dp_size, request_slots=request_slots)
     root = _lib_root()
     revision = _revision(root)
-    topology = selected_decode_topology(root, dp_size=dp_size, lm_head_tp=lm_head_tp)
+    topology = selected_decode_topology(
+        root, dp_size=dp_size, lm_head_tp=lm_head_tp, request_slots=request_slots,
+    )
 
     def allocate(plan, device_ids, runtime, options):
         from pypto_serving.model.common.compiler.compiler import KernelCompiler
@@ -2140,6 +2167,7 @@ def make_production_bindings(
             dp=topology.dp,
             max_tokens=min(per_dp_tokens, MAX_PREFILL_TOKENS_PER_DP),
             lm_head_tp=topology.lm_head_tp,
+            max_requests=topology.decode_batch,
         )
         run_config = replace(
             build_pypto_run_config(
@@ -2223,9 +2251,12 @@ def make_production_bindings(
         )
         decode_host = PrefillMetadataResources(topology, **host_kwargs)
         decode_input_host = make_input_host_resources(topology, plan.weights.config.hidden_size)
-        final_host = load_final_output_host_resources(model_dir, topology)
+        prefill_logit_rows = (topology.decode_batch + 15) // 16 * 16
+        final_host = load_final_output_host_resources(
+            model_dir, topology, max_logit_rows=prefill_logit_rows,
+        )
         prefill_host_kwargs = dict(
-            host_kwargs, max_requests=_MAX_REQUESTS_PER_DP, dspark_hidden_size=None,
+            host_kwargs, max_requests=topology.decode_batch, dspark_hidden_size=None,
         )
         allocate_full_embedding = "embedding_weight" not in prefill_names
         prefill_hosts = tuple(
@@ -2263,6 +2294,7 @@ def make_production_bindings(
                 dp_size=topology.dp, max_seq_len=max_seq_len,
                 vocab_size=plan.weights.config.vocab_size,
                 engram_history=engram_history,
+                max_batch_per_dp=topology.decode_batch,
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
             # uses the same contiguous [cos | sin] table as the target.

@@ -37,6 +37,7 @@ class LayerState:
 
 
 _MAX_REQUESTS_PER_DP = 16
+MAX_SUPPORTED_REQUESTS_PER_DP = 64
 
 
 _SUPPORTED_LM_HEAD_TP_SIZES = (1, 2, 4, 8)
@@ -72,9 +73,17 @@ class SegmentTopology:
     dp: int = 8
     local_capacity: int = 16
     lm_head_tp: int | None = None
+    decode_batch: int = _MAX_REQUESTS_PER_DP
 
     @classmethod
-    def for_prefill(cls, *, dp: int, max_tokens: int, lm_head_tp: int | None = None):
+    def for_prefill(
+        cls,
+        *,
+        dp: int,
+        max_tokens: int,
+        lm_head_tp: int | None = None,
+        max_requests: int = _MAX_REQUESTS_PER_DP,
+    ):
         """Keep prefill rows independent of the fixed decode ABI."""
         if type(max_tokens) is not int or not 0 < max_tokens <= MAX_PREFILL_TOKENS_PER_DP:
             raise ValueError("V4.1 prefill capacity must be between 1 and 4096 tokens")
@@ -83,18 +92,32 @@ class SegmentTopology:
             tp=1,
             dp=dp,
             local_capacity=max(
-                cls.for_decode(dp=dp, lm_head_tp=lm_head_tp).local_capacity,
+                cls.for_decode(
+                    dp=dp, lm_head_tp=lm_head_tp, max_requests=max_requests,
+                ).local_capacity,
                 (max_tokens + 15) // 16 * 16,
             ),
             lm_head_tp=lm_head_tp,
+            decode_batch=max_requests,
         )
 
     @classmethod
-    def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
-        """Match the current lib's 16-request, four-row decode extent."""
+    def for_decode(
+        cls,
+        *,
+        tp: int = 1,
+        dp: int = 8,
+        lm_head_tp: int | None = None,
+        max_requests: int = _MAX_REQUESTS_PER_DP,
+    ):
+        """Match the selected lib's per-rank four-row DSpark decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
-        decode_tokens = 16 * 4
+        if type(max_requests) is not int or not 1 <= max_requests <= MAX_SUPPORTED_REQUESTS_PER_DP:
+            raise ValueError(
+                f"V4.1 decode batch must be between 1 and {MAX_SUPPORTED_REQUESTS_PER_DP}, got {max_requests}"
+            )
+        decode_tokens = max_requests * 4
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
         return cls(
@@ -102,6 +125,7 @@ class SegmentTopology:
             dp=dp,
             local_capacity=(local_rows + row_tile - 1) // row_tile * row_tile,
             lm_head_tp=lm_head_tp,
+            decode_batch=max_requests,
         )
 
     def __post_init__(self):
@@ -111,6 +135,11 @@ class SegmentTopology:
             raise ValueError("TP * DP must be a supported EP size")
         if type(self.local_capacity) is not int or self.local_capacity <= 0:
             raise ValueError("local capacity must be positive")
+        if (type(self.decode_batch) is not int
+                or not 1 <= self.decode_batch <= MAX_SUPPORTED_REQUESTS_PER_DP):
+            raise ValueError(
+                f"decode batch must be between 1 and {MAX_SUPPORTED_REQUESTS_PER_DP}"
+            )
         resolved_lm_head_tp = self.dp if self.lm_head_tp is None else self.lm_head_tp
         if (type(resolved_lm_head_tp) is not int
                 or resolved_lm_head_tp not in _SUPPORTED_LM_HEAD_TP_SIZES

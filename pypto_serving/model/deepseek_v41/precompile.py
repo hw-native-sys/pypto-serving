@@ -98,6 +98,7 @@ def precompile_v41_programs(
     platform: str = "a5",
     dp: int = 4,
     max_num_batched_tokens: int = 1024,
+    max_num_seqs: int = 16,
     num_speculative_tokens: int = 3,
     chip_runtime: str = "host_build_graph",
     lm_head_tp: int | None = None,
@@ -108,12 +109,16 @@ def precompile_v41_programs(
     if dp not in (4, 8):
         raise ValueError(f"V4.1 precompile requires dp in (4, 8), got {dp}")
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
+    decode_batch = max(16, int(max_num_seqs))
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
-    decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
+    decode_topology = SegmentTopology.for_decode(
+        tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp, max_requests=decode_batch,
+    )
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
         lm_head_tp=resolved_lm_head_tp,
+        max_requests=decode_batch,
     )
     device_ids = list(range(dp))
     run_config = replace(

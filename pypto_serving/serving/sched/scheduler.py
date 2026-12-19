@@ -207,6 +207,8 @@ class Request:
     num_replay_tokens: int = 0
     single_prefill_prefix_retried: bool = field(default=False, init=False, repr=False, compare=False)
     prefix_cache_wait_steps: int = field(default=0, init=False, repr=False, compare=False)
+    prefix_cache_wait_partition: int | None = field(default=None, init=False, repr=False, compare=False)
+    prefix_cache_wait_hit_tokens: int = field(default=0, init=False, repr=False, compare=False)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -391,10 +393,11 @@ class Scheduler:
                     request.num_prompt_tokens,
                     replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
                 )
-                request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
-                    request.prompt_token_ids
-                )
-            else:
+                if not request.group_block_hashes:
+                    request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
+                        request.prompt_token_ids
+                    )
+            elif not request.block_hashes:
                 request.block_hashes = self.kv_cache_manager.compute_block_hashes(
                     request.prompt_token_ids
                 )
@@ -712,6 +715,9 @@ class Scheduler:
             best_prefix_computed = 0
             # Prefix cache lookup
             if self.kv_cache_manager.has_groups:
+                if self._try_fast_defer_waiting_prefix(request, token_budget, partition_token_budgets):
+                    remaining_waiting.append(request)
+                    continue
                 ready, best_prefix_computed = self._prepare_waiting_group(
                     request, token_budget, partition_token_budgets,
                 )
@@ -807,12 +813,16 @@ class Scheduler:
                 hit_partition = request.cache_partition
                 if self._should_wait_for_prefix_partition(request, hit_partition, num_new):
                     request.prefix_cache_wait_steps += 1
+                    request.prefix_cache_wait_partition = hit_partition
+                    request.prefix_cache_wait_hit_tokens = request.prefix_cache_hit_tokens
                     self._release_waiting_prefix_blocks(request)
                     remaining_waiting.append(request)
                     continue
                 # A grouped hit is rank-local. If its partition is busy or
                 # cannot hold the suffix, release the hit and try an idle
                 # partition from the beginning of the prompt.
+                request.prefix_cache_wait_partition = None
+                request.prefix_cache_wait_hit_tokens = 0
                 self._release_waiting_prefix_blocks(request)
                 cold_partition, cold_num_new = _select_cold_partition()
                 request.cache_partition = cold_partition
@@ -873,6 +883,8 @@ class Scheduler:
         request.status = RequestStatus.RUNNING
         request.single_prefill_prefix_retried = False
         request.prefix_cache_wait_steps = 0
+        request.prefix_cache_wait_partition = None
+        request.prefix_cache_wait_hit_tokens = 0
         self.running.append(request)
         scheduled.num_computed_tokens = request.num_computed_tokens
         scheduled.block_ids = request.cached_block_ids + request.allocated_block_ids
@@ -884,6 +896,65 @@ class Scheduler:
         self._on_scheduled(scheduled)
         output.num_prefill_tokens += num_new
         return True
+
+    def _prefix_affinity_max_wait_for(self, hit_tokens: int) -> int:
+        max_cap = self._prefix_affinity_max_wait
+        if max_cap <= 0:
+            return 0
+        chunk_unit = (
+            self.config.max_num_scheduled_tokens_per_partition
+            or self.config.max_prefill_tokens_per_request
+            or self.config.max_num_scheduled_tokens
+        )
+        if chunk_unit <= 0 or hit_tokens < chunk_unit:
+            return 0
+        return min(max_cap, max(1, hit_tokens // chunk_unit))
+
+    def _can_hold_prefix_partition(
+        self,
+        request: Request,
+        hit_partition: int,
+        hit_tokens: int,
+        computed_tokens: int,
+        num_new: int,
+        *,
+        blocks_claimed: bool,
+    ) -> bool:
+        max_wait = self._prefix_affinity_max_wait_for(hit_tokens)
+        if max_wait <= 0 or request.prefix_cache_wait_steps >= max_wait:
+            return False
+        target_tokens = computed_tokens + max(1, num_new)
+        cached_tokens = 0 if blocks_claimed else hit_tokens
+        if num_new <= 0:
+            if blocks_claimed and self.kv_cache_manager.can_ensure_group_blocks(
+                request.request_id,
+                target_tokens,
+                partition=hit_partition,
+            ):
+                return True
+            if (
+                not blocks_claimed
+                and self.kv_cache_manager.can_ensure_non_prefix_blocks(
+                    request.request_id,
+                    target_tokens,
+                    partition=hit_partition,
+                )
+                and self.kv_cache_manager.can_ensure_prefix_cacheable_blocks(
+                    request.request_id,
+                    target_tokens,
+                    partition=hit_partition,
+                    cached_tokens=cached_tokens,
+                )
+            ):
+                return True
+        if not any(r.cache_partition == hit_partition for r in self.running):
+            return False
+        return self.kv_cache_manager.can_ensure_prefix_cacheable_blocks(
+            request.request_id,
+            target_tokens,
+            partition=hit_partition,
+            cached_tokens=cached_tokens,
+        )
 
     def _should_wait_for_prefix_partition(
         self,
@@ -897,33 +968,58 @@ class Scheduler:
         and transient per-partition sliding-window slot saturation (e.g. 16/16 active
         decode slots while full-history prefix-cacheable KV pools still have headroom).
         """
-        max_cap = self._prefix_affinity_max_wait
-        if max_cap <= 0 or hit_partition is None:
+        if hit_partition is None:
             return False
-        chunk_unit = (
-            self.config.max_num_scheduled_tokens_per_partition
-            or self.config.max_prefill_tokens_per_request
-            or self.config.max_num_scheduled_tokens
+        return self._can_hold_prefix_partition(
+            request,
+            hit_partition,
+            request.prefix_cache_hit_tokens,
+            request.num_computed_tokens,
+            num_new,
+            blocks_claimed=True,
         )
-        if chunk_unit <= 0 or request.prefix_cache_hit_tokens < chunk_unit:
-            return False
-        max_wait = min(max_cap, max(1, request.prefix_cache_hit_tokens // chunk_unit))
-        if request.prefix_cache_wait_steps >= max_wait:
-            return False
-        target_tokens = request.num_computed_tokens + max(1, num_new)
-        if num_new <= 0 and self.kv_cache_manager.can_ensure_group_blocks(
-            request.request_id,
-            target_tokens,
-            partition=hit_partition,
+
+    def _try_fast_defer_waiting_prefix(
+        self,
+        request: Request,
+        token_budget: int,
+        partition_token_budgets: dict[int, int] | None,
+    ) -> bool:
+        """O(1) fast path for already-waiting prefix hits whose rank is still busy."""
+        part = request.prefix_cache_wait_partition
+        hit = request.prefix_cache_wait_hit_tokens
+        if (
+            not self.config.enable_prefix_cache
+            or request.prefix_cache_wait_steps <= 0
+            or part is None
+            or hit <= 0
+            or self.kv_cache_manager.tiering is not None
+            or self.kv_cache_manager.enable_dplb
+            or self._requires_single_prefill_dispatch()
         ):
-            return True
-        if not any(r.cache_partition == hit_partition for r in self.running):
             return False
-        return self.kv_cache_manager.can_ensure_prefix_cacheable_blocks(
-            request.request_id,
-            target_tokens,
-            partition=hit_partition,
+        computed = self._prefill_start(request, hit)
+        if computed >= request.num_prompt_tokens:
+            computed = max(0, request.num_prompt_tokens - 1)
+        waiting_budget = (
+            token_budget
+            if partition_token_budgets is None
+            else min(token_budget, partition_token_budgets.get(part, 0))
         )
+        num_new = self._limit_scheduled_tokens(request, waiting_budget, computed=computed, partition=part)
+        still_blocked = num_new <= 0 or not self.kv_cache_manager.can_ensure_non_prefix_blocks(
+            request.request_id,
+            computed + num_new,
+            partition=part,
+        )
+        if not still_blocked:
+            return False
+        if not self._can_hold_prefix_partition(
+            request, part, hit, computed, num_new, blocks_claimed=False,
+        ):
+            return False
+        request.prefix_cache_wait_steps += 1
+        return True
 
     def _can_admit_waiting(self) -> bool:
         return True
@@ -985,12 +1081,54 @@ class Scheduler:
             )
             if not ready:
                 return False, best_prefix
-        match = cache.acquire_group_prefix_blocks(
-            request.request_id, request.group_block_hashes,
-            max_cache_hit_tokens=request.group_checkpoint_boundary, preferred_partition=partition,
-            load_tokens=request.num_prompt_tokens, prefill_target=prefill_target,
-            probe_slot_blocked_prefixes=probe_blocked, candidate_filter=candidate_filter,
-        )
+        if cache.tiering is None and not cache.enable_dplb and not single_dispatch:
+            blocks, hit, selected_part = cache.select_group_prefix_blocks(
+                request.group_block_hashes,
+                max_cache_hit_tokens=request.group_checkpoint_boundary,
+                partition=partition,
+            )
+            if hit > 0 and selected_part is not None:
+                computed = self._prefill_start(request, hit)
+                if computed >= request.num_prompt_tokens:
+                    computed = max(0, request.num_prompt_tokens - 1)
+                waiting_budget = (
+                    token_budget
+                    if partition_token_budgets is None
+                    else min(token_budget, partition_token_budgets.get(selected_part, 0))
+                )
+                num_new = self._limit_scheduled_tokens(
+                    request, waiting_budget, computed=computed, partition=selected_part,
+                )
+                blocked = num_new <= 0 or not cache.can_ensure_non_prefix_blocks(
+                    request.request_id,
+                    computed + num_new,
+                    partition=selected_part,
+                )
+                if blocked and self._can_hold_prefix_partition(
+                    request, selected_part, hit, computed, num_new, blocks_claimed=False,
+                ):
+                    if request.prefix_cache_wait_steps == 0:
+                        logger.info(
+                            "prefix_cache_hit request_id=%s prefix_cache_hit_tokens=%d",
+                            request.request_id,
+                            hit,
+                        )
+                    request.prefix_cache_wait_steps += 1
+                    request.prefix_cache_wait_partition = selected_part
+                    request.prefix_cache_wait_hit_tokens = hit
+                    return False, best_prefix
+            match = (
+                cache.claim_group_prefix_blocks(request.request_id, blocks, hit, selected_part)
+                if hit > 0 and selected_part is not None
+                else ({}, 0, None)
+            )
+        else:
+            match = cache.acquire_group_prefix_blocks(
+                request.request_id, request.group_block_hashes,
+                max_cache_hit_tokens=request.group_checkpoint_boundary, preferred_partition=partition,
+                load_tokens=request.num_prompt_tokens, prefill_target=prefill_target,
+                probe_slot_blocked_prefixes=probe_blocked, candidate_filter=candidate_filter,
+            )
         if deferred_for_budget and not match[1]:
             return False, best_prefix
         self._record_waiting_group_prefix(request, match)

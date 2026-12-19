@@ -17,6 +17,7 @@ from typing import Mapping
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, SamplingParams
 
+from .topology import MAX_SUPPORTED_REQUESTS_PER_DP
 from .weight_loader import LayerPlan
 
 
@@ -37,8 +38,10 @@ def build_cache_groups(layers: tuple[LayerPlan, ...], max_seq_len: int, *,
         raise ValueError("V4.1 cache groups require a positive context length")
     if type(dp_size) is not int or dp_size <= 0:
         raise ValueError("V4.1 cache groups require a positive DP size")
-    if type(request_slots) is not int or not 1 <= request_slots <= 16:
-        raise ValueError("V4.1 requires 1 to 16 request slots per DP partition")
+    if type(request_slots) is not int or not 1 <= request_slots <= MAX_SUPPORTED_REQUESTS_PER_DP:
+        raise ValueError(
+            f"V4.1 requires 1 to {MAX_SUPPORTED_REQUESTS_PER_DP} request slots per DP partition"
+        )
     producers = {
         "window": tuple(range(40)),
         "c2a": tuple(layer.layer_id for layer in layers
@@ -94,7 +97,7 @@ def validate_cache_groups(
                 or group.sliding_window != (128 if family == "window" else None)
                 or group.prefix_cacheable != (family != "window") or group.is_eagle_group
                 or type(group.max_requests_per_partition) is not int
-                or not 1 <= group.max_requests_per_partition <= 16
+                or not 1 <= group.max_requests_per_partition <= MAX_SUPPORTED_REQUESTS_PER_DP
                 or group.max_requests_per_partition != groups[0].max_requests_per_partition):
             raise ValueError(f"V4.1 {family} cache page layout disagrees with the lib ABI")
         required = (max_seq_len + block_size - 1) // block_size

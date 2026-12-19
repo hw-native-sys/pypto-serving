@@ -148,9 +148,21 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
     if type(request_slots) is not int or request_slots <= 0:
         raise ValueError("request slot capacity must be positive")
     slots = primary_num_blocks // window.max_blocks_per_seq
+    # Simpler tensor descriptors require prod(shapes[1:]) <= uint32_max.
+    # For prefill's packed (5, pages, 64, 1, COMPRESSED_CACHE_BYTES) view,
+    # cap compressed/index page capacity so (blocks + 1) * 64 * bytes <= 2^32 - 1
+    # while keeping full `request_slots` capacity on the rolling window pool.
+    compressed_row_bytes = 64 * abi.COMPRESSED_CACHE_BYTES
+    max_compressed_blocks = ((1 << 32) - 1) // compressed_row_bytes - 1
+    history_max_seq_blocks = max(
+        by_name[resolved.c2a].max_blocks_per_seq,
+        by_name[resolved.c1a].max_blocks_per_seq,
+    )
+    history_slots = min(slots, max(1, max_compressed_blocks // history_max_seq_blocks))
     group_blocks = {}
     for group in groups:
-        blocks = slots * group.max_blocks_per_seq
+        group_slots = slots if group.name == resolved.window else history_slots
+        blocks = group_slots * group.max_blocks_per_seq
         if group.num_blocks is not None and group.num_blocks != blocks:
             raise ValueError(f"{group.name} cache capacity conflicts with the scheduler")
         group_blocks[group.name] = blocks

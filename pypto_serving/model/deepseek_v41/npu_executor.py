@@ -386,9 +386,20 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             return None
         return min(runner.runtime.max_batch_size for runner in self.runners.values())
 
+    def cache_group_sizes(self, model_id: str) -> dict[str, int]:
+        runner = self.runners.get(model_id)
+        if runner is None or runner.resources is None or getattr(runner.resources, "cache", None) is None:
+            return {}
+        return dict(runner.resources.cache.plan.group_blocks)
+
     @property
     def max_prefill_requests_per_partition(self) -> int:
-        return 16
+        caps = [
+            runner.bindings.segment_topology.decode_batch
+            for runner in self.runners.values()
+            if getattr(getattr(runner, "bindings", None), "segment_topology", None) is not None
+        ]
+        return min(caps) if caps else 16
 
     @staticmethod
     def _runner_per_partition_tokens(runner) -> int:

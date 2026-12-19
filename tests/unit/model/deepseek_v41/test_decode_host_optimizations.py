@@ -788,3 +788,109 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
         disable_pgo_programs=(prefill_prog, decode_prog),
     )
     assert legacy_calls == [prefill_cc, decode_cc]
+
+
+def test_dspark_max_batch_per_dp_32_layout_topology_and_buckets():
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        allocate_dspark_host_resources,
+        validate_resource_mapping,
+    )
+    from pypto_serving.model.deepseek_v41.resident_resources import _bucket_dspark_decode_requests
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology.for_decode(tp=1, dp=8, lm_head_tp=8, max_requests=32)
+    assert topo.decode_batch == 32
+    assert topo.local_capacity == 128
+
+    prefill_topo = SegmentTopology.for_prefill(dp=8, max_tokens=4096, lm_head_tp=8, max_requests=32)
+    assert prefill_topo.decode_batch == 32
+    assert prefill_topo.local_capacity == 4096
+
+    layout = DSparkResourceLayout(dp_size=8, max_seq_len=4096, vocab_size=129280, max_batch_per_dp=32)
+    assert layout.target_rows == 128
+    assert layout.padded_rows == 128
+    assert layout.state_shapes["slot_ids"] == (8, 32)
+    assert layout.decode_shapes["active_widths"] == (8, 32)
+    assert layout.decode_shapes["x_hc"] == (8, 128, 4, 5120)
+    assert layout.decode_shapes["query_starts"] == (8, 33)
+
+    host = allocate_dspark_host_resources(layout)
+    validate_resource_mapping(host, "decode")
+    assert host.cache_tables["target_window"].shape == (8, 32, 3)
+    assert host.cache_tables["draft"].shape == (8, 3, 32, 3)
+
+    assert _bucket_dspark_decode_requests(1, 32) == 1
+    assert _bucket_dspark_decode_requests(16, 32) == 16
+    assert _bucket_dspark_decode_requests(17, 32) == 24
+    assert _bucket_dspark_decode_requests(25, 32) == 32
+    assert _bucket_dspark_decode_requests(16, 16) == 16
+
+
+def test_plan_decode_cache_pools_caps_compressed_pages_within_uint32_stride():
+    from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
+    from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
+    from pypto_serving.model.deepseek_v41.weight_loader import LayerPlan
+
+    # Build a synthetic 40-layer schedule matching V4.1 (3 c2a producers, 1 c1a producer).
+    layers = tuple(
+        LayerPlan(
+            layer_id=i,
+            mode="c1a_full" if i == 30 else ("c2a_full" if i in (0, 10, 20) else "c2a_reuse"),
+            kv_source=30 if i >= 30 else ((i // 10) * 10),
+            index_source=30 if i >= 30 else ((i // 10) * 10),
+            candidate_source=30 if i >= 30 else ((i // 10) * 10),
+        )
+        for i in range(40)
+    )
+    groups = build_cache_groups(layers, 1048576, dp_size=8, request_slots=32)
+    abi = SimpleNamespace(
+        N_LAYERS=40,
+        KV_SOURCE_COUNT=4,
+        C2A_SOURCE_COUNT=3,
+        INDEX_SOURCE_COUNT=4,
+        BLOCK_SIZE=128,
+        C2A_STORAGE_ROWS=64,
+        C1A_STORAGE_ROWS=128,
+        COMPRESSED_POOL_UNIT_ROWS=64,
+        HEAD_DIM=512,
+        INDEX_DIM=128,
+        INDEX_CACHE_GROUP=32,
+        WINDOW_CACHE_BYTES=528,
+        COMPRESSED_CACHE_BYTES=288,
+        STATE_CAPACITY=8,
+        STATE_WIDTH=1024,
+        EP_SIZE=8,
+        TP_SIZE=1,
+    )
+    plan = plan_decode_cache_pools(
+        layers, groups, max_seq_len=1048576, primary_num_blocks=3 * 32, request_slots=32, abi=abi,
+    )
+    assert plan.group_blocks["window"] == 96
+    assert plan.group_blocks["c2a"] == plan.group_blocks["c1a"] == 28 * 8192
+    # Must satisfy Simpler's uint32 contiguous stride limit for (5, pages, 64, 1, 288).
+    assert plan.physical_group_blocks["c2a"] * 64 * 288 <= (1 << 32) - 1
+
+
+def test_prepare_compressed_metadata_handles_32_requests_at_1m_context():
+    from pypto_serving.model.deepseek_v41.metadata import prepare_compressed_metadata
+    from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestSlice
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology.for_prefill(dp=8, max_tokens=4096, lm_head_tp=8, max_requests=32)
+    req = RequestSlice(
+        request_id="r-1m",
+        partition=0,
+        state_slot=0,
+        start=1048000,
+        token_ids=(1,) * 512,
+        prompt_length=1048512,
+        pages={"c2a": tuple(range(8192)), "c1a": tuple(range(8192))},
+    )
+    step = ForwardStep("prefill", (req,), epoch=1)
+    meta = prepare_compressed_metadata(
+        step, topo, ratio=2, compressed_group="c2a",
+        cache_pages=229377, max_requests=32, state_blocks=32,
+        max_prepare_bytes=64 << 20,
+    )
+    assert meta.index_block_table.shape == (8, 32, 8192)

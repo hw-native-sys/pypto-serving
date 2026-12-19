@@ -72,7 +72,7 @@ from .topology import (
 )
 
 
-_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 8, 16)
+_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64)
 
 
 def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MAX_BATCH_PER_DP) -> int:
@@ -697,22 +697,25 @@ class FinalOutputWeights:
         world = topology.world
         if any(not tensor.is_shared() for tensor in host.all_host_tensors):
             raise ValueError("final output host buffers must be shared before worker creation")
+        expected_logit_rows = (topology.decode_batch + 15) // 16 * 16
         if (host.norm_weight.dtype != torch.bfloat16 or host.norm_weight.shape != (world, host.head_weight.shape[1])
                 or host.head_weight.dtype != torch.bfloat16 or host.head_weight.shape[0] != world
-                or host.logit_row_indices.dtype != torch.int32 or host.logit_row_indices.shape != (world, 16)
+                or host.logit_row_indices.dtype != torch.int32
+                or host.logit_row_indices.shape != (world, expected_logit_rows)
                 or host.logits.dtype != torch.float32
-                or host.logits.shape != (world, 16, host.head_weight.shape[-1] * topology.lm_head_tp)
-                or host.sampled_ids.dtype != torch.int32 or host.sampled_ids.shape != (world, 16, 8)
+                or host.logits.shape != (world, expected_logit_rows, host.head_weight.shape[-1] * topology.lm_head_tp)
+                or host.sampled_ids.dtype != torch.int32
+                or host.sampled_ids.shape != (world, expected_logit_rows, 8)
                 or host.sampling_temperatures.dtype != torch.float32
-                or host.sampling_temperatures.shape != (world, 16)
+                or host.sampling_temperatures.shape != (world, expected_logit_rows)
                 or host.sampling_top_ks.dtype != torch.int32
-                or host.sampling_top_ks.shape != (world, 16)
+                or host.sampling_top_ks.shape != (world, expected_logit_rows)
                 or host.sampling_top_ps.dtype != torch.float32
-                or host.sampling_top_ps.shape != (world, 16)
+                or host.sampling_top_ps.shape != (world, expected_logit_rows)
                 or host.sampling_seeds.dtype != torch.int64
-                or host.sampling_seeds.shape != (world, 16)
+                or host.sampling_seeds.shape != (world, expected_logit_rows)
                 or host.sampling_positions.dtype != torch.int32
-                or host.sampling_positions.shape != (world, 16)):
+                or host.sampling_positions.shape != (world, expected_logit_rows)):
             raise ValueError("final output host buffers disagree with the lib TP1/DP ABI")
         self.worker, self.host, self.topology = worker, host, topology
         self._resident = []
@@ -1177,10 +1180,11 @@ class ResidentDSparkCache:
 
         return DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_WINDOW, 1, WINDOW_CACHE_BYTES
 
-    def __init__(self, worker, world, *, exportable=False):
+    def __init__(self, worker, world, *, max_batch_per_dp: int = DSPARK_MAX_BATCH_PER_DP, exportable=False):
         self.worker = worker
+        self.max_batch_per_dp = max_batch_per_dp
         pages, *row_shape = self.slot_shape()
-        blocks = DSPARK_MAX_BATCH_PER_DP * pages
+        blocks = max_batch_per_dp * pages
         self.window_cache = alloc_device_buffer(
             worker, (world, DSPARK_DRAFT_LAYERS, blocks, *row_shape),
             torch.uint8, stacked=True, exportable=exportable)
@@ -1192,7 +1196,7 @@ class ResidentDSparkCache:
         for layer in range(DSPARK_DRAFT_LAYERS):
             self.worker.copy_to(
                 shard.data_ptr, zero.data_ptr(), slot_bytes,
-                dst_offset=(layer * DSPARK_MAX_BATCH_PER_DP + slot) * slot_bytes,
+                dst_offset=(layer * self.max_batch_per_dp + slot) * slot_bytes,
                 worker_id=self.window_cache.worker_ids[rank],
             )
 
@@ -1535,7 +1539,11 @@ class V41ResidentResources:
                                             topology.world)
                 )
                 self.dspark_cache = self._own(
-                    ResidentDSparkCache(self.worker, topology.world, exportable=export_draft)
+                    ResidentDSparkCache(
+                        self.worker, topology.world,
+                        max_batch_per_dp=self.dspark_host_resources.layout.max_batch_per_dp,
+                        exportable=export_draft,
+                    )
                 )
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
@@ -1655,9 +1663,10 @@ class V41ResidentResources:
         for value in tables.values():
             value.fill_(-1)
         pages_per_slot = draft_t.shape[-1]
+        max_batch = win_t.shape[1]
         draft_rows = tuple(
             np.arange(slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=np.int32)
-            for slot in range(DSPARK_MAX_BATCH_PER_DP)
+            for slot in range(max_batch)
         )
         entry = {
             "ptrs": ptrs,
@@ -1669,10 +1678,10 @@ class V41ResidentResources:
             "win_cap": win_t.shape[-1],
             "c1a_cap": c1a_t.shape[-1],
             "c2a_cap": c2a_t.shape[-1],
-            "window_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "c1a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "c2a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "draft_state": [[-1] * DSPARK_MAX_BATCH_PER_DP for _ in range(dp_size)],
+            "window_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "c1a_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "c2a_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "draft_state": [[-1] * max_batch for _ in range(dp_size)],
             "active_counts": [0] * dp_size,
         }
         cache[cache_id] = entry
@@ -1710,9 +1719,10 @@ class V41ResidentResources:
         families = self.cache.plan.family_groups
         window_name, c2a_name, c1a_name = families.window, families.c2a, families.c1a
         new_active = [0] * dp_size
+        max_batch = getattr(resources.layout, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
         try:
             for index, (rank, row) in enumerate(zip(request_ranks, request_rows, strict=True)):
-                if not 0 <= rank < dp_size or not 0 <= row < DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= rank < dp_size or not 0 <= row < max_batch:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
                 if row + 1 > new_active[rank]:
                     new_active[rank] = row + 1
@@ -1780,7 +1790,7 @@ class V41ResidentResources:
                     slot = owner_slots[batch.request_ids[index]]
                 else:
                     slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
-                if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= slot < max_batch:
                     raise ValueError("DSpark draft cache slot exceeds its capacity")
                 if draft_state[rank][row] != slot:
                     np_draft[rank, :, row] = draft_rows[slot]
@@ -1874,9 +1884,10 @@ class V41ResidentResources:
                 seq_limit = self.ledger.max_seq_len if max_seq_len is None else max_seq_len
                 owners = None
                 owner_slots = {rid: state[0] for rid, state in owner_states.items()}
+            max_batch = getattr(resources.layout, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
-                if not 0 <= rank < dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= rank < dp_size or row >= max_batch:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
                 if owner_states is not None:
                     slot, generation, state_length, state_anchor = owner_states[request_id]
