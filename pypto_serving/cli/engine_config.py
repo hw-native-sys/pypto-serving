@@ -58,7 +58,17 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
         max_requests_explicit=args.max_num_seqs is not None,
         engram_storage=getattr(args, "engram_storage", "host"),
+        moe_offload_expert_slots=getattr(args, "moe_offload_expert_slots", 0),
+        moe_offload_cache_bytes=getattr(args, "moe_offload_cache_bytes", 0),
     )
+    offload_limits = (options.moe_offload_expert_slots, options.moe_offload_cache_bytes)
+    if any(type(v) is not int or v < 0 for v in offload_limits):
+        raise ValueError("MoE offload slots and bytes must be nonnegative integers")
+    if not selected.supports_moe_offload and any(offload_limits):
+        raise ValueError(
+            "--moe-offload-expert-slots/--moe-offload-cache-bytes is only supported "
+            "for DeepSeek V4 Flash W8A8 AR"
+        )
     model = selected.configure(options)
     first_group = model.parallel.replica_device_groups[0]
     return EngineConfig(

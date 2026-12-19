@@ -116,6 +116,13 @@ def build_parser() -> argparse.ArgumentParser:
     # Runtime
     parser.add_argument("--kv-offload-bytes", type=int, default=0,
                         help="Instance-wide DDR prefix-cache capacity in bytes; zero disables offload.")
+    parser.add_argument("--moe-offload-expert-slots", type=int, default=0,
+                        help="Per-rank HBM expert slots for DeepSeek V4 Flash W8A8 AR only (0 disables). "
+                             "Set at most one nonzero MoE offload option.")
+    parser.add_argument("--moe-offload-cache-bytes", type=int, default=0,
+                        help="Per-rank HBM budget in bytes for DeepSeek V4 Flash W8A8 AR only (0 disables). "
+                             "Covers expert weights and scales, excluding slot_state. "
+                             "Set at most one nonzero MoE offload option.")
     parser.add_argument("--kv-offload-backend", choices=("simpler",), default="simpler",
                         help="DDR cache storage/transfer backend (default: simpler).")
     parser.add_argument("--kv-ssd-bytes", type=int, default=0,
