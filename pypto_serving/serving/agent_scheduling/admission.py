@@ -136,10 +136,23 @@ class AgentSchedulingAdmission:
             executor_cls == "PyptoDeepSeekV4DSparkExecutor"
             and scheduler.config.num_speculative_tokens in (0, 7)
         )
-        if self.grouped and (not scheduler.config.enable_prefix_cache or not (standard_deepseek or dspark)):
+        v41 = (
+            (
+                executor_cls == "PyptoDeepSeekV41Executor"
+                and scheduler.config.num_speculative_tokens in (0, 3)
+            )
+            or (
+                executor_cls == "PyptoDeepSeekV41A3Executor"
+                and scheduler.config.num_speculative_tokens in (0, 5)
+            )
+        )
+        if self.grouped and (
+            not scheduler.config.enable_prefix_cache or not (standard_deepseek or dspark or v41)
+        ):
             raise ValueError(
                 "Grouped Agent Session Scheduling admission requires standard DeepSeek V4 MTP K=1 "
-                "or DSpark K=0/K=7 with prefix caching"
+                "or DSpark K=0/K=7, or DeepSeek V4.1 K=0/K=3 (standard) "
+                "or K=0/K=5 (A3) with prefix caching"
             )
         self.options = options or AgentSchedulingOptions()
         self._sessions: dict[str, str] = {}
@@ -366,7 +379,7 @@ class AgentSchedulingAdmission:
         if request.request_id in self._sessions:
             self.policy.on_stream_output(request.request_id, len(request.output_token_ids))
 
-    def complete(self, request: Request) -> None:
+    def complete(self, request: Request, *, completion_tokens: int | None = None) -> None:
         # Plain native requests also publish prefixes that retained agents can
         # reuse, even though those requests have no Agent Session Scheduling binding.
         self._prefix_refresh_pending = True
@@ -375,9 +388,10 @@ class AgentSchedulingAdmission:
             return
         self._retained.pop(request.request_id, None)
         self._prefix_observed.discard(request.request_id)
-        self.policy.on_stream_output(request.request_id, len(request.output_token_ids))
+        output_tokens = len(request.output_token_ids) if completion_tokens is None else completion_tokens
+        self.policy.on_stream_output(request.request_id, output_tokens)
         self.policy.on_request_completion(
-            request.request_id, request.num_prompt_tokens + len(request.output_token_ids),
+            request.request_id, request.num_prompt_tokens + output_tokens,
         )
 
     def cancel(self, request_id: str) -> bool:

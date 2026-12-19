@@ -2,7 +2,7 @@
 
 PyPTO Serving is a local inference stack for running selected large language models with PyPTO kernels on Ascend NPUs. It provides offline generation tools, a small OpenAI-compatible HTTP server, model-specific NPU executors, and profiling hooks for understanding host and kernel time.
 
-The project is intentionally focused. The current external surface is for Qwen3-14B and DeepSeek V4 Flash W8A8 inference on Ascend NPU environments.
+The project is intentionally focused. The current external surface is for Qwen3-14B and DeepSeek V4/V4.1 Flash W8A8 inference on Ascend NPU environments.
 
 ## Features
 

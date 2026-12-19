@@ -14,6 +14,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 import logging
 
+import httpx
 import msgspec
 
 from pypto_serving.config.types import GenerateConfig
@@ -26,9 +27,9 @@ from .admission import DFirst
 from .load_balancing import decode_partition_load
 from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
-from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
-                       Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
-                       receive, send)
+from .protocol import (AgentEvent, DECODE_RESERVATION, Binding, CapacityExhausted, Completion,
+                       Continuation, Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology,
+                       decode, digest, receive, send)
 from .session import PeerPool, Session
 from .transfer import TransferError, provider_class
 
@@ -36,6 +37,9 @@ logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+AGENT_EVENT_RETRIES = 3
+AGENT_EVENT_RETRY_DELAY_SECONDS = 0.05
+AGENT_EVENT_TIMEOUT_SECONDS = 5.0
 
 
 class ExecutionError(RuntimeError):
@@ -74,6 +78,9 @@ class Request:
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
+    completion_tokens: int = 0
+    agent_lifecycle: str = "unknown"
+    agent_notified: bool = False
     transfer_permit: str | None = None
 
 
@@ -84,6 +91,7 @@ class Service:
         self.cache = core.kv_cache_manager
         self.admission = DFirst()
         self.requests, self.terminal = {}, OrderedDict()
+        self._agent_programs: dict[str, str] = {}
         if role == "decode":
             self.cache.dplb_partition_load = lambda tokens=0: decode_partition_load(
                 self.cache, self.requests, tokens)
@@ -134,6 +142,60 @@ class Service:
     def is_ready(self):
         return (self.node is not None and not self.gated and not self.closing
                 and self.core.is_ready())
+
+    def apply_agent_event(self, event):
+        if self.role != "prefill":
+            raise ValueError("Agent events must target a Prefill node")
+        if event.action == "complete":
+            released = self.core.complete_deferred_agent_request(
+                event.binding.request,
+                program_id=event.program_id,
+                completion_tokens=event.completion_tokens,
+                lifecycle=event.lifecycle,
+            )
+        elif event.action == "cancel":
+            released = self.core.cancel_deferred_agent_request(
+                event.binding.request, program_id=event.program_id)
+        else:
+            raise ValueError(f"unknown Agent event action: {event.action}")
+        if self._agent_programs.get(event.binding.request) == event.program_id:
+            self._agent_programs.pop(event.binding.request, None)
+        return released
+
+    async def notify_agent_event(self, entry, *, action, lifecycle="unknown"):
+        continuation = entry.continuation
+        agent = getattr(continuation, "agent", None) if continuation is not None else None
+        if agent is None or entry.agent_notified:
+            return
+        endpoint = self.config.endpoint("prefill", entry.binding.prefill[0])
+        event = AgentEvent(
+            binding=entry.binding,
+            program_id=agent.program_id,
+            action=action,
+            lifecycle=lifecycle,
+            completion_tokens=entry.completion_tokens,
+        )
+        payload = msgspec.to_builtins(event)
+        last_error = None
+        for attempt in range(AGENT_EVENT_RETRIES):
+            try:
+                # This is an internal node-to-node callback. It must not follow
+                # process-wide HTTP proxy settings used by public traffic.
+                async with httpx.AsyncClient(
+                    timeout=min(self.config.handoff_timeout, AGENT_EVENT_TIMEOUT_SECONDS),
+                    trust_env=False,
+                ) as client:
+                    response = await client.post(endpoint.url + "/internal/pd/agent-event", json=payload)
+                    response.raise_for_status()
+                entry.agent_notified = True
+                return
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < AGENT_EVENT_RETRIES:
+                    await asyncio.sleep(AGENT_EVENT_RETRY_DELAY_SECONDS * (attempt + 1))
+        raise RuntimeError(
+            f"failed to notify Prefill Agent event for request {entry.binding.request}"
+        ) from last_error
 
     def status(self, request):
         """Copy current facts without advancing execution or querying a native owner."""
@@ -216,8 +278,12 @@ class Service:
         binding.check(self.node, self.role)
         entry = self.requests.get(binding.request)
         if entry is None:
-            # An abort can overtake both the generation POST and control begin.
-            # Keep a bounded tombstone without allocating an active request slot.
+            # An abort can arrive after Prefill has retired its HTTP entry but
+            # before Decode has reported the Agent lifecycle.
+            program_id = self._agent_programs.get(binding.request)
+            if self.role == "prefill" and program_id is not None:
+                self.core.cancel_deferred_agent_request(binding.request, program_id=program_id)
+                self._agent_programs.pop(binding.request, None)
             self.remember_terminal(binding)
         else:
             if entry.binding != binding:
@@ -228,6 +294,8 @@ class Service:
         if self.requests.pop(entry.binding.request, None) is None:
             return
         self.chunks.pop(entry.binding.request, None)
+        if entry.cancelled or entry.error is not None:
+            self._agent_programs.pop(entry.binding.request, None)
         self.remember_terminal(entry.binding)
         self.observe("finished", entry, cancelled=entry.cancelled, error=entry.error,
                      p_hit=entry.p_hit, d_hit=entry.reservation.prefix_hit_tokens
@@ -688,6 +756,13 @@ class Service:
             stopped = True
             entry.source_done.set()
         if stopped:
+            if self.role == "decode" and not entry.agent_notified:
+                try:
+                    await self.notify_agent_event(entry, action="cancel")
+                except Exception:
+                    self.gated = True
+                    logger.exception("failed to notify Prefill Agent cancellation request=%s",
+                                     entry.binding.request)
             await self.release_transfer_permit(entry)
         if reservation is not None:
             if (reservation.write_authorized and not stopped
@@ -745,9 +820,24 @@ class Service:
         async def consume():
             if entry.cancelled:
                 return
-            async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
-                                                  constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
-                                                                   if continuation.constraint else None)):
+            identity = None
+            if continuation.agent is not None:
+                from pypto_serving.serving.agent_scheduling.agent_identity import AgentIdentity
+                identity = AgentIdentity(
+                    program_id=continuation.agent.program_id,
+                    task_id=continuation.agent.task_id,
+                    parent_program_id=continuation.agent.parent_program_id,
+                    blocks_parent=continuation.agent.blocks_parent,
+                    parent_is_inferred=continuation.agent.parent_is_inferred,
+                    task_id_is_inferred=continuation.agent.task_id_is_inferred,
+                )
+            async for _ in self.core.add_request(
+                request, "", config, prompt_token_ids=continuation.tokens,
+                constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
+                                 if continuation.constraint else None),
+                agent_identity=identity,
+                defer_agent_completion=identity is not None,
+            ):
                 pass
         drain = None
         inflight = None
@@ -755,6 +845,8 @@ class Service:
         source_permit = None
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             entry.continuation = continuation
+            if continuation.agent is not None:
+                self._agent_programs[request] = continuation.agent.program_id
 
             async def call(op, **payload):
                 return await asyncio.wait_for(session.call(op, dict(binding=entry.binding, **payload)),
@@ -918,6 +1010,12 @@ class Service:
             async with aclosing(outputs):
                 async for output in outputs:
                     if output.finished:
+                        entry.completion_tokens = output.completion_tokens
+                        entry.agent_lifecycle = (
+                            "continue"
+                            if output.tool_calls or output.finish_reason == "tool_calls"
+                            else "terminal"
+                        )
                         if output.finish_reason == "error":
                             error = ExecutionError(request)
                             self.fail(entry, error)
@@ -943,6 +1041,14 @@ class Service:
     async def retire_output(self, entry, terminal):
         entry.admitted = False
         entry.response_closed = True
+        if (terminal and not entry.agent_notified and entry.continuation is not None
+                and getattr(entry.continuation, "agent", None) is not None):
+            try:
+                await self.notify_agent_event(
+                    entry, action="complete", lifecycle=entry.agent_lifecycle)
+            except Exception:
+                self.gated = True
+                logger.exception("failed to notify Prefill Agent admission request=%s", entry.binding.request)
         if not entry.source_done.is_set():
             await self.abort(entry)
             # Keep the request and lease until the sender proves native stop.
