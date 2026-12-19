@@ -693,6 +693,26 @@ def _copy_main_map_entries(
             dst_np[tail[0]:tail[1]] = src_np[tail[0]:tail[1]]
 
 
+def _pack_c1a_store_slots_int32(
+    slots_np: np.ndarray,
+    out_np: np.ndarray,
+    cache_rows: int,
+) -> None:
+    """Pack [world, capacity] C1A write slots to INT32 matching pypto-lib#2305."""
+    valid = (slots_np >= 0) & (slots_np < cache_rows)
+    writers = np.where(valid, slots_np, -1).astype(np.int32, copy=False)
+    for r in range(writers.shape[0]):
+        row = writers[r]
+        if row.size > 1 and np.any(row[1:] <= row[:-1]):
+            row = row.copy()
+            order = np.argsort(row, kind="stable")
+            ordered = row[order]
+            dup = (ordered[:-1] >= 0) & (ordered[:-1] == ordered[1:])
+            if np.any(dup):
+                row[order[:-1][dup]] = -1
+        out_np[r] = row
+
+
 def _prefill_shape_bucketing_enabled() -> bool:
     raw = os.environ.get("PYPTO_V41_PREFILL_SHAPE_BUCKETING", "").strip().lower()
     if raw in ("1", "true", "yes", "on"):
@@ -1299,6 +1319,8 @@ class PrefillMetadataResources:
             ):
                 if prefix == "c2a" or name in ("compressed_slots", "index_block_table"):
                     shared(prefix + "_" + name, shape, dtype, fill)
+            if full_hidden_size is not None and prefix == "c1a":
+                shared("full_c1a_compressed_slots", (world, tokens), torch.int32, -1)
             if full_hidden_size is not None:
                 key = prefix + "_index_block_table"
                 self._active_index_tables[key] = self.fields[key].view(-1)[:world * max_requests].view(
@@ -1408,6 +1430,12 @@ class PrefillMetadataResources:
                 names = ("position_ids", "request_ids", "query_start_loc", "state_block_table") if prefix == "c2a" else ()
                 for name in (*names, "compressed_slots"):
                     np.copyto(self.fields[prefix + "_" + name].numpy(), getattr(metadata, name).numpy())
+                if prefix == "c1a" and "full_c1a_compressed_slots" in self.fields:
+                    _pack_c1a_store_slots_int32(
+                        metadata.compressed_slots.numpy(),
+                        self.fields["full_c1a_compressed_slots"].numpy(),
+                        self.compressed_pages["c1a"] * 128,
+                    )
                 table = self.fields[prefix + "_index_block_table"]
                 source = metadata.index_block_table
                 if source.shape[2] > table.shape[2]:
@@ -1921,7 +1949,7 @@ class PrefillMetadataResources:
                 raise
             return counts
 
-    def full_arguments(self):
+    def full_arguments(self, *, c1a_slots_int32: bool = False):
         if self.full_hidden_size is None:
             raise ValueError("full prefill staging was not allocated")
         f = self.fields
@@ -1935,7 +1963,11 @@ class PrefillMetadataResources:
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
             "c2a_compressed_slots": "c2a_compressed_slots",
-            "c1a_compressed_slots": "c1a_compressed_slots",
+            "c1a_compressed_slots": (
+                "full_c1a_compressed_slots"
+                if c1a_slots_int32 and "full_c1a_compressed_slots" in f
+                else "c1a_compressed_slots"
+            ),
             "state_block_table": "c2a_state_block_table",
         }
         if "full_freqs_cos" in f and "full_freqs_sin" in f:

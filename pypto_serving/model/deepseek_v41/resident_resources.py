@@ -788,6 +788,24 @@ class FinalOutputWeights:
         self._resident.clear()
 
 
+def _program_param_is_int32(program, param_name: str) -> bool:
+    """Return whether compiled program parameter *param_name* expects INT32."""
+    compiled = getattr(program, "compiled", program)
+    get_meta = getattr(compiled, "_get_metadata", None)
+    if not callable(get_meta):
+        return False
+    try:
+        infos = get_meta()[0]
+    except Exception:  # noqa: BLE001
+        return False
+    for info in infos:
+        name = getattr(info, "name", "")
+        if name == param_name or name.startswith(param_name + "__"):
+            dtype = getattr(info, "dtype", None)
+            return dtype is torch.int32 or str(dtype).lower().endswith("int32")
+    return False
+
+
 class PrefillForwardSegment:
     """Run the lib's complete 40-layer prefill using resident decode weights."""
 
@@ -799,6 +817,7 @@ class PrefillForwardSegment:
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
         self._dispatch_run_config = _with_calendar_pgo_mode(run_config, "prefill")
+        self._c1a_slots_int32 = _program_param_is_int32(program, "c1a_compressed_slots")
         self._uses_device_embedding = (
             "embedding_weight" in self.param_names and embedding_weight is not None
         )
@@ -826,7 +845,11 @@ class PrefillForwardSegment:
                     worker, (topology.world, topology.local_capacity, 4),
                     torch.float32, stacked=True)
                 self._owned.append(self.pre_mix)
-            meta_args = dict(metadata.full_arguments())
+            meta_args = dict(
+                metadata.full_arguments(c1a_slots_int32=self._c1a_slots_int32)
+                if self._c1a_slots_int32
+                else metadata.full_arguments()
+            )
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
                 meta_args["freqs_sin"] = self._rope.freqs_sin
@@ -911,7 +934,11 @@ class PrefillForwardSegment:
         meta = self.metadata if metadata is None else metadata
         arguments = dict(self.arguments)
         if meta is not self.metadata:
-            meta_args = dict(meta.full_arguments())
+            meta_args = dict(
+                meta.full_arguments(c1a_slots_int32=self._c1a_slots_int32)
+                if self._c1a_slots_int32
+                else meta.full_arguments()
+            )
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
                 meta_args["freqs_sin"] = self._rope.freqs_sin
