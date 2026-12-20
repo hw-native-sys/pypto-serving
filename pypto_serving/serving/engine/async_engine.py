@@ -383,6 +383,7 @@ class ReplicaEngineCore:
         self._running = False
         self._executor_fatal_error: str | None = None
         self._worker_cleanup_fatal = False
+        self._worker_cleanup_fatal_event: asyncio.Event | None = None
         self._loop_task: asyncio.Task | None = None
         self._request_counter = 0
         self._pending_free_ids: list[str] = []
@@ -829,6 +830,62 @@ class ReplicaEngineCore:
             async for output in outputs:
                 yield output
 
+    async def _wait_for_worker_release(self, ctx) -> None:
+        tiering = getattr(self, "_cache_tiering", None)
+        if ctx.worker_release_done.is_set():
+            if tiering is None:
+                return
+            try:
+                await asyncio.wait_for(
+                    tiering.wait_worker_release(ctx.worker_release_done),
+                    timeout=self._step_timeout,
+                )
+            except TimeoutError as exc:
+                raise RuntimeError(
+                    f"worker request release timed out ({self._step_timeout:g}s)"
+                ) from exc
+            return
+        if getattr(self, "_worker_cleanup_fatal", False):
+            raise RuntimeError(
+                getattr(self, "_executor_fatal_error", None)
+                or "Executor failed irrecoverably"
+            )
+        release_coro = (
+            tiering.wait_worker_release(ctx.worker_release_done)
+            if tiering is not None
+            else ctx.worker_release_done.wait()
+        )
+        fatal_event = getattr(self, "_worker_cleanup_fatal_event", None)
+        if fatal_event is None:
+            fatal_event = asyncio.Event()
+            if getattr(self, "_worker_cleanup_fatal", False):
+                fatal_event.set()
+            self._worker_cleanup_fatal_event = fatal_event
+        release_task = asyncio.create_task(release_coro)
+        fatal_task = asyncio.create_task(fatal_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (release_task, fatal_task),
+                timeout=self._step_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise RuntimeError(
+                    f"worker request release timed out ({self._step_timeout:g}s)"
+                )
+            if release_task in done:
+                release_task.result()
+                return
+            raise RuntimeError(
+                getattr(self, "_executor_fatal_error", None)
+                or "Executor failed irrecoverably"
+            )
+        finally:
+            for task in (release_task, fatal_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(release_task, fatal_task, return_exceptions=True)
+
     async def _iterate_request_output(self, ctx):
         request = ctx.request
         request_id = request.request_id
@@ -842,17 +899,7 @@ class ReplicaEngineCore:
                     raise queued
                 output: TokenOutput = queued
                 if output.finished:
-                    try:
-                        tiering = getattr(self, "_cache_tiering", None)
-                        await asyncio.wait_for(
-                            tiering.wait_worker_release(ctx.worker_release_done) if tiering is not None
-                            else ctx.worker_release_done.wait(),
-                            timeout=self._step_timeout,
-                        )
-                    except TimeoutError as exc:
-                        raise RuntimeError(
-                            f"worker request release timed out ({self._step_timeout:g}s)"
-                        ) from exc
+                    await self._wait_for_worker_release(ctx)
                     finished_normally = True
                     self._request_contexts.pop(request_id, None)
                     e2e = time.time() - request.arrival_time
@@ -1197,11 +1244,19 @@ class ReplicaEngineCore:
     def _handle_executor_fatal(self, error: str | None) -> None:
         """Retain executor failure and terminate all requests on this replica."""
         self._executor_fatal_error = error or "Executor failed irrecoverably"
+        cleanup_fatal = getattr(self, "_worker_cleanup_fatal", False)
+        if cleanup_fatal:
+            fatal_event = getattr(self, "_worker_cleanup_fatal_event", None)
+            if fatal_event is not None:
+                fatal_event.set()
         for request_id in tuple(self.scheduler.requests):
             ctx = self._request_contexts.get(request_id)
             if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
                 ctx.terminal_output_queued = True
-                ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
+                if cleanup_fatal:
+                    ctx.queue.put_nowait(RuntimeError(self._executor_fatal_error))
+                else:
+                    ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
 
