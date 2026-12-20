@@ -577,3 +577,68 @@ def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(acl, statu
     ranges, count = acl.fabric.copy.call_args.args
     assert count == 2
     assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
+
+
+def test_a5_owner_native_fabric_export_lifecycle(monkeypatch):
+    from pypto_serving.pd.a5_fabric import FABRIC_DESCRIPTOR, pack_native_fabric_descriptor
+    from pypto_serving.pd.a5_owner import A5Owner
+
+    handle_bytes = bytes(range(128))
+    exported = SimpleNamespace(
+        handle_type="fabric",
+        fabric_handle=handle_bytes,
+        mapping_bytes=2 * 1024 * 1024,
+        superpod_id=7,
+    )
+    expected_desc = FABRIC_DESCRIPTOR.pack(handle_bytes, 2 * 1024 * 1024, 7)
+    assert pack_native_fabric_descriptor(exported) == expected_desc
+
+    bad = SimpleNamespace(handle_type="ipc", fabric_handle=b"", mapping_bytes=4096, superpod_id=-1)
+    with pytest.raises(RuntimeError, match="Fabric V2"):
+        pack_native_fabric_descriptor(bad)
+
+    runtime = Mock()
+    runtime.export_buffer.return_value = exported
+
+    # Decode role: exports once per base allocation, returns packed 144B Descriptor, no PID auth needed.
+    d_settings = WorkerSettings("d-boot", "host", "fabric_v2", 8, 2, role="decode")
+    d_owner = A5Owner(d_settings, 2, 2, native_export=True)
+    assert d_owner.factory is None
+    d_owner.start(2)
+    t1 = SimpleNamespace(data_ptr=0x1000, byte_offset=0, nbytes=1024)
+    t2 = SimpleNamespace(data_ptr=0x1200, byte_offset=512, nbytes=512)
+    r1 = d_owner.register(runtime, t1, "c2a_kv")
+    r2 = d_owner.register(runtime, t2, "c1a_kv")
+    runtime.export_buffer.assert_called_once_with(t1, worker_id=2)
+    assert r1.handle == {"fabric": expected_desc, "offset": 0}
+    assert r2.handle == {"fabric": expected_desc, "offset": 512}
+    d_owner.call("install", regions=(Region("p-boot", 2, "c2a_kv", 1024, {"data_pid": 4321}),))
+    with pytest.raises(TransferError, match="still holds cache references"):
+        d_owner.close()
+    d_owner.release()
+    runtime.release_export.assert_called_once_with(exported)
+    d_owner.close()
+
+    # Prefill role: spawns data process, keeps descriptors local, publishes data_pid to peer.
+    fake_data = Mock()
+    fake_data.pid = 4321
+    fake_data.process = SimpleNamespace(pid=4321)
+    fake_data.stop_acknowledged = False
+    monkeypatch.setattr("pypto_serving.pd.a5_owner.FabricDataProcess", lambda rank, dev, timeout: fake_data)
+    p_settings = WorkerSettings("p-boot", "host", "fabric_v2", 8, 2, role="prefill")
+    p_owner = A5Owner(p_settings, 2, 2, native_export=True)
+    p_owner.start(2)
+    runtime.reset_mock()
+    runtime.export_buffer.return_value = exported
+    p_region = p_owner.register(runtime, t1, "c2a_kv")
+    assert p_region.handle == {"data_pid": 4321}
+    p_owner.call("prepare")
+    fake_data.channel.call.assert_called_once_with(
+        "prepare",
+        regions=(Region("p-boot", 2, "c2a_kv", 1024, {"fabric": expected_desc, "offset": 0}),),
+    )
+    p_owner.release()
+    runtime.release_export.assert_called_once_with(exported)
+    p_owner.close()
+    fake_data.close.assert_called_once_with(startup_failed=False)
+

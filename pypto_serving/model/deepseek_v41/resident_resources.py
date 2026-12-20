@@ -977,6 +977,7 @@ class ResidentDSparkCache:
         """Keep unwritten rows clean when PD transfers the whole private slot."""
         slot_bytes = zero.numel() * zero.element_size()
         shard = self.window_cache.shards[rank]
+        max_batch_per_dp = getattr(self, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
         for layer in range(DSPARK_DRAFT_LAYERS):
             self.worker.copy_to(
                 shard.data_ptr, zero.data_ptr(), slot_bytes,

@@ -13,6 +13,7 @@ from functools import cached_property
 from math import prod
 from threading import Lock
 
+from pypto_serving.pd.a5_fabric import native_fabric_export_available, overlay_fabric_available
 from pypto_serving.pd.a5_owner import A5Owner
 from pypto_serving.pd.adapter import ModelAdapter, cache_prefix
 from pypto_serving.pd.planner import Geometry
@@ -146,8 +147,13 @@ class V41Extension:
         self.cache_offload.model_ready()
 
     def chip_service_factories(self):
-        self.transfer.owners = tuple(A5Owner(self.transfer.settings, rank, device)
-                                     for rank, device in enumerate(self.runner.device_ids))
+        use_native = native_fabric_export_available() and not overlay_fabric_available()
+        self.transfer.owners = tuple(
+            A5Owner(self.transfer.settings, rank, device, native_export=use_native)
+            for rank, device in enumerate(self.runner.device_ids)
+        )
+        if use_native:
+            return None
         return {owner.rank: owner.factory for owner in self.transfer.owners}
 
     @cached_property

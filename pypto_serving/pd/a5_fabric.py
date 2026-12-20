@@ -13,10 +13,60 @@ from inspect import signature
 import multiprocessing
 import os
 from pathlib import Path
+import struct
 from threading import Lock
 from time import perf_counter
 
 from .transfer import TransferError
+
+FABRIC_DESCRIPTOR = struct.Struct("<128sQq")
+
+
+def native_fabric_export_available() -> bool:
+    """Return True when PyPTO/Simpler expose native Fabric V2 BufferExport (simpler#3626)."""
+    try:
+        from pypto.runtime import DistributedWorker
+        from simpler.buffer_export import BufferExport
+    except Exception:
+        return False
+    fields = getattr(BufferExport, "__dataclass_fields__", {})
+    return (
+        "fabric_handle" in fields
+        and "superpod_id" in fields
+        and hasattr(DistributedWorker, "export_buffer")
+        and hasattr(DistributedWorker, "release_export")
+    )
+
+
+def overlay_fabric_available() -> bool:
+    """Return True when the legacy examples/a5_pd SDK overlay is active."""
+    try:
+        from pypto.runtime import DistributedWorker
+        from simpler import worker as simpler_worker
+    except Exception:
+        return False
+    context = getattr(simpler_worker, "_ChipServiceContext", None)
+    return (
+        "chip_service_factories" in signature(DistributedWorker).parameters
+        and context is not None
+        and hasattr(context(bytes(16), 0), "allocate_exportable")
+    )
+
+
+def pack_native_fabric_descriptor(exported) -> bytes:
+    """Pack a Simpler BufferExport into the 144-byte Descriptor expected by libpd-fabric.so."""
+    if getattr(exported, "handle_type", None) != "fabric":
+        raise RuntimeError(
+            f"A5 PD requires Fabric V2 exportable buffers, got handle_type={getattr(exported, 'handle_type', None)!r}"
+        )
+    fabric_handle = getattr(exported, "fabric_handle", b"")
+    mapping_bytes = int(getattr(exported, "mapping_bytes", 0))
+    superpod_id = int(getattr(exported, "superpod_id", -1))
+    if not isinstance(fabric_handle, bytes) or len(fabric_handle) != 128:
+        raise ValueError("invalid native Fabric V2 handle size")
+    if mapping_bytes <= 0 or not 0 <= superpod_id < (1 << 32) - 1:
+        raise ValueError("invalid native Fabric V2 extent or SuperPoD ID")
+    return FABRIC_DESCRIPTOR.pack(fabric_handle, mapping_bytes, superpod_id)
 
 def acl_function(lib, name, *argtypes):
     function = getattr(lib, name)
@@ -93,16 +143,19 @@ class FabricOwner:
     @staticmethod
     def check_available():
         from pypto.language import tpush_to_aiv
-        from pypto.runtime import DistributedWorker
-        from simpler import worker as simpler_worker
 
         if "aiv_subblockid" not in signature(tpush_to_aiv).parameters:
             raise RuntimeError("A5 Fabric with the pinned Lib requires PyPTO #3611")
-        context = getattr(simpler_worker, "_ChipServiceContext", None)
-        if ("chip_service_factories" not in signature(DistributedWorker).parameters
-                or context is None or not hasattr(context(bytes(16), 0), "allocate_exportable")):
-            raise RuntimeError("prepare the A5 Fabric SDK overlay before serving")
-        NativeFabric()
+        if not (native_fabric_export_available() or overlay_fabric_available()):
+            raise RuntimeError(
+                "A5 Fabric PD requires Simpler Fabric V2 BufferExport (simpler#3626) "
+                "or the A5 Fabric SDK overlay"
+            )
+        native = NativeFabric()
+        if native.descriptor_size != FABRIC_DESCRIPTOR.size:
+            raise RuntimeError(
+                f"libpd-fabric.so descriptor size mismatch: {native.descriptor_size} != {FABRIC_DESCRIPTOR.size}"
+            )
 
     def __init__(self):
         self.native = NativeFabric()
