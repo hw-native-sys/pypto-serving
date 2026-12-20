@@ -87,7 +87,7 @@ def cache_prefix(tokens, cache):
                   {k: tuple(h.hex() for h in values) for k, values in hashes.items()})
 
 
-class MooncakeAdapter(ModelAdapter):
+class A3Adapter(ModelAdapter):
     requires_speculative_pd = False
 
     def deployment(self, engine_config, config, role):
@@ -96,15 +96,15 @@ class MooncakeAdapter(ModelAdapter):
             raise ValueError("PD deployment requires speculative decoding")
         if self.requires_speculative_pd and role == "decode" and tokens not in (5, 7):
             raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{tokens}")
-        if config.provider != "mooncake":
-            raise ValueError("A2/A3 PD requires the Mooncake transfer provider")
+        if config.provider not in ("mooncake", "hccs"):
+            raise ValueError("A2/A3 PD requires Mooncake or native HCCS")
         prefill = role == "prefill"
         capture = prefill and tokens > 0
         tokens = 0 if prefill else tokens
         return tokens, dict(execution_role=role, num_speculative_tokens=tokens, capture_prefill_tail=capture)
 
 
-class DeepSeekDSpark(MooncakeAdapter):
+class DeepSeekDSpark(A3Adapter):
     requires_speculative_pd = True
 
     def prefill_options(self, engine_config):

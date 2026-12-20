@@ -117,9 +117,13 @@ class Service:
         self.probe_stops = {}
         self.verified_peers = set()
         self.preflight = None
+        self.fabric = None
+        if getattr(config, "provider", None) == "hccs":
+            from .hccs_control import FabricPeers
+            self.fabric = FabricPeers(self)
 
     async def worker(self, operation, value=None):
-        independent = operation in ("install", "submit", "source_state", "reserve_write", "release_write")
+        independent = operation in ("install", "detach", "submit", "source_state", "reserve_write", "release_write")
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
@@ -149,7 +153,9 @@ class Service:
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
             self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
-            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
+        if self.role == "decode" or self.fabric:
+            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port,
+                                                       ssl=self.fabric.server if self.fabric else None)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
 
@@ -355,7 +361,8 @@ class Service:
 
         async def exchange():
             nonlocal writer
-            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port)
+            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port,
+                                                           ssl=self.fabric.client if self.fabric else None)
             await send(writer, dict(node=self.node, registry=self.registry, link_only=link_only))
             return reader, await receive(reader)
 
@@ -367,8 +374,12 @@ class Service:
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if install:
+                if self.fabric and any(region["boot"] != peer.boot for region in hello["registry"]["regions"]):
+                    raise ValueError("Fabric registry does not match the Decode boot")
                 await self.worker("install", dict(node_id=peer.node_id, registry=hello["registry"],
                                                   replace_previous=link_only))
+                if self.fabric:
+                    self.fabric.installed(peer)
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
@@ -487,19 +498,30 @@ class Service:
                 await self.worker("release_write", permit)
                 self.link_probe = None
                 raise NodeUnavailable("Decode link probe buffer is unavailable")
+            if self.fabric:
+                self.fabric.peers.add(peer.key)
 
     async def _accept(self, reader, writer):
         self.connections.add(writer)
         tasks = set()
         closed = asyncio.Event()
         write_lock = asyncio.Lock()
-        link_only = False
+        link_only = detached = False
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
-            self.config.endpoint("prefill", peer.node_id)
             if not peer.compatible(self.node):
-                raise ValueError("incompatible Prefill peer")
+                raise ValueError("incompatible PD peer")
+            if self.fabric:
+                self.fabric.authenticate(peer, writer)
+                if "detach" in hello:
+                    await self.fabric.detach(peer, hello["detach"])
+                    detached = True
+                    await send(writer, dict(detached=self.node.key))
+                    return
+            if self.role != "decode":
+                raise ValueError("only Decode accepts handoffs")
+            self.config.endpoint("prefill", peer.node_id)
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
@@ -549,7 +571,8 @@ class Service:
         finally:
             closed.set()  # Fence begin/plan before deciding which writes can remain.
             try:
-                writer.transport.abort()  # Wake any control replies blocked in drain().
+                if not detached:
+                    writer.transport.abort()  # Wake any control replies blocked in drain().
                 if not link_only:
                     for entry in self.requests.values():
                         if entry.control_closed is closed and not entry.prepared.is_set():
@@ -672,6 +695,8 @@ class Service:
                     await self.worker("release_write", dict(key=key))
                     raise NodeUnavailable("PD request stopped before write authorization")
                 entry.transfer_permit = key
+                if self.fabric:
+                    self.fabric.peers.add(peer.key)
             if plan.copies or plan.final:
                 self.cache.authorize_group_cache_write(request)
             entry.pending = plan
@@ -1257,9 +1282,15 @@ class Service:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.role == "prefill":
             await self.worker("release")
+            if self.fabric and self.listener is not None:
+                await self.fabric.close()
+                self.listener.close()
+                await self.listener.wait_closed()
             # Session close tells D that every sender owner is unregistered.
             await self.peers.close()
         else:
+            if self.fabric:
+                await self.fabric.close()
             # Closing blocks authorization. Idle control sockets hold no Plan.
             if self.listener is not None:
                 self.listener.close()

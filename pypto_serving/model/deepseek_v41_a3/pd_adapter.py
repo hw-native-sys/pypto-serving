@@ -18,7 +18,7 @@ import threading
 
 import torch
 
-from pypto_serving.pd.adapter import MooncakeAdapter
+from pypto_serving.pd.adapter import A3Adapter
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
@@ -66,7 +66,7 @@ DSPARK_COMPONENTS = (
 DSPARK_DRAFT_KV_ROWS = 3 * 384
 
 
-class DeepSeekV41A3(MooncakeAdapter):
+class DeepSeekV41A3(A3Adapter):
     partial_pages = True
     needs_prompt_history = True
 

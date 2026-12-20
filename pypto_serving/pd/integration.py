@@ -400,7 +400,8 @@ class Application:
                 await self.service.close()
             except BaseException:
                 decode_work = self.service.has_decode_work()
-                if decode_work or self.service.link_probe is not None:
+                if (decode_work or self.service.link_probe is not None
+                        or (self.service.fabric and self.service.fabric.peers)):
                     # Preserve control while Decode serves or a probe stop can still arrive.
                     cleanup.pop_all()
                 if decode_work:
@@ -425,9 +426,10 @@ def run(args, engine_config, generate):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if config.provider == "mooncake":
+    if config.provider in ("mooncake", "hccs"):
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
         check_buffer_exports()
+    if config.provider == "mooncake":
         adopt_orphan_workers()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)

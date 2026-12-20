@@ -90,6 +90,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
+        if not self.owners and self.settings.provider == "hccs" and self.settings.role == "decode":
+            from .hccs import FabricReceiver
+            self.owners = tuple(FabricReceiver(self.settings.boot, i) for i in range(self.model.ranks))
         self.owners = self.owners or tuple(
             TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
             for i in range(self.model.ranks))
@@ -196,6 +199,19 @@ class WorkerRuntime:
         self.peers[peer] = regions
         self.peer_fingerprints[peer] = fingerprint
         self.peer_regions[peer] = {(r.rank, r.name): r for r in regions}
+
+    def _detach(self, value):
+        node_id, boot, registry = value
+        with self.lock:
+            if self.peer_boots.get(node_id) != boot:
+                return  # A retired generation has no remaining imports.
+            if self.uncertain or self.peer_fingerprints[boot] != registry:
+                raise TransferError("cannot confirm peer mapping identity or drain", uncertain=True)
+            if any(plan.binding.decode[1] == boot for plan, _ in self.jobs.values()):
+                raise ValueError("peer still has active writes")
+            for owner in self.owners:
+                owner.call("detach", peer=boot)
+            del self.peer_boots[node_id], self.peers[boot], self.peer_fingerprints[boot], self.peer_regions[boot]
 
     def _lower(self, plan):
         if (plan.binding.prefill[1] != self.settings.boot
@@ -329,6 +345,8 @@ class WorkerRuntime:
                 result = None
             elif operation == "install":
                 result = self.install(value)
+            elif operation == "detach" and self.settings.provider == "hccs":
+                result = self._detach(value)
             elif operation == "submit":
                 with span(logger, "pd.worker.decode_plan", log=False, thread_cpu=True):
                     plan = decode(value, Plan)
@@ -487,7 +505,7 @@ class Progress:
             raise TransferError("transfer observer is closing", uncertain=False)
         # Completion and permit release must be able to retire admitted work
         # even while all ordinary command slots are occupied.
-        counted = operation not in ("poll", "release_write")
+        counted = operation not in ("poll", "release_write", "detach")
         if counted and self.calls >= self.capacity:
             error = SubmitRejected if operation == "submit" else TransferError
             raise error("transfer command capacity exceeded")

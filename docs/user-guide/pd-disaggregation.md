@@ -32,6 +32,29 @@ must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
 
+## Native HCCS on A3 (experimental)
+
+For an A3 pair in the same SuperPoD, set `"provider": "hccs"` in the shared
+`pd` section on the Router and both model nodes. The default remains
+`mooncake`. HCCS uses Simpler Fabric V2 exports and ACL device-to-device
+copies. IPC-only exports, different SuperPoD IDs and failed probes block
+the pair. There is no automatic switch to another provider.
+
+Both model nodes require Linux with `os.pidfd_open` and an SDK that returns
+Fabric handles for the exported allocations. On each model node set
+`PYPTO_PD_HCCS_TLS_DIR` to a private directory with `ca.pem`, `cert.pem` and
+`key.pem`. Use a dedicated cluster CA and a distinct certificate per node
+valid for TLS 1.3 client and server authentication. The certificate SAN must
+match the configured host (exact DNS name or IP). Allow the control ports
+in both directions. Keep HTTP endpoints on a trusted network. Only the
+P/D control connections use mutual TLS. The Router never needs the keys.
+
+P imports the destination allocations lazily and caches them per D boot.
+Drain requests before stopping a node. P confirms unmapping to D before D
+drops its exports. If D stops first it requests the same confirmation from
+P. Missing confirmation blocks release. Check the old owners and mappings
+before reusing resources. Fabric does not use Mooncake's 600-second expiry.
+
 ## DeepSeek V4.1 Flash on A3
 
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
@@ -354,9 +377,9 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. The Router publishes SSE headers only after handoff confirmation. If P loses its HTTP reply, the Router checks the same request and D instance for a committed lease with a confirmed source stop and no error or cancellation. A successful final non-streaming Decode response also confirms the handoff. SSE headers alone do not. Clients must check for later Decode errors in the stream even after HTTP 200.
 
-HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `hccs` for native A3 Fabric, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`.
 
-For Mooncake, the Router verifies compatible P/D pairs in the background before routing to them. Prefill uses its existing transfer owners to write to dedicated probe buffers on the rank paths used by handoffs. A configured node can start later or return with a new boot. The new pair identities must pass verification. A probe with unknown completion keeps its destination buffer leased even if the control session closes. A5 Fabric uses its allocation-owner registration and receiver access grants during the control handshake.
+For Mooncake and A3 HCCS, the Router verifies compatible P/D pairs in the background before routing to them. Prefill uses its existing transfer owners to write to dedicated probe buffers on the rank paths used by handoffs. A configured node can start later or return with a new boot. The new pair identities must pass verification. A probe with unknown completion keeps its destination buffer leased even if the control session closes. A5 Fabric uses its allocation-owner registration and receiver access grants during the control handshake.
 
 After a confirmed stop, the original Prefill boot can resend the matching probe digest over a new control connection. Decode releases that probe's write permit after the worker acknowledges the release. A draining Decode node still accepts these stop confirmations.
 
@@ -515,7 +538,7 @@ an atomic global snapshot. The Router does not cache or aggregate these records.
 
 The node's `/health` reports local engine and worker readiness, including
 gate and shutdown checks. This allows P and D to start before the Router.
-For Mooncake, `/internal/pd/descriptor` also requires a verified peer. Until
+For Mooncake and A3 HCCS, `/internal/pd/descriptor` also requires a verified peer. Until
 then a locally ready node returns HTTP 503 with `healthy=false`, its identity
 and `x-pypto-pd-link-pending: 1`. The Router can use that identity to run
 `/internal/pd/link`. A failed probe or a stop acknowledgement alone does
