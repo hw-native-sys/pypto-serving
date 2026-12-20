@@ -434,7 +434,8 @@ class KvCacheManager:
                     self.release(allocated)
                 return None
             if block.block_hash is not None:
-                self.hash_to_block.pop(block.block_hash, None)
+                if self.hash_to_block.get(block.block_hash) is block:
+                    del self.hash_to_block[block.block_hash]
                 block.block_hash = None
             block.ref_cnt = 1
             blocks.append(block)
@@ -477,11 +478,19 @@ class KvCacheManager:
         return block
 
     def cache_block(self, block: KVCacheBlock, block_hash: bytes) -> None:
-        """Publish a full block to the prefix cache."""
+        """Publish a full block to the prefix cache without replacing a live duplicate."""
         if not self.enable_prefix_cache:
             return
-        if block.block_hash is not None and block.block_hash in self.hash_to_block:
-            del self.hash_to_block[block.block_hash]
+        existing = self.hash_to_block.get(block_hash)
+        if existing is block:
+            block.block_hash = block_hash
+            return
+        if block.block_hash is not None:
+            if self.hash_to_block.get(block.block_hash) is block:
+                del self.hash_to_block[block.block_hash]
+            block.block_hash = None
+        if existing is not None:
+            return
         block.block_hash = block_hash
         self.hash_to_block[block_hash] = block
 
