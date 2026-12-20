@@ -372,6 +372,7 @@ class Scheduler:
         seed: int | None = None,
         stop_strings: tuple[str, ...] = (),
         eos_token_id: int | None = None,
+        eos_token_ids: tuple[int, ...] = (),
         constraint_spec: ConstraintSpec | None = None,
     ) -> tuple[Request, RequestOutput]:
         """Admit an externally populated cache lease without replaying Prefill."""
@@ -398,6 +399,7 @@ class Scheduler:
             output_token_ids=[int(first_token)],
             stop_strings=tuple(stop_strings),
             eos_token_id=eos_token_id,
+            eos_token_ids=tuple(eos_token_ids),
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -1026,7 +1028,7 @@ class Scheduler:
             if self._requires_single_prefill_dispatch() and needed > limit:
                 return 0
         scheduled = max(0, min(needed, limit, self.config.max_seq_len - start))
-        if is_prefill and start + scheduled < request.num_prompt_tokens:
+        if is_prefill and start + scheduled < request.num_prefill_tokens:
             # A replay can start halfway through a shared page. Align the
             # publication boundary while preserving an arbitrary final tail.
             alignment = self.config.prefill_chunk_alignment

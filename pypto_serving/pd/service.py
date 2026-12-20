@@ -973,6 +973,7 @@ class Service:
                 min_tokens=config.min_tokens, ignore_eos=config.ignore_eos,
                 temperature=config.temperature, top_p=config.top_p, top_k=config.top_k, seed=config.seed,
                 stop_strings=tuple(config.stop), eos_token_id=self.core.tokenizer.eos_token_id,
+                eos_token_ids=getattr(self.core.tokenizer, "eos_token_ids", ()),
                 stream=config.stream, output_parser_spec=(OutputParserSpec(**continuation.parser)
                                                          if continuation.parser else None),
                 constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
