@@ -2324,6 +2324,22 @@ class KvCacheManager:
         self._group_request_tokens.pop(request_id, None)
         self._maintain_group_checkpoints()
 
+    def reset_free_group_blocks(self, partition: int, block_ids_by_group: dict[str, tuple[int, ...]]) -> None:
+        """Clear released writable pages and move them to the back of their free queues."""
+        batches = []
+        for name, block_ids in block_ids_by_group.items():
+            pool = self._group_pools[name]
+            blocks = [pool.block_from_local_id(partition, block_id) for block_id in block_ids]
+            free = [block for block in blocks if block.ref_cnt == 0]
+            for block in free:
+                self._invalidate_group_block(pool, partition, block)
+            batches.append((pool.free_queues[partition], free))
+        self._maintain_group_checkpoints()
+        for queue, blocks in batches:
+            for block in blocks:
+                queue.remove(block)
+            queue.append_n(blocks)
+
     @property
     def reservations(self) -> GroupedCacheReservations:
         """Create external-fill leases only when a caller requests them."""
@@ -2355,10 +2371,10 @@ class KvCacheManager:
         return self.reservations.commit_group_cache(reservation_id, valid_from=valid_from)
 
     def release_group_cache(
-        self, reservation_id: str, *, confirmed_stopped=False,
+        self, reservation_id: str, *, confirmed_stopped=False, quarantine_expired=False,
     ) -> GroupCacheReservation:
         return self.reservations.release_group_cache(
-            reservation_id, confirmed_stopped=confirmed_stopped,
+            reservation_id, confirmed_stopped=confirmed_stopped, quarantine_expired=quarantine_expired,
         )
 
     def authorize_group_cache_write(self, reservation_id: str):
