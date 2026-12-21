@@ -137,7 +137,8 @@ class TransformersTokenizerAdapter(TokenizerAdapter):
 
     def encode(self, text: str) -> list[int]:
         """Encode text using the wrapped Hugging Face tokenizer."""
-        return list(self.tokenizer.encode(text, add_special_tokens=False))
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        return encoded if type(encoded) is list else list(encoded)
 
     def decode(
         self,

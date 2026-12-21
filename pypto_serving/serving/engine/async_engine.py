@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import queue
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -92,6 +95,35 @@ WORKER_SHUTDOWN_TIMEOUT_SECONDS = 90.0
 # sequence behind an unbounded wait. Stopping the worker is what ends that read.
 LOOP_DRAIN_GRACE_SECONDS = 5.0
 
+# Isolate heavy prompt tokenization / chat-template rendering onto a small
+# dedicated pool so bursts of 128K-1M requests cannot saturate Python's default
+# executor and starve ReplicaEngineCore's blocking _output_queue.get() reads.
+_TOKENIZE_POOL_MAX_WORKERS = 4
+_TOKENIZE_EXECUTOR: ThreadPoolExecutor | None = None
+_TOKENIZE_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_tokenize_executor() -> ThreadPoolExecutor:
+    global _TOKENIZE_EXECUTOR
+    executor = _TOKENIZE_EXECUTOR
+    if executor is None:
+        with _TOKENIZE_EXECUTOR_LOCK:
+            executor = _TOKENIZE_EXECUTOR
+            if executor is None:
+                executor = ThreadPoolExecutor(
+                    max_workers=_TOKENIZE_POOL_MAX_WORKERS,
+                    thread_name_prefix="pypto-tokenize",
+                )
+                _TOKENIZE_EXECUTOR = executor
+    return executor
+
+
+async def run_in_tokenize_pool(func: Callable, /, *args, **kwargs):
+    """Run CPU-heavy prompt formatting/tokenization on a bounded dedicated pool."""
+    loop = asyncio.get_running_loop()
+    call = functools.partial(func, *args, **kwargs) if (args or kwargs) else func
+    return await loop.run_in_executor(_get_tokenize_executor(), call)
+
 
 @dataclass
 class EngineConfig:
@@ -152,9 +184,9 @@ class EngineConfig:
         """Return runtime settings with executor requirements resolved."""
         runtime = self.runtime_config or RuntimeConfig()
         if runtime.chip_runtime == "host_build_graph" and self.executor_cls not in {
-            "PyptoQwen14BExecutor", "PyptoDeepSeekV41Executor",
+            "PyptoQwen14BExecutor", "PyptoDeepSeekV41Executor", "PyptoDeepSeekV4DSparkExecutor",
         }:
-            raise ValueError("HBG requires a Qwen3-14B or DeepSeek V4.1 executor")
+            raise ValueError(f"HBG is unsupported by executor {self.executor_cls}")
         is_deepseek_v4 = self.executor_cls == "PyptoDeepSeekV4Executor"
         is_deepseek_v41 = self.executor_cls in (
             "PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor",
@@ -366,8 +398,11 @@ class ReplicaEngineCore:
         self._profile_lock = asyncio.Lock()
         self._control_counter = 0
         # Tracks which request_ids the worker has already received via
-        # NewRequestData — prompt tokens are sent exactly once per request.
+        # NewRequestData — prompt tokens are sent only when an executor needs
+        # prefix-cache replay tokens.
         self._worker_known_req_ids: set[str] = set()
+        self._worker_requires_prefill_prefix_tokens = False
+        self._worker_sent_pages: dict[str, dict[str, list[int]]] = {}
         # Async (pipelined) scheduling: in-flight steps dispatched to the worker
         # but whose results have not yet been applied. Depth 2 keeps one step
         # executing on the device while the next is scheduled. Each entry is the
@@ -507,6 +542,9 @@ class ReplicaEngineCore:
                     self._async_scheduling = False
                     self._max_in_flight = 1
                     self.scheduler.config.async_scheduling = False
+                prefix_cap_index = 2 + len(self._runtime.kv_cache_groups)
+                if len(cache_capacity) > prefix_cap_index:
+                    self._worker_requires_prefill_prefix_tokens = bool(cache_capacity[prefix_cap_index])
                 self.kv_cache_manager.initialize(
                     self._runtime,
                     num_blocks=reported_num_blocks,
@@ -1111,7 +1149,7 @@ class ReplicaEngineCore:
         pending = getattr(self, "_worker_free_ids_by_step", {})
         try:
             with profile_span("scheduler.wait_worker_output", cat="scheduler"):
-                raw_output = await self._get_live_result()
+                step_result = await self._get_live_step_result()
         except queue.Empty:
             logger.error(f"Worker response timed out ({self._step_timeout:g}s)")
             # Timeout: the failed step's own result is still in transit.
@@ -1119,7 +1157,6 @@ class ReplicaEngineCore:
                                     finished_ids=pending.pop(step_id, ()))
             return False
 
-        step_result = decode_result(raw_output)
         finished_ids = pending.pop(step_id, ())
         if step_result.step_id != step_id:
             # Should never happen: the worker is FIFO and stale results are
@@ -1168,8 +1205,8 @@ class ReplicaEngineCore:
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
 
-    async def _get_live_result(self) -> bytes:
-        """Return the next non-discarded StepResult, draining stale ones.
+    async def _get_live_raw_and_result(self):
+        """Return the next non-discarded ``(raw, decoded)`` StepResult pair, draining stale ones.
 
         Results for batches discarded by a prior error/timeout are still in
         transit (the worker had already been sent those commands). Drain and
@@ -1183,7 +1220,7 @@ class ReplicaEngineCore:
                 self._acknowledge_worker_frees(result.request_ids, result.step_id)
                 continue
             if not self._discard_result_step_ids:
-                return raw
+                return raw, result
             sid = result.step_id
             if sid in self._discard_result_step_ids:
                 self._discard_result_step_ids.discard(sid)
@@ -1191,7 +1228,52 @@ class ReplicaEngineCore:
                     self._handle_executor_fatal(result.error)
                 logger.info("Drained stale result for discarded step_id=%d", sid)
                 continue
-            return raw
+            return raw, result
+
+    async def _get_live_step_result(self):
+        """Return the next non-discarded decoded StepResult, draining stale ones."""
+        _, result = await self._get_live_raw_and_result()
+        return result
+
+    async def _get_live_result(self) -> bytes:
+        """Return the next non-discarded raw StepResult bytes, draining stale ones."""
+        raw, _ = await self._get_live_raw_and_result()
+        return raw
+
+    def _encode_grouped_pages(
+        self,
+        req_id: str,
+        block_ids_by_group: dict[str, list[int]],
+    ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+        """Delta-encode append-only grouped page tables against worker state."""
+        if not block_ids_by_group:
+            return {}, {}
+        sent_pages = getattr(self, "_worker_sent_pages", None)
+        if sent_pages is None:
+            sent_pages = {}
+            self._worker_sent_pages = sent_pages
+        req_cache = sent_pages.get(req_id)
+        if req_cache is None:
+            req_cache = {}
+            sent_pages[req_id] = req_cache
+        full_groups: dict[str, list[int]] = {}
+        delta_groups: dict[str, list[int]] = {}
+        for name, block_ids in block_ids_by_group.items():
+            prev = req_cache.get(name)
+            if (
+                prev is not None
+                and len(block_ids) >= len(prev)
+                and block_ids[:len(prev)] == prev
+            ):
+                delta = list(block_ids[len(prev):])
+                delta_groups[name] = delta
+                if delta:
+                    prev.extend(delta)
+            else:
+                copied = list(block_ids)
+                full_groups[name] = copied
+                req_cache[name] = list(copied)
+        return full_groups, delta_groups
 
     def _build_step_command(
         self,
@@ -1216,8 +1298,11 @@ class ReplicaEngineCore:
         # A preempted request may be restarted in this same scheduler pass.
         # Forget released IDs before building deltas so such a request carries
         # a fresh NewRequestData record for the worker cache.
+        sent_pages = getattr(self, "_worker_sent_pages", None)
         for req_id in finished_ids:
             self._worker_known_req_ids.discard(req_id)
+            if sent_pages is not None:
+                sent_pages.pop(req_id, None)
             context = self._request_contexts.get(req_id)
             if context is not None:
                 context.worker_release_step = step_id
@@ -1239,9 +1324,17 @@ class ReplicaEngineCore:
                 receipt = getattr(context, "worker_release_ack", None)
                 if receipt is not None:
                     receipt.clear()
+                prefix_tokens = (
+                    list(req.prefill_token_ids[:req.prefix_cache_hit_tokens])
+                    if (
+                        getattr(self, "_worker_requires_prefill_prefix_tokens", False)
+                        and req.prefix_cache_hit_tokens > 0
+                    )
+                    else []
+                )
                 new_requests.append(NewRequestData(
                     request_id=req_id,
-                    prompt_token_ids=list(req.prefill_token_ids),
+                    prompt_token_ids=prefix_tokens,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -1256,22 +1349,27 @@ class ReplicaEngineCore:
                     initial_output_token_ids=(
                         (int(req.output_token_ids[0]),) if req.requires_initial_step else ()
                     ),
+                    num_prompt_tokens=req.num_prefill_tokens,
                 ))
                 self._worker_known_req_ids.add(req_id)
+                if sent_pages is not None:
+                    sent_pages.pop(req_id, None)
 
             if sr.is_prefill:
                 num_computed = sr.num_computed_tokens
                 num_new = sr.num_new_tokens
-                chunk_tokens = req.prefill_token_ids[num_computed: num_computed + num_new]
+                if hasattr(req, "prefill_token_slice"):
+                    chunk_tokens = req.prefill_token_slice(num_computed, num_computed + num_new)
+                else:
+                    chunk_tokens = list(req.prefill_token_ids[num_computed: num_computed + num_new])
+                full_groups, delta_groups = self._encode_grouped_pages(req_id, sr.block_ids_by_group)
                 prefill_requests.append(PrefillRequest(
                     request_id=req_id,
-                    chunk_tokens=list(chunk_tokens),
+                    chunk_tokens=chunk_tokens,
                     num_computed_tokens=num_computed,
                     block_ids=list(sr.block_ids),
-                    block_ids_by_group={
-                        name: list(block_ids)
-                        for name, block_ids in sr.block_ids_by_group.items()
-                    },
+                    block_ids_by_group=full_groups,
+                    block_ids_delta_by_group=delta_groups,
                     cache_partition=sr.cache_partition,
                     prefix_cache_hit_tokens=req.prefix_cache_hit_tokens,
                     read_block_ids_by_group=sr.read_block_ids_by_group,
@@ -1291,6 +1389,7 @@ class ReplicaEngineCore:
                     last_token = PLACEHOLDER_TOKEN
                 else:
                     last_token = output_ids[-1] if output_ids else prompt_ids[-1]
+                full_groups, delta_groups = self._encode_grouped_pages(req_id, sr.block_ids_by_group)
                 decode_requests.append(DecodeRequest(
                     request_id=req_id,
                     last_token=last_token,
@@ -1303,10 +1402,8 @@ class ReplicaEngineCore:
                     # with chunked prefill at pipeline depth 2).
                     seq_len=sr.num_computed_tokens + sr.num_new_tokens,
                     block_ids=list(sr.block_ids),
-                    block_ids_by_group={
-                        name: list(block_ids)
-                        for name, block_ids in sr.block_ids_by_group.items()
-                    },
+                    block_ids_by_group=full_groups,
+                    block_ids_delta_by_group=delta_groups,
                     cache_partition=sr.cache_partition,
                 ))
 
@@ -1336,8 +1433,11 @@ class ReplicaEngineCore:
 
         finished_ids = self._pending_free_ids.copy()
         self._pending_free_ids.clear()
+        sent_pages = getattr(self, "_worker_sent_pages", None)
         for req_id in finished_ids:
             self._worker_known_req_ids.discard(req_id)
+            if sent_pages is not None:
+                sent_pages.pop(req_id, None)
 
         self._step_counter += 1
         for req_id in finished_ids:
@@ -1355,8 +1455,7 @@ class ReplicaEngineCore:
             self._input_queue.put(encode_command(cleanup_cmd))
             # Drains any stale results from previously-discarded steps first, so
             # the cleanup reply is not confused with a leftover in-transit result.
-            raw_output = await self._get_live_result()
-            step_result = decode_result(raw_output)
+            step_result = await self._get_live_step_result()
             if step_result.step_id != cleanup_cmd.step_id:
                 raise RuntimeError("Worker cleanup response ordering mismatch")
             if step_result.executor_fatal:
@@ -2043,6 +2142,8 @@ class AsyncLLMEngine:
         self._request_counter = 0
         self._route_counter = 0
         self._request_to_replica: dict[str, int] = {}
+        self._pending_tokenization: set[str] = set()
+        self._aborted_during_tokenization: set[str] = set()
         self._route_extra_load = [0 for _ in parallel.replica_device_groups]
         self._cores: list[ReplicaEngineCore] = []
         self._core_records_metrics: list[bool] = []
@@ -2214,8 +2315,25 @@ class AsyncLLMEngine:
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
+        if len(prompt) >= 4096:
+            pending = getattr(self, "_pending_tokenization", None)
+            aborted_set = getattr(self, "_aborted_during_tokenization", None)
+            if pending is not None:
+                pending.add(request_id)
+            aborted = False
+            try:
+                prompt_token_ids = await run_in_tokenize_pool(self._tokenize_prompt, prompt)
+            finally:
+                if pending is not None:
+                    pending.discard(request_id)
+                if aborted_set is not None:
+                    aborted = request_id in aborted_set
+                    aborted_set.discard(request_id)
+            if aborted:
+                return
+        else:
+            prompt_token_ids = self._tokenize_prompt(prompt)
         replica_idx = self._select_replica()
-        prompt_token_ids = self._tokenize_prompt(prompt)
         self.metrics.start_request(
             replica_idx,
             request_id,
@@ -2282,6 +2400,12 @@ class AsyncLLMEngine:
             clear_route_extra_load()
 
     async def abort_request(self, request_id: str) -> None:
+        pending = getattr(self, "_pending_tokenization", None)
+        if pending is not None and request_id in pending:
+            aborted_set = getattr(self, "_aborted_during_tokenization", None)
+            if aborted_set is not None:
+                aborted_set.add(request_id)
+            return
         replica_idx = self._request_to_replica.get(request_id)
         if replica_idx is not None:
             await self._cores[replica_idx].abort_request(request_id)

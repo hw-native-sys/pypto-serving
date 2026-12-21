@@ -36,8 +36,10 @@ from pypto_serving.config.types import DecodeResult, ExecutorFatalError, KVCache
 from .task_args import (
     ForwardStep,
     RequestLedger,
+    RequestProgress,
     RequestSlice,
     build_cache_groups,
+    prefill_replay_start,
     validate_cache_groups,
 )
 from .dspark_resources import (
@@ -553,6 +555,7 @@ class V41PreparedPrefill:
     predicted_slots: Mapping[str, tuple[int, int]]
     embeddings: torch.Tensor | None
     device_embedding: bool
+    engram_commits: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -564,6 +567,7 @@ class V41PendingPrefill:
     handle: object
     model_id: str | None = None
     wait_for_scratch: Callable[[], None] | None = None
+    dispatch_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -620,6 +624,8 @@ class V41ModelRunner:
         self._prefill_cond = Condition(self._lock)
         self._in_flight_prefills = 0
         self._in_flight_prefill_slots: set[int] = set()
+        self._prefill_dispatch_seq = 0
+        self._prefill_failed_from_seq: int | None = None
         self._committed_upper_bounds: dict[str, int] = {}
         self._deferred_resets: list[tuple[object, object]] = []
         self._plans = None
@@ -727,6 +733,9 @@ class V41ModelRunner:
 
     def _reset_request(self, key, owner):
         with profile_span('v41.V41ModelRunner._reset_request', cat='v41.host', level='verbose'):
+            preview_tails = getattr(self, "_engram_preview_tails", None)
+            if preview_tails is not None:
+                preview_tails.pop(key, None)
             self.bindings.reset_request(self.resources, key, owner)
             self.resources.release_request(key)
 
@@ -844,6 +853,58 @@ class V41ModelRunner:
                         prompt_length, immutable_pages, shared, read_pages,
                     ))
                 preview_step = ForwardStep("prefill", tuple(slices), ledger.epoch)
+                engram_host = getattr(self.resources, "engram_host", None)
+                engram_tails: dict[object, torch.Tensor] | None = None
+                if (
+                    engram_host is not None
+                    and hasattr(engram_host, "stage_ids_preview")
+                    and hasattr(engram_host, "host")
+                ):
+                    engram = engram_host.host
+                    width = engram.layout.max_ngram_size - 1
+                    preview_tails = getattr(self, "_engram_preview_tails", None)
+                    if preview_tails is None:
+                        preview_tails = {}
+                        self._engram_preview_tails = preview_tails
+                    empty_tail = torch.empty(0, dtype=torch.int64)
+                    candidate_tails: dict[object, torch.Tensor] = {}
+                    can_stage = True
+                    for req_slice in preview_step.requests:
+                        key = req_slice.request_id
+                        if req_slice.start == 0:
+                            candidate_tails[key] = empty_tail
+                            continue
+                        if (
+                            req_slice.shared_prefix_tokens
+                            and req_slice.start == max(0, req_slice.shared_prefix_tokens - 128)
+                        ):
+                            if key not in engram.history:
+                                candidate_tails[key] = empty_tail
+                                continue
+                            hist = engram.history.get(key)
+                            offset = engram.history_offsets.get(key, 0)
+                            if hist is not None and offset == req_slice.start and hist.numel() == 0:
+                                candidate_tails[key] = empty_tail
+                                continue
+                            # Same-step preemption/restart with a prefix-cache hit may still have
+                            # stale history until device-lane release_finished_requests runs.
+                            can_stage = False
+                            break
+                        hist = engram.history.get(key)
+                        if hist is not None:
+                            offset = engram.history_offsets.get(key, 0)
+                            local_start = req_slice.start - offset
+                            if 0 <= local_start <= hist.numel():
+                                candidate_tails[key] = hist[max(0, local_start - width) : local_start].clone()
+                                continue
+                        pending = preview_tails.get(key)
+                        if pending is not None and pending[0] == req_slice.start:
+                            candidate_tails[key] = pending[1]
+                            continue
+                        can_stage = False
+                        break
+                    if can_stage:
+                        engram_tails = candidate_tails
             use_device_emb = self.supports_device_embedding
             if use_device_emb:
                 if batch.input_embeddings is not None:
@@ -856,9 +917,30 @@ class V41ModelRunner:
                         torch.tensor(preview_step.token_ids, dtype=torch.int64)
                     )
             slot_host = self.resources.prefill_host_slot(buffer_slot)
-            # Defer stateful engram_host.stage_ids to begin_step on the device lane
-            # so _reset_request for new requests never wipes pre-staged Engram history.
             slot_host.stage_full(preview_step, stage_embeddings, None)
+            engram_commits = None
+            if engram_tails is not None and engram_host is not None:
+                engram_commits = engram_host.stage_ids_preview(
+                    slot_host.fields["engram_ids"],
+                    preview_step,
+                    slot_host.topology,
+                    engram_tails,
+                )
+                width = engram_host.host.layout.max_ngram_size - 1
+                with self._lock:
+                    preview_tails = getattr(self, "_engram_preview_tails", None)
+                    if preview_tails is None:
+                        preview_tails = {}
+                        self._engram_preview_tails = preview_tails
+                    for req_id, req_start, req_toks, comp_chunk, _ in engram_commits:
+                        prev_tail = engram_tails[req_id]
+                        if comp_chunk.numel() >= width:
+                            next_tail = comp_chunk[-width:].clone()
+                        elif prev_tail.numel() > 0:
+                            next_tail = torch.cat((prev_tail, comp_chunk))[-width:].clone()
+                        else:
+                            next_tail = comp_chunk.clone()
+                        preview_tails[req_id] = (req_start + len(req_toks), next_tail)
             return V41PreparedPrefill(
                 buffer_slot=buffer_slot,
                 requests=tuple(requests),
@@ -866,6 +948,7 @@ class V41ModelRunner:
                 predicted_slots=MappingProxyType(predicted_slots),
                 embeddings=stage_embeddings,
                 device_embedding=use_device_emb,
+                engram_commits=engram_commits,
             )
 
     def _prefill_slots_match(self, step: ForwardStep, prepared: V41PreparedPrefill) -> bool:
@@ -874,6 +957,57 @@ class V41ModelRunner:
             if expected != (req.state_slot, req.shared_prefix_tokens):
                 return False
         return True
+
+    def _prefill_pipeline_depth(self) -> int:
+        raw = os.environ.get("PYPTO_V41_PREFILL_PIPELINE_DEPTH", "2")
+        try:
+            configured = int(raw)
+        except ValueError:
+            configured = 1
+        hosts = getattr(self.resources, "prefill_hosts", None)
+        max_slots = len(hosts) if hosts else 1
+        return max(1, min(configured, max_slots))
+
+    def _can_pipeline_prefill_step(
+        self, prepared: V41PreparedPrefill, new_requests: Sequence[str],
+        owners: Mapping[str, RequestProgress] | None = None,
+    ) -> bool:
+        if new_requests or self._prefill_pipeline_depth() < 2:
+            return False
+        if getattr(getattr(self.resources, "final", None), "device_logits", None) is None:
+            return False
+        slot_host = self.resources.prefill_host_slot(prepared.buffer_slot)
+        if "full_sampled_ids" not in getattr(slot_host, "fields", {}):
+            return False
+        for item in prepared.requests:
+            key, start = item[0], item[2]
+            owner = None if owners is None else owners.get(key)
+            default_shared = 0 if owner is None else owner.shared_prefix_tokens
+            shared = prepared.prefix_hits.get(key, default_shared)
+            if start == prefill_replay_start(shared):
+                return False
+        return True
+
+    def _mark_prefill_failure_locked(self, failure_seq: int | None) -> None:
+        self.failed = True
+        if self.resources is not None:
+            self.resources.failed = True
+        if failure_seq is None:
+            self._prefill_failed_from_seq = 0
+            return
+        prev = getattr(self, "_prefill_failed_from_seq", None)
+        if prev is None or failure_seq < prev:
+            self._prefill_failed_from_seq = failure_seq
+
+    def _prefill_failed_before_reclaim_locked(self, dispatch_seq: int) -> bool:
+        if self.resources is None:
+            return True
+        if not (self.failed or self.resources.failed):
+            return False
+        failed_from = getattr(self, "_prefill_failed_from_seq", None)
+        if failed_from is None or dispatch_seq <= 0:
+            return True
+        return failed_from <= dispatch_seq
 
     def dispatch_prepared_prefill(
         self, model, batch, prepared: V41PreparedPrefill,
@@ -884,55 +1018,153 @@ class V41ModelRunner:
                 raise TypeError("dispatch_prepared_prefill requires a V41PreparedPrefill plan")
             if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
                 raise MissingCompositeInterface("V4.1 full prefill resources are not initialized")
-            self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
-            with self._lock:
+            with self._prefill_cond:
+                ledger = self._request_ledger()
+                new_requests = tuple(
+                    item[0] for item in prepared.requests if item[0] not in ledger.owners
+                )
+                can_pipeline = self._can_pipeline_prefill_step(
+                    prepared, new_requests, owners=ledger.owners,
+                )
+                max_in_flight = self._prefill_pipeline_depth() if can_pipeline else 1
+                if not can_pipeline or getattr(self.resources, "_step", None) is not None:
+                    self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
+                else:
+                    self._prefill_cond.wait_for(
+                        lambda: (
+                            self._in_flight_prefills < max_in_flight
+                            and prepared.buffer_slot not in self._in_flight_prefill_slots
+                            and getattr(self.resources, "_step", None) is None
+                        )
+                    )
                 if self.failed or self.closed:
                     raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
                 if prepared.buffer_slot in self._in_flight_prefill_slots:
                     raise RuntimeError(
                         f"V4.1 prefill buffer_slot {prepared.buffer_slot} is already in flight"
                     )
-                self._flush_deferred_resets_locked()
+                if not self._in_flight_prefills:
+                    self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 new_requests = tuple(
                     item[0] for item in prepared.requests if item[0] not in ledger.owners
                 )
+                if new_requests and self._in_flight_prefills:
+                    self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
+                    if self.failed or self.closed:
+                        raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
+                    can_pipeline = False
+                    max_in_flight = 1
+                    self._flush_deferred_resets_locked()
+                    ledger = self._request_ledger()
+                    new_requests = tuple(
+                        item[0] for item in prepared.requests if item[0] not in ledger.owners
+                    )
                 step = ledger.begin_prefill(
                     prepared.requests,
                     prefix_cache_hits=dict(prepared.prefix_hits),
                     sampling_params={},
+                    max_in_flight=max_in_flight,
                 )
+                reset_failed = False
                 try:
                     for key in new_requests:
-                        self._reset_request(key, ledger.owners[key])
+                        try:
+                            self._reset_request(key, ledger.owners[key])
+                        except BaseException:
+                            reset_failed = True
+                            raise
                     pre_staged = self._prefill_slots_match(step, prepared)
+                    begin_kwargs = {
+                        "prefill_slot": prepared.buffer_slot,
+                        "pre_staged": pre_staged,
+                    }
+                    if can_pipeline:
+                        begin_kwargs["allow_pipelined_prefill"] = True
+                    if pre_staged and prepared.engram_commits is not None:
+                        begin_kwargs["engram_commits"] = prepared.engram_commits
                     self.resources.begin_step(
-                        prepared.embeddings, step,
-                        prefill_slot=prepared.buffer_slot,
-                        pre_staged=pre_staged,
+                        prepared.embeddings, step, **begin_kwargs,
                     )
-                    handle = self.resources.submit_prefill_fwd(step, buffer_slot=prepared.buffer_slot)
                 except BaseException as exc:
-                    self.resources.clear_active_step()
-                    self.failed = True
-                    self.resources.failed = True
+                    self._clear_prefill_active_step(prepared.buffer_slot)
+                    if reset_failed or isinstance(exc, ExecutorFatalError):
+                        getattr(self, "_engram_preview_tails", {}).clear()
+                        failure_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                        self._prefill_dispatch_seq = failure_seq
+                        self._mark_prefill_failure_locked(failure_seq)
+                        try:
+                            ledger.abort(
+                                step,
+                                self._reset_request,
+                                defer_reset=True,
+                            )
+                        except Exception:
+                            ledger.poisoned = True
+                        if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                            raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                        raise
+                    preview_tails = getattr(self, "_engram_preview_tails", None)
+                    if preview_tails is not None:
+                        for req in step.requests:
+                            preview_tails.pop(req.request_id, None)
                     try:
-                        ledger.abort(step, self._reset_request)
+                        ledger.cancel_unsubmitted(step, new_requests=new_requests)
                     except Exception:
+                        getattr(self, "_engram_preview_tails", {}).clear()
+                        failure_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                        self._prefill_dispatch_seq = failure_seq
+                        self._mark_prefill_failure_locked(failure_seq)
                         ledger.poisoned = True
-                    if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
-                        raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                        raise ExecutorFatalError(
+                            f"V4.1 prefill pre-submit rollback failed: {exc}"
+                        ) from exc
                     raise
+                dispatch_seq = getattr(self, "_prefill_dispatch_seq", 0) + 1
+                self._prefill_dispatch_seq = dispatch_seq
                 self._in_flight_prefill_slots.add(prepared.buffer_slot)
                 self._in_flight_prefills += 1
+            try:
+                handle = self.resources.submit_prefill_fwd(step, buffer_slot=prepared.buffer_slot)
+            except BaseException as exc:
+                with self._prefill_cond:
+                    try:
+                        self._in_flight_prefill_slots.discard(prepared.buffer_slot)
+                        self._in_flight_prefills -= 1
+                        self._clear_prefill_active_step(prepared.buffer_slot)
+                        getattr(self, "_engram_preview_tails", {}).clear()
+                        self._mark_prefill_failure_locked(dispatch_seq)
+                        try:
+                            ledger.abort(
+                                step,
+                                self._reset_request,
+                                defer_reset=bool(self._in_flight_prefills),
+                            )
+                        except Exception:
+                            ledger.poisoned = True
+                    finally:
+                        self._prefill_cond.notify_all()
+                if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
+                    raise ExecutorFatalError(f"V4.1 prefill dispatch failed: {exc}") from exc
+                raise
             return V41PendingPrefill(
                 prepared=prepared,
                 step=step,
                 handle=handle,
                 model_id=getattr(getattr(model, "config", None), "model_id", None),
-                wait_for_scratch=self._wait_for_in_flight_prefills,
+                wait_for_scratch=None if can_pipeline else self._wait_for_in_flight_prefills,
+                dispatch_seq=dispatch_seq,
             )
+
+    def _clear_prefill_active_step(self, buffer_slot: int) -> None:
+        if self.resources is None:
+            return
+        clear_fn = self.resources.clear_active_step
+        try:
+            clear_fn(prefill_slot=buffer_slot)
+        except TypeError:
+            clear_fn()
 
     def reclaim_prepared_prefill(self, pending: V41PendingPrefill) -> PrefillResult:
         """Wait for an in-flight V4.1 prefill handle and commit its ledger progress."""
@@ -948,21 +1180,25 @@ class V41ModelRunner:
                 result_error = exc
             with self._prefill_cond:
                 try:
-                    if self.resources is not None:
-                        self.resources.clear_active_step()
+                    self._clear_prefill_active_step(prepared.buffer_slot)
                     if result_error is not None:
                         raise result_error
-                    if self.failed or self.resources is None or self.resources.failed:
+                    if self._prefill_failed_before_reclaim_locked(pending.dispatch_seq):
                         raise RuntimeError("V4.1 runner failed before prefill reclaim")
                     self.ledger.commit(pending.step)
                     return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
                 except BaseException as exc:
-                    self.failed = True
-                    if self.resources is not None:
-                        self.resources.failed = True
+                    getattr(self, "_engram_preview_tails", {}).clear()
+                    self._mark_prefill_failure_locked(
+                        pending.dispatch_seq if pending.dispatch_seq > 0 else None,
+                    )
                     if self.ledger is not None:
                         try:
-                            self.ledger.abort(pending.step, self._reset_request)
+                            self.ledger.abort(
+                                pending.step,
+                                self._reset_request,
+                                defer_reset=(self._in_flight_prefills > 1),
+                            )
                         except Exception:
                             self.ledger.poisoned = True
                     if isinstance(exc, Exception) and not isinstance(exc, ExecutorFatalError):
@@ -1176,6 +1412,10 @@ class V41ModelRunner:
             if self.ledger is None:
                 return
             live_targets = [rid for rid in dict.fromkeys(request_ids) if rid in self.ledger.owners]
+            preview_tails = getattr(self, "_engram_preview_tails", None)
+            if preview_tails is not None:
+                for rid in request_ids:
+                    preview_tails.pop(rid, None)
             if not live_targets:
                 if self._in_flight_decodes == 0:
                     self._flush_deferred_resets_locked()
@@ -1310,6 +1550,26 @@ class V41ModelRunner:
         )
         return tuple(rebased_requests), MappingProxyType(rebased_drafts)
 
+    def _prepare_dspark_decode_accepts_owner_states(self, prepare_fn) -> bool:
+        """Check once per callable whether ``prepare_dspark_decode`` accepts snapshot args."""
+        cache = getattr(self, "_prepare_dspark_sig_cache", None)
+        if cache is None:
+            cache = {}
+            self._prepare_dspark_sig_cache = cache
+        key = getattr(prepare_fn, "__func__", prepare_fn)
+        accepted = cache.get(key)
+        if accepted is None:
+            try:
+                params = inspect.signature(prepare_fn).parameters
+                accepted = (
+                    ("owner_states" in params and "max_seq_len" in params)
+                    or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                )
+            except (TypeError, ValueError):
+                accepted = False
+            cache[key] = accepted
+        return accepted
+
     def _record_committed_upper_bounds(
         self, step: ForwardStep, accepted_counts: Sequence[int], prev_lengths: Mapping[str, int],
     ) -> None:
@@ -1353,9 +1613,17 @@ class V41ModelRunner:
                 committed_bounds = getattr(self, "_committed_upper_bounds", {})
                 ends = []
                 previous_pages = []
+                owner_states = {}
+                max_seq_len = ledger.max_seq_len
                 for key, _, start, _, _ in raw_requests:
                     owner = self._dspark_decode_owner(ledger, key)
                     previous_pages.append(owner.pages)
+                    owner_states[key] = (
+                        owner.slot,
+                        owner.generation,
+                        owner.length,
+                        owner.anchor_token,
+                    )
                     max_advance = ledger._in_flight_max_advance(key)
                     upper_bound = max(
                         owner.length + max_advance,
@@ -1365,34 +1633,42 @@ class V41ModelRunner:
                         predecessor_upper_bounds[key] = upper_bound
                     min_anchor = owner.length + ledger._in_flight_min_advance(key)
                     count = (DSPARK_SPECULATIVE_TOKENS
-                             if min_anchor + DSPARK_SPECULATIVE_TOKENS < ledger.max_seq_len else 0)
+                             if min_anchor + DSPARK_SPECULATIVE_TOKENS < max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
-                    ends.append(min(ledger.max_seq_len, start + 1 + count))
-                validated_pages = validate_page_tables(
-                    batch.block_ids_by_group, batch.cache_partitions,
-                    ends,
-                    self.bindings.cache_groups,
-                    defer_ownership=True,
-                    previous_pages=previous_pages,
-                )
-                requests = tuple(
-                    (key, partition, start, token, pages)
-                    for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages)
-                )
-                ranks, rows, bound_args = self.resources.prepare_dspark_decode(
+                    ends.append(min(max_seq_len, start + 1 + count))
+            validated_pages = validate_page_tables(
+                batch.block_ids_by_group, batch.cache_partitions,
+                ends,
+                self.bindings.cache_groups,
+                defer_ownership=True,
+                previous_pages=previous_pages,
+            )
+            requests = tuple(
+                (key, partition, start, token, pages)
+                for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages)
+            )
+            prepare_fn = self.resources.prepare_dspark_decode
+            if self._prepare_dspark_decode_accepts_owner_states(prepare_fn):
+                ranks, rows, bound_args = prepare_fn(
                     model=model, batch=batch, buffer_slot=buffer_slot, async_mode=True,
+                    owner_states=owner_states, max_seq_len=max_seq_len,
                 )
-                return V41PreparedDecode(
-                    buffer_slot=buffer_slot,
-                    request_ids=tuple(batch.request_ids),
-                    requests=requests,
-                    planned_drafts=MappingProxyType(planned_drafts),
-                    request_ranks=ranks,
-                    request_rows=rows,
-                    bound_args=bound_args,
-                    optimistic=True,
-                    predecessor_upper_bounds=MappingProxyType(predecessor_upper_bounds),
-                )
+            else:
+                with self._lock:
+                    ranks, rows, bound_args = prepare_fn(
+                        model=model, batch=batch, buffer_slot=buffer_slot, async_mode=True,
+                    )
+            return V41PreparedDecode(
+                buffer_slot=buffer_slot,
+                request_ids=tuple(batch.request_ids),
+                requests=requests,
+                planned_drafts=MappingProxyType(planned_drafts),
+                request_ranks=ranks,
+                request_rows=rows,
+                bound_args=bound_args,
+                optimistic=True,
+                predecessor_upper_bounds=MappingProxyType(predecessor_upper_bounds),
+            )
 
     def dispatch_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> V41PendingDecode:
         """Submit a prepared V4.1 DSpark decode step asynchronously without blocking."""

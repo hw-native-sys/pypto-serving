@@ -20,6 +20,7 @@ from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir
 from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3PyptoExecutor
 from pypto_serving.model.deepseek_v41_a3.npu_runner import (
     _compressed_slots,
+    _prefill_window_indices,
     _select_decode_capacity,
     _window_slots_and_indices,
 )
@@ -80,6 +81,28 @@ def _options(
         eplb=None,
         max_requests_explicit=True,
     )
+
+
+def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
+    from dataclasses import replace
+    from pypto_serving.pd.adapter import select_adapter
+    from pypto_serving.serving.engine.async_engine import EngineConfig
+
+    options = _options(pd_role="prefill", max_batch_size=32, max_num_batched_tokens=8192,
+                       long_prefill_token_threshold=8192, enable_prefix_caching=True)
+    cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
+    settings = select_adapter(cfg.executor_cls).prefill_options
+    with caplog.at_level("INFO"):
+        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), dict(aligned_replay=True))
+    assert "binding_limit=16 prefer_hbm=True aligned_replay=True" in caplog.text
+    assert not settings(replace(engine, max_num_running_reqs=8))[0]
+    assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
+    for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
+                replace(engine, runtime_config=replace(cfg.runtime, kv_offload_bytes=1024)),
+                replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
+                replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
+        assert settings(opt) == ({}, {})
 
 
 def test_select_model_a3_raises_default_token_budget():
@@ -387,6 +410,22 @@ def test_host_engram_commit_tokens_does_not_rehash_accepted_tokens():
     engram._compute_hashes = fail_rehash
     engram.commit_tokens((4, 5), start_pos=3, request_id="req")
     assert list(engram._history_storage["req"]) == [1, 2, 3, 4, 5]
+
+
+def test_host_engram_long_prompt_is_private_validated_and_rewindable():
+    engram = object.__new__(HostEngram)
+    engram.token_map = torch.arange(257, dtype=torch.int64) % 17
+    engram._history_storage = {}
+    prompt = tuple(range(257))
+    engram.commit_tokens(prompt, request_id="a")
+    engram.commit_tokens(prompt, request_id="b")
+    for bad in (-1, 257, 2.5):
+        with pytest.raises(ValueError):
+            engram.commit_tokens((*prompt[:-1], bad), request_id="a")
+    assert list(engram._history_storage["a"]) == engram.token_map.tolist()
+    engram.commit_tokens([33, 34], start_pos=127, request_id="a")
+    assert list(engram._history_storage["a"]) == engram.token_map[:127].tolist() + [16, 0]
+    assert list(engram._history_storage["b"]) == engram.token_map.tolist()
 
 
 def test_a3_vectorized_page_metadata_matches_ring_contract():
@@ -995,6 +1034,41 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
         release=Mock(),
     )
     return runner
+
+
+def test_contiguous_prefill_indexing_preserves_causal_rows_across_owners():
+    positions = list(range(129)) + list(range(384, 640))
+    tables = [(7, 1), (4, 11, 2)]
+    expected = _window_slots_and_indices(positions, [0] * 129 + [1] * 256, tables)
+    actual = _prefill_window_indices(positions, [129, len(positions)], tables)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="allocation"):
+        _prefill_window_indices([128], [1], [(-1, 3)])
+
+
+@pytest.mark.parametrize("tail", [1, 127, 128, 129])
+def test_pd_prefill_projects_all_and_only_chunks_intersecting_draft_tail(tail):
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillBatch
+
+    runner = _make_lightweight_prefill_runner()
+    runner.extension = SimpleNamespace(aligned_replay=True)
+    length = 512 + tail
+    tables = dict(window=(2, 0, 1), c1a=tuple(range(6)), c2a=(1, 2, 3))
+    projected = set()
+    for index, (start, count) in enumerate(((0, 256), (256, 256), (512, tail))):
+        batch = PrefillBatch(request_ids=["r"], token_ids=torch.arange(count), input_embeddings=None,
+                             seq_lens=[start + count], chunk_starts=[start], chunk_lens=[count],
+                             chunk_offsets=[0], prompt_lens=[length], block_ids=[],
+                             block_ids_by_group=[tables], cache_partitions=[0])
+        prepared = runner.prepare_prefill(batch, buffer_slot=index % 2)
+        assert bool(prepared.tap_plans) == (start + count > length - 128)
+        if prepared.tap_plans:
+            projected.update(prepared.tap_plans[0][-1])
+        else:
+            assert runner._prefill_host_slots[index % 2]["tap_row_indices"].eq(-1).all()
+    assert set(range(length - 128, length)) <= projected
 
 
 def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
@@ -1861,7 +1935,8 @@ def test_resident_weights_upload_all_broadcasts_shared_once():
     assert sorted(w for w, ptr in copied if ptr >= 200) == list(range(16))
 
 
-def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
+@pytest.mark.parametrize("aligned_replay,remaining", [(False, 4), (True, 512), (True, 4)])
+def test_prefix_partial_checkpoint_fallback_and_incremental_replay(aligned_replay, remaining):
     import threading
     from collections import OrderedDict
     from types import SimpleNamespace
@@ -1956,13 +2031,20 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
     orig_prepare = runner.prepare_prefill
 
     def spy_prepare(batch, *, buffer_slot):
+        prepared = orig_prepare(batch, buffer_slot=buffer_slot)
         if buffer_slot == 2:
             replayed_ranges.append((batch.chunk_starts[0], batch.seq_lens[0]))
-        return orig_prepare(batch, buffer_slot=buffer_slot)
+            if aligned_replay:
+                bufs = runner._prefill_host_slots[buffer_slot]
+                for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
+                    assert bufs[key].eq(-1).all()
+                assert bufs["window_slots"][0, 0, 0] >= 0
+        return prepared
 
     runner.prepare_prefill = spy_prepare
     runner.worker = SimpleNamespace(submit=fake_submit)
     runner.extension = SimpleNamespace(
+        aligned_replay=aligned_replay,
         restore_prefix_partial=lambda rid, dp, slot, toks, tbl: 1024,
         save_prefix_checkpoint=lambda dp, slot, tbl, end: saved_ckpts.append((dp, slot, end)),
         publish=lambda batch: None,
@@ -1978,7 +2060,8 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
         chunk_starts=[1536],
         chunk_lens=[4],
         chunk_offsets=[0],
-        prompt_lens=[1540],
+        prompt_lens=[1536 + remaining],
+        prefix_cache_hit_tokens=[1792 if remaining >= 512 else 1536],
         block_ids=[],
         block_ids_by_group=[small_tables],
         cache_partitions=[0],
@@ -1986,7 +2069,14 @@ def test_prefix_partial_checkpoint_fallback_and_incremental_replay():
     )
     prepared = runner.prepare_prefill(batch, buffer_slot=0)
     pending = runner.dispatch_prepared_prefill(batch, prepared)
-    assert replayed_ranges == [(1024, 1536)]
+    expected = [(1024, 1536)]
+    if aligned_replay and remaining < 512:
+        expected.insert(0, (0, 1024))
+    assert replayed_ranges == expected
+    outer = runner._prefill_host_slots[0]
+    shared = aligned_replay and remaining >= 512
+    assert outer["c1a_compressed_slots"][0, 1].item() == (-1 if shared else 1537)
+    assert outer["c2a_compressed_slots"][0, 1].item() == (-1 if shared else 768)
     assert saved_ckpts == [(0, 0, 1536)]
     assert runner._requests["req_t2"].committed == 1536
     assert pending.buffer_slot == 0

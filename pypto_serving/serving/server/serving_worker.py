@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import multiprocessing as mp
 import os
@@ -332,19 +333,106 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        if async_enabled and executor is not None and (
-            executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
+        # On CPython 3.10-3.13 keep young collections enabled. A full scan
+        # stops all three worker threads, including output reclaim. Raise the
+        # gen2 threshold to a high safety cap rather than infinity so continuous
+        # traffic with no idle window still bounds cyclic-garbage growth.
+        thresholds = gc.get_threshold()
+        self._idle_gc_threshold = None
+        if (
+            gc.isenabled()
+            and thresholds[0]
+            and thresholds[1]
+            and thresholds[2]
+            and sys.version_info < (3, 14)
         ):
-            self._pipelined_busy_loop()
-        else:
-            self._serial_busy_loop()
+            self._idle_gc_threshold = thresholds[2]
+            busy_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2000))
+            gc.set_threshold(thresholds[0], thresholds[1], busy_gen2)
+        try:
+            if async_enabled and executor is not None and (
+                executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
+            ):
+                self._pipelined_busy_loop()
+            else:
+                self._serial_busy_loop()
+        finally:
+            if self._idle_gc_threshold is not None:
+                gc.set_threshold(*thresholds)
         logger.info("Worker exiting")
+
+    def _worker_is_idle(self) -> bool:
+        if getattr(self, "_req_cache", None):
+            return False
+        cond = getattr(self, "_pending_decode_condition", None)
+        if cond is None:
+            return True
+        with cond:
+            return not (
+                getattr(self, "_pending_decode_request_counts", None)
+                or getattr(self, "_pending_prefill_request_counts", None)
+            )
+
+    def _next_command(self) -> bytes:
+        threshold = getattr(self, "_idle_gc_threshold", None)
+        if threshold is None:
+            return self.input_queue.get()
+        # A quiet queue alone can also mean a long prefill is in flight.
+        while True:
+            try:
+                return self.input_queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._worker_is_idle():
+                    if gc.isenabled() and gc.get_count()[2] > threshold:
+                        gc.collect(2)
+                    return self.input_queue.get()
+
+    def _resolve_step_page_tables(self, cmd: StepCommand) -> None:
+        """Reconstruct full grouped page tables from FIFO IPC deltas.
+
+        Unchanged groups reuse the exact cached immutable tuple so downstream
+        validators and staging tables hit O(1) identity fast paths.
+        """
+        tables = getattr(self, "_req_page_tables", None)
+        if tables is None:
+            tables = {}
+            self._req_page_tables = tables
+        for request_id in cmd.finished_request_ids:
+            tables.pop(request_id, None)
+        for new_request in cmd.new_requests:
+            tables.pop(new_request.request_id, None)
+        for item in (*cmd.prefill_requests, *cmd.decode_requests):
+            full_groups = item.block_ids_by_group
+            delta_groups = item.block_ids_delta_by_group
+            if not full_groups and not delta_groups:
+                continue
+            req_tables = tables.setdefault(item.request_id, {})
+            resolved = {}
+            for name, full_ids in full_groups.items():
+                lst = list(full_ids)
+                tup = tuple(lst)
+                req_tables[name] = (lst, tup)
+                resolved[name] = tup
+            for name, delta in delta_groups.items():
+                entry = req_tables.get(name)
+                if entry is None:
+                    raise RuntimeError(
+                        f"Missing cached page table for request {item.request_id!r} group {name!r}"
+                    )
+                lst, tup = entry
+                if delta:
+                    lst.extend(delta)
+                    tup = tuple(lst)
+                    req_tables[name] = (lst, tup)
+                resolved[name] = tup
+            item.block_ids_by_group = resolved
+            item.block_ids_delta_by_group = {}
 
     def _serial_busy_loop(self) -> None:
         """Original one-command-at-a-time worker path."""
         while True:
             try:
-                raw: bytes = self.input_queue.get()
+                raw: bytes = self._next_command()
             except Exception:
                 break
 
@@ -381,6 +469,7 @@ class WorkerProcess:
                     new_tokens={}, error=self._executor_fatal_error, step_id=cmd.step_id, executor_fatal=True,
                 )))
                 continue
+            self._resolve_step_page_tables(cmd)
             self._handle_step_command(cmd)
 
     def _pipelined_busy_loop(self) -> None:
@@ -414,7 +503,7 @@ class WorkerProcess:
         try:
             while True:
                 try:
-                    raw: bytes = self.input_queue.get()
+                    raw: bytes = self._next_command()
                 except Exception:
                     work_queue.put((ShutdownCommand(), None, {}))
                     break
@@ -435,9 +524,21 @@ class WorkerProcess:
                 release_cache_entries: dict[str, object] = {}
                 if isinstance(cmd, StepCommand):
                     if cmd.new_requests:
-                        barrier = _RegistrationBarrier(completed=threading.Event())
-                        work_queue.put((barrier, None, {}))
-                        barrier.completed.wait()
+                        # Only drain in-flight device/output lanes when a
+                        # registration reuses an ID that is currently cached or
+                        # still in flight; brand-new IDs cannot race with prior
+                        # consumers.
+                        with self._pending_decode_condition:
+                            needs_barrier = any(
+                                new_request.request_id in self._req_cache
+                                or new_request.request_id in self._pending_decode_request_counts
+                                or new_request.request_id in self._pending_prefill_request_counts
+                                for new_request in cmd.new_requests
+                            )
+                        if needs_barrier:
+                            barrier = _RegistrationBarrier(completed=threading.Event())
+                            work_queue.put((barrier, None, {}))
+                            barrier.completed.wait()
                     # Snapshot the entries this command intends to release before
                     # publishing newer registrations. Lifecycle release remains
                     # on the FIFO device lane; the snapshots prevent it from
@@ -449,6 +550,7 @@ class WorkerProcess:
                     for new_request in cmd.new_requests:
                         getattr(self, "_accepted_output_lengths", {}).pop(new_request.request_id, None)
                         self._req_cache[new_request.request_id] = new_request
+                    self._resolve_step_page_tables(cmd)
                 owned_slot = None
                 if (
                     isinstance(cmd, StepCommand)
@@ -1373,6 +1475,13 @@ class WorkerProcess:
             pending = deferred
         return chunks
 
+    @staticmethod
+    def _cached_prompt_length(cached) -> int:
+        prompt_length = getattr(cached, "prompt_length", None)
+        if prompt_length is not None:
+            return prompt_length
+        return len(cached.prompt_token_ids)
+
     def _make_prefill_batch(self, scheduled: list[PrefillRequest], runtime_model) -> PrefillBatch:
         device = runtime_model.runtime.device
         embedding_lookup = None
@@ -1382,7 +1491,7 @@ class WorkerProcess:
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
             seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
-            prompt_lens=[len(self._req_cache[pr.request_id].prompt_token_ids) for pr in scheduled],
+            prompt_lens=[self._cached_prompt_length(self._req_cache[pr.request_id]) for pr in scheduled],
             prefix_cache_hit_tokens=[pr.prefix_cache_hit_tokens for pr in scheduled],
             chunk_starts=[pr.num_computed_tokens for pr in scheduled],
             device=device, embedding_lookup=embedding_lookup,
@@ -1465,9 +1574,9 @@ class WorkerProcess:
             completed_sampling_params: list[SamplingParams] = []
             for i, pr in enumerate(scheduled):
                 cached = self._req_cache[pr.request_id]
-                # num_prompt_tokens is len(prompt_token_ids), which we have in cache.
+                # prompt_length is the authoritative prefill length cached on registration.
                 will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
-                if will_be_computed >= len(cached.prompt_token_ids):
+                if will_be_computed >= self._cached_prompt_length(cached):
                     logits = (
                         prefill_result.logits[i]
                         if prefill_result.logits is not None and prefill_result.logits.dim() > 1
@@ -1985,6 +2094,11 @@ def _worker_entry(
             cache_capacity[async_cap_index] = (
                 1 if bool(getattr(worker.executor, "supports_async_decode_prepare", False)) else 0
             )
+        prefix_cap_index = 2 + len(groups)
+        if len(cache_capacity) > prefix_cap_index:
+            cache_capacity[prefix_cap_index] = (
+                1 if bool(getattr(worker.executor, "requires_prefill_prefix_tokens", False)) else 0
+            )
         # Model weights, compiled kernels and KV-cache objects are now resident.
         # Freeze them so the GC won't rescan them during decode (avoids
         # multi-ms gen2 pauses landing mid-step). Must happen in this process:
@@ -2023,7 +2137,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
-    cache_capacity = ctx.Array("q", 2 + len(config.resolve_runtime_config().kv_cache_groups))
+    cache_capacity = ctx.Array("q", 3 + len(config.resolve_runtime_config().kv_cache_groups))
 
     process = ctx.Process(
         target=_worker_entry,

@@ -835,22 +835,26 @@ def _routed_projection_reservation(loader, layer_id, rank, ep_size, name):
 
 def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_only,
                         include_moe=True, loaders=None, parallel_experts=False, executor=None,
-                        stack_ranks=True):
+                        stack_ranks=True, ranks=None):
     if type(max_bundle_bytes) is not int or max_bundle_bytes <= 0:
         raise ValueError("max_bundle_bytes must be positive")
     attention, moe = [], []
     shared_bundles = {}
     held_bytes = 0
     routed_retained_bytes = 0
+    if ranks is None:
+        ranks = range(topology.world)
     if loaders is None:
         loaders = tuple(V41WeightLoader(
             model_dir, tp_size=topology.tp, tp_rank=rank % topology.tp,
             ep_size=topology.world, ep_rank=rank, max_load_bytes=512 << 20,
-        ) for rank in range(topology.world))
-    if len(loaders) != topology.world:
-        raise ValueError("one V4.1 weight loader is required per EP rank")
+        ) for rank in ranks)
+    if len(loaders) != len(ranks):
+        raise ValueError("one V4.1 weight loader is required per selected EP rank")
+    # A worker's only loader can own a nonzero physical EP rank.
+    ranked_loaders = tuple(zip(ranks, loaders))
     model_path = Path(model_dir).resolve()
-    for rank, loader in enumerate(loaders):
+    for rank, loader in ranked_loaders:
         if (loader.model_dir != model_path or loader.tp_size != topology.tp
                 or loader.tp_rank != rank % topology.tp or loader.ep_size != topology.world
                 or loader.ep_rank != rank):
@@ -866,11 +870,11 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
     routed_futures = None
     local_pool = None
     if parallel_experts:
-        routed = [({}, 0) for _ in range(topology.world)]
-        jobs = tuple((loaders[rank], layer_id, rank, topology.world, name,
+        routed = {rank: ({}, 0) for rank in ranks}
+        jobs = tuple((loader, layer_id, rank, topology.world, name,
                       _routed_projection_reservation(
-                          loaders[rank], layer_id, rank, topology.world, name))
-                     for rank in range(topology.world) for name in ("w1", "w2", "w3"))
+                          loader, layer_id, rank, topology.world, name))
+                     for rank, loader in ranked_loaders for name in ("w1", "w2", "w3"))
         budget = _ByteBudget(max_bundle_bytes)
         routed_retained_bytes = sum(job[-1] // 3 for job in jobs)
 
@@ -884,11 +888,11 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
 
         active_pool = executor
         if active_pool is None:
-            local_pool = ThreadPoolExecutor(max_workers=min(12, topology.world * 3))
+            local_pool = ThreadPoolExecutor(max_workers=min(12, len(jobs)))
             active_pool = local_pool
         routed_futures = [active_pool.submit(load_routed, job) for job in jobs]
     try:
-        for rank, loader in enumerate(loaders):
+        for rank, loader in ranked_loaders:
             prefix = f"layers.{layer_id}."
             a, m = {}, {}
             with loader.store.slice_session() as session:
@@ -963,7 +967,7 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
                 fields["routed_" + name] = weight
                 fields["routed_" + name + "_scale"] = scale
                 routed[rank] = fields, prior + held
-            for rank, m in enumerate(moe):
+            for rank, m in zip(ranks, moe, strict=True):
                 packed, _retained = routed[rank]
                 for name in ("w1", "w2", "w3"):
                     m["routed_" + name] = packed["routed_" + name]
@@ -979,6 +983,12 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
                     pass
         if local_pool is not None:
             local_pool.shutdown(wait=True)
+    if len(ranks) == 1 and topology.world > 1:
+        # A single physical rank needs the rank axis but no second copy of its weights.
+        def local_row(row):
+            return {name: value.contiguous().unsqueeze(0) for name, value in row.items()}
+
+        return local_row(attention[0]), local_row(moe[0]) if moe else {}
     return ({name: _pack_rank_values([r[name] for r in attention], stack_ranks=stack_ranks) for name in attention[0]},
             {name: _pack_rank_values([r[name] for r in moe], stack_ranks=stack_ranks) for name in moe[0]} if moe else {})
 
@@ -1090,13 +1100,21 @@ def bind_decode_layer_weights(layer, attention, moe, *, kv_sources, index_source
 
 
 def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
-                              parallel_experts=False, native_moe=False, stack_ranks=True):
-    """Yield one layer at a time in checkpoint order for bounded staging."""
+                              parallel_experts=False, native_moe=False, stack_ranks=True, ep_rank=None):
+    """Yield one layer at a time in checkpoint order for bounded staging.
+
+    By default each slice contains every EP rank. With ep_rank, load only
+    that physical rank's experts and keep a size-one leading rank axis.
+    The checkpoint index must still list the experts for every rank.
+    """
     raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     layers = plan_layers(raw)
     if (len(layers) != 40 or topology.tp != 1
             or topology.dp not in (4, 8) or topology.world != topology.dp):
         raise ValueError("V4.1 requires the 40-layer TP1/DP4/EP4 or TP1/DP8/EP8 schedule")
+    if ep_rank is not None and (type(ep_rank) is not int or not 0 <= ep_rank < topology.world):
+        raise ValueError(f"EP rank must be in [0, {topology.world})")
+    ranks = range(topology.world) if ep_rank is None else (ep_rank,)
     text = raw["text_config"]
     kv_sources = tuple(text["kv_source_layer_ids"])
     index_sources = tuple(text["index_source_layer_ids"])
@@ -1107,13 +1125,13 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
         model_dir, tp_size=topology.tp, tp_rank=rank % topology.tp,
         ep_size=topology.world, ep_rank=rank, max_load_bytes=512 << 20,
         native_moe=native_moe,
-    ) for rank in range(topology.world))
-    pool = ThreadPoolExecutor(max_workers=min(12, topology.world * 3)) if parallel_experts else None
+    ) for rank in ranks)
+    pool = ThreadPoolExecutor(max_workers=min(12, len(ranks) * 3)) if parallel_experts else None
     try:
         for layer in layers:
-            attention, moe = load_prefill_layer_weights(
-                model_dir, layer.layer_id, topology, max_bundle_bytes=max_bundle_bytes,
-                loaders=loaders, parallel_experts=parallel_experts, executor=pool,
+            attention, moe = _load_layer_weights(
+                model_dir, layer.layer_id, topology, max_bundle_bytes, swa_only=False,
+                loaders=loaders, parallel_experts=parallel_experts, executor=pool, ranks=ranks,
                 stack_ranks=stack_ranks,
             )
             slices = bind_decode_layer_weights(
@@ -1132,9 +1150,9 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
     index_dim = text["index_head_dim"]
     for slot in range(len(kv_sources), len(index_sources)):
         yield DecodeWeightSlice("index_wk", slot,
-                                torch.zeros((topology.world, head_dim, index_dim), dtype=torch.bfloat16))
+                                torch.zeros((len(ranks), head_dim, index_dim), dtype=torch.bfloat16))
         yield DecodeWeightSlice("index_norm_weight", slot,
-                                torch.zeros((topology.world, index_dim), dtype=torch.bfloat16))
+                                torch.zeros((len(ranks), index_dim), dtype=torch.bfloat16))
 
 
 # decode_weight_resources

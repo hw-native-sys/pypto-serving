@@ -1676,3 +1676,371 @@ def test_v41_stage_full_stage1_matches_stage0_without_duplicate_main_plan_builds
     meta_bounded.stage_full(step, None)
     assert torch.equal(meta_bounded._main_slots_view[:, 1], meta_bounded._main_slots_view[:, 0])
     assert torch.equal(meta_bounded._main_map_view[:, 1], meta_bounded._main_map_view[:, 0])
+
+
+def _make_depth2_prefill_runner(*, max_requests: int = 2):
+    from types import SimpleNamespace
+    from pypto_serving.config.types import PrefillResult
+    from pypto_serving.model.deepseek_v41.metadata import PrefillMetadataResources
+    from pypto_serving.model.deepseek_v41.npu_runner import CompositeBindings, V41ModelRunner
+    from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology(tp=1, dp=4, local_capacity=16)
+    cos = torch.zeros((64, 32), dtype=torch.float32)
+    sin = torch.zeros((64, 32), dtype=torch.float32)
+    hosts = tuple(
+        PrefillMetadataResources(
+            topo, max_seq_len=64, max_requests=max_requests, window_pages=16, c2a_pages=16, c1a_pages=16,
+            rope_tables=(cos, sin), compressed_rope_tables=(cos, sin), full_hidden_size=8,
+            allocate_rope_tables=False,
+        )
+        for _ in range(2)
+    )
+    handles: list[object] = []
+    submitted: list[tuple[int, object]] = []
+    reset_calls: list[str] = []
+    submit_hook: list[object] = [None]
+
+    class _FakeHandle:
+        def __init__(self):
+            self.error: BaseException | None = None
+            self.done = False
+
+        def result(self):
+            if self.error is not None:
+                raise self.error
+            self.done = True
+
+    class _FakePrefillSeg:
+        _uses_device_embedding = True
+
+        def __init__(self):
+            self.failed = False
+
+        def submit(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
+            hook = submit_hook[0]
+            if hook is not None:
+                hook(metadata, sampled_ids)
+            handle = _FakeHandle()
+            handles.append(handle)
+            slot = 0 if metadata is hosts[0] else 1
+            submitted.append((slot, sampled_ids))
+            return handle
+
+    resources = V41ResidentResources.__new__(V41ResidentResources)
+    resources.failed = False
+    resources.closed = False
+    resources._step = None
+    resources._active_prefill_steps = {}
+    resources._active_prefill_slot = 0
+    resources._output_rows = None
+    resources._group_counts = None
+    resources._prefill_binding = (None,)
+    resources._draft_slot_reset = None
+    resources.engram_host = None
+    resources.prefill_host = hosts[0]
+    resources.prefill_hosts = hosts
+    resources._prefill_fwd = _FakePrefillSeg()
+    resources._first_dispatches = set()
+    resources.final = SimpleNamespace(
+        device_logits=object(),
+        host=SimpleNamespace(
+            logits=torch.zeros((4, 8), dtype=torch.float32).share_memory_(),
+            logit_row_indices=torch.full((4, max_requests), -1, dtype=torch.int32).share_memory_(),
+            sampled_ids=torch.full((4, max_requests), -1, dtype=torch.int32).share_memory_(),
+        ),
+    )
+
+    cache_groups = _make_cache_groups(dp_size=4, max_seq_len=64, request_slots=max_requests)
+    bindings = CompositeBindings(
+        revision="test",
+        allocate=lambda *a, **kw: (resources, 16),
+        initialize=lambda emb, step, res: res.begin_step(emb, step),
+        prefill_backbone=lambda step, res: res.run_prefill_fwd(step),
+        decode_backbone=lambda inp, step, res: None,
+        output=lambda state, step, res: PrefillResult(
+            last_hidden=None, logits=torch.zeros((len(step.requests), 8), dtype=torch.float32),
+        ),
+        wait=lambda res: None,
+        close=lambda res: None,
+        reset_request=lambda res, key, owner: reset_calls.append(key),
+        cache_groups=cache_groups,
+        input_layout="tp_local_token",
+        output_layout="tp_local_token",
+    )
+    plan = SimpleNamespace(
+        placement=SimpleNamespace(tp_size=1, dp_size=4, ep_size=4),
+        weights=SimpleNamespace(config=SimpleNamespace(hidden_size=8, vocab_size=8)),
+        layers=(),
+    )
+    runtime = RuntimeConfig(
+        device="cpu", chip_runtime="host_build_graph", page_size=128, max_seq_len=64,
+        max_batch_size=4, max_num_batched_tokens=16, kv_cache_groups=cache_groups,
+    )
+    runner = V41ModelRunner(plan, bindings, device_ids=(0, 1, 2, 3), runtime=runtime)
+    runner.preflight()
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_id="v41", vocab_size=8, hidden_size=8, max_position_embeddings=64),
+        handle=None,
+    )
+    return runner, model, resources, handles, submitted, reset_calls, submit_hook
+
+
+def _make_prefill_chunk_batch(req_id: str, start: int, tokens: list[int], prompt_len: int, page: int):
+    from pypto_serving.config.types import PrefillBatch
+
+    pages = [{"window": [page], "c2a": [page], "c1a": [page]}]
+    return PrefillBatch(
+        request_ids=[req_id],
+        token_ids=torch.tensor(tokens, dtype=torch.int64),
+        seq_lens=[start + len(tokens)],
+        prompt_lens=[prompt_len],
+        chunk_starts=[start],
+        chunk_lens=[len(tokens)],
+        chunk_offsets=[0],
+        block_ids=[[page]],
+        block_ids_by_group=pages,
+        read_block_ids_by_group=[{}],
+        cache_partitions=[0],
+        input_embeddings=None,
+    )
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_v41_depth2_prefill_begin_step_failure_isolates_in_flight_ticket(monkeypatch, same_request):
+    from pypto_serving.config.types import ExecutorFatalError
+
+    monkeypatch.setenv("PYPTO_V41_PREFILL_PIPELINE_DEPTH", "2")
+    runner, model, resources, _handles, submitted, reset_calls, _submit_hook = (
+        _make_depth2_prefill_runner(max_requests=2)
+    )
+
+    # Seed initial chunks synchronously (start=0 is never pipelined).
+    init_r0 = _make_prefill_chunk_batch("r0", 0, [1, 2, 3, 4], prompt_len=16, page=0)
+    p_init0 = runner.prepare_prefill(model, init_r0, buffer_slot=0)
+    runner.reclaim_prepared_prefill(runner.dispatch_prepared_prefill(model, init_r0, p_init0))
+    assert runner.ledger.owners["r0"].length == 4
+
+    if not same_request:
+        init_r1 = _make_prefill_chunk_batch("r1", 0, [2, 3, 4, 5], prompt_len=16, page=1)
+        p_init1 = runner.prepare_prefill(model, init_r1, buffer_slot=0)
+        runner.reclaim_prepared_prefill(runner.dispatch_prepared_prefill(model, init_r1, p_init1))
+        assert runner.ledger.owners["r1"].length == 4
+    resets_before_overlap = list(reset_calls)
+
+    # Submit pipelined continuation ticket 1 in slot 0 and leave it in flight.
+    b1 = _make_prefill_chunk_batch("r0", 4, [5, 6, 7, 0], prompt_len=16, page=0)
+    p1 = runner.prepare_prefill(model, b1, buffer_slot=0)
+    pending1 = runner.dispatch_prepared_prefill(model, b1, p1)
+    assert pending1.wait_for_scratch is None
+    assert submitted[-1][0] == 0 and submitted[-1][1] is resources.prefill_hosts[0].fields["full_sampled_ids"]
+
+    # Prepare overlapping continuation ticket 2 in slot 1 and fail its begin_step() pre-submit.
+    req2 = "r0" if same_request else "r1"
+    start2 = 8 if same_request else 4
+    page2 = 0 if same_request else 1
+    b2 = _make_prefill_chunk_batch(req2, start2, [1, 3, 5, 7], prompt_len=16, page=page2)
+    p2 = runner.prepare_prefill(model, b2, buffer_slot=1)
+
+    orig_begin_step = resources.begin_step
+
+    def _failing_begin_step(*args, **kwargs):
+        if kwargs.get("prefill_slot") == 1:
+            raise ValueError("simulated host pre-submit failure")
+        return orig_begin_step(*args, **kwargs)
+
+    monkeypatch.setattr(resources, "begin_step", _failing_begin_step)
+    with pytest.raises(ValueError, match="simulated host pre-submit failure") as exc_info:
+        runner.dispatch_prepared_prefill(model, b2, p2)
+    assert not isinstance(exc_info.value, ExecutorFatalError)
+
+    # Ticket 2 pre-submit failure must not poison the runner, resources, or ledger,
+    # and must not issue any device reset while ticket 1 is in flight.
+    assert runner.failed is False
+    assert resources.failed is False
+    assert runner.ledger.poisoned is False
+    assert reset_calls == resets_before_overlap
+    assert 0 in resources._active_prefill_steps and 1 not in resources._active_prefill_steps
+    assert runner.ledger.in_flight == (pending1.step,)
+
+    # Ticket 1 still reclaims and commits cleanly.
+    runner.reclaim_prepared_prefill(pending1)
+    assert runner.ledger.owners["r0"].length == 8
+    assert runner.ledger.in_flight == ()
+
+    # After clearing the transient host error, ticket 2 can be dispatched and committed cleanly.
+    monkeypatch.setattr(resources, "begin_step", orig_begin_step)
+    pending2 = runner.dispatch_prepared_prefill(model, b2, p2)
+    runner.reclaim_prepared_prefill(pending2)
+    assert runner.ledger.owners[req2].length == start2 + 4
+    assert runner.failed is False
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_v41_depth2_prefill_submit_failure_preserves_prior_ticket_and_poisons_followup(
+    monkeypatch, same_request,
+):
+    from pypto_serving.config.types import ExecutorFatalError
+
+    monkeypatch.setenv("PYPTO_V41_PREFILL_PIPELINE_DEPTH", "2")
+    runner, model, resources, _handles, _submitted, reset_calls, submit_hook = (
+        _make_depth2_prefill_runner(max_requests=2)
+    )
+
+    init_r0 = _make_prefill_chunk_batch("r0", 0, [1, 2, 3, 4], prompt_len=16, page=0)
+    runner.reclaim_prepared_prefill(
+        runner.dispatch_prepared_prefill(model, init_r0, runner.prepare_prefill(model, init_r0, buffer_slot=0))
+    )
+    if not same_request:
+        init_r1 = _make_prefill_chunk_batch("r1", 0, [2, 3, 4, 5], prompt_len=16, page=1)
+        runner.reclaim_prepared_prefill(
+            runner.dispatch_prepared_prefill(
+                model, init_r1, runner.prepare_prefill(model, init_r1, buffer_slot=0),
+            )
+        )
+    resets_before_overlap = list(reset_calls)
+
+    # Submit ticket 1 in slot 0 and leave it running.
+    b1 = _make_prefill_chunk_batch("r0", 4, [5, 6, 7, 0], prompt_len=16, page=0)
+    pending1 = runner.dispatch_prepared_prefill(model, b1, runner.prepare_prefill(model, b1, buffer_slot=0))
+
+    # Ticket 2 fails during device submission (submit_prefill_fwd).
+    req2 = "r0" if same_request else "r1"
+    start2 = 8 if same_request else 4
+    page2 = 0 if same_request else 1
+    b2 = _make_prefill_chunk_batch(req2, start2, [1, 3, 5, 7], prompt_len=16, page=page2)
+    p2 = runner.prepare_prefill(model, b2, buffer_slot=1)
+
+    def _fail_slot1_submit(metadata, _sampled_ids):
+        if metadata is resources.prefill_hosts[1]:
+            raise RuntimeError("simulated device submit failure")
+
+    submit_hook[0] = _fail_slot1_submit
+    with pytest.raises(ExecutorFatalError, match="simulated device submit failure"):
+        runner.dispatch_prepared_prefill(model, b2, p2)
+
+    # Uncertain submission poisons future dispatches and avoids concurrent device reset.
+    assert runner.failed is True
+    assert resources.failed is True
+    assert runner.ledger.poisoned is True
+    assert reset_calls == resets_before_overlap
+    assert runner.ledger.in_flight == (pending1.step,)
+
+    # Already-submitted ticket 1 still reclaims and commits when its handle succeeds.
+    runner.reclaim_prepared_prefill(pending1)
+    assert runner.ledger.owners["r0"].length == 8
+    assert runner.ledger.in_flight == ()
+
+    # Subsequent work remains rejected because device state after ticket 2 is uncertain.
+    assert runner.failed is True
+    assert runner.ledger.poisoned is True
+    with pytest.raises(ExecutorFatalError, match="close the session"):
+        runner.dispatch_prepared_prefill(model, b2, p2)
+
+
+def test_v41_depth2_prefill_first_ticket_failure_rejects_second_ticket(monkeypatch):
+    from pypto_serving.config.types import ExecutorFatalError
+
+    monkeypatch.setenv("PYPTO_V41_PREFILL_PIPELINE_DEPTH", "2")
+    runner, model, _resources, handles, _submitted, reset_calls, _submit_hook = (
+        _make_depth2_prefill_runner(max_requests=2)
+    )
+
+    init_r0 = _make_prefill_chunk_batch("r0", 0, [1, 2, 3, 4], prompt_len=16, page=0)
+    runner.reclaim_prepared_prefill(
+        runner.dispatch_prepared_prefill(model, init_r0, runner.prepare_prefill(model, init_r0, buffer_slot=0))
+    )
+    resets_before_overlap = list(reset_calls)
+
+    # Both continuation chunks submit concurrently (slot 0 and slot 1).
+    b1 = _make_prefill_chunk_batch("r0", 4, [5, 6, 7, 0], prompt_len=16, page=0)
+    b2 = _make_prefill_chunk_batch("r0", 8, [1, 2, 3, 4], prompt_len=16, page=0)
+    pending1 = runner.dispatch_prepared_prefill(model, b1, runner.prepare_prefill(model, b1, buffer_slot=0))
+    pending2 = runner.dispatch_prepared_prefill(model, b2, runner.prepare_prefill(model, b2, buffer_slot=1))
+
+    # Ticket 1 fails on device; ticket 2's handle returns without error.
+    handles[-2].error = RuntimeError("ticket 1 device error")
+    with pytest.raises(ExecutorFatalError, match="ticket 1 device error"):
+        runner.reclaim_prepared_prefill(pending1)
+    # Must not run concurrent reset while ticket 2 is still in flight.
+    assert reset_calls == resets_before_overlap
+
+    # Successor ticket 2 must also be rejected and never committed.
+    with pytest.raises(ExecutorFatalError, match="failed before prefill reclaim"):
+        runner.reclaim_prepared_prefill(pending2)
+    assert "r0" not in runner.ledger.owners
+    assert runner.ledger.in_flight == ()
+    assert runner.failed is True
+
+
+def test_v41_engram_stage_ids_rolls_back_history_on_mid_batch_error():
+    import numpy as np
+    from pypto_serving.model.deepseek_v41.engram import (
+        EngramLayout,
+        HostEngram,
+        compute_hash_multipliers,
+    )
+    from pypto_serving.model.deepseek_v41.metadata import HostEngramResources
+    from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestSlice
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    engram_host = HostEngram.__new__(HostEngram)
+    engram_host.checkpoint = None
+    primes = (
+        ((101, 103), (113, 127)),
+        ((163, 167), (181, 191)),
+    )
+    engram_host.layout = EngramLayout(
+        layer_ids=(1, 14),
+        max_ngram_size=3,
+        n_heads=2,
+        head_dim=8,
+        primes=primes,
+        num_embeddings=(1024, 1024),
+    )
+    engram_host.pad_id = 2
+    engram_host.token_map = torch.arange(16, dtype=torch.int64)
+    flat = [[p for per_ngram in layer for p in per_ngram] for layer in primes]
+    offsets = [np.cumsum([0, *sizes[:-1]]) for sizes in flat]
+    engram_host.primes = torch.tensor(primes, dtype=torch.int64)
+    engram_host.offsets = torch.tensor(np.array(offsets), dtype=torch.int64)
+    engram_host.multipliers = compute_hash_multipliers(engram_host.layout.layer_ids, 3, 199)
+    engram_host._history_buf = {}
+    engram_host.history = {}
+    engram_host.raw_history = {}
+    engram_host.history_offsets = {}
+    engram_host.kv_out = 16
+    resources = HostEngramResources.__new__(HostEngramResources)
+    resources.host = engram_host
+    resources._staged_rows = {}
+
+    topo = SegmentTopology(tp=1, dp=2, local_capacity=8)
+    target = torch.full((topo.world, 2, topo.capacity, engram_host.layout.hash_columns), -1, dtype=torch.int32)
+    seed_step = ForwardStep(
+        phase="prefill",
+        requests=(
+            RequestSlice("r0", 0, 0, 0, (1, 2, 3), 8, {}),
+            RequestSlice("r1", 1, 0, 0, (4, 5, 6), 8, {}),
+        ),
+        epoch=0,
+    )
+    resources.stage_ids(target, seed_step, topo)
+    hist_r0_before = engram_host.history["r0"].clone()
+    raw_r0_before = list(engram_host.raw_history["r0"])
+
+    # r0 succeeds, then r1 fails with an out-of-range token ID.
+    bad_step = ForwardStep(
+        phase="prefill",
+        requests=(
+            RequestSlice("r0", 0, 0, 3, (7, 8), 8, {}),
+            RequestSlice("r1", 1, 0, 3, (999,), 8, {}),
+        ),
+        epoch=1,
+    )
+    with pytest.raises(ValueError, match="valid token IDs"):
+        resources.stage_ids(target, bad_step, topo)
+
+    assert torch.equal(engram_host.history["r0"], hist_r0_before)
+    assert engram_host.raw_history["r0"] == raw_r0_before
+    assert engram_host.raw_history["r1"] == [4, 5, 6]

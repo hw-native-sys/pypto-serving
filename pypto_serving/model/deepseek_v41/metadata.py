@@ -17,7 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import torch
+
+_INT_TYPE_SET = {int}
+_SWA_LANE_I32 = np.arange(128, dtype=np.int32)
 
 from pypto_serving.tools.profile import profile_span
 
@@ -135,7 +140,9 @@ def prepare_compressed_metadata(
         if step.phase not in ("prefill", "decode"):
             raise ValueError("unsupported forward phase")
         groups = [[] for _ in range(topology.dp)]
-        counts, owners, slots, names = [0] * topology.dp, {}, set(), set()
+        counts, slots, names = [0] * topology.dp, set(), set()
+        group_page_sets = [None] * topology.dp
+        group_has_overlap = [False] * topology.dp
         columns = 1
         for request in step.requests:
             group, count = request.partition, len(request.token_ids)
@@ -159,19 +166,42 @@ def prepare_compressed_metadata(
             needed = (request.end // ratio + storage_rows - 1) // storage_rows
             if not isinstance(pages, (tuple, list)) or len(pages) < needed:
                 raise ValueError("compressed pages must cover all completed history")
-            for index, page in enumerate(pages):
-                if type(page) is not int or not 0 <= page < cache_pages:
+            n_pages = len(pages)
+            if n_pages:
+                if not (set(map(type, pages)) <= _INT_TYPE_SET
+                        and 0 <= min(pages) and max(pages) < cache_pages):
                     raise ValueError("compressed page is outside the joint KV/index pool")
-                immutable = (index + 1) * 128 <= max(request.start, request.shared_prefix_tokens)
-                previous = owners.get((group, page))
-                if previous is not None and previous != (True, index):
-                    raise ValueError("compressed requests may share only matching immutable prefix pages")
-                if previous is not None and not immutable:
-                    raise ValueError("compressed writable suffix pages must be private")
-                owners[group, page] = (immutable, index)
-            columns = max(columns, len(pages))
-            groups[group].append((request, counts[group], tuple(pages)))
+                page_set = set(pages)
+                if len(page_set) != n_pages:
+                    group_has_overlap[group] = True
+                else:
+                    seen = group_page_sets[group]
+                    if seen is None:
+                        group_page_sets[group] = page_set
+                    elif not seen.isdisjoint(page_set):
+                        group_has_overlap[group] = True
+                    else:
+                        seen.update(page_set)
+                pages_arr = np.fromiter(pages, dtype=np.int32, count=n_pages)
+            else:
+                pages_arr = np.empty(0, dtype=np.int32)
+            columns = max(columns, n_pages)
+            groups[group].append((request, counts[group], pages, pages_arr))
             counts[group] += count
+        for group, has_overlap in enumerate(group_has_overlap):
+            if not has_overlap:
+                continue
+            owners = {}
+            for request, _, pages, _ in groups[group]:
+                immutable_limit = max(request.start, request.shared_prefix_tokens)
+                for index, page in enumerate(pages):
+                    immutable = (index + 1) * 128 <= immutable_limit
+                    previous = owners.get(page)
+                    if previous is not None and previous != (True, index):
+                        raise ValueError("compressed requests may share only matching immutable prefix pages")
+                    if previous is not None and not immutable:
+                        raise ValueError("compressed writable suffix pages must be private")
+                    owners[page] = (immutable, index)
         # Include DP scratch plus replicated TP outputs and conservative small work arrays.
         estimate = topology.dp * (topology.capacity * 40 + max_requests * (columns + 4) * 4) * (topology.tp + 1)
         if estimate > max_prepare_bytes:
@@ -183,25 +213,33 @@ def prepare_compressed_metadata(
         starts = torch.zeros(topology.dp, max_requests + 1, dtype=torch.int32) if ratio == 2 else None
         tables = torch.full((topology.dp, max_requests, columns), -1, dtype=torch.int32)
         states = torch.full((topology.dp, max_requests, 1), -1, dtype=torch.int32) if ratio == 2 else None
+        np_positions = positions.numpy() if positions is not None else None
+        np_ids = ids.numpy() if ids is not None else None
+        np_writes = writes.numpy()
+        np_starts = starts.numpy() if starts is not None else None
+        np_tables = tables.numpy()
+        np_states = states.numpy() if states is not None else None
         for group, requests in enumerate(groups):
-            for batch_row, (request, offset, pages) in enumerate(requests):
+            for batch_row, (request, offset, _pages, pages_arr) in enumerate(requests):
                 count = len(request.token_ids)
                 section = slice(offset, offset + count)
                 if ratio == 2:
-                    positions[group, section] = torch.arange(request.start, request.end, dtype=torch.int32)
-                    ids[group, section] = batch_row
-                    starts[group, batch_row + 1:] = offset + count
-                    states[group, batch_row, 0] = request.state_slot
-                if pages:
-                    tables[group, batch_row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
-                p64 = torch.arange(request.start, request.end, dtype=torch.int64)
-                publish = (((p64 + 1) % ratio) == 0) & (p64 >= request.shared_prefix_tokens)
-                if bool(publish.any()):
-                    logical = p64[publish] // ratio
-                    pages_t = torch.tensor(pages, dtype=torch.int64)
-                    writes_section = writes[group, section]
-                    writes_section[publish] = (
-                        pages_t[logical // storage_rows] * storage_rows + (logical % storage_rows)
+                    np_positions[group, section] = np.arange(request.start, request.end, dtype=np.int32)
+                    np_ids[group, section] = batch_row
+                    np_starts[group, batch_row + 1:] = offset + count
+                    np_states[group, batch_row, 0] = request.state_slot
+                if pages_arr.size:
+                    np_tables[group, batch_row, :pages_arr.size] = pages_arr
+                p64 = np.arange(request.start, request.end, dtype=np.int64)
+                if ratio == 1:
+                    publish = p64 >= request.shared_prefix_tokens
+                else:
+                    publish = ((p64 & 1) == 1) & (p64 >= request.shared_prefix_tokens)
+                if publish.any():
+                    logical = p64[publish] if ratio == 1 else (p64[publish] >> 1)
+                    page_idx = logical // storage_rows
+                    np_writes[group, section][publish] = (
+                        pages_arr[page_idx].astype(np.int64) * storage_rows + (logical % storage_rows)
                     )
         def replicate(tensor):
             if tensor is None or topology.tp == 1:
@@ -365,6 +403,66 @@ class HostEngramResources:
     def release_request(self, request_id):
         self.host.release_request(request_id)
 
+    def _snapshot_host_request(self, req_id, start_pos):
+        prev_hist = self.host.history.get(req_id)
+        if prev_hist is None:
+            return (req_id, None, None, None, False)
+        prev_raw = self.host.raw_history.get(req_id)
+        prev_raw_len = None if prev_raw is None else len(prev_raw)
+        prev_offset = self.host.history_offsets.get(req_id)
+        local_start = (
+            start_pos - (0 if prev_offset is None else prev_offset)
+            if type(start_pos) is int
+            else prev_hist.numel()
+        )
+        if local_start < prev_hist.numel():
+            return (
+                req_id,
+                prev_hist.clone(),
+                None if prev_raw is None else list(prev_raw),
+                prev_offset,
+                True,
+            )
+        return (req_id, prev_hist, prev_raw_len, prev_offset, False)
+
+    def _restore_host_requests(self, host_rollback) -> None:
+        bufs = getattr(self.host, "_history_buf", None)
+        for req_id, prev_hist, prev_raw_info, prev_offset, overwritten in reversed(host_rollback):
+            if prev_hist is None:
+                self.host.release_request(req_id)
+            else:
+                prev_len = prev_hist.numel()
+                if overwritten:
+                    if bufs is not None:
+                        buf = bufs.get(req_id)
+                        if buf is not None and buf.numel() >= prev_len:
+                            buf[:prev_len].copy_(prev_hist)
+                            self.host.history[req_id] = buf[:prev_len]
+                        else:
+                            bufs[req_id] = prev_hist
+                            self.host.history[req_id] = prev_hist
+                    else:
+                        self.host.history[req_id] = prev_hist
+                    if prev_raw_info is None:
+                        self.host.raw_history.pop(req_id, None)
+                    else:
+                        self.host.raw_history[req_id] = prev_raw_info
+                else:
+                    if bufs is not None and req_id in bufs and bufs[req_id].numel() >= prev_len:
+                        self.host.history[req_id] = bufs[req_id][:prev_len]
+                    else:
+                        self.host.history[req_id] = prev_hist
+                    if prev_raw_info is None:
+                        self.host.raw_history.pop(req_id, None)
+                    else:
+                        cur_raw = self.host.raw_history.get(req_id)
+                        if cur_raw is not None:
+                            del cur_raw[prev_raw_info:]
+                if prev_offset is None:
+                    self.host.history_offsets.pop(req_id, None)
+                else:
+                    self.host.history_offsets[req_id] = prev_offset
+
     def stage_ids(self, target, step, topology, *, row_stride=None):
         with profile_span('v41.HostEngramResources.stage_ids', cat='v41.engram', level='verbose'):
             ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
@@ -378,18 +476,21 @@ class HostEngramResources:
                 ids.fill_(-1)
                 prev_rows = [0] * topology.dp
             offsets = [0] * topology.dp
+            host_rollback = []
             try:
                 for request in step.requests:
                     start = offsets[request.partition]
-                    if request.shared_prefix_tokens and request.request_id not in self.host.history:
-                        self.host.begin_replay(request.request_id, max(0, request.shared_prefix_tokens - 128))
                     count = len(request.token_ids)
                     if start + count > topology.capacity:
                         raise ValueError("Engram rows must fit the current-token capacity")
                     if row_stride is not None and count > row_stride:
                         raise ValueError("Engram active rows exceed the request stride")
+                    req_id = request.request_id
+                    host_rollback.append(self._snapshot_host_request(req_id, request.start))
+                    if request.shared_prefix_tokens and req_id not in self.host.history:
+                        self.host.begin_replay(req_id, max(0, request.shared_prefix_tokens - 128))
                     values = self.host.hash_ids(
-                        request.token_ids, request.start, request_id=request.request_id,
+                        request.token_ids, request.start, request_id=req_id,
                     )
                     for tp_rank in range(topology.tp):
                         rank = request.partition * topology.tp + tp_rank
@@ -406,6 +507,76 @@ class HostEngramResources:
                 staged_rows[cache_key] = offsets
             except BaseException:
                 staged_rows.pop(cache_key, None)
+                self._restore_host_requests(host_rollback)
+                raise
+
+    def stage_ids_preview(self, target, step, topology, tails_by_req, *, row_stride=None):
+        """Stage Engram hash IDs into ``target`` off the device lane without mutating history."""
+        with profile_span("v41.HostEngramResources.stage_ids_preview", cat="v41.engram", level="verbose"):
+            ids = target.view(topology.world, 2, topology.capacity, self.host.layout.hash_columns)
+            cache_key = (id(target), target.data_ptr(), tuple(target.shape))
+            staged_rows = getattr(self, "_staged_rows", None)
+            if staged_rows is None:
+                staged_rows = {}
+                self._staged_rows = staged_rows
+            prev_rows = staged_rows.get(cache_key)
+            if prev_rows is None or len(prev_rows) != topology.dp:
+                prev_rows = None
+            offsets = [0] * topology.dp
+            commits = []
+            try:
+                for request in step.requests:
+                    start = offsets[request.partition]
+                    count = len(request.token_ids)
+                    if start + count > topology.capacity:
+                        raise ValueError("Engram rows must fit the current-token capacity")
+                    if row_stride is not None and count > row_stride:
+                        raise ValueError("Engram active rows exceed the request stride")
+                    values, compressed_chunk = self.host.preview_hash_ids(
+                        request.token_ids,
+                        tails_by_req.get(request.request_id),
+                    )
+                    for tp_rank in range(topology.tp):
+                        rank = request.partition * topology.tp + tp_rank
+                        ids[rank, :, start:start + count].copy_(values)
+                        if row_stride is not None and count < row_stride:
+                            ids[rank, :, start + count:start + row_stride].fill_(-1)
+                    offsets[request.partition] += count if row_stride is None else row_stride
+                    commits.append((
+                        request.request_id,
+                        request.start,
+                        request.token_ids,
+                        compressed_chunk,
+                        request.shared_prefix_tokens,
+                    ))
+                for dp_rank, written in enumerate(offsets):
+                    clear_end = topology.capacity if prev_rows is None else prev_rows[dp_rank]
+                    if written < clear_end:
+                        for tp_rank in range(topology.tp):
+                            rank = dp_rank * topology.tp + tp_rank
+                            ids[rank, :, written:clear_end].fill_(-1)
+                staged_rows[cache_key] = offsets
+            except BaseException:
+                staged_rows.pop(cache_key, None)
+                raise
+            return tuple(commits)
+
+    def commit_staged_ids(self, commits) -> None:
+        """Commit pre-staged Engram chunk histories onto the device lane."""
+        with profile_span("v41.HostEngramResources.commit_staged_ids", cat="v41.engram", level="verbose"):
+            host_rollback = []
+            try:
+                for request_id, start, token_ids, compressed_chunk, shared in commits:
+                    host_rollback.append(self._snapshot_host_request(request_id, start))
+                    self.host.commit_pre_hashed(
+                        request_id,
+                        start,
+                        token_ids,
+                        compressed_chunk,
+                        shared_prefix_tokens=shared,
+                    )
+            except BaseException:
+                self._restore_host_requests(host_rollback)
                 raise
 
 
@@ -469,6 +640,53 @@ class ResidentEngramWeights:
             raise first_error
 
 
+_MAIN_PLAN_LANES: dict[int, np.ndarray] = {
+    64: np.arange(64, dtype=np.int32),
+    128: np.arange(128, dtype=np.int32),
+}
+_MAIN_PLAN_ARANGE: np.ndarray = np.arange(262144, dtype=np.int32)
+
+
+def _main_plan_arange(length: int) -> np.ndarray:
+    global _MAIN_PLAN_ARANGE
+    if length > _MAIN_PLAN_ARANGE.shape[0]:
+        new_len = max(length, _MAIN_PLAN_ARANGE.shape[0] * 2)
+        _MAIN_PLAN_ARANGE = np.arange(new_len, dtype=np.int32)
+    return _MAIN_PLAN_ARANGE[:length]
+
+
+def _clear_main_map_entries(
+    inverse_out: torch.Tensor,
+    entries: Sequence[tuple[int, np.ndarray | None, tuple[int, int] | None]],
+) -> None:
+    inv_np = inverse_out.numpy()
+    pool_rows = inv_np.shape[0]
+    for page, full_blks, tail in entries:
+        if full_blks is not None and full_blks.size:
+            pool_blocks = pool_rows // page
+            inv_np[:pool_blocks * page].reshape(pool_blocks, page)[full_blks] = -1
+        if tail is not None:
+            inv_np[tail[0]:tail[1]] = -1
+
+
+def _copy_main_map_entries(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    entries: Sequence[tuple[int, np.ndarray | None, tuple[int, int] | None]],
+) -> None:
+    dst_np = dst.numpy()
+    src_np = src.numpy()
+    pool_rows = dst_np.shape[0]
+    for page, full_blks, tail in entries:
+        if full_blks is not None and full_blks.size:
+            pool_blocks = pool_rows // page
+            dst_2d = dst_np[:pool_blocks * page].reshape(pool_blocks, page)
+            src_2d = src_np[:pool_blocks * page].reshape(pool_blocks, page)
+            dst_2d[full_blks] = src_2d[full_blks]
+        if tail is not None:
+            dst_np[tail[0]:tail[1]] = src_np[tail[0]:tail[1]]
+
+
 def _fill_prefill_main_plan(
     main_out: torch.Tensor,
     inverse_out: torch.Tensor,
@@ -478,7 +696,7 @@ def _fill_prefill_main_plan(
     block_table: torch.Tensor,
     ratio: int,
     pre_filled: bool = False,
-) -> None:
+) -> list[tuple[int, np.ndarray | None, tuple[int, int] | None]]:
     """Populate contiguous physical compressed-cache rows and their inverse pool map."""
     if not pre_filled:
         main_out.fill_(-1)
@@ -486,6 +704,66 @@ def _fill_prefill_main_plan(
     page = 128 // ratio
     pool_rows = int(inverse_out.shape[0])
     main_capacity = int(main_out.shape[0])
+    fast_numpy = (
+        page in _MAIN_PLAN_LANES
+        and main_out.device.type == "cpu"
+        and inverse_out.device.type == "cpu"
+        and block_table.device.type == "cpu"
+        and main_out.dtype == torch.int32
+        and inverse_out.dtype == torch.int32
+        and block_table.dtype == torch.int32
+        and main_out.is_contiguous()
+        and inverse_out.is_contiguous()
+        and block_table.is_contiguous()
+    )
+    dirty_entries: list[tuple[int, np.ndarray | None, tuple[int, int] | None]] = []
+    if fast_numpy:
+        lane = _MAIN_PLAN_LANES[page]
+        m_np = main_out.numpy()
+        inv_np = inverse_out.numpy()
+        bt_np = block_table.numpy()
+        pool_blocks = pool_rows // page
+        inv_2d = inv_np[:pool_blocks * page].reshape(pool_blocks, page)
+        total_rows = sum(end_pos // ratio for count, end_pos in zip(query_lens, end_positions, strict=True) if count)
+        if total_rows > main_capacity:
+            raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+        arange_all = _main_plan_arange(total_rows)
+        cursor = 0
+        for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
+            if count == 0:
+                continue
+            num_rows = end_pos // ratio
+            if num_rows == 0:
+                continue
+            full_blks = num_rows // page
+            rem = num_rows - full_blks * page
+            needed_blks = full_blks + (1 if rem else 0)
+            if needed_blks > bt_np.shape[1]:
+                raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+            blk_ids_written: np.ndarray | None = None
+            tail_written: tuple[int, int] | None = None
+            if full_blks:
+                blk_ids = bt_np[req_idx, :full_blks]
+                if int(blk_ids.min()) < 0 or int(blk_ids.max()) >= pool_blocks:
+                    raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+                full_rows = full_blks * page
+                m_2d = m_np[cursor:cursor + full_rows].reshape(full_blks, page)
+                np.add(blk_ids[:, None] * page, lane[None, :], out=m_2d)
+                inv_2d[blk_ids] = arange_all[cursor:cursor + full_rows].reshape(full_blks, page)
+                blk_ids_written = blk_ids.copy()
+                cursor += full_rows
+            if rem:
+                b_last = int(bt_np[req_idx, full_blks])
+                if b_last < 0 or b_last * page + rem > pool_rows:
+                    raise ValueError("compressed prefill cache plan exceeds its page table or workspace")
+                base = b_last * page
+                np.add(base, lane[:rem], out=m_np[cursor:cursor + rem])
+                inv_np[base:base + rem] = arange_all[cursor:cursor + rem]
+                tail_written = (base, base + rem)
+                cursor += rem
+            dirty_entries.append((page, blk_ids_written, tail_written))
+        return dirty_entries
+
     cursor = 0
     for req_idx, (count, end_pos) in enumerate(zip(query_lens, end_positions, strict=True)):
         if count == 0:
@@ -503,6 +781,7 @@ def _fill_prefill_main_plan(
         main_out[cursor:cursor + num_rows] = physical.int()
         inverse_out[physical] = torch.arange(cursor, cursor + num_rows, dtype=torch.int32)
         cursor += num_rows
+    return dirty_entries
 
 
 def _make_prefill_swa_plan(
@@ -528,7 +807,10 @@ def _make_prefill_swa_plan(
         indices = indices_out
         if not in_place:
             indices.fill_(-1)
-    lane = torch.arange(128, dtype=torch.int32)
+    np_src = window_indices.numpy()
+    np_out = indices.numpy()
+    np_hist = history.numpy()
+    lane = _SWA_LANE_I32
     row = h = 0
     for count, retained in zip(query_lens, retained_counts, strict=True):
         if count < 0 or retained < 0 or row + count > len(indices):
@@ -537,30 +819,48 @@ def _make_prefill_swa_plan(
             continue
         if h + retained > history_capacity:
             raise ValueError("prefill history workspace is too small")
-        src_slice = window_indices[row:row + count]
+        src_block = np_src[row:row + count]
         if retained:
-            first_history = src_slice[0, :retained]
-            history[h:h + retained] = first_history
+            first_history = src_block[0, :retained].copy()
+            np_hist[h:h + retained] = first_history
         else:
             first_history = None
-        t = torch.arange(count, dtype=torch.int32)[:, None]
-        width = (retained + t + 1).clamp(max=128)
-        relative = t - width + 1 + lane
-        logical = torch.where(
-            relative < 0,
-            relative + (h + retained),
-            relative + (history_capacity + row),
-        )
-        live = (lane < width) & (src_slice >= 0)
-        if retained and first_history is not None and bool((first_history < 0).any()):
-            referenced = (relative[live & (relative < 0)] + retained).long()
-            if bool((first_history[referenced] < 0).any()):
-                raise ValueError("prefill query references an absent historical SWA row")
-        indices[row:row + count] = torch.where(live, logical, -1)
+        seq = np.empty(retained + count, dtype=np.int32)
+        if retained:
+            seq[:retained] = np.arange(h, h + retained, dtype=np.int32)
+        seq[retained:] = np.arange(history_capacity + row, history_capacity + row + count, dtype=np.int32)
+        short = min(count, max(0, 127 - retained))
+        start_off = max(0, retained - 127)
+        if short == 0 and int(src_block.min()) >= 0:
+            np_out[row:row + count] = sliding_window_view(seq[start_off:], 128)
+        else:
+            src_ge0 = src_block >= 0
+            if retained and first_history is not None and bool((first_history < 0).any()):
+                t = np.arange(count, dtype=np.int32)[:, None]
+                width = np.minimum(retained + t + 1, 128)
+                relative = t - width + 1 + lane
+                live = (lane < width) & src_ge0
+                referenced = relative[live & (relative < 0)] + retained
+                if referenced.size and bool((first_history[referenced] < 0).any()):
+                    raise ValueError("prefill query references an absent historical SWA row")
+            if short > 0:
+                short_w = retained + short
+                out_short = np_out[row:row + short]
+                if short_w < 128:
+                    out_short[:, short_w:] = -1
+                widths = (retained + np.arange(short, dtype=np.int32) + 1)[:, None]
+                live_short = (lane[:short_w] < widths) & src_ge0[:short, :short_w]
+                out_short[:, :short_w] = np.where(live_short, seq[:short_w], -1)
+            if short < count:
+                full_win = sliding_window_view(seq[start_off:], 128)
+                if bool(src_ge0[short:].all()):
+                    np_out[row + short:row + count] = full_win
+                else:
+                    np_out[row + short:row + count] = np.where(src_ge0[short:], full_win, -1)
         row += count
         h += retained
     if clear_tail and in_place and row < len(indices):
-        indices[row:] = -1
+        np_out[row:] = -1
     return indices, history
 
 
@@ -652,58 +952,75 @@ def prepare_swa_window_metadata(
         slots = torch.full_like(positions, -1)
         restore = torch.full_like(positions, -1)
         indices = torch.full((topology.dp, topology.capacity, 128), -1, dtype=torch.int32)
+        np_positions = positions.numpy()
+        np_slots = slots.numpy()
+        np_restore = restore.numpy()
+        np_indices = indices.numpy()
         for group, row, start, count, pages, valid_from, read_pages in ranges:
-            def ring_slot(position):
-                if position < start and position // 128 in read_pages:
-                    return read_pages[position // 128] * 128 + position % 128
-                return pages[position // 128 % len(pages)] * 128 + position % 128
+            n_pages = len(pages)
+            pages_i64 = np.asarray(pages, dtype=np.int64)
+
+            def ring_slots_vec(pos_arr: np.ndarray, *, allow_read_pages: bool = True) -> np.ndarray:
+                blocks = pos_arr >> 7
+                res_arr = pages_i64[blocks % n_pages] * 128 + (pos_arr & 127)
+                if allow_read_pages and read_pages:
+                    for blk, phys in read_pages.items():
+                        mask = (pos_arr < start) & (blocks == blk)
+                        if mask.any():
+                            res_arr[mask] = phys * 128 + (pos_arr[mask] & 127)
+                return res_arr
+
             if count > 1:
-                # The same cache address is visible to up to 128 consecutive queries.
-                # Construct the address stream once, then copy its causal windows.
                 section = slice(row, row + count)
-                current = torch.arange(start, start + count, dtype=torch.int64)
-                positions[group, section] = current
+                current = np.arange(start, start + count, dtype=np.int64)
+                np_positions[group, section] = current
                 if scratch_base is not None:
-                    active_slots = torch.arange(
-                        scratch_base * 128 + row,
-                        scratch_base * 128 + row + count,
-                        dtype=torch.int64,
-                    )
+                    base_slot = scratch_base * 128 + row
+                    active_slots = np.arange(base_slot, base_slot + count, dtype=np.int64)
                     tail = min(count, 128)
-                    restore[group, row + count - tail:row + count] = torch.tensor(
-                        [ring_slot(p) for p in range(start + count - tail, start + count)])
+                    tail_pos = np.arange(start + count - tail, start + count, dtype=np.int64)
+                    np_restore[group, row + count - tail:row + count] = ring_slots_vec(
+                        tail_pos, allow_read_pages=False,
+                    )
                 else:
-                    pages_t = torch.tensor(pages, dtype=torch.int64)
-                    active_slots = pages_t[(current // 128) % len(pages)] * 128 + (current % 128)
-                slots[group, section] = active_slots
+                    active_slots = ring_slots_vec(current, allow_read_pages=False)
+                np_slots[group, section] = active_slots
                 first = max(valid_from, start - 127)
-                history = [ring_slot(p) for p in range(first, start)]
-                stream = torch.cat((torch.tensor(history, dtype=torch.int32),
-                                    active_slots[max(0, first - start):].int()))
-                left = max(0, first - start)
-                # Short windows at the start are left-aligned in the ABI.
-                short = min(count, max(left, first + 127 - start))
-                if short > left:
-                    width = start + short - first
-                    cols = torch.arange(width)
-                    lengths = current[left:short] - first + 1
-                    indices[group, row + left:row + short, :width] = torch.where(
-                        cols < lengths[:, None], stream[:width], -1)
-                if short < count:
-                    offset = start + short - 127 - first
-                    indices[group, row + short:row + count] = stream[offset:].unfold(0, 128, 1)
+                if first < start + count:
+                    hist_len = max(0, start - first)
+                    act_start = max(0, first - start)
+                    stream = np.empty(hist_len + (count - act_start), dtype=np.int32)
+                    if hist_len > 0:
+                        hist_pos = np.arange(first, start, dtype=np.int64)
+                        stream[:hist_len] = ring_slots_vec(hist_pos, allow_read_pages=True).astype(np.int32)
+                    stream[hist_len:] = active_slots[act_start:].astype(np.int32)
+                    left = act_start
+                    short = min(count, max(left, first + 127 - start))
+                    if short > left:
+                        width = start + short - first
+                        cols = np.arange(width, dtype=np.int64)
+                        lengths = current[left:short] - first + 1
+                        np_indices[group, row + left:row + short, :width] = np.where(
+                            cols < lengths[:, None], stream[:width], -1,
+                        )
+                    if short < count:
+                        offset = start + short - 127 - first
+                        np_indices[group, row + short:row + count] = sliding_window_view(stream[offset:], 128)
                 continue
-            for local in range(count):
-                position = start + local
-                positions[group, row + local] = position
-                slots[group, row + local] = (ring_slot(position) if scratch_base is None
-                                             else scratch_base * 128 + row + local)
-                if scratch_base is not None and local >= count - 128:
-                    restore[group, row + local] = ring_slot(position)
-                visible = range(max(valid_from, position - 127), position + 1)
-                addresses = [(scratch_base * 128 + row + p - start
-                              if scratch_base is not None and p >= start else ring_slot(p)) for p in visible]
-                indices[group, row + local, :len(addresses)] = torch.tensor(addresses, dtype=torch.int32)
+            position = start
+            np_positions[group, row] = position
+            pos_single = np.array([position], dtype=np.int64)
+            ring_pos = int(ring_slots_vec(pos_single, allow_read_pages=False)[0])
+            np_slots[group, row] = ring_pos if scratch_base is None else scratch_base * 128 + row
+            if scratch_base is not None:
+                np_restore[group, row] = ring_pos
+            vis_start = max(valid_from, position - 127)
+            if vis_start <= position:
+                vis_pos = np.arange(vis_start, position + 1, dtype=np.int64)
+                addrs = ring_slots_vec(vis_pos, allow_read_pages=True).astype(np.int32)
+                if scratch_base is not None:
+                    addrs[-1] = scratch_base * 128 + row
+                np_indices[group, row, :addrs.size] = addrs
         if topology.tp == 1:
             return SwaWindowMetadata(positions, slots, indices, tuple(counts), restore)
         return SwaWindowMetadata(
@@ -976,6 +1293,7 @@ class PrefillMetadataResources:
             shared("full_token_requests", (world, 2, tokens), torch.int32, -1)
             shared("full_query_starts", (world, 2, max_requests + 1), torch.int32)
             shared("full_logit_rows", (world, 16), torch.int32, -1)
+            shared("full_sampled_ids", (world, 16, 8), torch.int32, -1)
             hist_cap_max = max(1, max_requests * 127)
             main_cap_max = max(1, max_requests * max_seq_len)
             map_rows = max(1, c2a_pages * 64, c1a_pages * 128)
@@ -1074,21 +1392,21 @@ class PrefillMetadataResources:
             counts = self.stage(step, engram)
             f = self.fields
             if embeddings is None:
-                emb_ids = f["full_embedding_ids"].view(
+                emb_ids_np = f["full_embedding_ids"].view(
                     self.topology.dp, self.topology.tp, self.topology.capacity,
-                )
+                ).numpy()
                 cursors = [0] * self.topology.dp
                 for request in step.requests:
                     dp_rank = request.partition
                     count = len(request.token_ids)
                     start = cursors[dp_rank]
-                    emb_ids[dp_rank, :, start:start + count] = torch.tensor(
-                        request.token_ids, dtype=torch.int64,
+                    emb_ids_np[dp_rank, :, start:start + count] = np.fromiter(
+                        request.token_ids, dtype=np.int64, count=count,
                     )
                     cursors[dp_rank] = start + count
                 for dp_rank, used in enumerate(cursors):
                     if used < self.topology.capacity:
-                        emb_ids[dp_rank, :, used:].zero_()
+                        emb_ids_np[dp_rank, :, used:] = 0
             elif self.topology.tp == 1:
                 target = f["full_embedding"]
                 cursors = [0] * self.topology.world
@@ -1296,58 +1614,92 @@ class PrefillMetadataResources:
             )
             self._main_slots_view.fill_(-1)
             storage = f["full_main_map"]
-            c2a_end = (int(self._active_index_tables["c2a_index_block_table"].max()) + 1) * 64
-            c1a_end = (int(self._active_index_tables["c1a_index_block_table"].max()) + 1) * 128
+            c2a_w = self._active_index_tables["c2a_index_block_table"].shape[2]
+            c1a_w = self._active_index_tables["c1a_index_block_table"].shape[2]
+            c2a_max = max(
+                (max(req.pages["c2a"][:c2a_w]) for req in step.requests if req.pages.get("c2a")),
+                default=-1,
+            )
+            c1a_max = max(
+                (max(req.pages["c1a"][:c1a_w]) for req in step.requests if req.pages.get("c1a")),
+                default=-1,
+            )
+            c2a_end = (c2a_max + 1) * 64
+            c1a_end = (c1a_max + 1) * 128
             rows = max(1, c2a_end, c1a_end)
             self._main_map_view = storage.view(-1)[:world * 2 * 2 * rows].view(world, 2, 2, rows)
-            self._main_map_view.fill_(-1)
-            for dp_rank in range(self.topology.dp):
-                enc_active_mask = tuple(bool(c) for c in stage_specs[(dp_rank, 0)][0])
-                for stage in (0, 1):
-                    q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
-                    active_stage = any(q_lens)
-                    same_as_stage0 = stage == 1 and replay_plan is None
-                    same_main_as_stage0 = (
-                        stage == 1
-                        and active_stage
-                        and tuple(bool(c) for c in q_lens) == enc_active_mask
-                    )
-                    clear_tail = stage == 0 or replay_plan is None
-                    for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
-                        if not active_stage:
-                            if clear_tail:
-                                f["full_window_slots"][rank, stage].fill_(-1)
-                                f["full_window_indices"][rank, stage].fill_(-1)
-                            continue
-                        if same_as_stage0:
-                            f["full_window_slots"][rank, 1].copy_(f["full_window_slots"][rank, 0])
-                            f["full_window_indices"][rank, 1].copy_(f["full_window_indices"][rank, 0])
-                            self._history_slots_view[rank, 1].copy_(self._history_slots_view[rank, 0])
-                        else:
-                            _prefill_store_tail_inplace(
-                                f["full_window_slots"][rank, stage], q_lens, window=128,
-                                clear_tail=clear_tail,
-                            )
-                            _make_prefill_swa_plan(
-                                f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
-                                indices_out=f["full_window_indices"][rank, stage],
-                                history_out=self._history_slots_view[rank, stage],
-                                clear_tail=clear_tail,
-                            )
-                        if same_main_as_stage0:
-                            self._main_slots_view[rank, 1].copy_(self._main_slots_view[rank, 0])
-                            self._main_map_view[rank, 1].copy_(self._main_map_view[rank, 0])
-                        else:
-                            for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
-                                _fill_prefill_main_plan(
-                                    self._main_slots_view[rank, stage, family_idx],
-                                    self._main_map_view[rank, stage, family_idx],
-                                    query_lens=q_lens,
-                                    end_positions=end_positions,
-                                    block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
-                                    ratio=ratio,
-                                    pre_filled=True,
+            prev_map_rows = getattr(self, "_main_map_dirty_rows", None)
+            prev_map_dirty = getattr(self, "_main_map_dirty_slices", None)
+            if prev_map_rows == rows and prev_map_dirty is not None:
+                for (d_rank, d_stage, d_fam), d_entries in prev_map_dirty.items():
+                    _clear_main_map_entries(self._main_map_view[d_rank, d_stage, d_fam], d_entries)
+            else:
+                self._main_map_view.fill_(-1)
+            new_map_dirty: dict[tuple[int, int, int], list[tuple[int, np.ndarray | None, tuple[int, int] | None]]] = {}
+            try:
+                for dp_rank in range(self.topology.dp):
+                    enc_active_mask = tuple(bool(c) for c in stage_specs[(dp_rank, 0)][0])
+                    for stage in (0, 1):
+                        q_lens, retained_counts, end_positions = stage_specs[(dp_rank, stage)]
+                        active_stage = any(q_lens)
+                        same_as_stage0 = stage == 1 and replay_plan is None
+                        same_main_as_stage0 = (
+                            stage == 1
+                            and active_stage
+                            and tuple(bool(c) for c in q_lens) == enc_active_mask
+                        )
+                        clear_tail = stage == 0 or replay_plan is None
+                        for rank in range(dp_rank * self.topology.tp, (dp_rank + 1) * self.topology.tp):
+                            if not active_stage:
+                                if clear_tail:
+                                    f["full_window_slots"][rank, stage].fill_(-1)
+                                    f["full_window_indices"][rank, stage].fill_(-1)
+                                continue
+                            if same_as_stage0:
+                                f["full_window_slots"][rank, 1].copy_(f["full_window_slots"][rank, 0])
+                                f["full_window_indices"][rank, 1].copy_(f["full_window_indices"][rank, 0])
+                                self._history_slots_view[rank, 1].copy_(self._history_slots_view[rank, 0])
+                            else:
+                                _prefill_store_tail_inplace(
+                                    f["full_window_slots"][rank, stage], q_lens, window=128,
+                                    clear_tail=clear_tail,
                                 )
+                                _make_prefill_swa_plan(
+                                    f["full_window_indices"][rank, stage], q_lens, retained_counts, hist_cap,
+                                    indices_out=f["full_window_indices"][rank, stage],
+                                    history_out=self._history_slots_view[rank, stage],
+                                    clear_tail=clear_tail,
+                                )
+                            if same_main_as_stage0:
+                                self._main_slots_view[rank, 1].copy_(self._main_slots_view[rank, 0])
+                                for family_idx in (0, 1):
+                                    s0_entries = new_map_dirty.get((rank, 0, family_idx))
+                                    if s0_entries:
+                                        _copy_main_map_entries(
+                                            self._main_map_view[rank, 1, family_idx],
+                                            self._main_map_view[rank, 0, family_idx],
+                                            s0_entries,
+                                        )
+                                        new_map_dirty[(rank, 1, family_idx)] = s0_entries
+                            else:
+                                for family_idx, (prefix, ratio) in enumerate((("c2a", 2), ("c1a", 1))):
+                                    entries = _fill_prefill_main_plan(
+                                        self._main_slots_view[rank, stage, family_idx],
+                                        self._main_map_view[rank, stage, family_idx],
+                                        query_lens=q_lens,
+                                        end_positions=end_positions,
+                                        block_table=self._active_index_tables[prefix + "_index_block_table"][rank],
+                                        ratio=ratio,
+                                        pre_filled=True,
+                                    )
+                                    if entries:
+                                        new_map_dirty[(rank, stage, family_idx)] = entries
+                self._main_map_dirty_rows = rows
+                self._main_map_dirty_slices = new_map_dirty
+            except BaseException:
+                self._main_map_dirty_rows = None
+                self._main_map_dirty_slices = None
+                raise
             f["full_logit_rows"].fill_(-1)
             stage_draft = "draft_context_slots" in f
             draft_dirty_end = getattr(self, "_draft_dirty_end", None)

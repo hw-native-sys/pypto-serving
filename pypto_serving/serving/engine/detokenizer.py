@@ -32,6 +32,7 @@ from pypto_serving.serving.reasoning import (
     ToolCallDelta,
     create_output_parser,
 )
+from pypto_serving.serving.reasoning.parser import ParserVocabularyCache
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,7 @@ class DetokenizerEngine:
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
+        self._parser_cache = ParserVocabularyCache()
         self._states: dict[str, _DetokRequestState] = {}
 
     def release(self, request_id: str) -> None:
@@ -154,7 +156,9 @@ class DetokenizerEngine:
                 parser = local_parsers[reg.request_id]
             else:
                 try:
-                    parser = create_output_parser(reg.output_parser_spec, self.tokenizer)
+                    parser = create_output_parser(
+                        reg.output_parser_spec, self.tokenizer, cache=self._parser_cache,
+                    )
                 except Exception as exc:
                     self._states.pop(reg.request_id, None)
                     failed_registrations.add(reg.request_id)

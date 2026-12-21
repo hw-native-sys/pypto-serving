@@ -25,8 +25,13 @@ class _Assignment(Enum):
 
 
 class PrefillScheduler(Scheduler):
-    def __init__(self, *, config, kv_cache_manager, waiting_window=5):
+    def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
+        # Limit early placement, not the physical slots or the ready/continuation queues.
+        if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
+            raise ValueError("Prefill binding limit must be a positive integer")
+        self._binding_limit = min(config.max_num_running_reqs, binding_limit or config.max_num_running_reqs)
+        self._prefer_hbm = prefer_hbm
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
@@ -70,8 +75,13 @@ class PrefillScheduler(Scheduler):
         # A pending send can free pages even with no compute batch in flight.
         return super()._schedule(output, allow_reject_stalled=False)
 
+    def _available_bindings(self):
+        return self._binding_limit - len(self.running) - len(self._prepared)
+
     def _can_admit_waiting(self):
-        return any(self._can_admit_waiting_partition(p) for p in range(len(self._remaining)))
+        return self._available_bindings() > 0 and any(
+            self._can_admit_waiting_partition(p) for p in range(len(self._remaining))
+        )
 
     def _can_admit_waiting_partition(self, partition):
         return self._remaining[partition] > 0 and self._rows[partition] > 0 and partition not in self._continuing
@@ -146,7 +156,7 @@ class PrefillScheduler(Scheduler):
         )
 
     def _assign_waiting(self, token_budget, *, output=None, wait_for_prefix=None):
-        while self.waiting and len(self.running) + len(self._prepared) < self.config.max_num_running_reqs:
+        while self.waiting and self._available_bindings() > 0:
             head = self.waiting[0]
             self._track_waiting_head(head)
             busy_prefix_partitions = self._busy_prefix_partitions(output) if wait_for_prefix is None else wait_for_prefix
@@ -169,7 +179,7 @@ class PrefillScheduler(Scheduler):
                     token_budget = self._take_ready(output, token_budget)
                 continue
             finish_only = admission is _Assignment.WAIT_FOR_PREFIX
-            if finish_only and len(self.running) + len(self._prepared) + 1 >= self.config.max_num_running_reqs:
+            if finish_only and self._available_bindings() <= 1:
                 # A finished Prefill keeps its slot until handoff completes.
                 if output is not None and not output.scheduled_requests:
                     self._blocked = admission_state
@@ -348,8 +358,21 @@ class PrefillScheduler(Scheduler):
                 continue
             (_, hit, _), _, needs_load, size = candidate
             runnable = candidate[1] <= self._group_budget(partition, token_budget) and not self._ready.get(partition)
-            suffix = request.num_prefill_tokens - self._prefill_start(request, hit)
+            start = self._prefill_start(request, hit)
+            suffix = request.num_prefill_tokens - start
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
+                continue
+            if self._prefer_hbm:
+                # Prefer an idle DP over a fully replayed hit or one block saved on a
+                # full-size prompt with no fewer chunks. Keep affinity when all DPs are busy.
+                weak_hit = not start or (
+                    start <= self.config.prefill_chunk_alignment
+                    and request.num_prefill_tokens >= self._chunk
+                    and ceil(suffix / self._chunk) == ceil(request.num_prefill_tokens / self._chunk)
+                )
+                score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
+                if best_score is None or score < best_score:
+                    best, best_score = candidate, score
                 continue
             # LOAD can run while earlier chunks execute. At this scale one
             # compute round is about 700 ms and copy throughput is 6.6 GB/s.
