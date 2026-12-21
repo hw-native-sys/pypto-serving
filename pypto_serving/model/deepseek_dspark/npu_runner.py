@@ -1699,7 +1699,9 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         decode_dep_gen = os.environ.get("PYPTO_DSPARK_ENABLE_DEP_GEN", "0") == "1"
         decode_chip_swimlane = int(os.environ.get("PYPTO_DSPARK_CHIP_SWIMLANE", "0"))
         base_config = self._l3_run_config or RunConfig()
-        capture_dir = os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR") if self._compiled.decode_full_fused else None
+        capture_dir = os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR")
+        if capture_dir and not self._compiled.decode_full_fused:
+            capture_dir = None
         self._dplb_device_capture_dir = Path(capture_dir) if capture_dir else None
         self._decode_run_config = replace(
             base_config, ring_heap=decode_ring_heap,

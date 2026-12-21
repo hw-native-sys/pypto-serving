@@ -87,8 +87,12 @@ def test_single_dispatch_holds_binding_until_handoff():
     assert step.request is requests[-1]
 
 
-def test_binding_limit_applies_after_dispatch_and_releases_on_cancel():
+@pytest.mark.parametrize("capture", [False, True])
+def test_binding_limit_applies_after_dispatch_and_releases_on_cancel(capture, tmp_path):
     cache = manager(enabled=False, partitions=1, slots=4)
+    if capture:
+        cache.dplb_dfx = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+        assert cache.dplb_dfx.start()
     config = replace(_prefill_scheduler(cache).config, max_num_running_reqs=4, max_num_scheduled_tokens=64,
                      max_num_scheduled_tokens_per_partition=64)
     sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=2)
@@ -102,6 +106,12 @@ def test_binding_limit_applies_after_dispatch_and_releases_on_cancel():
     assert "1" not in cache._group_request_partitions
     confirm(sched, output)
     assert sched.schedule().scheduled_requests[0].request is third
+    if capture:
+        placement, = [row for row in records(cache.dplb_dfx)
+                      if row["event"] == "placement_commit" and row["request_id"] == "1"]
+        assert placement["placement_path"] == "deferred"
+        assert placement["ranked"] == [placement["selected_group"]] == [0]
+        assert placement["groups"][0]["feasible"]
 
 
 @pytest.mark.parametrize("physical,limit", [(2, None), (4, 2)])

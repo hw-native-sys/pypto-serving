@@ -337,6 +337,7 @@ class PrefillScheduler(Scheduler):
         deferred, deferred_score = None, None
         warm_wait = False
         scores = {} if observation is not None else None
+        deferred_scores = {} if observation is not None else None
         for offset, partition in enumerate(partitions):
             candidate = None
 
@@ -370,11 +371,9 @@ class PrefillScheduler(Scheduler):
             runnable = candidate[1] <= self._group_budget(partition, token_budget) and not self._ready.get(partition)
             start = self._prefill_start(request, hit)
             suffix = request.num_prefill_tokens - start
-            if not self._prefer_hbm and not runnable and not needs_load:
-                if observation is not None:
-                    row = observation["groups"][partition]
-                    row["exclusion_reasons"].append("scheduler_partition_limit")
-                    row["feasible"] = False
+            if observation is not None:
+                row = observation["groups"][partition]
+                row.update(prefix_hit_tokens=hit, prefix_status="hit" if hit else "evaluated", restore_bytes=size)
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
                 continue
             if self._prefer_hbm:
@@ -388,9 +387,6 @@ class PrefillScheduler(Scheduler):
                 score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
                 if scores is not None:
                     scores[partition] = score
-                    observation["groups"][partition].update(
-                        prefix_hit_tokens=hit, prefix_status="hit" if hit else "evaluated", restore_bytes=size,
-                    )
                 if best_score is None or score < best_score:
                     best, best_score = candidate, score
                 continue
@@ -400,19 +396,15 @@ class PrefillScheduler(Scheduler):
             chunks = ceil(suffix / self._chunk)
             score = (max(work[partition], copy) + chunks, -hit, size, offset)
             if not runnable and not needs_load:
-                # Re-evaluate a fresh placement once compute budget is available.
-                if not cache.enable_dplb and token_budget > 0 and (deferred_score is None or score < deferred_score):
+                if deferred_scores is not None:
+                    deferred_scores[partition] = score
+                # With prefix reuse, wait for the in-flight batch to publish its prefix.
+                can_defer = not cache.enable_dplb and (token_budget > 0 or not self.config.enable_prefix_cache)
+                if can_defer and (deferred_score is None or score < deferred_score):
                     deferred, deferred_score = candidate, score
                 elif partition in wait_for_prefix and hit and suffix <= self._chunk:
                     warm_wait = True
                 continue
-            if observation is not None:
-                row = observation["groups"][partition]
-                row.update(
-                    prefix_hit_tokens=hit,
-                    prefix_status="hit" if hit else "evaluated",
-                    restore_bytes=size,
-                )
             if scores is not None:
                 scores[partition] = score
             if best_score is None or score < best_score:
@@ -424,6 +416,14 @@ class PrefillScheduler(Scheduler):
             if request.num_prefill_tokens - self._prefill_start(request, hit) > chunk + 2 * self._chunk:
                 return _Assignment.WAIT_FOR_PREFIX
         if observation is not None:
+            if best is None and deferred is not None:
+                scores = deferred_scores
+                observation["placement_path"] = "deferred"
+            else:
+                for partition in deferred_scores:
+                    row = observation["groups"][partition]
+                    row["exclusion_reasons"].append("scheduler_partition_limit")
+                    row["feasible"] = False
             observation.update(scores=scores, candidates=sorted(scores), ranked=sorted(scores, key=scores.__getitem__),
                                score_order="ascending_lexicographic",
                                reason="pd_prefill_prefer_hbm" if self._prefer_hbm else "pd_prefill_estimated_rounds")
@@ -437,10 +437,8 @@ class PrefillScheduler(Scheduler):
         if self._deferred_plan is not None and self._deferred_plan[0] is request:
             _, plan, observation = self._deferred_plan
             self._deferred_plan = None
-            # A no-DFX deferred cold plan was evaluated before the batch was
-            # published. Do not turn it into a KV admission with no compute
-            # budget. Pending restore work may still be started here.
-            if not cache.enable_dplb and token_budget <= 0 and not plan[2]:
+            if (not cache.enable_dplb and self.config.enable_prefix_cache and not self._prefer_hbm
+                    and token_budget <= 0 and not plan[2]):
                 return None
         else:
             observation = cache._dfx_prefix_observation(

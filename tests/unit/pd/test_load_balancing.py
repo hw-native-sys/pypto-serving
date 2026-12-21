@@ -23,6 +23,7 @@ from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
 from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
 from pypto_serving.serving.memory.reservation import GroupReservationState
 from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+from tests.unit.serving.test_dplb_dfx import records
 
 
 def cache(*, enabled=True, partitions=2, slots=8):
@@ -224,8 +225,8 @@ def test_prefill_waits_for_inflight_progress_only_when_one_warm_chunk_can_finish
     (8320, 512, 1),    # Reuse saves a chunk.
     (16384, 8192, 1),  # Preserve long prefix affinity even when both need two chunks.
 ])
-def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
-    manager = cache(enabled=False)
+def test_hbm_first_balances_short_hits_after_replay(length, hit, expected, observed_cache):
+    manager = observed_cache(enabled=False)
     tokens = list(range(length))
     warm(manager, tokens, hit, 1)
     config = scheduler(manager, prefill_chunk_alignment=256, prefix_cache_replay_before_hit=True,
@@ -237,6 +238,12 @@ def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
     batch = sched.schedule()
     assert incoming.cache_partition == expected
     assert batch.is_empty == (expected == 1)
+    if manager.dplb_dfx is not None:
+        placement, = [row for row in records(manager.dplb_dfx)
+                      if row["event"] == "placement_commit" and row["request_id"] == "new"]
+        assert placement["reason"] == "pd_prefill_prefer_hbm"
+        assert placement["ranked"][0] == placement["selected_group"] == expected
+        assert placement["groups"][1]["prefix_hit_tokens"] == hit
 
 
 @pytest.mark.parametrize("slots, expected", [(1, 0), (8, 1)])

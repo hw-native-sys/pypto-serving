@@ -955,24 +955,26 @@ def test_dfx_stop_explains_step_already_waiting_for_worker(observed_pipeline):
         async def held_result():
             entered.set()
             await release.wait()
-            return encode_result(StepResult(new_tokens={"r": [51]}, step_id=commands[0].step_id))
+            return StepResult(new_tokens={"r": [51]}, step_id=commands[0].step_id)
 
         async def acknowledge(_active):
-            return None
+            release.set()
+            assert await waiting
+            recorder.terminal("r", "finished")
 
-        core._get_live_result = held_result
+        core._get_live_step_result = held_result
         core._set_worker_profile_active = acknowledge
         assert core._try_dispatch_step()
         waiting = asyncio.create_task(core._await_and_apply_oldest())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), timeout=2)
         assert not core._batch_queue
         await core.stop_profile()
-        release.set()
-        assert await waiting
 
     asyncio.run(run())
-    end = next(row for row in _dfx_rows(recorder) if row["event"] == "capture_end")
+    rows = _dfx_rows(recorder)
+    end = next(row for row in rows if row["event"] == "capture_end")
     assert end["in_flight_step_ids"] == [commands[0].step_id]
+    assert [row["event"] for row in rows][-3:] == ["capture_end", "step_outcome", "request_terminal"]
 
 
 def test_dfx_reused_request_id_does_not_relabel_old_result(observed_pipeline):
