@@ -1024,6 +1024,25 @@ class ResidentDSparkBuffers:
             self.close()
             raise
 
+    def bind_engram_tables(self, host, program, param_names):
+        """Upload rank-indexed tables once, preserving the shared-input L3 ABI."""
+        infos, _, _ = program.compiled._get_metadata()
+        params = dict(zip(param_names, infos, strict=True))
+        world = self.host.state.tokens.shape[0]
+        tables = {}
+        for field in ("token_map", "multipliers", "primes", "offsets"):
+            name = f"engram_{field}"
+            table = getattr(host, field)
+            expected = tuple(params[name].shape)
+            if expected == tuple(table.shape):
+                tables[name] = table
+            elif expected == (world, *table.shape):
+                # Expand only the host view. Each device receives an independent copy.
+                tables[name] = self._alloc(table.expand(expected))
+            else:
+                raise ValueError(f"{name}: incompatible DSpark table shape {expected}")
+        return tables
+
     def _alloc(self, host):
         value = alloc_device_buffer(self.worker, tuple(host.shape), host.dtype, stacked=True)
         self._owned.append(value)
@@ -1319,6 +1338,10 @@ class V41ResidentResources:
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
                 )
+                if engram_host is not None:
+                    self.dspark_engram_tables = self.dspark_buffers.bind_engram_tables(
+                        engram_host, self.dspark_programs["decode"], self.dspark_param_names["decode"],
+                    )
             elif (prefill_program is not None and model_dir is not None
                     and prefill_param_names is not None
                     and "embedding_weight" in prefill_param_names):
@@ -1390,12 +1413,7 @@ class V41ResidentResources:
         target["c2a_index_block_table"] = tables["target_c2a"]
         target["c1a_index_block_table"] = tables["target_c1a"]
         if self.engram_host is not None:
-            target.update(
-                engram_token_map=self.engram_host.token_map,
-                engram_multipliers=self.engram_host.multipliers,
-                engram_primes=self.engram_host.primes,
-                engram_offsets=self.engram_host.offsets,
-            )
+            target.update(self.dspark_engram_tables)
         return target
 
     def _resolve_dspark_state(self, request_id):
