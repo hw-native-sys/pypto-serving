@@ -239,6 +239,22 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
     def supports_async_decode_reclaim(self) -> bool:
         return self.supports_async_decode_prepare
 
+    @property
+    def supports_async_finished_release(self) -> bool:
+        return self.supports_async_decode_reclaim
+
+    def can_defer_finished_release(
+        self,
+        finished_request_ids,
+        batch: DecodeBatch,
+    ) -> bool:
+        if not self.supports_async_finished_release:
+            return False
+        return all(
+            runner.can_defer_finished_release(finished_request_ids, batch)
+            for runner in self._runners.values()
+        )
+
     def prepared_decode_requires_token(self, prepared) -> bool:
         if prepared is None:
             return True

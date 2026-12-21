@@ -453,14 +453,37 @@ def test_executor_async_and_device_sampling_capabilities():
     assert mixed.supports_async_prefill_reclaim is True
     assert mixed.supports_async_decode_prepare is True
     assert mixed.supports_async_decode_reclaim is True
+    assert mixed.supports_async_finished_release is True
 
     prefill = DeepSeekV41A3PyptoExecutor(execution_role="prefill")
     assert prefill.supports_async_prefill_reclaim is True
     assert prefill.supports_async_decode_prepare is False
+    assert prefill.supports_async_finished_release is False
 
     decode = DeepSeekV41A3PyptoExecutor(execution_role="decode")
     assert decode.supports_async_prefill_reclaim is False
     assert decode.supports_async_decode_prepare is True
+    assert decode.supports_async_finished_release is True
+
+    dspark_device = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    assert dspark_device.supports_async_decode_reclaim is True
+    assert dspark_device.supports_async_finished_release is True
+
+    dspark_host = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="host",
+    )
+    assert dspark_host.supports_async_decode_reclaim is False
+    assert dspark_host.supports_async_finished_release is False
     assert _select_decode_capacity(12) == 16
     assert _select_decode_capacity(24) == 32
     assert _select_decode_capacity(32) == 32
@@ -2766,6 +2789,356 @@ def test_pd_decode_direct_recycled_slot_requires_seed_before_reuse():
     assert int(seed_row[2].item()) == 2
     assert int(seed_row[3].item()) == 3
     assert seed_row[5:8].tolist() == [12, 11, 10]
+
+
+def test_a3_can_defer_finished_release_guards():
+    """Verify executor and runner guard conditions for async finished-request release."""
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState
+
+    runner = _make_stub_a3_runner(phases=("decode",))
+    st_a = runner.reserve_request("req_a", 0, 8)
+    st_b = runner.reserve_request("req_b", 0, 8)
+    assert st_a is not None and st_b is not None
+
+    executor = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    executor._runners["m"] = runner
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[1]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([9], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+    )
+    assert executor.can_defer_finished_release(["req_a"], batch_b) is True
+    # Overlapping request ID is rejected.
+    assert executor.can_defer_finished_release(["req_b"], batch_b) is False
+    # Overlapping (dp, state_slot) ownership is rejected defensively.
+    runner._requests["req_dup"] = RequestState(
+        "req_dup", dp=st_b.dp, state_slot=st_b.state_slot, prompt_len=8
+    )
+    assert executor.can_defer_finished_release(["req_dup"], batch_b) is False
+    # Missing quarantine state without PD decode direct recycle falls back to sync release.
+    del runner._quarantined_slots
+    assert executor.can_defer_finished_release(["req_a"], batch_b) is False
+
+
+@pytest.mark.parametrize("pd_decode", [True, False])
+def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_decode):
+    """Finished requests on A3 split decode release on the FIFO output lane without stalling step N+1."""
+    from queue import Queue
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import ModelConfig, RuntimeConfig, RuntimeModel
+    from pypto_serving.serving.server.ipc import (
+        DecodeRequest,
+        NewRequestData,
+        ReleaseResult,
+        ShutdownCommand,
+        StepCommand,
+        StepResult,
+        decode_result,
+        encode_command,
+    )
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    def _slot_bufs():
+        return {
+            "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+            "generations": torch.zeros((1, 2), dtype=torch.int32),
+            "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+            "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+            "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+            "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+            "accepted_counts": torch.zeros((1, 2), dtype=torch.int32),
+            "active_widths": torch.zeros((1, 2), dtype=torch.int32),
+            "accepted_ids": torch.zeros((1, 2, 6), dtype=torch.int32),
+        }
+
+    step1_dispatched = threading.Event()
+    step2_dispatched = threading.Event()
+    finish_step1 = threading.Event()
+    finish_step2 = threading.Event()
+    dispatched_slots: list[int] = []
+    ext_released: list[str] = []
+    state_resets: list[tuple[int, int]] = []
+
+    class FakeHandle:
+        def __init__(self, gate: threading.Event):
+            self._gate = gate
+
+        def result(self):
+            assert self._gate.wait(timeout=5)
+
+    host_slots = [_slot_bufs(), _slot_bufs()]
+
+    def submit(_prog, slot_id, *, config=None):
+        dispatched_slots.append(slot_id)
+        buf = host_slots[slot_id]
+        if len(dispatched_slots) == 1:
+            buf["active_widths"][0, 0] = 6
+            buf["accepted_counts"][0, 0] = 1
+            buf["accepted_ids"][0, 0, 0] = 101
+            buf["active_widths"][0, 1] = 6
+            buf["accepted_counts"][0, 1] = 1
+            buf["accepted_ids"][0, 1, 0] = 201
+            step1_dispatched.set()
+            return FakeHandle(finish_step1)
+        buf["active_widths"][0, 0] = 6
+        buf["accepted_counts"][0, 0] = 1
+        buf["accepted_ids"][0, 0, 0] = 202
+        step2_dispatched.set()
+        return FakeHandle(finish_step2)
+
+    extension = (
+        SimpleNamespace(
+            _state_lock=threading.Lock(),
+            pending={},
+            restore=lambda _batch: None,
+            release_request=lambda rid: ext_released.append(rid),
+        )
+        if pd_decode
+        else None
+    )
+    runner = _make_stub_a3_runner(
+        phases=("decode",) if pd_decode else ("prefill", "decode"),
+        extension=extension,
+        has_draft_cache=False,
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")},
+        _fused_dspark_bound_args=[(0,), (1,)],
+        _fused_dspark_host_slots=host_slots,
+        _state_meta_shards=[],
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, tp_size: state_resets.append((dp, slot)),
+        ),
+        worker=SimpleNamespace(submit=submit, close=lambda: None),
+    )
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    runner.seed_handoff_request("req_a", [1, 2, 3, 4], first_token=10)
+    runner.seed_handoff_request("req_b", [5, 6, 7, 8], first_token=20)
+    st_a.mark_seeded(10, (4, 3, 2))
+    st_b.mark_seeded(20, (8, 7, 6))
+
+    executor = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode" if pd_decode else "mixed",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    executor._runners["m"] = runner
+    assert executor.supports_async_finished_release is True
+
+    cfg = ModelConfig(
+        model_id="m",
+        architecture="DeepseekV41ForCausalLM",
+        vocab_size=1024,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=16,
+        max_position_embeddings=1024,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        bos_token_id=0,
+        eos_token_id=1,
+        pad_token_id=2,
+        torch_dtype="bfloat16",
+    )
+    runtime_model = RuntimeModel(
+        config=cfg,
+        runtime=RuntimeConfig(max_batch_size=2, max_seq_len=1024, page_size=128),
+        embed_tokens=torch.empty((0, 16)),
+        final_norm_weight=torch.empty(0),
+        lm_head=torch.empty((0, 16)),
+    )
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._decode_metrics = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue = Queue()
+    worker.output_queue = Queue()
+    worker.profile_output_queue = None
+    worker.executor = executor
+    worker.sampler = SimpleNamespace(release_requests=lambda _ids: None)
+    worker.model_record = SimpleNamespace(runtime_model=runtime_model, tokenizer=None, config=cfg)
+    worker._req_cache = {
+        "req_a": NewRequestData("req_a", [1, 2, 3, 4], 0.0, 1.0, None),
+        "req_b": NewRequestData("req_b", [5, 6, 7, 8], 0.0, 1.0, None),
+    }
+    worker._last_tokens = {"req_a": [10], "req_b": [20]}
+    worker._page_tables = {}
+    worker._accepted_output_lengths = {"req_a": 1, "req_b": 1}
+
+    tables = {"window": [0, 1], "c2a": [0], "c1a": [0, 1]}
+    thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    thread.start()
+    try:
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    new_requests=[],
+                    prefill_requests=[],
+                    decode_requests=[
+                        DecodeRequest("req_a", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
+                        DecodeRequest("req_b", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
+                    ],
+                    finished_request_ids=[],
+                    step_id=1,
+                )
+            )
+        )
+        assert step1_dispatched.wait(timeout=5)
+
+        # Step 2 finishes req_a while continuing req_b: MUST overlap with still-in-flight Step 1!
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    new_requests=[],
+                    prefill_requests=[],
+                    decode_requests=[
+                        DecodeRequest("req_b", -1, 11, [], block_ids_by_group=tables, cache_partition=0),
+                    ],
+                    finished_request_ids=["req_a"],
+                    step_id=2,
+                )
+            )
+        )
+        assert step2_dispatched.wait(timeout=5), (
+            "Step 2 stalled waiting for Step 1 reclaim instead of deferring req_a release"
+        )
+        assert dispatched_slots == [1, 0]
+        assert "req_a" in runner._requests  # Deferred until Step 1 completes on output lane.
+
+        finish_step1.set()
+        res1 = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(res1, StepResult) and res1.step_id == 1 and res1.error is None
+        assert res1.new_tokens == {"req_a": [101], "req_b": [201]}
+
+        rel = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(rel, ReleaseResult) and rel.step_id == 2
+        assert list(rel.request_ids) == ["req_a"]
+        assert "req_a" not in runner._requests
+        if pd_decode:
+            assert ext_released == ["req_a"]
+            assert st_a.state_slot in runner._free_slots[0]
+            assert state_resets == []
+        else:
+            assert runner._quarantined_slots == [(0, st_a.state_slot)]
+            assert state_resets == []  # Did not drain Step 2 to reset hardware.
+
+        finish_step2.set()
+        res2 = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(res2, StepResult) and res2.step_id == 2 and res2.error is None
+        assert res2.new_tokens == {"req_b": [202]}
+        if not pd_decode:
+            assert runner._quarantined_slots == []
+            assert state_resets == [(0, st_a.state_slot)]
+            assert st_a.state_slot in runner._free_slots[0]
+    finally:
+        finish_step1.set()
+        finish_step2.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_non_fused_async_decode_release_quarantines_while_unrelated_in_flight():
+    """Non-speculative 2-slot async decode also quarantines released slots without stalling in-flight decode."""
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch
+
+    state_resets: list[tuple[int, int]] = []
+    finish_b = threading.Event()
+
+    class FakeHandle:
+        def result(self):
+            assert finish_b.wait(timeout=5)
+
+    runner = _make_stub_a3_runner(
+        fused_dspark=False,
+        speculative=False,
+        phases=("prefill", "decode"),
+        dp_size=1,
+        tp_size=1,
+        ep_size=1,
+        request_slots=2,
+        decode_capacity=4,
+        vocab_size=4,
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode": SimpleNamespace(compiled="decode_prog")},
+        _decode_bound_args=[(0,), (1,)],
+        _decode_device_embed=False,
+        device_engram_forward=False,
+        weights=SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16)),
+        engram=SimpleNamespace(
+            lookup=lambda toks, cap, start_pos=0, request_id=0: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+            release=lambda _rid: None,
+        ),
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, tp_size: state_resets.append((dp, slot)),
+        ),
+    )
+    runner._decode_host_slots = [runner._alloc_decode_host_slot(), runner._alloc_decode_host_slot()]
+
+    def submit(_prog, slot_id, *, config=None):
+        runner._decode_host_slots[slot_id]["sampled_ids"][0, 0, 0] = 2
+        return FakeHandle()
+
+    runner.worker = SimpleNamespace(submit=submit, close=lambda: None)
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    st_b.committed = 4
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[3]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    prep = runner.prepare_decode(batch_b, buffer_slot=0)
+    pending = runner.dispatch_prepared_decode(batch_b, prep)
+
+    # Releasing disjoint req_a while req_b is in flight must NOT block on finish_b.
+    runner.release(["req_a"])
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+    assert state_resets == []
+
+    finish_b.set()
+    res = runner.reclaim_prepared_decode(pending)
+    assert res.sampled_token_ids.tolist() == [2]
+    assert runner._quarantined_slots == []
+    assert state_resets == [(0, st_a.state_slot)]
+    assert st_a.state_slot in runner._free_slots[0]
 
 
 

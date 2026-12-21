@@ -471,7 +471,9 @@ class A3Extension:
         except Exception:
             self.runner.release((rid,))
             raise
-        self.pending[rid] = tokens
+        state_lock = getattr(self, "_state_lock", None)
+        with state_lock if state_lock is not None else nullcontext():
+            self.pending[rid] = tokens
         if getattr(self.runner, "has_draft_cache", False):
             return {"state": state.state_slot, "draft_kv": state.state_slot}
         return {"state": state.state_slot}
@@ -479,18 +481,23 @@ class A3Extension:
     def restore(self, batch) -> None:
         """Finalize handed-off Decode requests; KV pages were already RDMA-written into native pools."""
         handoffs = {rid: tok for rid, tok in getattr(batch, "prefill_first_tokens", ())}
-        for rid in batch.request_ids:
-            if rid not in self.pending:
-                continue
-            if rid not in handoffs:
-                raise ValueError("A3 Decode requires a committed initial handoff")
-            tokens = self.pending.pop(rid)
-            self.runner.seed_handoff_request(rid, tokens, first_token=handoffs[rid])
+        to_seed: list[tuple[str, tuple[int, ...], int]] = []
+        state_lock = getattr(self, "_state_lock", None)
+        with state_lock if state_lock is not None else nullcontext():
+            for rid in batch.request_ids:
+                if rid not in self.pending:
+                    continue
+                if rid not in handoffs:
+                    raise ValueError("A3 Decode requires a committed initial handoff")
+                to_seed.append((rid, self.pending.pop(rid), handoffs[rid]))
+        for rid, tokens, first_token in to_seed:
+            self.runner.seed_handoff_request(rid, tokens, first_token=first_token)
 
     def release_request(self, request_id: str) -> None:
-        with self._state_lock:
+        state_lock = getattr(self, "_state_lock", None)
+        with state_lock if state_lock is not None else nullcontext():
             self.ready_states.pop(request_id, None)
-        self.pending.pop(request_id, None)
+            self.pending.pop(request_id, None)
 
     def set_profile_active(self, active: bool) -> None:
         for owner in self.transfer.owners:
