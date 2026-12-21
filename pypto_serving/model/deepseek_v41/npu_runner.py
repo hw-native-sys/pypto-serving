@@ -478,6 +478,8 @@ def load_segment_modules(lib_root, topology):
             raise ValueError("lib CP/LM-head/EP/DP topology disagrees with the serving topology")
         if (root / "models/deepseek_v4_1_flash/engram.py").is_file():
             sys.argv.extend(("--engram-table-rows", str(max(config.FLASH.engram_num_embeddings))))
+            if os.environ.get("PYPTO_V41_ENGRAM_PACKED_HOST", "0") == "1":
+                sys.argv.append("--engram-packed-host")
             importlib.import_module("engram")
         if not (root / "models/deepseek_v4_1_flash/moe.py").is_file():
             return None, None

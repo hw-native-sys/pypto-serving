@@ -221,13 +221,137 @@ class _EngramShardStream(io.RawIOBase):
         super().close()
 
 
+class _EngramPackedShardStream(io.RawIOBase):
+    """Stream rank-local Engram rows packed as [256B payload | 8B scale | 24B zero pad]."""
+
+    _CHUNK_ROWS = 65536
+
+    def __init__(self, payload_spans, scale_spans, *, rank, shard_rows, head_dim):
+        super().__init__()
+        self._files = ExitStack()
+        self._position = 0
+        self._head_dim = head_dim
+        self._scale_bytes = head_dim // 32
+        self._packed_row_bytes = head_dim + 32
+        self._shard_rows = shard_rows
+        self._layer_bytes = shard_rows * self._packed_row_bytes
+        first_row = rank * shard_rows
+        self._w_buf = bytearray(self._CHUNK_ROWS * self._head_dim)
+        self._s_buf = bytearray(self._CHUNK_ROWS * self._scale_bytes)
+        try:
+            self._layers = []
+            for p_span, s_span in zip(payload_spans, scale_spans, strict=True):
+                p_path, p_offset, p_shape, _ = p_span
+                s_path, s_offset, _, _ = s_span
+                rows = max(0, min(shard_rows, p_shape[0] - first_row))
+                if rows:
+                    p_file = self._files.enter_context(open(p_path, "rb", buffering=0))
+                    s_file = self._files.enter_context(open(s_path, "rb", buffering=0))
+                else:
+                    p_file = s_file = None
+                self._layers.append((
+                    p_file, p_offset + first_row * self._head_dim,
+                    s_file, s_offset + first_row * self._scale_bytes,
+                    rows,
+                ))
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def _size(self):
+        return len(self._layers) * self._layer_bytes
+
+    def readable(self):
+        return not self.closed
+
+    def seekable(self):
+        return not self.closed
+
+    def tell(self):
+        if self.closed:
+            raise ValueError("Engram packed shard stream is closed")
+        return self._position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        position = self.tell()
+        if whence == io.SEEK_CUR:
+            offset += position
+        elif whence == io.SEEK_END:
+            offset += self._size
+        elif whence != io.SEEK_SET:
+            raise ValueError("invalid Engram shard seek origin")
+        if offset < 0:
+            raise ValueError("negative Engram shard offset")
+        self._position = offset
+        return offset
+
+    @staticmethod
+    def _read_exact(file, offset, dest):
+        file.seek(offset)
+        got = 0
+        need = len(dest)
+        while got < need:
+            n = file.readinto(dest[got:])
+            if not n:
+                raise EOFError("truncated Engram checkpoint shard")
+            got += n
+
+    def readinto(self, buffer):
+        position = self.tell()
+        if position >= self._size or not len(buffer):
+            return 0
+        layer, offset = divmod(position, self._layer_bytes)
+        p_file, p_start, s_file, s_start, data_rows = self._layers[layer]
+        row_bytes = self._packed_row_bytes
+        data_bytes = data_rows * row_bytes
+        with memoryview(buffer).cast("B") as target:
+            if offset >= data_bytes:
+                count = min(len(target), self._layer_bytes - offset)
+                target[:count] = bytes(count)
+            else:
+                row_idx, intra = divmod(offset, row_bytes)
+                if intra == 0 and len(target) >= row_bytes:
+                    n_rows = min(len(target) // row_bytes, data_rows - row_idx, self._CHUNK_ROWS)
+                    w_len = n_rows * self._head_dim
+                    s_len = n_rows * self._scale_bytes
+                    w_mv = memoryview(self._w_buf)[:w_len]
+                    s_mv = memoryview(self._s_buf)[:s_len]
+                    self._read_exact(p_file, p_start + row_idx * self._head_dim, w_mv)
+                    self._read_exact(s_file, s_start + row_idx * self._scale_bytes, s_mv)
+                    count = n_rows * row_bytes
+                    out = np.frombuffer(target[:count], dtype=np.uint8).reshape(n_rows, row_bytes)
+                    out[:, :self._head_dim] = np.frombuffer(w_mv, dtype=np.uint8).reshape(n_rows, self._head_dim)
+                    out[:, self._head_dim:self._head_dim + self._scale_bytes] = np.frombuffer(
+                        s_mv, dtype=np.uint8
+                    ).reshape(n_rows, self._scale_bytes)
+                    out[:, self._head_dim + self._scale_bytes:] = 0
+                else:
+                    row_buf = bytearray(row_bytes)
+                    mv = memoryview(row_buf)
+                    self._read_exact(p_file, p_start + row_idx * self._head_dim, mv[:self._head_dim])
+                    self._read_exact(
+                        s_file, s_start + row_idx * self._scale_bytes,
+                        mv[self._head_dim:self._head_dim + self._scale_bytes],
+                    )
+                    count = min(len(target), row_bytes - intra)
+                    target[:count] = mv[intra:intra + count]
+        self._position += count
+        return count
+
+    def close(self):
+        self._files.close()
+        super().close()
+
+
 class EngramWindowSources:
     """Validate checkpoint spans and bind them to the kernel's Host windows."""
 
-    def __init__(self, store, layout, ranks, *, compiled_rows):
+    def __init__(self, store, layout, ranks, *, compiled_rows, packed=False):
         self.ranks = ranks
         self.num_layers = len(layout.layer_ids)
         self.head_dim = layout.head_dim
+        self.packed = bool(packed)
         self.shard_rows = (max(layout.num_embeddings) + ranks - 1) // ranks
         if compiled_rows != self.shard_rows * ranks:
             raise ValueError("Engram table shape must match the forward compilation")
@@ -253,6 +377,11 @@ class EngramWindowSources:
         from pypto.runtime import DomainBufferSpec
 
         rows = self.num_layers * self.shard_rows
+        if self.packed:
+            return (
+                DomainBufferSpec("engram_scales", (1, self.head_dim // 32), DataType.UINT8),
+                DomainBufferSpec("engram_payload", (rows, self.head_dim + 32), DataType.UINT8),
+            )
         return (
             DomainBufferSpec("engram_scales", (rows, self.head_dim // 32), DataType.UINT8),
             DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
@@ -261,6 +390,22 @@ class EngramWindowSources:
     @contextmanager
     def open(self):
         with ExitStack() as files:
+            if self.packed:
+                p_spans, _ = self._bindings["engram_payload"]
+                s_spans, _ = self._bindings["engram_scales"]
+                yield {
+                    "engram_scales": tuple(
+                        torch.zeros((1, self.head_dim // 32), dtype=torch.uint8)
+                        for _ in range(self.ranks)
+                    ),
+                    "engram_payload": tuple(
+                        files.enter_context(_EngramPackedShardStream(
+                            p_spans, s_spans, rank=rank, shard_rows=self.shard_rows, head_dim=self.head_dim,
+                        ))
+                        for rank in range(self.ranks)
+                    ),
+                }
+                return
             yield {
                 key: tuple(
                     files.enter_context(_EngramShardStream(

@@ -348,9 +348,15 @@ class HostEngramResources:
         config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))["text_config"]
         # Keep the scheduler's per-request history and prefix replay on the host.
         self.host = HostEngram(loader, tokenizer, config)
+        try:
+            engram_mod = importlib.import_module("models.deepseek_v4_1_flash.engram")
+        except ImportError:
+            engram_mod = None
+        packed_host = bool(getattr(engram_mod, "ENGRAM_PACKED_HOST", False))
         self.window_sources = EngramWindowSources(
             loader.store, self.host.layout, topology.world,
             compiled_rows=compiled_rows,
+            packed=packed_host,
         )
         layers = self.host.layout.layer_ids
         if len(layers) != 2:
