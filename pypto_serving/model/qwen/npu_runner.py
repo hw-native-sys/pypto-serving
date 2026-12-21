@@ -1119,7 +1119,7 @@ class Qwen314BModelRunner(L3DispatchMixin, ModelRunner):
                 self._compiled.prefill.compiled,
                 self._compiled.decode.compiled,
                 self._compiled.topk_select.compiled,
-            ])
+            ], config=self._l3_run_config)
             self._l3_worker = worker
         return worker
 
