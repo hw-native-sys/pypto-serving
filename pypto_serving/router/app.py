@@ -93,7 +93,8 @@ def default_client_factory(config: RouterConfig):
     # streams -- a coding agent does -- reaches it with far fewer users than
     # the number suggests.
     limits = httpx.Limits(max_connections=config.max_connections,
-                          max_keepalive_connections=config.max_keepalive_connections)
+                          max_keepalive_connections=config.max_keepalive_connections,
+                          keepalive_expiry=60.0)
     # PD control and generation target the explicitly configured internal nodes.
     # An ambient proxy can answer health probes yet reject their generation POSTs.
     return httpx.AsyncClient(timeout=timeout, limits=limits, follow_redirects=False,
@@ -585,7 +586,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}")
         return 1
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=120)
     return 0
 
 
