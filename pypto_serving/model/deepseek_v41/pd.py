@@ -88,6 +88,8 @@ class V41Adapter(ModelAdapter):
     def validate(config):
         if not 0 <= config.temperature < float("inf") or not 0 < config.top_p <= 1:
             raise ValueError("V4.1 PD sampling needs a finite nonnegative temperature and top_p in (0, 1]")
+        if config.top_k is not None:
+            raise ValueError("top_k is not supported for DeepSeek V4.1")
 
     @staticmethod
     def deployment(engine, config, role):

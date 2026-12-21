@@ -416,7 +416,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
             print("CROSS_CHUNK", cross["id"], cross["usage"], flush=True)
 
             if num_speculative_tokens:
-                stochastic = dict(payload, temperature=0.7, top_p=0.9, top_k=32, seed=42)
+                stochastic = dict(payload, temperature=0.7, top_p=0.9, seed=42)
                 sampled_request = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/chat/completions",
                     data=json.dumps(stochastic).encode("utf-8"),

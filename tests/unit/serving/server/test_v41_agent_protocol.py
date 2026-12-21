@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from pypto_serving.model.deepseek_v41.encoding import DeepSeekV41TokenizerAdapter, encode_messages
 from pypto_serving.serving.reasoning.deepseek_v4_tools import V41_TOOL_END, V41_TOOL_START
-from pypto_serving.serving.server.server import ChatCompletionRequest
+from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest
 from tests.unit.serving.reasoning.test_deepseek_v41_tools import v41_invoke
 from tests.unit.serving.reasoning.test_deepseek_v4_tools import SplitRootTokenizer
 from tests.unit.serving.server.test_tool_calls import (
@@ -214,6 +214,7 @@ def test_v41_invalid_and_unsupported_requests_fail_with_http_400_before_sse():
         {"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0},
         {"messages": [{"role": "user", "content": "hi"}], "top_p": 1.1},
         {"messages": [{"role": "user", "content": "hi"}], "top_k": 0},
+        {"messages": [{"role": "user", "content": "hi"}], "top_k": 32},
         {"messages": [{"role": "user", "content": "hi"}], "seed": -1},
         {"messages": [{"role": "user", "content": "hi"}], "stop": ""},
         {"messages": [{"role": "user", "content": "hi"}], "stop": ["ok", ""]},
@@ -319,3 +320,37 @@ def test_v41_truncation_and_cancellation_release_cleanly():
         assert len(cancel_server.engine._cores[0].scheduler.aborted) == 1
 
     asyncio.run(check_cancel())
+
+
+def test_v41_chat_vs_completion_default_limits_and_top_k_rejection():
+    server = _v41_server(("unreachable<eos>", "FINISHED_EOS"))
+    server.generate_config = server.generate_config.__class__(max_new_tokens=256, temperature=1.0)
+    server.chat_default_max_new_tokens = 32768
+
+    # /v1/completions keeps the 256-token fallback (since it defaults ignore_eos=True).
+    _, comp_cfg = server.prepare_completion(CompletionRequest(prompt="hello"))
+    assert comp_cfg.max_new_tokens == 256
+    assert comp_cfg.ignore_eos is True
+    assert comp_cfg.temperature == 1.0
+
+    # /v1/chat/completions uses the extended chat default when omitted, while honoring explicit limits.
+    chat_default = server._resolve_generate_config(
+        ChatCompletionRequest(messages=[{"role": "user", "content": "hello"}])
+    )
+    assert chat_default.max_new_tokens == 32768
+    assert chat_default.ignore_eos is False
+
+    chat_explicit = server._resolve_generate_config(
+        ChatCompletionRequest(messages=[{"role": "user", "content": "hello"}], max_tokens=128)
+    )
+    assert chat_explicit.max_new_tokens == 128
+
+    # Both endpoints reject top_k on DeepSeek V4.1 with HTTP 400.
+    with TestClient(server.app) as client:
+        for path, body in (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "top_k": 32}),
+            ("/v1/completions", {"prompt": "hi", "top_k": 32}),
+        ):
+            resp = client.post(path, json=body)
+            assert resp.status_code == 400, (path, resp.text)
+            assert "top_k" in resp.json()["message"]

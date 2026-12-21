@@ -73,9 +73,9 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 | `--max-model-len` | `1024` | Maximum prompt plus generated token length. |
 | `--block-size` | `128` | KV cache block size. |
 | `--npu-memory-utilization` | `0.90` | Fraction of NPU memory available to the server. |
-| `--max-num-seqs` | `16`; V4.1: `12`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
-| `--max-num-batched-tokens` | `4096`; V4.1: `1024` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
-| `--long-prefill-token-threshold` | `2048` | Chunked-prefill threshold in serving mode. |
+| `--max-num-seqs` | `16`; V4.1: `16`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
+| `--max-num-batched-tokens` | `4096` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
+| `--long-prefill-token-threshold` | `2048`; V4.1: per-DP `--max-num-batched-tokens` | Chunked-prefill threshold in serving mode. When unset, DeepSeek V4.1 follows its per-DP `--max-num-batched-tokens` (`4096` by default). |
 | `--prefix-cache-retention-interval` | `8192` | DSpark sparse checkpoint cadence in source tokens, independent of chunk size. Must align to the common cache-page boundary (128 tokens); `0` retains only replay/shared boundaries. |
 | `--chip-runtime` | model default | PROGRAM chip runtime. Accepts `tensormap_and_ringbuffer` or `host_build_graph`. |
 | `--ring-dep-pool` | runtime default | Simpler ring dependency-edge pool capacity. A single integer broadcasts to all scope-depth rings; a comma-separated four-integer list sizes rings 0..3, with `0` leaving that ring at its default. |
@@ -105,16 +105,16 @@ Server defaults and offline generate mode use `--generate-config`. HTTP request 
 
 | Field or option | Meaning |
 | --- | --- |
-| `max_tokens` / `max_new_tokens` | Maximum generated tokens. |
+| `max_tokens` / `max_new_tokens` | Maximum generated tokens (default: `256`; DeepSeek V4.1 `/v1/chat/completions` defaults to `--max-model-len` when omitted from both `--generate-config` and the request, while `/v1/completions` keeps `256`). |
 | `min_tokens` | Minimum generated tokens before EOS can be sampled on supported model paths. |
-| `temperature` | Sampling temperature. |
-| `top_p` | Nucleus sampling cutoff. |
-| `top_k` | Top-k sampling cutoff. |
+| `temperature` | Sampling temperature (default: `1.0` for DeepSeek V4.1 on Ascend A5; `0.0` otherwise). |
+| `top_p` | Nucleus sampling cutoff (default: `1.0`). |
+| `top_k` | Top-k sampling cutoff (not supported for DeepSeek V4.1). |
 | `stop` | Stop strings. |
 | `stream` | Stream text deltas. |
 | `ignore_eos` | EOS handling; chat requests can override the server default. |
 
-The HTTP completion path always ignores EOS. Chat requests can set `max_completion_tokens`, `min_tokens`, and `ignore_eos` as described in the [HTTP API Reference](../api-reference/http.md#chat-fields).
+The HTTP completion path always ignores EOS. Chat requests can set `max_completion_tokens`, `min_tokens`, and `ignore_eos` as described in the [HTTP API Reference](../api-reference/http.md#chat-fields). DeepSeek V4.1 chat requests default to thinking mode (`reasoning_effort: "high"`, budget 75) unless disabled via `thinking`, `enable_thinking`, `thinking_mode`, or `reasoning_effort: "none"`.
 
 ## Feature Flags
 
