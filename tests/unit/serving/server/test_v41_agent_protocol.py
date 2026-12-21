@@ -179,6 +179,7 @@ def test_v41_thinking_precedence_and_effort_mapping():
         (("Thought</think>" if mode == "thinking" else "") + "Hi<eos>", "FINISHED_EOS")
         for _, mode, _ in cases
     ]
+    # Reuse one ASGI TestClient across cases to avoid 20x server startup overhead.
     server = _v41_server(*scripts, chunk_size=3)
     with TestClient(server.app) as client:
         for idx, (options, expected_mode, expected_effort) in enumerate(cases):
@@ -226,6 +227,7 @@ def test_v41_invalid_and_unsupported_requests_fail_with_http_400_before_sse():
         {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1.0}},
         {"messages": [{"role": "user", "content": "hi"}], "unknown_agent_param": True},
     ]
+    # Reuse one ASGI TestClient across all invalid payloads to avoid ~60x startup overhead.
     server = _v41_server(("unreachable<eos>", "FINISHED_EOS"))
     with TestClient(server.app) as client:
         for stream in (False, True):

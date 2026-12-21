@@ -151,25 +151,25 @@ def test_request_checkpoint_matches_full_prompt_replay_boundary(
     assert all(b.ref_cnt == 0 for pool in cache._group_pools.values() for b in pool.blocks)
 
 
-def test_request_checkpoint_loses_joint_validity_when_a_member_is_evicted():
+@pytest.mark.parametrize("name", ["ori", "hca_state", "csa_state", "csa_inner_state"])
+def test_request_checkpoint_loses_joint_validity_when_a_member_is_evicted(name):
+    cache = manager(partitions=1)
+    scheduler = _prefill_scheduler(cache, speculative=7, asynchronous=True)
     tokens = prompt(0, 513)
-    for name in ("ori", "hca_state", "csa_state", "csa_inner_state"):
-        cache = manager(partitions=1)
-        scheduler = _prefill_scheduler(cache, speculative=7, asynchronous=True)
-        boundary = _finish_prefill(scheduler, Request("warm", tokens, max_new_tokens=512))
-        checkpoints = cache._group_checkpoints
-        key, members = next(iter(checkpoints.checkpoints.items()))
-        block = next(block for group, block in members if group == name)
-        pool = cache._group_pools[name]
-        cache._invalidate_group_block(pool, key[0], pool.blocks[block])
-        cache._maintain_group_checkpoints()
-        assert key not in checkpoints.checkpoints, name
-        _, hit, _ = cache.acquire_group_prefix_blocks("query", cache.compute_group_block_hashes(tokens),
-            max_cache_hit_tokens=boundary)
-        if hit:
-            cache.release_all_group_requests("query")
-        assert hit < boundary, name
-        assert cache._group_pools["cmp_c128"].hash_to_block, name
+    boundary = _finish_prefill(scheduler, Request("warm", tokens, max_new_tokens=512))
+    checkpoints = cache._group_checkpoints
+    key, members = next(iter(checkpoints.checkpoints.items()))
+    block = next(block for group, block in members if group == name)
+    pool = cache._group_pools[name]
+    cache._invalidate_group_block(pool, key[0], pool.blocks[block])
+    cache._maintain_group_checkpoints()
+    assert key not in checkpoints.checkpoints
+    _, hit, _ = cache.acquire_group_prefix_blocks("query", cache.compute_group_block_hashes(tokens),
+        max_cache_hit_tokens=boundary)
+    if hit:
+        cache.release_all_group_requests("query")
+    assert hit < boundary
+    assert cache._group_pools["cmp_c128"].hash_to_block
 
 
 def paged_manager(partitions=4, enabled=True, compact_state=False):
@@ -216,7 +216,9 @@ def test_paged_decode_keeps_depth_two_and_eight_group_prefixes(partitions, enabl
             # adversarial prompt() helper instead rewrites its last 81 tokens.
             rid = f"paged-{group}-{turn}"
             tokens = [1000000 + group] + list(range(1, length))
-            lease = cache.reserve_group_cache(rid, rid, length + 1024, prompt_token_count=length,
+            # Reserve up to the compact table limit (MAX_SEQ_LEN) so logical decode
+            # capacity exceeds prompt_token_count while only the prompt is backed.
+            lease = cache.reserve_group_cache(rid, rid, MAX_SEQ_LEN, prompt_token_count=length,
                 prefix_block_hashes=cache.compute_group_block_hashes(tokens, group_names=TARGET),
                 shareable_group_names=TARGET)
             expected = (length - 512 - 1) // 128 * 128 if turn and enabled else 0
@@ -283,32 +285,34 @@ def test_external_decode_capacity_waits_for_snapshot_then_fails_without_local_pr
     assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
 
 
-def test_paged_receive_failure_keeps_healthy_shared_prefix():
+@pytest.mark.parametrize("uncertain", [False, True], ids=["cancel", "unknown"])
+@pytest.mark.parametrize("compact_state", [False, True])
+def test_paged_receive_failure_keeps_healthy_shared_prefix(uncertain, compact_state):
+    cache = paged_manager(16, compact_state=compact_state)
     tokens = list(range(8205))
-    for compact_state in (False, True):
-        for uncertain in (False, True):
-            cache = paged_manager(16, compact_state=compact_state)
-            def receive(request, prompt):
-                return cache.reserve_group_cache(request, request, len(prompt) + 1024, prompt_token_count=len(prompt),
-                    prefix_block_hashes=cache.compute_group_block_hashes(prompt, group_names=TARGET),
-                    shareable_group_names=TARGET)
-            receive("warm", tokens)
-            commit(cache, "warm")
-            cache.release_group_cache("warm")
-            lease = receive("failed", tokens + [91] * 512)
-            assert lease.prefix_hit_tokens == 8192
-            for name in TARGET:
-                assert set(lease.writable_block_ids_by_group[name]).isdisjoint(lease.shared_block_ids_by_group[name])
-            if uncertain:
-                cache.authorize_group_cache_write("failed")
-                quarantined = cache.quarantine_group_cache("failed")
-                assert quarantined.quarantined_block_ids_by_group == lease.writable_block_ids_by_group
-                with pytest.raises(RuntimeError, match="native writer"):
-                    cache.release_group_cache("failed")
-            assert query(cache, tokens, TARGET) == 8192
-            cache.release_group_cache("failed", confirmed_stopped=uncertain)
-            assert query(cache, tokens, TARGET) == 8192
-            assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
+    def receive(request, prompt):
+        # Reserve up to MAX_SEQ_LEN so logical capacity stays within the compact
+        # full-history table while leaving ample decode headroom above the prompt.
+        return cache.reserve_group_cache(request, request, MAX_SEQ_LEN, prompt_token_count=len(prompt),
+            prefix_block_hashes=cache.compute_group_block_hashes(prompt, group_names=TARGET),
+            shareable_group_names=TARGET)
+    receive("warm", tokens)
+    commit(cache, "warm")
+    cache.release_group_cache("warm")
+    lease = receive("failed", tokens + [91] * 512)
+    assert lease.prefix_hit_tokens == 8192
+    for name in TARGET:
+        assert set(lease.writable_block_ids_by_group[name]).isdisjoint(lease.shared_block_ids_by_group[name])
+    if uncertain:
+        cache.authorize_group_cache_write("failed")
+        quarantined = cache.quarantine_group_cache("failed")
+        assert quarantined.quarantined_block_ids_by_group == lease.writable_block_ids_by_group
+        with pytest.raises(RuntimeError, match="native writer"):
+            cache.release_group_cache("failed")
+    assert query(cache, tokens, TARGET) == 8192
+    cache.release_group_cache("failed", confirmed_stopped=uncertain)
+    assert query(cache, tokens, TARGET) == 8192
+    assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
 
 
 
@@ -353,18 +357,18 @@ def test_overlapping_checkpoint_windows_share_worker_written_pages():
     assert all(b.ref_cnt == 0 for p in cache._group_pools.values() for b in p.blocks)
 
 
-def test_unavailable_optional_checkpoints_do_not_block_a_long_chunk():
-    for enabled in (False, True):
-        cache = manager(enabled=enabled, slots=4, partitions=1, checkpoint_state=True)
-        tables = cache.ensure_group_blocks('r', 512)
-        plan = cache.checkpoint_writer.prepare('r', 0, 512, 640, 384, None, 128, tables, {})
-        if enabled:
-            assert plan.boundaries == (384, 512)
-            cache.release_group_block_snapshot(plan.snapshot)
-        else:
-            assert plan is None
-        cache.release_all_group_requests('r')
-        assert all(b.ref_cnt == 0 for p in cache._group_pools.values() for b in p.blocks)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unavailable_optional_checkpoints_do_not_block_a_long_chunk(enabled):
+    cache = manager(enabled=enabled, slots=4, partitions=1, checkpoint_state=True)
+    tables = cache.ensure_group_blocks('r', 512)
+    plan = cache.checkpoint_writer.prepare('r', 0, 512, 640, 384, None, 128, tables, {})
+    if enabled:
+        assert plan.boundaries == (384, 512)
+        cache.release_group_block_snapshot(plan.snapshot)
+    else:
+        assert plan is None
+    cache.release_all_group_requests('r')
+    assert all(b.ref_cnt == 0 for p in cache._group_pools.values() for b in p.blocks)
 
 
 def test_checkpoint_prepare_rejects_one_request_and_preserves_the_queue(monkeypatch):
