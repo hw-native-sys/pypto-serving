@@ -86,8 +86,8 @@ class V41Adapter(ModelAdapter):
 
     @staticmethod
     def validate(config):
-        if config.temperature != 0.0 or config.top_p != 1.0 or config.top_k is not None:
-            raise ValueError("V4.1 PD currently requires greedy sampling")
+        if not 0 <= config.temperature < float("inf") or not 0 < config.top_p <= 1:
+            raise ValueError("V4.1 PD sampling needs a finite nonnegative temperature and top_p in (0, 1]")
 
     @staticmethod
     def deployment(engine, config, role):

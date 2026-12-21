@@ -250,23 +250,20 @@ def test_default_generate_config_for_engine_aligns_v41_with_official_defaults():
     from types import SimpleNamespace
 
     cases = (
-        ("PyptoDeepSeekV41Executor", None, 1.0, 32768),
-        ("PyptoDeepSeekV41A3Executor", None, 0.0, 32768),
-        ("PyptoDeepSeekV41A3Executor", "prefill", 0.0, 32768),
-        ("PyptoDeepSeekV41Executor", "prefill", 0.0, 32768),
-        ("PyptoDeepSeekV41Executor", "decode", 0.0, 32768),
-        ("PyptoDeepSeekV4DSparkExecutor", None, 0.0, 256),
-        ("PyptoDeepSeekV4Executor", None, 0.0, 256),
-        ("PyptoQwen14BExecutor", None, 0.0, 256),
+        ("PyptoDeepSeekV41Executor", 1.0, 32768),
+        ("PyptoDeepSeekV41A3Executor", 0.0, 32768),
+        ("PyptoDeepSeekV4DSparkExecutor", 0.0, 256),
+        ("PyptoDeepSeekV4Executor", 0.0, 256),
+        ("PyptoQwen14BExecutor", 0.0, 256),
     )
-    for executor_cls, pd_role, expected_temperature, expected_max_tokens in cases:
+    for executor_cls, expected_temperature, expected_max_tokens in cases:
         engine_cfg = SimpleNamespace(
             executor_cls=executor_cls,
             runtime_config=SimpleNamespace(max_seq_len=32768),
         )
-        default_temp = cli._default_temperature_for_engine(engine_cfg, pd_role=pd_role)
+        default_temp = cli._default_temperature_for_engine(engine_cfg)
         default_max_new = cli._default_max_new_tokens_for_engine(engine_cfg)
-        assert default_temp == expected_temperature, (executor_cls, pd_role)
+        assert default_temp == expected_temperature, executor_cls
         cfg_none = cli._build_generate_config(
             None, default_temperature=default_temp, default_max_new_tokens=default_max_new
         )

@@ -198,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
             "mode: the run's sampling config. Serve mode: server-wide defaults "
             "for request fields that are omitted (default: GenerateConfig "
             "defaults; DeepSeek V4.1 defaults max_new_tokens to --max-model-len "
-            "and A5 non-PD defaults temperature to 1.0, vs 256 and 0.0 otherwise)."
+            "and A5 defaults temperature to 1.0, vs 256 and 0.0 otherwise)."
         ),
     )
     parser.add_argument(
@@ -355,17 +355,9 @@ def _parse_json_object(value: str) -> dict[str, object]:
     return parsed
 
 
-def _default_temperature_for_engine(
-    config: EngineConfig,
-    *,
-    pd_role: str | None = None,
-) -> float:
+def _default_temperature_for_engine(config: EngineConfig) -> float:
     """Return the model-aligned default sampling temperature when omitted."""
-    # A5 V4.1 runs compact device sampling at the same kernel cost as greedy;
-    # A5 PD currently requires greedy and A3 lacks device stochastic kernels.
-    if config.executor_cls == "PyptoDeepSeekV41Executor" and not pd_role:
-        return 1.0
-    return 0.0
+    return 1.0 if config.executor_cls == "PyptoDeepSeekV41Executor" else 0.0
 
 
 def _default_max_new_tokens_for_engine(config: EngineConfig) -> int | None:
@@ -716,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = build_serving_engine_config(args)
         generate_config = _build_generate_config(
             args.generate_config,
-            default_temperature=_default_temperature_for_engine(config, pd_role=args.pd_role),
+            default_temperature=_default_temperature_for_engine(config),
             default_max_new_tokens=_default_max_new_tokens_for_engine(config),
         )
 
