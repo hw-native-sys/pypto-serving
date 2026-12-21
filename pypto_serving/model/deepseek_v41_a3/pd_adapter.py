@@ -489,9 +489,12 @@ class A3Extension:
                     continue
                 if rid not in handoffs:
                     raise ValueError("A3 Decode requires a committed initial handoff")
-                to_seed.append((rid, self.pending.pop(rid), handoffs[rid]))
+                to_seed.append((rid, self.pending[rid], handoffs[rid]))
         for rid, tokens, first_token in to_seed:
             self.runner.seed_handoff_request(rid, tokens, first_token=first_token)
+            with state_lock if state_lock is not None else nullcontext():
+                if self.pending.get(rid) is tokens:
+                    self.pending.pop(rid, None)
 
     def release_request(self, request_id: str) -> None:
         state_lock = getattr(self, "_state_lock", None)

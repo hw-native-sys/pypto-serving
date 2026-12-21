@@ -3141,6 +3141,203 @@ def test_non_fused_async_decode_release_quarantines_while_unrelated_in_flight():
     assert st_a.state_slot in runner._free_slots[0]
 
 
+def test_reclaim_preserves_decode_output_when_quarantine_reset_fails():
+    """Recoverable reset errors for retired slots must not discard an intact decode output."""
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch
+
+    def failing_reset(_dp, _slot, *, tp_size):
+        raise RuntimeError("transient control reset failure")
+
+    # 1. Non-fused reclaim path
+    runner = _make_stub_a3_runner(
+        fused_dspark=False,
+        speculative=False,
+        phases=("prefill", "decode"),
+        dp_size=1,
+        tp_size=1,
+        ep_size=1,
+        request_slots=2,
+        decode_capacity=4,
+        vocab_size=4,
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode": SimpleNamespace(compiled="decode_prog")},
+        _decode_bound_args=[(0,), (1,)],
+        _decode_device_embed=False,
+        device_engram_forward=False,
+        weights=SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16)),
+        engram=SimpleNamespace(
+            lookup=lambda toks, cap, start_pos=0, request_id=0: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+            release=lambda _rid: None,
+        ),
+        cache_pools=SimpleNamespace(reset_state_slot=failing_reset),
+    )
+    runner._decode_host_slots = [runner._alloc_decode_host_slot(), runner._alloc_decode_host_slot()]
+
+    def submit(_prog, slot_id, *, config=None):
+        runner._decode_host_slots[slot_id]["sampled_ids"][0, 0, 0] = 3
+        return SimpleNamespace(result=lambda: None)
+
+    runner.worker = SimpleNamespace(submit=submit, close=lambda: None)
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    st_b.committed = 4
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[1]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    prep = runner.prepare_decode(batch_b, buffer_slot=0)
+    pending = runner.dispatch_prepared_decode(batch_b, prep)
+    runner.release(["req_a"])
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+
+    res = runner.reclaim_prepared_decode(pending)
+    assert res.sampled_token_ids.tolist() == [3]
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+    assert st_a.state_slot not in runner._free_slots[0]
+
+    # 2. Fused DSpark reclaim path
+    fused_buf = {
+        "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+        "generations": torch.zeros((1, 2), dtype=torch.int32),
+        "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+        "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+        "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+        "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+        "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+        "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+        "accepted_counts": torch.zeros((1, 2), dtype=torch.int32),
+        "active_widths": torch.zeros((1, 2), dtype=torch.int32),
+        "accepted_ids": torch.zeros((1, 2, 6), dtype=torch.int32),
+    }
+    fused_buf["active_widths"][0, 0] = 6
+    fused_buf["accepted_counts"][0, 0] = 2
+    fused_buf["accepted_ids"][0, 0, :2] = torch.tensor([11, 12], dtype=torch.int32)
+    fused_runner = _make_stub_a3_runner(
+        phases=("prefill", "decode"),
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")},
+        _fused_dspark_bound_args=[(0,)],
+        _fused_dspark_host_slots=[fused_buf],
+        _state_meta_shards=[],
+        cache_pools=SimpleNamespace(reset_state_slot=failing_reset),
+        worker=SimpleNamespace(submit=lambda *_a, **_kw: SimpleNamespace(result=lambda: None)),
+    )
+    f_a = fused_runner.reserve_request("req_a", 0, 4)
+    f_b = fused_runner.reserve_request("req_b", 0, 4)
+    assert f_a is not None and f_b is not None
+    fused_runner.seed_handoff_request("req_b", [1, 2, 3, 4], first_token=10)
+    f_b.mark_seeded(10, (4, 3, 2))
+    fused_prep = fused_runner.prepare_decode(batch_b, buffer_slot=0)
+    fused_pending = fused_runner.dispatch_prepared_decode(batch_b, fused_prep)
+    fused_runner.release(["req_a"])
+    fused_res = fused_runner.reclaim_prepared_decode(fused_pending)
+    assert fused_res.accepted_token_ids == [[11, 12]]
+    assert fused_runner._quarantined_slots == [(0, f_a.state_slot)]
+    assert f_a.state_slot not in fused_runner._free_slots[0]
+
+
+def test_nonblocking_quarantine_flush_does_not_drain_newly_submitted_decode():
+    """drain_if_needed=False must not wait on a decode submitted right before acquiring _device_io_lock."""
+    from types import SimpleNamespace
+
+    resets: list[tuple[int, int]] = []
+    drained: list[str] = []
+
+    class RacingIOLock:
+        def __enter__(self):
+            # Simulate a disjoint decode C submitting between the pre-check and acquiring _device_io_lock.
+            runner._in_flight_decode[1] = SimpleNamespace(
+                batch=SimpleNamespace(request_ids=["req_c"]),
+                handle=SimpleNamespace(
+                    result=lambda: (_ for _ in ()).throw(AssertionError("must not drain new decode"))
+                ),
+                producer_handle=None,
+                embed_handle=None,
+            )
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    runner = _make_stub_a3_runner(
+        phases=("prefill", "decode"),
+        extension=None,
+        _device_io_lock=RacingIOLock(),
+        _quarantined_slots=[(0, 0)],
+        _free_slots=[[1]],
+        cache_pools=SimpleNamespace(reset_state_slot=lambda dp, slot, tp_size: resets.append((dp, slot))),
+    )
+    runner._drain_in_flight = lambda **_kw: drained.append("drained")
+
+    runner._flush_quarantined_slots(drain_if_needed=False)
+    assert drained == []
+    assert resets == []
+    assert runner._quarantined_slots == [(0, 0)]
+    assert runner._free_slots == [[1]]
+
+
+def test_pd_extension_restore_is_atomic_on_validation_and_seed_failure():
+    """A3Extension.restore() must preserve unseeded pending entries on validation or seed errors."""
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
+
+    ext = object.__new__(A3Extension)
+    ext._state_lock = threading.Lock()
+    ext.pending = {"req_1": (1, 2), "req_2": (3, 4), "req_3": (5, 6)}
+    seeded: list[tuple[str, tuple[int, ...], int]] = []
+    fail_once = {"req_2": True}
+
+    def seed_handoff_request(rid, tokens, *, first_token=None):
+        if fail_once.get(rid):
+            fail_once[rid] = False
+            raise RuntimeError("transient seed error")
+        seeded.append((rid, tokens, first_token))
+
+    ext.runner = SimpleNamespace(seed_handoff_request=seed_handoff_request)
+
+    # 1. Missing handoff token for req_2 must not pop req_1.
+    bad_batch = SimpleNamespace(
+        request_ids=["req_1", "req_2"],
+        prefill_first_tokens=(("req_1", 10),),
+    )
+    with pytest.raises(ValueError, match="committed initial handoff"):
+        ext.restore(bad_batch)
+    assert ext.pending == {"req_1": (1, 2), "req_2": (3, 4), "req_3": (5, 6)}
+    assert seeded == []
+
+    # 2. Mid-batch seed failure keeps failed and subsequent entries in pending for retry.
+    good_batch = SimpleNamespace(
+        request_ids=["req_1", "req_2", "req_3"],
+        prefill_first_tokens=(("req_1", 10), ("req_2", 20), ("req_3", 30)),
+    )
+    with pytest.raises(RuntimeError, match="transient seed error"):
+        ext.restore(good_batch)
+    assert seeded == [("req_1", (1, 2), 10)]
+    assert ext.pending == {"req_2": (3, 4), "req_3": (5, 6)}
+
+    # 3. Retry completes remaining entries without double-seeding req_1.
+    ext.restore(good_batch)
+    assert seeded == [("req_1", (1, 2), 10), ("req_2", (3, 4), 20), ("req_3", (5, 6), 30)]
+    assert ext.pending == {}
+
+
 
 
 

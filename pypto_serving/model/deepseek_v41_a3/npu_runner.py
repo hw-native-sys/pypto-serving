@@ -1402,20 +1402,33 @@ class A3ModelRunner:
                 dst_offset=slot * zero_meta.nbytes,
             )
 
-    def _flush_quarantined_slots(self, *, drain_if_needed: bool = False) -> None:
-        """Reset quarantined hardware slots once no in-flight decode touches the NPU."""
+    def _flush_quarantined_slots(
+        self, *, drain_if_needed: bool = False, raise_on_error: bool = True
+    ) -> None:
+        """Reset quarantined hardware slots once no in-flight work touches the NPU."""
         quarantined = getattr(self, "_quarantined_slots", None)
         if not quarantined:
             return
         with self._lock:
-            has_in_flight = bool(self._in_flight_decode)
-        if has_in_flight:
-            if not drain_if_needed:
-                return
-            self._drain_in_flight_decode()
-        with self.device_control():
+            has_in_flight = (
+                bool(self._in_flight_decode)
+                or getattr(self, "_in_flight_prefill", None) is not None
+            )
+        if has_in_flight and not drain_if_needed:
+            return
+        io_lock = getattr(self, "_device_io_lock", None)
+        control_ctx = (
+            self.device_control()
+            if drain_if_needed
+            else (io_lock if io_lock is not None else nullcontext())
+        )
+        with control_ctx:
             with self._lock:
-                if self._in_flight_decode or not self._quarantined_slots:
+                if (
+                    self._in_flight_decode
+                    or getattr(self, "_in_flight_prefill", None) is not None
+                    or not self._quarantined_slots
+                ):
                     return
                 pending_resets = list(self._quarantined_slots)
                 self._quarantined_slots.clear()
@@ -1423,9 +1436,16 @@ class A3ModelRunner:
             for idx, (dp, slot) in enumerate(pending_resets):
                 try:
                     self._reset_slot_hardware(dp, slot, zero_meta)
-                except BaseException:
+                except BaseException as exc:
                     with self._lock:
                         self._quarantined_slots[:0] = pending_resets[idx:]
+                    if not raise_on_error and isinstance(exc, Exception):
+                        logger.warning(
+                            "Deferred quarantine slot reset failed; leaving %d slot(s) quarantined",
+                            len(pending_resets) - idx,
+                            exc_info=True,
+                        )
+                        return
                     raise
                 with self._lock:
                     self._free_slots[dp].append(slot)
@@ -2746,7 +2766,7 @@ class A3ModelRunner:
                             next_anchor_token=emitted[-1],
                         )
 
-            self._flush_quarantined_slots(drain_if_needed=False)
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
@@ -2803,7 +2823,7 @@ class A3ModelRunner:
                 self.vocab_size,
                 allow_device_greedy=pending.allow_device_greedy,
             )
-            self._flush_quarantined_slots(drain_if_needed=False)
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
