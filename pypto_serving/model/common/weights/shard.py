@@ -76,8 +76,9 @@ class ExpertParallel:
     mismatch_error: str = "packed destination {name} shape/dtype mismatch: expected={expected}, got={got}"
     # Physical slots may exceed the logical checkpoint partition when experts are replicated.
     local_capacity: int | None = None
+    rank_ids: range | None = None
 
-    def _ids_for(self, rank: int) -> Sequence[int]:
+    def ids_for(self, rank: int) -> Sequence[int]:
         return self.local_ids(rank=rank, ranks=self.ranks, n_routed_experts=self.n_experts)
 
     def apply(
@@ -90,13 +91,14 @@ class ExpertParallel:
     ) -> torch.Tensor:
         """Stack each rank's local experts, into ``destination`` when one is given."""
         local_experts = self.n_experts // self.ranks if self.local_capacity is None else self.local_capacity
-        ids = [tuple(self._ids_for(rank)) for rank in range(self.ranks)]
+        ranks = range(self.ranks) if self.rank_ids is None else self.rank_ids
+        ids = [tuple(self.ids_for(rank)) for rank in ranks]
         if local_experts <= 0 or any(len(local) != local_experts for local in ids):
             raise ValueError("Expert placement must fill the declared per-rank capacity")
         if any(expert_id < 0 or expert_id >= self.n_experts for local in ids for expert_id in local):
             raise ValueError("Expert placement refers to an invalid logical checkpoint ID")
         if destination is not None:
-            expected_shape = (self.ranks, local_experts, *lookup(0).shape)
+            expected_shape = (len(ids), local_experts, *lookup(ids[0][0]).shape)
             if tuple(destination.shape) != expected_shape or destination.dtype != dtype:
                 raise ValueError(
                     self.mismatch_error.format(
@@ -105,17 +107,17 @@ class ExpertParallel:
                         got=f"{tuple(destination.shape)}/{destination.dtype}",
                     )
                 )
-            for rank in range(self.ranks):
-                for local_index, expert_id in enumerate(ids[rank]):
+            for rank, local_ids in enumerate(ids):
+                for local_index, expert_id in enumerate(local_ids):
                     destination[rank, local_index].copy_(lookup(expert_id))
             return destination
 
         per_rank = [
             torch.stack(
-                [lookup(expert_id).to(dtype=dtype).contiguous().cpu() for expert_id in ids[rank]],
+                [lookup(expert_id).to(dtype=dtype).contiguous().cpu() for expert_id in local_ids],
                 dim=0,
             )
-            for rank in range(self.ranks)
+            for local_ids in ids
         ]
         return torch.stack(per_rank, dim=0).contiguous()
 

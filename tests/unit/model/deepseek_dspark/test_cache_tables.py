@@ -27,6 +27,13 @@ _FIELDS = {"ori": "ori", "cmp_c128": "hca_cmp", "cmp_c4": "csa_cmp", "idx": "idx
 _OWNER = {"cmp_c128": "hca_cmp_block_table", "cmp_c4": "csa_cmp_block_table", "idx": "csa_idx_block_table"}
 
 
+@pytest.mark.parametrize(("limit", "width"), [(1, 32), (256, 32), (4096, 32), (4097, 64), (1048576, 8192)])
+def test_decode_hca_page_table_covers_configured_context(limit, width):
+    layout = replace(mod.DSparkCacheLayout(), max_seq_len=limit)
+    assert layout.hca_cmp_table_blocks == width
+    assert task_args._decode_slots(layout)["hca_cmp_block_table"][1][-1] == width
+
+
 def _fused_runner(tp):
     runner = _runner(speculative=True, tp_size=tp)
     runner._compiled.decode_full_fused = True
