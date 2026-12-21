@@ -461,19 +461,42 @@ class A3Extension:
         state = self.runner.reserve_request(rid, partition, len(tokens))
         if state is None:
             return {"capacity_exhausted": True}
-        try:
-            if getattr(self.runner, "fused_dspark", False) and hasattr(
-                self.runner, "record_pending_partial_reset"
-            ):
-                self.runner.record_pending_partial_reset(rid, len(tokens), value["tail_blocks"])
-            else:
-                self.reset_partial_pages(partition, len(tokens), value["tail_blocks"])
-        except Exception:
-            self.runner.release((rid,))
-            raise
+        reserved_gen = getattr(state, "generation", None)
+        runner_lock = getattr(self.runner, "_lock", None)
         state_lock = getattr(self, "_state_lock", None)
-        with state_lock if state_lock is not None else nullcontext():
-            self.pending[rid] = tokens
+        use_deferred_reset = bool(
+            getattr(self.runner, "fused_dspark", False)
+            and hasattr(self.runner, "record_pending_partial_reset")
+        )
+        try:
+            if not use_deferred_reset:
+                self.reset_partial_pages(partition, len(tokens), value["tail_blocks"])
+            # Serialize pending registration with A3ModelRunner.release() using the same
+            # runner._lock -> extension._state_lock order and verify slot identity/generation.
+            with runner_lock if runner_lock is not None else nullcontext():
+                requests = getattr(self.runner, "_requests", None)
+                if requests is not None:
+                    current = requests.get(rid)
+                    if current is not state or getattr(current, "generation", None) != reserved_gen:
+                        raise RuntimeError(
+                            f"A3 reserved state for {rid!r} was released before handoff registration"
+                        )
+                if use_deferred_reset:
+                    self.runner.record_pending_partial_reset(rid, len(tokens), value["tail_blocks"])
+                with state_lock if state_lock is not None else nullcontext():
+                    self.pending[rid] = tokens
+        except Exception:
+            should_release = True
+            with runner_lock if runner_lock is not None else nullcontext():
+                requests = getattr(self.runner, "_requests", None)
+                if requests is not None:
+                    current = requests.get(rid)
+                    should_release = (
+                        current is state and getattr(current, "generation", None) == reserved_gen
+                    )
+            if should_release:
+                self.runner.release((rid,))
+            raise
         if getattr(self.runner, "has_draft_cache", False):
             return {"state": state.state_slot, "draft_kv": state.state_slot}
         return {"state": state.state_slot}

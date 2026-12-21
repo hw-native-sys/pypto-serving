@@ -3338,6 +3338,70 @@ def test_pd_extension_restore_is_atomic_on_validation_and_seed_failure():
     assert ext.pending == {}
 
 
+def test_pd_reserve_state_rejects_stale_state_released_or_replaced_before_pending():
+    """reserve_state must not publish stale pending prompts or release a newer reservation."""
+    import threading
+
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
+
+    def _make_ext(runner):
+        ext = object.__new__(A3Extension)
+        ext.runner = runner
+        ext._state_lock = threading.Lock()
+        ext.ready_states = {}
+        ext.pending = {}
+        runner.extension = ext
+        return ext
+
+    # 1. Concurrent release before pending publication: must raise and leave pending empty.
+    runner1 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext1 = _make_ext(runner1)
+    ext1.reset_partial_pages = lambda *_a, **_kw: runner1.release(("req_a",))
+    with pytest.raises(RuntimeError, match="released before handoff registration"):
+        ext1.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert ext1.pending == {}
+    assert "req_a" not in runner1._requests
+    assert runner1._free_slots == [[0, 1]]
+
+    # 2. Concurrent release + re-reservation with newer state/generation: must not overwrite or roll back.
+    runner2 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext2 = _make_ext(runner2)
+    replacement: list[object] = []
+
+    def release_and_reregister(*_a, **_kw):
+        runner2.release(("req_a",))
+        new_state = runner2.reserve_request("req_a", 0, 5)
+        assert new_state is not None
+        replacement.append(new_state)
+        ext2.pending["req_a"] = (9, 8, 7, 6, 5)
+
+    ext2.reset_partial_pages = release_and_reregister
+    with pytest.raises(RuntimeError, match="released before handoff registration"):
+        ext2.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert runner2._requests["req_a"] is replacement[0]
+    assert runner2._requests["req_a"].generation == 2
+    assert ext2.pending == {"req_a": (9, 8, 7, 6, 5)}
+
+    # 3. Partial-page reset failure while still owning the reservation rolls back cleanly.
+    runner3 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext3 = _make_ext(runner3)
+    ext3.reset_partial_pages = lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad partial page"))
+    with pytest.raises(ValueError, match="bad partial page"):
+        ext3.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert "req_a" not in runner3._requests
+    assert ext3.pending == {}
+    assert runner3._free_slots == [[0, 1]]
+
+
 
 
 
