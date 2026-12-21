@@ -61,7 +61,6 @@ except ImportError as e:
     ) from e
 
 
-_V41_EXECUTOR_CLASSES = frozenset({"PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"})
 _SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _JSON_SCHEMA_RF_KEYS = frozenset({"name", "schema", "description", "strict"})
 
@@ -618,10 +617,6 @@ class ServingServer:
             else defaults.min_tokens
         )
         top_k = request.top_k if "top_k" in provided else defaults.top_k
-        executor_cls = getattr(getattr(self.engine, "config", None), "executor_cls", None)
-        parser_id = getattr(getattr(self.engine, "tokenizer", None), "output_parser_id", None)
-        if top_k is not None and (executor_cls in _V41_EXECUTOR_CLASSES or parser_id == "deepseek_v41"):
-            raise ValueError("top_k is not supported for DeepSeek V4.1")
         config = GenerateConfig(
             max_new_tokens=max_new_tokens,
             min_tokens=min_tokens,
@@ -641,6 +636,10 @@ class ServingServer:
                 else defaults.ignore_eos
             ),
         )
+        engine_config = getattr(self.engine, "config", None)
+        caps_fn = getattr(engine_config, "sampling_capabilities", None)
+        if callable(caps_fn):
+            caps_fn().validate(config)
         return config
 
     def prepare_completion(self, request):

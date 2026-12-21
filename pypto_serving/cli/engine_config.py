@@ -85,6 +85,10 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         max_num_running_reqs=model.runtime.max_batch_size,
         max_num_scheduled_tokens=model.runtime.max_num_batched_tokens,
         long_prefill_token_threshold=options.long_prefill_token_threshold,
+        default_temperature=selected.default_temperature,
+        default_chat_max_new_tokens=(
+            model.runtime.max_seq_len if selected.default_chat_max_new_tokens_to_max_len else None
+        ),
         enable_prefix_cache=options.enable_prefix_caching and model.supports_prefix_cache,
         enable_dplb=args.enable_dplb,
         enable_chunk_prefill=options.enable_chunked_prefill,

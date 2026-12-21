@@ -214,7 +214,6 @@ def test_v41_invalid_and_unsupported_requests_fail_with_http_400_before_sse():
         {"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0},
         {"messages": [{"role": "user", "content": "hi"}], "top_p": 1.1},
         {"messages": [{"role": "user", "content": "hi"}], "top_k": 0},
-        {"messages": [{"role": "user", "content": "hi"}], "top_k": 32},
         {"messages": [{"role": "user", "content": "hi"}], "seed": -1},
         {"messages": [{"role": "user", "content": "hi"}], "stop": ""},
         {"messages": [{"role": "user", "content": "hi"}], "stop": ["ok", ""]},
@@ -324,6 +323,7 @@ def test_v41_truncation_and_cancellation_release_cleanly():
 
 def test_v41_chat_vs_completion_default_limits_and_top_k_rejection():
     server = _v41_server(("unreachable<eos>", "FINISHED_EOS"))
+    server.engine.config.executor_cls = "PyptoDeepSeekV41Executor"
     server.generate_config = server.generate_config.__class__(max_new_tokens=256, temperature=1.0)
     server.chat_default_max_new_tokens = 32768
 

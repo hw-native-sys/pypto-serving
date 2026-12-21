@@ -247,36 +247,47 @@ def test_generate_config_defaults_to_greedy(options):
 
 
 def test_default_generate_config_for_engine_aligns_v41_with_official_defaults():
-    from types import SimpleNamespace
-
     from pypto_serving.config.types import GenerateConfig
     from pypto_serving.model.deepseek_v41.pd import V41Adapter
+    from pypto_serving.model.serving_config import select_model
+    from pypto_serving.serving.sampling.capabilities import sampling_capabilities
 
     cases = (
-        ("PyptoDeepSeekV41Executor", 1.0, 32768),
-        ("PyptoDeepSeekV41A3Executor", 0.0, 32768),
-        ("PyptoDeepSeekV4DSparkExecutor", 0.0, None),
-        ("PyptoDeepSeekV4Executor", 0.0, None),
-        ("PyptoQwen14BExecutor", 0.0, None),
+        ("deepseek_v41", "a5", 1.0, True),
+        ("deepseek_v41", "a3", 0.0, True),
+        ("deepseek_v4", "a2a3", 0.0, False),
+        ("qwen", "a2a3", 0.0, False),
     )
-    for executor_cls, expected_temperature, expected_chat_max_tokens in cases:
-        engine_cfg = SimpleNamespace(
-            executor_cls=executor_cls,
-            runtime_config=SimpleNamespace(max_seq_len=32768),
-        )
-        default_temp = cli._default_temperature_for_engine(engine_cfg)
-        assert default_temp == expected_temperature, executor_cls
-        assert cli._default_chat_max_new_tokens_for_engine(engine_cfg, None) == expected_chat_max_tokens
-        assert cli._default_chat_max_new_tokens_for_engine(engine_cfg, {"max_new_tokens": 512}) is None
-        cfg_none = cli._build_generate_config(None, default_temperature=default_temp)
-        assert cfg_none.temperature == expected_temperature
+    for family, platform, expected_temp, expected_chat_max_len in cases:
+        selected = select_model(family, None, None, platform=platform)
+        assert selected.default_temperature == expected_temp, (family, platform)
+        assert selected.default_chat_max_new_tokens_to_max_len is expected_chat_max_len, (family, platform)
+        cfg_none = cli._build_generate_config(None, default_temperature=selected.default_temperature)
+        assert cfg_none.temperature == expected_temp
         assert cfg_none.max_new_tokens == 256
-        cfg_partial = cli._build_generate_config({"max_new_tokens": 8}, default_temperature=default_temp)
-        assert cfg_partial.temperature == expected_temperature
+        cfg_partial = cli._build_generate_config(
+            {"max_new_tokens": 8}, default_temperature=selected.default_temperature
+        )
+        assert cfg_partial.temperature == expected_temp
         assert cfg_partial.max_new_tokens == 8
-        cfg_explicit = cli._build_generate_config({"temperature": 0.0}, default_temperature=default_temp)
+        cfg_explicit = cli._build_generate_config(
+            {"temperature": 0.0}, default_temperature=selected.default_temperature
+        )
         assert cfg_explicit.temperature == 0.0
         assert cfg_explicit.max_new_tokens == 256
+
+    for executor_cls, expects_top_k in (
+        ("PyptoDeepSeekV41Executor", False),
+        ("PyptoDeepSeekV41A3Executor", False),
+        ("PyptoQwen14BExecutor", True),
+    ):
+        caps = sampling_capabilities(executor_cls, 0)
+        assert caps.supports_top_k is expects_top_k
+        if expects_top_k:
+            caps.validate(GenerateConfig(top_k=32))
+        else:
+            with pytest.raises(ValueError, match="top_k is not supported"):
+                caps.validate(GenerateConfig(top_k=32))
 
     V41Adapter.validate(GenerateConfig(temperature=1.0, top_p=0.9))
     with pytest.raises(ValueError, match="top_k is not supported"):

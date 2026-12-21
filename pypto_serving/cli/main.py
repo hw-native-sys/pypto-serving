@@ -356,25 +356,6 @@ def _parse_json_object(value: str) -> dict[str, object]:
     return parsed
 
 
-def _default_temperature_for_engine(config: EngineConfig) -> float:
-    """Return the model-aligned default sampling temperature when omitted."""
-    return 1.0 if config.executor_cls == "PyptoDeepSeekV41Executor" else 0.0
-
-
-def _default_chat_max_new_tokens_for_engine(
-    config: EngineConfig,
-    explicit_generate_config: dict[str, object] | None = None,
-) -> int | None:
-    """Default V4.1 chat omitted max_tokens to max_model_len while keeping completions at 256."""
-    if explicit_generate_config and "max_new_tokens" in explicit_generate_config:
-        return None
-    if config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
-        runtime = config.runtime_config
-        if runtime is not None and runtime.max_seq_len > 0:
-            return runtime.max_seq_len
-    return None
-
-
 def _build_generate_config(
     data: dict[str, object] | None,
     *,
@@ -714,16 +695,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = build_serving_engine_config(args)
         generate_config = _build_generate_config(
             args.generate_config,
-            default_temperature=_default_temperature_for_engine(config),
+            default_temperature=config.default_temperature,
         )
-        if (
-            generate_config.top_k is not None
-            and config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor")
-        ):
-            raise ValueError("top_k is not supported for DeepSeek V4.1")
-        chat_default_max_new_tokens = _default_chat_max_new_tokens_for_engine(
-            config,
-            args.generate_config,
+        config.sampling_capabilities().validate(generate_config)
+        chat_default_max_new_tokens = (
+            None
+            if args.generate_config and "max_new_tokens" in args.generate_config
+            else config.default_chat_max_new_tokens
         )
 
     if args.pd_role:
