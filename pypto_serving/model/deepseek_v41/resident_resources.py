@@ -69,14 +69,32 @@ from .topology import (
 )
 
 
+_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 8, 16)
+
+
+def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MAX_BATCH_PER_DP) -> int:
+    """Round per-DP decode request count up to a power-of-two bucket.
+
+    Rounding active DP ranks up to a shared power-of-two bucket keeps A5
+    Calendar PGO's (local_bs, group_max_bs) cache working set bounded while
+    unassigned rows stay inactive (slot_ids == -1).
+    """
+    if max_requests <= 0:
+        return 0
+    for bucket in _DSPARK_DECODE_REQUEST_BUCKETS:
+        if max_requests <= bucket:
+            return min(bucket, max_slots)
+    return max_slots
+
+
 def _select_disable_pgo_programs(programs, prefill_program):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
     Dynamic serving hits frequent Calendar PGO cache misses and multi-second
     phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
-    and risks cross-rank PGO ordering divergence (simpler#3567). Disable A5
-    Calendar PGO by default for all programs; allow opting decode PGO back in
-    via PYPTO_V41_ENABLE_DECODE_PGO=1 for fixed-shape A/B runs.
+    and risks cross-rank PGO ordering divergence (simpler#3567, fix pending in
+    simpler#3660). Disable A5 Calendar PGO by default for all programs; allow
+    opting decode PGO back in via PYPTO_V41_ENABLE_DECODE_PGO=1 for A/B runs.
     """
     if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
         return (prefill_program,) if prefill_program is not None else ()
@@ -648,7 +666,7 @@ class PrefillForwardSegment:
             self.close()
             raise
 
-    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None):
+    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
         meta = self.metadata if metadata is None else metadata
         arguments = dict(self.arguments)
         if meta is not self.metadata:
@@ -671,6 +689,8 @@ class PrefillForwardSegment:
             arguments.update(sampling_inputs)
         if logits is not None and "logits" in self.param_names:
             arguments["logits"] = logits
+        if sampled_ids is not None and "sampled_ids" in self.param_names:
+            arguments["sampled_ids"] = sampled_ids
         return arguments
 
     def run(self, *, metadata=None, sampling_inputs=None, logits=None):
@@ -692,7 +712,7 @@ class PrefillForwardSegment:
                 raise
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
 
-    def submit(self, *, metadata=None, sampling_inputs=None, logits=None):
+    def submit(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
         """Submit one full-graph prefill run asynchronously without blocking."""
         with profile_span('v41.PrefillForwardSegment.submit', cat='v41.host', level='verbose'):
             if self.failed:
@@ -701,7 +721,8 @@ class PrefillForwardSegment:
                 raise RuntimeError("full prefill requires a persistent worker")
             try:
                 arguments = self._build_arguments(
-                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
+                    metadata=metadata, sampling_inputs=sampling_inputs,
+                    logits=logits, sampled_ids=sampled_ids,
                 )
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
                     return self.worker.submit(self.program.compiled,
@@ -1189,6 +1210,7 @@ class V41ResidentResources:
         self._dspark_decode_arg_cache_key = None
         self._owned = []
         self._step = None
+        self._active_prefill_steps = {}
         self._output_rows = None
         self._group_counts = None
         self._prefill_fwd = None
@@ -1682,6 +1704,21 @@ class V41ResidentResources:
                         )
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
+            default_bucket_mode = (
+                "nonempty" if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1" else "0"
+            )
+            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", default_bucket_mode)
+            if rows_by_rank and bucket_mode != "0":
+                max_slots = int(slot_buffers.slot_ids.shape[1])
+                bucket_reqs = _bucket_dspark_decode_requests(max(rows_by_rank.values()), max_slots)
+                bucket_tokens = bucket_reqs * DSPARK_ROWS_PER_REQUEST
+                if bucket_mode == "all":
+                    np_attn_tok[:] = bucket_tokens
+                    np_moe_tok[:] = bucket_tokens
+                else:
+                    for active_rank in rows_by_rank:
+                        np_attn_tok[active_rank] = bucket_tokens
+                        np_moe_tok[active_rank] = bucket_tokens
             self._stage_dspark_tables(
                 resources, batch, partitions, request_rows,
                 slot_buffers=slot_buffers, owner_slots=owner_slots,
@@ -1815,10 +1852,21 @@ class V41ResidentResources:
 
     def begin_step(
         self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False,
+        allow_pipelined_prefill: bool = False,
         engram_commits=None,
     ):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
-            if self.closed or self._step is not None:
+            active_prefills = getattr(self, "_active_prefill_steps", None)
+            if active_prefills is None:
+                active_prefills = {}
+                self._active_prefill_steps = active_prefills
+            if allow_pipelined_prefill:
+                if (self.closed or self._step is not None
+                        or step.phase != "prefill" or prefill_slot in active_prefills):
+                    raise RuntimeError("V4.1 worker is closed or prefill slot is already active")
+                if any(request.starts_prefill for request in step.requests):
+                    raise ValueError("cannot pipeline an initial prefill chunk")
+            elif self.closed or self._step is not None or active_prefills:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
             if step.phase == "prefill" and self._prefill_binding[0] is not None:
                 self._activate_prefill()
@@ -1832,10 +1880,6 @@ class V41ResidentResources:
                     self.cache.reset_padding(partition)
             host = self.prefill_host_slot(prefill_slot) if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
-                if self._draft_slot_reset is not None:
-                    for request in step.requests:
-                        if request.starts_prefill:
-                            self.dspark_cache.clear_slot(request.partition, request.state_slot, self._draft_slot_reset)
                 if pre_staged:
                     if self.engram_host is not None:
                         if engram_commits is not None:
@@ -1856,6 +1900,23 @@ class V41ResidentResources:
                     else:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
+                if allow_pipelined_prefill:
+                    slot_sampled = host.fields.get("full_sampled_ids")
+                    if slot_sampled is not None:
+                        slot_sampled.fill_(-1)
+                    active_prefills[prefill_slot] = step
+                    return state
+                if self._draft_slot_reset is not None:
+                    try:
+                        for request in step.requests:
+                            if request.starts_prefill:
+                                self.dspark_cache.clear_slot(
+                                    request.partition, request.state_slot, self._draft_slot_reset,
+                                )
+                    except Exception as exc:
+                        if not isinstance(exc, ExecutorFatalError):
+                            raise ExecutorFatalError(f"V4.1 draft slot clear failed: {exc}") from exc
+                        raise
                 ends = [0] * host.topology.dp
                 last_rows = []
                 for request in step.requests:
@@ -1898,24 +1959,41 @@ class V41ResidentResources:
 
     def submit_prefill_fwd(self, step, *, buffer_slot: int = 0):
         """Submit one pre-staged full-graph prefill run asynchronously."""
-        if (self.closed or step is not self._step or step.phase != "prefill"
+        active_prefills = getattr(self, "_active_prefill_steps", {})
+        pipelined = active_prefills.get(buffer_slot) is step
+        if (self.closed or (step is not self._step and not pipelined) or step.phase != "prefill"
                 or self._prefill_fwd is None):
             raise ValueError("full prefill submit requires an active prefill step")
         slot_meta = self.prefill_host_slot(buffer_slot)
         logits_buffer = getattr(self.final, "device_logits", None)
         if logits_buffer is None:
             self.final.host.logits.zero_()
-        handle = self._prefill_fwd.submit(
-            metadata=slot_meta, sampling_inputs=None, logits=logits_buffer,
-        )
+        sampled_ids = slot_meta.fields.get("full_sampled_ids") if pipelined else None
+        submit_kwargs = {
+            "metadata": slot_meta,
+            "sampling_inputs": None,
+            "logits": logits_buffer,
+        }
+        if sampled_ids is not None:
+            submit_kwargs["sampled_ids"] = sampled_ids
+        handle = self._prefill_fwd.submit(**submit_kwargs)
         try:
             self._record_first_dispatch("prefill")
         except Exception:
             _LOG.debug("Ignoring first-dispatch log error after prefill submit", exc_info=True)
         return handle
 
-    def clear_active_step(self):
+    def clear_active_step(self, *, prefill_slot: int | None = None):
+        active_prefills = getattr(self, "_active_prefill_steps", None)
+        if prefill_slot is not None:
+            if active_prefills is not None:
+                active_prefills.pop(prefill_slot, None)
+            if self._step is not None and getattr(self, "_active_prefill_slot", 0) == prefill_slot:
+                self._step = self._group_counts = self._output_rows = None
+            return
         self._step = self._group_counts = self._output_rows = None
+        if active_prefills is not None:
+            active_prefills.clear()
 
     def _record_first_dispatch(self, phase):
         if phase not in self._first_dispatches:
