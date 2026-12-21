@@ -38,6 +38,9 @@ sys.path.insert(0, str(ROOT))
 from dplb_scheduled_validation import validate_scheduled_load  # noqa: E402
 
 MODEL_ID = "dplb-dfx-smoke"
+# Allow the engine's 5s drain, 90s worker shutdown and 10s/5s escalation
+# to finish before signalling the server a second time.
+SERVER_SHUTDOWN_SECONDS = 120
 
 
 def validate_capture(
@@ -316,7 +319,7 @@ def main() -> None:
         finally:
             primary_failed = sys.exc_info()[0] is not None
             try:
-                _stop_process_group(process)
+                _stop_process_group(process, graceful_timeout=SERVER_SHUTDOWN_SECONDS)
                 result["server_returncode"] = process.poll()
                 if process.poll() is None or process.returncode != 0:
                     result["cleanup_error"] = "server did not shut down successfully"

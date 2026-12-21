@@ -149,6 +149,8 @@ def test_pd_prefill_records_baseline_admission_and_scheduler_exclusions(capture,
     assert placements["incoming"][0] == int(enabled)
     assert placements["second"][0] == int(not enabled)
     assert observed._next_group_partition == plain._next_group_partition
+    for request_id in placements:
+        observed.release_all_group_requests(request_id)
 
     commits = {event["request_id"]: event for event in records(capture) if event["event"] == "placement_commit"}
     incoming = commits["incoming"]
@@ -861,6 +863,25 @@ def test_runtime_coverage_unavailable_marks_manifest_incomplete(tmp_path):
     assert status["runtime_coverage"]["verdict"] == "partial"
     assert status["runtime_coverage"]["runtime_unavailable_steps"] == 1
     assert not status["complete"]
+
+
+@pytest.mark.parametrize("open_request", [False, True])
+@pytest.mark.parametrize("missing_step", [False, True])
+def test_shutdown_preserves_unfinished_work(tmp_path, open_request, missing_step):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("shutdown")
+    recorder.emit("request_arrived", **recorder.request_fields("live"))
+    recorder.emit("step_plan", step_id=7)
+    if not missing_step:
+        recorder.emit("step_outcome", step_id=7, prepared_work={"status": "observed"})
+    if not open_request:
+        recorder.terminal("live", "finished")
+
+    status = manifest(recorder)
+    assert status["complete"] is (not open_request and not missing_step)
+    assert status["open_request_count"] == int(open_request)
+    assert status.get("drain_pending_step_ids", []) == ([7] if missing_step else [])
+    assert status["runtime_coverage"]["missing_step_ids"] == ([7] if missing_step else [])
 
 
 def test_profile_stop_drains_events_while_waiting_for_worker(tmp_path):

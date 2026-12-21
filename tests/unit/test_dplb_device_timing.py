@@ -132,6 +132,27 @@ def manifest(tmp_path):
     )
 
 
+@pytest.mark.parametrize("key,value", [
+    ("not_received_buffers", 1), ("processing_complete", False), ("verdict", "incomplete"),
+])
+def test_sidecar_identity_does_not_hide_collection_loss(tmp_path, key, value):
+    data = manifest(tmp_path)
+    path = tmp_path / data["captures"][0]["records"]
+    raw = json.loads(path.read_text())
+    collection = raw["metadata"]["collection"]
+    del collection["dispatch"]
+    collection[key] = value
+    path.write_text(json.dumps(raw))
+
+    result = analyze_invocation(data, tmp_path)
+    rank = result["ranks"]["0"]
+    assert rank["status"] == "partial"
+    assert rank["coverage_issues"] == [key]
+    assert rank["observed_busy_union_us"] == 40
+    assert rank["busy_union_us"] is None
+    assert result["logical_dp_groups"]["0"]["attention_envelope_max_us"] is None
+
+
 def test_group_uses_durations_across_unaligned_device_clocks(tmp_path):
     result = analyze_invocation(manifest(tmp_path), tmp_path)
     assert result["status"] == "complete"

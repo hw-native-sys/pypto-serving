@@ -606,11 +606,9 @@ class DplbDfxRecorder:
             with self._lock:
                 drain_reason = self._drain_stop_reason or reason
                 if drain_reason == "shutdown":
-                    self._requests.clear()
-                    self._draining_step_ids.clear()
                     self._seal(
                         drain_reason,
-                        drain_pending_step_ids=[],
+                        drain_pending_step_ids=sorted(self._draining_step_ids),
                         **self._drain_fields,
                     )
             if drain_reason != "shutdown":

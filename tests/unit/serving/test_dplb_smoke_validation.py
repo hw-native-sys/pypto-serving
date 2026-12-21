@@ -9,8 +9,12 @@
 """Exercise the hardware-smoke verdict against actual Host allocator captures."""
 
 import json
+import os
 from pathlib import Path
 import runpy
+import signal
+import subprocess
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,6 +26,22 @@ from pypto_serving.serving.memory.kv_cache import KvCacheManager
 @pytest.fixture
 def smoke():
     return runpy.run_path(str(Path(__file__).resolve().parents[2] / "manual_dplb_dfx_smoke.py"))
+
+
+def test_smoke_allows_slow_worker_shutdown_before_escalation(smoke, monkeypatch):
+    process = Mock(pid=123)
+
+    def wait(timeout):
+        if timeout < 85:
+            raise subprocess.TimeoutExpired("server", timeout)
+        return 0
+
+    process.wait.side_effect = wait
+    send_signal = Mock()
+    monkeypatch.setattr(os, "kill", send_signal)
+    monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
+    smoke["_stop_process_group"](process, graceful_timeout=smoke["SERVER_SHUTDOWN_SECONDS"])
+    send_signal.assert_called_once_with(process.pid, signal.SIGINT)
 
 
 @pytest.fixture

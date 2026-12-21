@@ -28,6 +28,25 @@ IDENTITY_FIELDS = (
     "owner_instance_id", "chip_rank", "run_id", "endpoint_dispatch_id",
     "task_slot", "group_index", "group_size", "pipeline_slot", "pipeline_generation",
 )
+LOSS_FIELDS = (
+    "not_received_buffers", "unpublished_loss", "transport_retired",
+    "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
+)
+
+
+def collection_issues(metadata: dict) -> list[str]:
+    """Check reported loss independently of where the dispatch identity came from."""
+    collection = metadata.get("collection") or {}
+    issues = [key for key in LOSS_FIELDS if collection.get(key) or metadata.get(key)]
+    issues.extend(
+        key for key in ("processing_complete", "metadata_complete")
+        if collection.get(key) is False or metadata.get(key) is False
+    )
+    if collection.get("recorded_window") or metadata.get("recorded_window"):
+        issues.append("recorded_window")
+    if any(source.get("verdict") not in (None, "published") for source in (collection, metadata)):
+        issues.append("verdict")
+    return issues
 
 
 def interval_union_cycles(intervals: list[tuple[int, int]]) -> int:
@@ -192,23 +211,22 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
             continue
         seen.add(key)
         intervals.append((start, end))
+    issues = collection_issues(metadata)
     complete = (
         coverage_state == "available"
+        and not issues
         and collection.get("processing_complete") is True
         and collection.get("metadata_complete") is True
         and collection.get("verdict") == "published"
-        and all(collection.get(key) == 0 for key in (
-            "not_received_buffers", "unpublished_loss", "transport_retired",
-            "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
-        ))
-        and not collection.get("recorded_window", False)
+        and all(collection.get(key) == 0 for key in LOSS_FIELDS)
         and bool(intervals) and invalid_rows == 0
     )
     scale = 1_000_000 / frequency
-    observed = bool(intervals) and invalid_rows == 0 and (coverage_state == "unavailable" or complete)
+    observed = complete or (coverage_state == "unavailable" and bool(intervals) and not invalid_rows and not issues)
     return {
         "status": "complete" if complete else ("observed" if observed else "partial"),
         "coverage_state": coverage_state,
+        "coverage_issues": issues,
         "identity": dispatch,
         "run_epoch": epoch,
         "clock_domain": "rank_local_device_syscnt",

@@ -19,7 +19,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .dplb_device_timing import interval_union_cycles
+from .dplb_device_timing import collection_issues, interval_union_cycles
 
 
 def enable_single_pass_capture(config) -> None:
@@ -224,20 +224,7 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
         marker = dispatch / "dispatch_identity.json"
     identity = json.loads(marker.read_text())
     metadata = raw["metadata"]
-    loss_fields = (
-        "not_received_buffers", "unpublished_loss", "transport_retired",
-        "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
-    )
-    collection = metadata.get("collection") or {}
-    coverage_issues = [key for key in loss_fields if collection.get(key) or metadata.get(key)]
-    coverage_issues.extend(
-        key for key in ("processing_complete", "metadata_complete")
-        if collection.get(key, metadata.get(key)) is False
-    )
-    if collection.get("recorded_window"):
-        coverage_issues.append("recorded_window")
-    if collection.get("verdict") not in (None, "published"):
-        coverage_issues.append("verdict")
+    coverage_issues = collection_issues(metadata)
     reliable = not coverage_issues
     rows = raw["aicore_tasks"]
     if not rows or metadata["runtime"] != "tensormap_and_ringbuffer":
