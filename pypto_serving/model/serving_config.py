@@ -71,6 +71,7 @@ class SelectedModel:
     default_token_budget: int = 4096
     default_max_requests: int = 16
     supports_eplb: bool = False
+    default_prefill_chunk_threshold: int | None = 2048
 
 
 def _configure_qwen(options: ServingOptions) -> ModelServingConfig:
@@ -87,11 +88,23 @@ def select_model(
             from pypto_serving.model.deepseek_v41_a3.serving_config import configure, resolve_draft_tokens
 
             tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-            return SelectedModel(configure, tokens, default_token_budget=4096, default_max_requests=16)
+            return SelectedModel(
+                configure,
+                tokens,
+                default_token_budget=4096,
+                default_max_requests=16,
+                default_prefill_chunk_threshold=None,
+            )
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
         tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-        return SelectedModel(configure, tokens, default_token_budget=1024, default_max_requests=16)
+        return SelectedModel(
+            configure,
+            tokens,
+            default_token_budget=4096,
+            default_max_requests=16,
+            default_prefill_chunk_threshold=None,
+        )
     if family == "deepseek_v4":
         from pypto_serving.model.deepseek.serving_config import configure, resolve_speculation
 

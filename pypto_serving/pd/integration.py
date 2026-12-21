@@ -114,6 +114,16 @@ class Server(ServingServer):
         self.service.adapter.validate(config)
         tokens = tuple(await asyncio.get_running_loop().run_in_executor(
             self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+        explicit_limit = (
+            (public.max_completion_tokens is not None or public.max_tokens is not None)
+            if kind == "chat"
+            else public.max_tokens is not None
+        )
+        runtime_cfg = getattr(self.real_engine.config, "runtime_config", None)
+        max_seq_len = getattr(runtime_cfg, "max_seq_len", 0) or 0
+        remaining = max_seq_len - len(tokens)
+        if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
+            config = replace(config, max_new_tokens=remaining)
         continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                     constraint.to_wire() if constraint else None)
         await self.service.prefill(entry, continuation, peer)

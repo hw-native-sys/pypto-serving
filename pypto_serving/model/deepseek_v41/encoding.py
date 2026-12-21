@@ -143,14 +143,26 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 """
 
 
+_REASONING_EFFORT_BUDGETS: dict[str, int] = {
+    "minimal": 50,
+    "low": 50,
+    "medium": 75,
+    "high": 75,
+    "xhigh": 75,
+    "max": 100,
+}
+
+
 def _reasoning_budget(effort: str | int | None) -> int:
     if effort is None:
         return 75
     if type(effort) is int and 1 <= effort <= 100:
         return effort
-    if isinstance(effort, str) and effort in {"low", "high", "max"}:
-        return {"low": 50, "high": 75, "max": 100}[effort]
-    raise ValueError("V4.1 reasoning_effort must be low/high/max or an integer in [1, 100]")
+    if isinstance(effort, str) and effort in _REASONING_EFFORT_BUDGETS:
+        return _REASONING_EFFORT_BUDGETS[effort]
+    raise ValueError(
+        "V4.1 reasoning_effort must be minimal/low/medium/high/xhigh/max or an integer in [1, 100]"
+    )
 
 
 def _check_no_image_markers(text: str) -> None:
@@ -426,7 +438,7 @@ def _normalize_and_merge_messages(
 def encode_messages(
     messages: Sequence[Mapping[str, object]],
     *,
-    thinking_mode: str = "chat",
+    thinking_mode: str = "thinking",
     reasoning_effort: str | int | None = None,
     tools: Sequence[Mapping[str, object]] | None = None,
     response_format: Mapping[str, object] | None = None,
@@ -563,7 +575,7 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
                 raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
             mode = "thinking"
         else:
-            mode = "thinking" if flags and flags[0] else "chat"
+            mode = "thinking" if (not flags or flags[0]) else "chat"
 
         prompt = encode_messages(
             messages,

@@ -197,7 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
             "temperature, top_p, top_k, stop, stream, ignore_eos. Generate "
             "mode: the run's sampling config. Serve mode: server-wide defaults "
             "for request fields that are omitted (default: GenerateConfig "
-            "defaults, e.g. max_new_tokens 256, temperature 0.0, top_p 1.0)."
+            "defaults; DeepSeek V4.1 defaults max_new_tokens to --max-model-len "
+            "and A5 non-PD defaults temperature to 1.0, vs 256 and 0.0 otherwise)."
         ),
     )
     parser.add_argument(
@@ -247,17 +248,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-num-batched-tokens", type=int, default=None,
         help=(
             "Max tokens scheduled per DP partition per iteration "
-            "(default: 4096; V4.1: 1024; global step budget scales by DP size)."
+            "(default: 4096; global step budget scales by DP size)."
         ),
     )
     parser.add_argument(
         "--long-prefill-token-threshold",
         type=int,
-        default=2048,
+        default=None,
         help=(
             "Maximum tokens per request in one chunked-prefill scheduling step. "
             "DeepSeek V4 accepts 1024, 2048, 4096, or 8192; the final prompt "
-            "chunk may be smaller (default: 2048). Ignored by PD decode nodes."
+            "chunk may be smaller (default: 2048, or per-DP --max-num-batched-tokens "
+            "for DeepSeek V4.1). Ignored by PD decode nodes."
         ),
     )
     parser.add_argument(
@@ -353,10 +355,40 @@ def _parse_json_object(value: str) -> dict[str, object]:
     return parsed
 
 
-def _build_generate_config(data: dict[str, object] | None) -> GenerateConfig:
+def _default_temperature_for_engine(
+    config: EngineConfig,
+    *,
+    pd_role: str | None = None,
+) -> float:
+    """Return the model-aligned default sampling temperature when omitted."""
+    # A5 V4.1 runs compact device sampling at the same kernel cost as greedy;
+    # A5 PD currently requires greedy and A3 lacks device stochastic kernels.
+    if config.executor_cls == "PyptoDeepSeekV41Executor" and not pd_role:
+        return 1.0
+    return 0.0
+
+
+def _default_max_new_tokens_for_engine(config: EngineConfig) -> int | None:
+    """Default V4.1 omitted max_tokens to max_model_len so thinking is not truncated at 256."""
+    if config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
+        runtime = config.runtime_config
+        if runtime is not None and runtime.max_seq_len > 0:
+            return runtime.max_seq_len
+    return None
+
+
+def _build_generate_config(
+    data: dict[str, object] | None,
+    *,
+    default_temperature: float = 0.0,
+    default_max_new_tokens: int | None = None,
+) -> GenerateConfig:
     """Materialise the parsed --generate-config into a GenerateConfig."""
     if data is None:
-        return GenerateConfig()
+        kwargs: dict[str, object] = {"temperature": default_temperature}
+        if default_max_new_tokens is not None:
+            kwargs["max_new_tokens"] = default_max_new_tokens
+        return GenerateConfig(**kwargs)
     valid_fields = {field.name for field in dataclasses.fields(GenerateConfig)}
     unknown = set(data) - valid_fields
     if unknown:
@@ -366,6 +398,10 @@ def _build_generate_config(data: dict[str, object] | None) -> GenerateConfig:
         )
     options = dict(data)
     _validate_generate_config_options(options)
+    if "temperature" not in options:
+        options["temperature"] = default_temperature
+    if "max_new_tokens" not in options and default_max_new_tokens is not None:
+        options["max_new_tokens"] = default_max_new_tokens
     if isinstance(options.get("stop"), list):
         options["stop"] = tuple(options["stop"])
     return GenerateConfig(**options)
@@ -382,8 +418,7 @@ def _build_runtime_config(
     from pypto_serving.model.serving_config import SelectedModel
 
     default_tokens = 0 if num_speculative_tokens is None else num_speculative_tokens
-    default_budget = 1024 if model_family == "deepseek_v41" else 4096
-    selected = SelectedModel(lambda _options: None, default_tokens, default_budget)
+    selected = SelectedModel(lambda _options: None, default_tokens, 4096)
     return build_runtime_config(args, selected)
 
 
@@ -679,7 +714,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with _startup_log_context(enabled=not args.show_startup_logs):
         config = build_serving_engine_config(args)
-        generate_config = _build_generate_config(args.generate_config)
+        generate_config = _build_generate_config(
+            args.generate_config,
+            default_temperature=_default_temperature_for_engine(config, pd_role=args.pd_role),
+            default_max_new_tokens=_default_max_new_tokens_for_engine(config),
+        )
 
     if args.pd_role:
         from pypto_serving.pd.integration import run

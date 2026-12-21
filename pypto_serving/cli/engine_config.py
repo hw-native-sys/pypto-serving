@@ -40,10 +40,17 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         getattr(args, "num_speculative_tokens", None),
         platform=args.platform,
     )
+    runtime = _build_runtime_config(args, selected)
+    if args.long_prefill_token_threshold is not None:
+        long_prefill_token_threshold = args.long_prefill_token_threshold
+    elif selected.default_prefill_chunk_threshold is not None:
+        long_prefill_token_threshold = selected.default_prefill_chunk_threshold
+    else:
+        long_prefill_token_threshold = runtime.max_num_batched_tokens
     options = ServingOptions(
         model_dir=str(model_dir),
         checkpoint=checkpoint,
-        runtime=_build_runtime_config(args, selected),
+        runtime=runtime,
         platform=args.platform,
         devices=parse_device_ids(args.devices, default_device=args.device),
         dp_size=args.data_parallel_size,
@@ -53,7 +60,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         lm_head_tp=getattr(args, "lm_head_tp", None),
         pd_role=args.pd_role,
         enable_chunked_prefill=args.enable_chunked_prefill,
-        long_prefill_token_threshold=args.long_prefill_token_threshold,
+        long_prefill_token_threshold=long_prefill_token_threshold,
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
         max_requests_explicit=args.max_num_seqs is not None,

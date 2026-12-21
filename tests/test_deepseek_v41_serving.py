@@ -183,13 +183,13 @@ def _prompt(tokenizer, question, max_tokens=1024, *, tag=""):
     while lo < hi:
         middle = (lo + hi + 1) // 2
         content = prefix + unit * middle + suffix
-        count = len(tokenizer.encode(encode_messages([{"role": "user", "content": content}])))
+        count = len(tokenizer.encode(encode_messages([{"role": "user", "content": content}], thinking_mode="chat")))
         if count <= max_tokens:
             lo = middle
         else:
             hi = middle - 1
     content = prefix + unit * lo + suffix
-    count = len(tokenizer.encode(encode_messages([{"role": "user", "content": content}])))
+    count = len(tokenizer.encode(encode_messages([{"role": "user", "content": content}], thinking_mode="chat")))
     assert max_tokens - 96 <= count <= max_tokens, count
     return content
 
@@ -346,7 +346,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
             question = ("What is the product of the two factors given at the beginning of the context? "
                         "Answer with the number and one sentence.")
             payload = {"model": MODEL_NAME, "messages": [{"role": "user", "content": _prompt(tokenizer, question, prompt_tokens)}],
-                       "max_tokens": 128, "temperature": 0.0, "top_p": 1.0, "stream": False}
+                       "thinking": False, "max_tokens": 128, "temperature": 0.0, "top_p": 1.0, "stream": False}
             request = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
@@ -401,7 +401,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                 "model": MODEL_NAME,
                 "messages": [{"role": "user", "content": _prompt(
                     tokenizer, question, prefill_tokens + 8, tag="Cross-chunk check. ")}],
-                "max_tokens": 128, "temperature": 0.0, "top_p": 1.0, "stream": False,
+                "thinking": False, "max_tokens": 128, "temperature": 0.0, "top_p": 1.0, "stream": False,
             }
             cross_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/chat/completions",
@@ -436,7 +436,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                 number = 20 + index
                 body = {"model": MODEL_NAME, "messages": [{"role": "user", "content":
                     f"What is {number} times 19? Answer with the number and one sentence."}],
-                    "max_tokens": 128, "temperature": 0.0, "stream": False}
+                    "thinking": False, "max_tokens": 128, "temperature": 0.0, "stream": False}
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/chat/completions",
                     data=json.dumps(body).encode("utf-8"),
@@ -460,6 +460,7 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
                 body = {
                     "model": MODEL_NAME,
                     "messages": _gsm8k_8shot_messages(gsm_question),
+                    "thinking": False,
                     "max_tokens": 512,
                     "temperature": 0.0,
                     "top_p": 1.0,

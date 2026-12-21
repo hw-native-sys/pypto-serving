@@ -90,7 +90,7 @@ def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
 
 
 @pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
-    ([], 0, 1024, 4),
+    ([], 0, 4096, 4),
     (["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}',
       "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 3, 512, 2),
 ])
@@ -130,6 +130,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.num_speculative_tokens == tokens
     assert config.runtime_config.max_num_batched_tokens_per_partition == budget
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
+    assert config.long_prefill_token_threshold == budget
     assert config.async_scheduling is (tokens == 3)
 
 
@@ -243,6 +244,44 @@ def test_generate_config_defaults_to_greedy(options):
     config = cli._build_generate_config(options)
 
     assert config.temperature == 0.0
+
+
+def test_default_generate_config_for_engine_aligns_v41_with_official_defaults():
+    from types import SimpleNamespace
+
+    cases = (
+        ("PyptoDeepSeekV41Executor", None, 1.0, 32768),
+        ("PyptoDeepSeekV41A3Executor", None, 0.0, 32768),
+        ("PyptoDeepSeekV41A3Executor", "prefill", 0.0, 32768),
+        ("PyptoDeepSeekV41Executor", "prefill", 0.0, 32768),
+        ("PyptoDeepSeekV41Executor", "decode", 0.0, 32768),
+        ("PyptoDeepSeekV4DSparkExecutor", None, 0.0, 256),
+        ("PyptoDeepSeekV4Executor", None, 0.0, 256),
+        ("PyptoQwen14BExecutor", None, 0.0, 256),
+    )
+    for executor_cls, pd_role, expected_temperature, expected_max_tokens in cases:
+        engine_cfg = SimpleNamespace(
+            executor_cls=executor_cls,
+            runtime_config=SimpleNamespace(max_seq_len=32768),
+        )
+        default_temp = cli._default_temperature_for_engine(engine_cfg, pd_role=pd_role)
+        default_max_new = cli._default_max_new_tokens_for_engine(engine_cfg)
+        assert default_temp == expected_temperature, (executor_cls, pd_role)
+        cfg_none = cli._build_generate_config(
+            None, default_temperature=default_temp, default_max_new_tokens=default_max_new
+        )
+        assert cfg_none.temperature == expected_temperature
+        assert cfg_none.max_new_tokens == expected_max_tokens
+        cfg_partial = cli._build_generate_config(
+            {"max_new_tokens": 8}, default_temperature=default_temp, default_max_new_tokens=default_max_new
+        )
+        assert cfg_partial.temperature == expected_temperature
+        assert cfg_partial.max_new_tokens == 8
+        cfg_explicit = cli._build_generate_config(
+            {"temperature": 0.0}, default_temperature=default_temp, default_max_new_tokens=default_max_new
+        )
+        assert cfg_explicit.temperature == 0.0
+        assert cfg_explicit.max_new_tokens == expected_max_tokens
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])

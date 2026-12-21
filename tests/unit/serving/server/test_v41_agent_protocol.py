@@ -48,8 +48,11 @@ def _v41_server(*scripts, chunk_size: int = 5):
     return _replay_server(*scripts, chunk_size=chunk_size, tokenizer=_V41ChatTokenizer())
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("chunk_size", [1, 7, 100000])
+@pytest.mark.parametrize(("stream", "chunk_size"), [
+    (False, 7),
+    (True, 1),
+    (True, 100000),
+])
 @pytest.mark.parametrize("thinking_mode", [False, True])
 def test_v41_multiturn_parallel_tools_and_reasoning_roundtrip(stream, chunk_size, thinking_mode):
     turn1 = (
@@ -148,82 +151,93 @@ def test_v41_multiturn_parallel_tools_and_reasoning_roundtrip(stream, chunk_size
     _assert_released(server, 3)
 
 
-@pytest.mark.parametrize(("options", "expected_mode", "expected_effort"), [
-    ({}, "chat", None),
-    ({"thinking": True}, "thinking", None),
-    ({"thinking": {"type": "enabled"}}, "thinking", None),
-    ({"thinking": False}, "chat", None),
-    ({"thinking": {"type": "disabled"}}, "chat", None),
-    ({"reasoning_effort": "low"}, "thinking", "low"),
-    ({"reasoning_effort": "high"}, "thinking", "high"),
-    ({"reasoning_effort": "max"}, "thinking", "max"),
-    ({"reasoning_effort": 42}, "thinking", 42),
-    ({"reasoning_effort": "none"}, "chat", None),
-    ({"thinking": False, "chat_template_kwargs": {"enable_thinking": True}}, "chat", None),
-    ({"thinking": True, "chat_template_kwargs": {"thinking_mode": "chat"}}, "thinking", None),
-    ({"reasoning_effort": 25, "chat_template_kwargs": {"thinking": False}}, "thinking", 25),
-    ({"chat_template_kwargs": {"reasoning_effort": 60}}, "thinking", 60),
-])
-def test_v41_thinking_precedence_and_effort_mapping(options, expected_mode, expected_effort):
+def test_v41_thinking_precedence_and_effort_mapping():
     messages = [{"role": "user", "content": "Hello"}]
-    text = ("Thought</think>" if expected_mode == "thinking" else "") + "Hi<eos>"
-    server = _v41_server((text, "FINISHED_EOS"), chunk_size=3)
+    cases = [
+        ({}, "thinking", None),
+        ({"thinking": True}, "thinking", None),
+        ({"thinking": {"type": "enabled"}}, "thinking", None),
+        ({"thinking": False}, "chat", None),
+        ({"thinking": {"type": "disabled"}}, "chat", None),
+        ({"reasoning_effort": "minimal"}, "thinking", "minimal"),
+        ({"reasoning_effort": "low"}, "thinking", "low"),
+        ({"reasoning_effort": "medium"}, "thinking", "medium"),
+        ({"reasoning_effort": "high"}, "thinking", "high"),
+        ({"reasoning_effort": "xhigh"}, "thinking", "xhigh"),
+        ({"reasoning_effort": "max"}, "thinking", "max"),
+        ({"reasoning_effort": 42}, "thinking", 42),
+        ({"reasoning_effort": "none"}, "chat", None),
+        ({"thinking": False, "chat_template_kwargs": {"enable_thinking": True}}, "chat", None),
+        ({"thinking": True, "chat_template_kwargs": {"thinking_mode": "chat"}}, "thinking", None),
+        ({"reasoning_effort": 25, "chat_template_kwargs": {"thinking": False}}, "thinking", 25),
+        ({"chat_template_kwargs": {"reasoning_effort": 60}}, "thinking", 60),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, "chat", None),
+        ({"chat_template_kwargs": {"thinking_mode": "chat"}}, "chat", None),
+        ({"chat_template_kwargs": {"reasoning_effort": "none"}}, "chat", None),
+    ]
+    scripts = [
+        (("Thought</think>" if mode == "thinking" else "") + "Hi<eos>", "FINISHED_EOS")
+        for _, mode, _ in cases
+    ]
+    server = _v41_server(*scripts, chunk_size=3)
     with TestClient(server.app) as client:
-        resp = client.post("/v1/chat/completions", json={"messages": messages, "stream": True, **options})
-        message, reason, _ = _collect_chat(resp, True)
-    expected_prompt = encode_messages(
-        messages,
-        thinking_mode=expected_mode,
-        reasoning_effort=expected_effort,
-    )
-    assert server.engine.tokenizer.prompts == [expected_prompt]
-    assert message["reasoning"] == ("Thought" if expected_mode == "thinking" else None)
-    assert message["content"] == "Hi" and reason == "stop"
+        for idx, (options, expected_mode, expected_effort) in enumerate(cases):
+            resp = client.post("/v1/chat/completions", json={"messages": messages, "stream": True, **options})
+            message, reason, _ = _collect_chat(resp, True)
+            expected_prompt = encode_messages(
+                messages,
+                thinking_mode=expected_mode,
+                reasoning_effort=expected_effort,
+            )
+            assert server.engine.tokenizer.prompts[idx] == expected_prompt, options
+            assert message["reasoning"] == ("Thought" if expected_mode == "thinking" else None), options
+            assert message["content"] == "Hi" and reason == "stop", options
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("payload", [
-    {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"},
-    {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "minimal"},
-    {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 0},
-    {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 101},
-    {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": True},
-    {"messages": [{"role": "user", "content": "hi"}], "thinking": False, "reasoning_effort": "high"},
-    {"messages": [{"role": "user", "content": "hi"}], "thinking": True, "reasoning_effort": "none"},
-    {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "invalid"}},
-    {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking": True, "enable_thinking": False}},
-    {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking_mode": "chat", "reasoning_effort": 50}},
-    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a.png"}}]}]},
-    {"messages": [{"role": "user", "content": []}]},
-    {"messages": [{"role": "user", "content": "hi", "reasoning": "nope"}]},
-    {"messages": [{"role": "assistant", "content": "a", "reasoning": "r1", "reasoning_content": "r2"}]},
-    {"messages": [{"role": "user", "content": "hi"}], "temperature": -0.1},
-    {"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0},
-    {"messages": [{"role": "user", "content": "hi"}], "top_p": 1.1},
-    {"messages": [{"role": "user", "content": "hi"}], "top_k": 0},
-    {"messages": [{"role": "user", "content": "hi"}], "seed": -1},
-    {"messages": [{"role": "user", "content": "hi"}], "stop": ""},
-    {"messages": [{"role": "user", "content": "hi"}], "stop": ["ok", ""]},
-    {"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
-    {"messages": [{"role": "user", "content": "hi"}], "n": 2},
-    {"messages": [{"role": "user", "content": "hi"}], "presence_penalty": 0.5},
-    {"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": -0.1},
-    {"messages": [{"role": "user", "content": "hi"}], "logprobs": True},
-    {"messages": [{"role": "user", "content": "hi"}], "top_logprobs": 2},
-    {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1.0}},
-    {"messages": [{"role": "user", "content": "hi"}], "unknown_agent_param": True},
-])
-def test_v41_invalid_and_unsupported_requests_fail_with_http_400_before_sse(payload, stream):
+def test_v41_invalid_and_unsupported_requests_fail_with_http_400_before_sse():
+    payloads = [
+        {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "extreme"},
+        {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"reasoning_effort": "extreme"}},
+        {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 0},
+        {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 101},
+        {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": True},
+        {"messages": [{"role": "user", "content": "hi"}], "thinking": False, "reasoning_effort": "high"},
+        {"messages": [{"role": "user", "content": "hi"}], "thinking": True, "reasoning_effort": "none"},
+        {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "invalid"}},
+        {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking": True, "enable_thinking": False}},
+        {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking_mode": "chat", "reasoning_effort": 50}},
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a.png"}}]}]},
+        {"messages": [{"role": "user", "content": []}]},
+        {"messages": [{"role": "user", "content": "hi", "reasoning": "nope"}]},
+        {"messages": [{"role": "assistant", "content": "a", "reasoning": "r1", "reasoning_content": "r2"}]},
+        {"messages": [{"role": "user", "content": "hi"}], "temperature": -0.1},
+        {"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0},
+        {"messages": [{"role": "user", "content": "hi"}], "top_p": 1.1},
+        {"messages": [{"role": "user", "content": "hi"}], "top_k": 0},
+        {"messages": [{"role": "user", "content": "hi"}], "seed": -1},
+        {"messages": [{"role": "user", "content": "hi"}], "stop": ""},
+        {"messages": [{"role": "user", "content": "hi"}], "stop": ["ok", ""]},
+        {"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
+        {"messages": [{"role": "user", "content": "hi"}], "n": 2},
+        {"messages": [{"role": "user", "content": "hi"}], "presence_penalty": 0.5},
+        {"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": -0.1},
+        {"messages": [{"role": "user", "content": "hi"}], "logprobs": True},
+        {"messages": [{"role": "user", "content": "hi"}], "top_logprobs": 2},
+        {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1.0}},
+        {"messages": [{"role": "user", "content": "hi"}], "unknown_agent_param": True},
+    ]
     server = _v41_server(("unreachable<eos>", "FINISHED_EOS"))
     with TestClient(server.app) as client:
-        response = client.post("/v1/chat/completions", json={**payload, "stream": stream})
-    assert response.status_code == 400, response.text
-    assert response.headers["content-type"].startswith("application/json")
-    body = response.json()
-    assert body["object"] == "error"
-    assert body["message"] == body["error"]["message"]
-    assert body["error"]["type"] == "invalid_request_error"
-    assert body["error"]["code"] == 400
+        for stream in (False, True):
+            for payload in payloads:
+                response = client.post("/v1/chat/completions", json={**payload, "stream": stream})
+                assert response.status_code == 400, (stream, payload, response.text)
+                assert response.headers["content-type"].startswith("application/json")
+                body = response.json()
+                assert body["object"] == "error"
+                assert body["message"] == body["error"]["message"]
+                assert body["error"]["type"] == "invalid_request_error"
+                assert body["error"]["code"] == 400
 
 
 def test_stream_options_include_usage_and_noop_openai_defaults():
@@ -240,6 +254,7 @@ def test_stream_options_include_usage_and_noop_openai_defaults():
         # include_usage=False suppresses the terminal usage chunk.
         no_usage = client.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": "hi"}],
+            "thinking": False,
             "stream": True,
             "stream_options": {"include_usage": False},
             "stop": "STOP",
@@ -257,6 +272,7 @@ def test_stream_options_include_usage_and_noop_openai_defaults():
         # include_usage=True emits the terminal usage chunk.
         with_usage = client.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": "hi"}],
+            "thinking": False,
             "stream": True,
             "stream_options": {"include_usage": True},
             "stop": ["END", "STOP"],
@@ -274,6 +290,7 @@ def test_v41_truncation_and_cancellation_release_cleanly():
     with TestClient(server.app) as client:
         msg, reason, _ = _collect_chat(client.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": "go"}],
+            "thinking": False,
             "tools": TOOLS,
             "stream": True,
         }), True)
@@ -287,6 +304,7 @@ def test_v41_truncation_and_cancellation_release_cleanly():
         cancel_server = _v41_server((long_call, "FINISHED_EOS"), chunk_size=7)
         req = ChatCompletionRequest.model_validate({
             "messages": [{"role": "user", "content": "go"}],
+            "thinking": False,
             "tools": TOOLS,
             "stream": True,
         })

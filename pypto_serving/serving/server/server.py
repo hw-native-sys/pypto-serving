@@ -58,7 +58,7 @@ except ImportError as e:
     ) from e
 
 
-_V41_STR_EFFORTS = frozenset({"none", "low", "high", "max"})
+_V41_STR_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _JSON_SCHEMA_RF_KEYS = frozenset({"name", "schema", "description", "strict"})
 
@@ -1083,7 +1083,11 @@ class ServingServer:
         allowed = _V41_STR_EFFORTS if allow_none_str else (_V41_STR_EFFORTS - {"none"})
         if isinstance(effort, str) and effort in allowed:
             return
-        expected = "none/low/high/max" if allow_none_str else "low/high/max"
+        expected = (
+            "none/minimal/low/medium/high/xhigh/max"
+            if allow_none_str
+            else "minimal/low/medium/high/xhigh/max"
+        )
         raise ValueError(f"V4.1 reasoning_effort must be {expected} or an integer in [1, 100]")
 
     def _resolve_chat_kwargs(
@@ -1146,7 +1150,7 @@ class ServingServer:
                 if flags and not flags[0]:
                     raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
                 return kwargs, True
-            return kwargs, bool(flags and flags[0])
+            return kwargs, (not flags or flags[0])
 
         if isinstance(reasoning_effort, int):
             raise ValueError("numeric reasoning_effort is supported only for DeepSeek V4.1")
