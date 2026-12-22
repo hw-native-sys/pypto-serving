@@ -1,9 +1,9 @@
 # DPLB Host Diagnostics
 
-This increment of [issue #325](https://github.com/hw-native-sys/pypto-serving/issues/325)
-records grouped-cache placement, ownership, and submitted Host step load in the
-serving process. It builds on the grouped DPLB policy and initial Host collector in
-[PR #336](https://github.com/hw-native-sys/pypto-serving/pull/336).
+The diagnostics for [issue #325](https://github.com/hw-native-sys/pypto-serving/issues/325)
+record grouped-cache placement, ownership, and submitted Host step load in the
+serving process. They observe the grouped DPLB policy merged in
+[PR #347](https://github.com/hw-native-sys/pypto-serving/pull/347).
 Both the policy (`--enable-dplb`) and diagnostics are opt-in.
 
 ## Capture a serving window
@@ -60,19 +60,14 @@ An explicit stop uses the same drain. The capture end records the pending steps.
 The next capture gets its own
 baseline for requests that are still live.
 
-## Reproduce the local DSpark NPU kernel source
+## DSpark detailed device diagnostic
 
-The local DSpark A2/A3 NPU experiments used the pinned `pypto-lib` sources with
-an additional guard-column fix for `tile.rems` in the decode indexer. To reproduce
-those kernel sources from a fresh clone, run from the Serving repository root:
+Use the `pypto-lib` revision pinned by this Serving checkout. From the repository
+root, initialize the kernel sources before compiling the DSpark programs:
 
 ```bash
 git submodule update --init --recursive
-git -C pypto-lib apply --check ../examples/dfx/dspark-a2a3-decode-indexer.patch
-git -C pypto-lib apply ../examples/dfx/dspark-a2a3-decode-indexer.patch
 ```
-
-## DSpark detailed device diagnostic
 
 Set `PYPTO_DSPARK_DPLB_TIMING_DIR` to a fresh output directory before starting
 an onboard DSpark server with the fused decode program. Run a short, bounded
@@ -232,8 +227,8 @@ for issue #325. The device report uses the recorded invocation identity to join
 those events to DSpark fused Decode timings. Host coverage is separate from the
 issue's end-to-end acceptance criteria.
 
-The grouped policy is an adapted prerequisite from PR #336. Its CLI is default
-off; the diagnostic level is independent of the policy switch. The current
+The grouped policy is off by default. The diagnostic level is independent of
+the policy switch. The current
 integration preserves main's shared, read-only grouped-prefix selector and
 DDR-offload shutdown order.
 
@@ -286,47 +281,13 @@ configurable. NPU smoke tests, formal overhead measurements, and controlled
 DPLB off/on performance comparisons are required before making a performance
 claim; the device report is an attribution tool, not a guarantee of improvement.
 
-The local Host checks used Python 3.10, pytest 9.0.3, msgspec 0.22.0,
-FastAPI 0.162.5, NumPy 1.26.4, and Torch 2.6.0+cpu. This environment is not an
-NPU runtime baseline. Verification passed 172 placement/collector/engine/
-scheduler checks, 85 grouped-prefix/cache-metrics checks, and three DPLB CLI
-flag checks. Ruff, copyright headers, and English-content checks passed.
-Twenty-one other CLI checks and four program-acceptance checks were blocked
-by the missing PyPTO package. A pre-existing external PyPTO installation also
-failed to import because its Python source expected a `CommEngine` binding
-absent from its native extension; it was not used as validation evidence.
-The documentation site was not built because the shared theme was not present.
+## DSpark NPU smoke
 
-## Follow-up validation (2026-11-17)
-
-The existing `zm_pypto` Conda environment resolved the earlier PyPTO import
-blocker. All 91 CLI and program-acceptance checks passed. An expanded Host
-run initially passed 518 of 530 cases; 12 DSpark cases required the missing
-Lib sources. Git submodule cloning failed over the network, so the exact
-gitlink commit `b67a5fd60ccbc1e7451e8b995293c7f1bc76426b` was obtained from
-GitHub's commit archive. The archive SHA256 was
-`7d0db48483faf3e348b217eefa676ae5afa0a76a60bab72d3825d84db5c72ef1`.
-It supplies source files in `pypto-lib/`; it is not an initialized Git checkout.
-No native artifacts were copied and no dependency gitlink was changed.
-
-After adding those sources, all 182 DSpark Host cases passed. Seven new
-smoke-verdict checks also passed: the combined, deduplicated result is 537
-cases with no remaining failures. This was a staged validation, not one run
-of 537 tests. The environment used Python 3.10.22, Torch 2.8.0+cpu,
-torch_npu 2.8.0, NumPy 2.2.6, and pytest 9.1.1. Packages were not changed.
-PyPTO came from the installed baseline checkout at
-`1dedb26c329407360c5c5ce6ecb495565c2f154e`; its runtime was
-`355ce3015e3e344d1fc3a61c206ee01823ce292c`. These differ from the original
-workspace source snapshots above; NPU compatibility is still unverified.
-
-The manual smoke checks the actual `TASK_DEVICE` allocation, starts a K7
-server, warms compilation, runs mixed prompt lengths and a repeated prefix,
-and validates two captures with repeated profile-start controls. The verdict
-requires actual prefix hits, contiguous event sequences, matching byte/record
-counts, terminal events for placed requests, and zero remaining logical load.
-counts, terminal events for placed requests, and zero remaining logical load.
-Each run uses a private program build directory to avoid pairing a regenerated
-kernel table with a previous run's orchestration library.
+The smoke validates the allocated `TASK_DEVICE` IDs and checks that each
+submitted step has a matching outcome, consistent request and group identities,
+and correct token accounting. It also checks the capture boundary for in-flight
+steps. A nonzero server exit after a successful capture is reported as
+`FAIL_CLEANUP` in `result.json`.
 
 Check the configuration without allocating devices:
 
@@ -354,83 +315,10 @@ overhead, or a DPLB performance improvement.
 
 The worker-init timeout is independent of the outer HTTP health deadline.
 Allow time for the workload and shutdown; the queue limit is disabled above.
-These bounds allow a diagnostic retry; they do not guarantee
-that initialization will complete on a given dependency stack.
 
-Use `--no-dplb` to exercise count balancing and `--dfx-level off` for a
-generation control without DFX files. Use separate output directories per run.
 Each smoke also allocates a fresh private build directory under
 `PYPTO_PROG_BUILD_DIR`, or under its output directory when that variable is
 unset. The selected directory is saved in `configuration.json`. Reusing a
 mutable build directory can pair a regenerated kernel table with an older
 source-adjacent orchestration binary; separate profile outputs alone do not
 prevent that mismatch.
-The configuration-only check passed locally. The initial sandbox view showed
-only two devices and a stopped queue daemon. An outside-sandbox check corrected
-that observation: the host queue was running with sixteen devices. Real
-submissions must use that host queue. The smoke accepts task-submit's appended
-`--device` option and validates the actual allocation through `TASK_DEVICE`.
-
-The eight-device task allocated devices 0-7 and started model initialization,
-but failed before HTTP health and capture start: the post-resident KV budget
-was -5,695,729,664 bytes against a 570,425,344-byte minimum. The hardware has
-64 GiB per device. The task exited and released all eight locks; a subsequent
-device inspection found no remaining NPU processes from the run.
-
-The sixteen-device DP4/EP16/TP4 run loaded all 43 target layers and 42 drafter
-banks on the host, and all sixteen chip processes reported ready. It then
-reached the worker's independent 1800-second initialization timeout before
-HTTP health or capture start. A further run with the coordinated deadlines
-above was stopped by the user during resident initialization (exit 130).
-All recorded task processes exited and all sixteen device locks were released.
-Those initial attempts produced no generation responses or DFX captures.
-They do not establish successful NPU generation, capture correctness,
-observer overhead or a DPLB performance improvement. Later M2 results follow.
-
-## M2 validation
-
-The smoke now requires `step_plan`/`step_outcome` pairs, stable request identities,
-logical DP-group membership and token accounting, and explicit in-flight
-boundary explanations. A placement-only capture cannot pass this M2 verdict.
-Host integration tests exercise the actual engine scheduling/result paths with a
-deterministic fake worker, including two in-flight steps, cancellation,
-preemption, errors/timeouts, repeated windows, and identical DFX off/load command
-and output replay. Real NPU coverage must be recorded separately; these tests
-still do not validate execution slots or L3 invocation correlation.
-
-The November 18-19, 2026 validation accumulated 820 distinct passing Host
-cases across staged runs. A real sixteen-device DP4/EP16/TP4 K7 load smoke
-completed ten requests and 320 client output tokens. Both captures passed:
-28 and 24 planned steps paired with their worker outcomes, four prefix hits,
-no event loss, and logical group load returning to zero. Worker-returned token
-counts are measured before scheduler application and differ from client output.
-
-The subsequent DFX-off control failed on its first warmup request after a
-generic AICPU exception (507018), followed by a failed device drain (507015)
-and unconfirmed communication-window cleanup. The underlying cause remains
-undetermined. Hardware off/load output equivalence and observer overhead are
-therefore unverified. A capture-stop boundary fix added after the load process
-started was validated by Host integration tests only. Both task phases exited
-and released their device allocation.
-
-### Follow-up controls on November 19, 2026
-
-Fresh, independent build directories let both off and load complete ten
-requests and 320 client tokens each. Load produced two complete captures with
-49 paired steps and four prefix hits. No DFX files were created in off.
-
-The earlier failure used a regenerated 334-entry kernel table alongside an
-older orchestration binary. That binary's executable text matches a fresh
-333-entry build, whose function IDs differ from the regenerated table. The
-faulting PC maps to HCA merge argument unpacking, consistent with the wrong
-kernel receiving another task's arguments. The smoke now always allocates a
-private build directory, including when the caller supplies a build base.
-This avoids the observed mismatch; source-adjacent binary invalidation in
-PyPTO still needs a separate fix.
-
-Strict output comparison passed for nine of ten requests. The first window's
-garden response differed; the second load window matched off. Usage and
-finish reasons matched for every request. Hardware output equivalence is
-therefore still unproven. A serial control with `--concurrency 1` is queued
-to investigate batch/cache-history effects. These diagnostic smoke runs
-do not establish observer overhead or a DPLB performance improvement.
