@@ -183,8 +183,10 @@ available launch option does not establish end-to-end correctness or speedup.
 
 Use separate Prefill and Decode hosts in the same SuperPoD and set
 `"provider": "fabric_v2"` in the shared PD configuration. Each instance
-uses TP1 with matching DP and EP sizes of 4 or 8 and greedy sampling.
-Use the same speculative configuration on both nodes.
+uses TP1 with matching DP and EP sizes of 4 or 8. Both greedy and
+stochastic (`temperature`, `top_p`) sampling are supported on device
+(default `temperature: 1.0`, `top_p: 1.0`; `top_k` is rejected). Use the
+same speculative configuration on both nodes.
 
 Compute ranks own the exportable Fabric V2 pools. A data process on each
 Prefill device imports both windows into its ACL context and issues
@@ -223,9 +225,8 @@ pypto-serving \
   --model /path/to/deepseek-v4.1-flash --served-model-name dsv41 \
   --backend npu --platform a5 --devices 0,1,2,3 \
   --dp 4 --tp 1 --ep 4 --block-size 128 --max-num-seqs 8 \
-  --max-model-len 8320 --max-num-batched-tokens 1024 \
-  --enable-chunked-prefill --long-prefill-token-threshold 1024 \
-  --no-enable-prefix-caching --generate-config '{"temperature":0}' \
+  --max-model-len 8320 --max-num-batched-tokens 4096 \
+  --enable-chunked-prefill --no-enable-prefix-caching \
   --pd-config pd-a5.json --pd-role prefill --host 0.0.0.0 --port 8000
 ```
 

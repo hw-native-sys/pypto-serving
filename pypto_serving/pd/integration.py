@@ -91,12 +91,17 @@ class PrefillCore(ReplicaEngineCore):
 
 
 class Server(ServingServer):
-    def __init__(self, service, engine, generate):
+    def __init__(self, service, engine, generate, *, chat_default_max_new_tokens=None):
         self.service, self.real_engine = service, engine
         facade = SimpleNamespace(config=engine.config, tokenizer=engine.tokenizer, metrics=engine.metrics,
                                  add_request=service.outputs, start_profile=engine.start_profile,
                                  stop_profile=engine.stop_profile)
-        super().__init__(facade, engine.config.model_id, generate)
+        super().__init__(
+            facade,
+            engine.config.model_id,
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
         service.preflight = self._preflight_constraint
         self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
@@ -114,6 +119,16 @@ class Server(ServingServer):
         self.service.adapter.validate(config)
         tokens = tuple(await asyncio.get_running_loop().run_in_executor(
             self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+        explicit_limit = (
+            (public.max_completion_tokens is not None or public.max_tokens is not None)
+            if kind == "chat"
+            else public.max_tokens is not None
+        )
+        runtime_cfg = getattr(self.real_engine.config, "runtime_config", None)
+        max_seq_len = getattr(runtime_cfg, "max_seq_len", 0) or 0
+        remaining = max_seq_len - len(tokens)
+        if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
+            config = replace(config, max_new_tokens=remaining)
         continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                     constraint.to_wire() if constraint else None)
         await self.service.prefill(entry, continuation, peer)
@@ -252,7 +267,9 @@ class Server(ServingServer):
 
 
 class Application:
-    def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
+    def __init__(
+        self, engine_config, config, role, endpoint, tokenizer, generate, *, chat_default_max_new_tokens=None
+    ):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
@@ -280,7 +297,12 @@ class Application:
         if role == "prefill":
             self.core.service = self.service
             self.core.publish = self.wrap_results()
-        self.server = Server(self.service, self.engine, generate)
+        self.server = Server(
+            self.service,
+            self.engine,
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
         self.app = self.server.app
         self.app.router.lifespan_context = self.lifespan
 
@@ -364,7 +386,7 @@ class Application:
         self.logs.__exit__(None, None, None)
 
 
-def run(args, engine_config, generate):
+def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     import uvicorn
     from pypto_serving.tools.profile import configure_profiler
     from pypto_serving.serving.utils.env import configure_runtime_logging
@@ -385,6 +407,13 @@ def run(args, engine_config, generate):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(engine_config, config, args.pd_role, endpoint,
-                              load_tokenizer(engine_config.model_dir), generate)
+    application = Application(
+        engine_config,
+        config,
+        args.pd_role,
+        endpoint,
+        load_tokenizer(engine_config.model_dir),
+        generate,
+        chat_default_max_new_tokens=chat_default_max_new_tokens,
+    )
     uvicorn.run(application.app, host=args.host, port=args.port)

@@ -23,7 +23,10 @@ import uuid
 from typing import Any, Literal
 
 from pypto_serving.config.types import GenerateConfig
-from pypto_serving.model.deepseek_v41.encoding import parse_thinking_option
+from pypto_serving.model.deepseek_v41.encoding import (
+    parse_thinking_option,
+    resolve_chat_kwargs as resolve_v41_chat_kwargs,
+)
 from pypto_serving.model.model_family import read_model_config
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
@@ -58,7 +61,6 @@ except ImportError as e:
     ) from e
 
 
-_V41_STR_EFFORTS = frozenset({"none", "low", "high", "max"})
 _SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _JSON_SCHEMA_RF_KEYS = frozenset({"name", "schema", "description", "strict"})
 
@@ -452,12 +454,15 @@ class ServingServer:
         async_engine: AsyncLLMEngine,
         model_id: str,
         generate_config: GenerateConfig,
+        *,
+        chat_default_max_new_tokens: int | None = None,
     ) -> None:
         self.engine = async_engine
         self.model_id = model_id
         # Server-wide generate defaults. Fields the HTTP request omits fall
         # back to this config; explicit per-request fields still win.
         self.generate_config = generate_config
+        self.chat_default_max_new_tokens = chat_default_max_new_tokens
         self.app = FastAPI(title="PyPTO Serving")
         self._profile_lock = asyncio.Lock()
         self._constraint_preflight_lock = asyncio.Lock()
@@ -599,6 +604,8 @@ class ServingServer:
             max_new_tokens = request.max_completion_tokens
         elif isinstance(request, ChatCompletionRequest) and request.max_tokens is not None:
             max_new_tokens = request.max_tokens
+        elif isinstance(request, ChatCompletionRequest) and self.chat_default_max_new_tokens is not None:
+            max_new_tokens = self.chat_default_max_new_tokens
         elif isinstance(request, CompletionRequest) and request.max_tokens is not None:
             max_new_tokens = request.max_tokens
         else:
@@ -609,6 +616,7 @@ class ServingServer:
             if request.min_tokens is not None
             else defaults.min_tokens
         )
+        top_k = request.top_k if "top_k" in provided else defaults.top_k
         config = GenerateConfig(
             max_new_tokens=max_new_tokens,
             min_tokens=min_tokens,
@@ -618,7 +626,7 @@ class ServingServer:
             top_p=request.top_p
             if "top_p" in provided and request.top_p is not None
             else defaults.top_p,
-            top_k=request.top_k if "top_k" in provided else defaults.top_k,
+            top_k=top_k,
             seed=request.seed if "seed" in provided else defaults.seed,
             stop=stop,
             stream=request.stream if "stream" in provided else defaults.stream,
@@ -628,6 +636,10 @@ class ServingServer:
                 else defaults.ignore_eos
             ),
         )
+        engine_config = getattr(self.engine, "config", None)
+        caps_fn = getattr(engine_config, "sampling_capabilities", None)
+        if callable(caps_fn):
+            caps_fn().validate(config)
         return config
 
     def prepare_completion(self, request):
@@ -1076,22 +1088,27 @@ class ServingServer:
         kwargs["add_generation_prompt"] = True
         return self.engine.tokenizer.apply_chat_template(hf_messages, **kwargs)
 
-    @staticmethod
-    def _validate_v41_effort(effort: object, *, allow_none_str: bool = True) -> None:
-        if _is_strict_int(effort) and 1 <= effort <= 100:
-            return
-        allowed = _V41_STR_EFFORTS if allow_none_str else (_V41_STR_EFFORTS - {"none"})
-        if isinstance(effort, str) and effort in allowed:
-            return
-        expected = "none/low/high/max" if allow_none_str else "low/high/max"
-        raise ValueError(f"V4.1 reasoning_effort must be {expected} or an integer in [1, 100]")
-
     def _resolve_chat_kwargs(
         self,
         chat_template_kwargs: dict | None,
         reasoning_effort: str | int | None,
         thinking: bool | dict[str, Any] | None = None,
     ) -> tuple[dict, bool]:
+        resolver = getattr(self.engine.tokenizer, "resolve_chat_kwargs", None)
+        if callable(resolver):
+            return resolver(
+                chat_template_kwargs,
+                reasoning_effort=reasoning_effort,
+                thinking=thinking,
+            )
+        parser_id = getattr(self.engine.tokenizer, "output_parser_id", None)
+        if parser_id == "deepseek_v41":
+            return resolve_v41_chat_kwargs(
+                chat_template_kwargs,
+                reasoning_effort=reasoning_effort,
+                thinking=thinking,
+            )
+
         top_thinking = None if thinking is None else parse_thinking_option(thinking, field_name="thinking")
         if top_thinking is False and reasoning_effort is not None and reasoning_effort != "none":
             raise ValueError("thinking=False conflicts with non-none reasoning_effort")
@@ -1099,54 +1116,6 @@ class ServingServer:
             raise ValueError("thinking=True conflicts with reasoning_effort='none'")
 
         kwargs = dict(chat_template_kwargs or {})
-        parser_id = getattr(self.engine.tokenizer, "output_parser_id", None)
-
-        if parser_id == "deepseek_v41":
-            if reasoning_effort is not None:
-                self._validate_v41_effort(reasoning_effort, allow_none_str=True)
-            if top_thinking is not None or reasoning_effort is not None:
-                for key in ("thinking", "enable_thinking", "thinking_mode"):
-                    kwargs.pop(key, None)
-                if top_thinking is False or reasoning_effort == "none":
-                    kwargs.pop("reasoning_effort", None)
-                    kwargs["thinking_mode"] = "chat"
-                    return kwargs, False
-                kwargs["thinking_mode"] = "thinking"
-                if reasoning_effort is not None:
-                    kwargs["reasoning_effort"] = reasoning_effort
-                elif kwargs.get("reasoning_effort") == "none":
-                    kwargs.pop("reasoning_effort", None)
-                elif kwargs.get("reasoning_effort") is not None:
-                    self._validate_v41_effort(kwargs["reasoning_effort"], allow_none_str=False)
-                return kwargs, True
-
-            flags: list[bool] = []
-            if "thinking" in kwargs and kwargs["thinking"] is not None:
-                flags.append(parse_thinking_option(kwargs["thinking"], field_name="chat_template_kwargs.thinking"))
-            if "enable_thinking" in kwargs:
-                if type(kwargs["enable_thinking"]) is not bool:
-                    raise ValueError("V4.1 enable_thinking must be bool")
-                flags.append(kwargs["enable_thinking"])
-            if len(set(flags)) > 1:
-                raise ValueError("thinking and enable_thinking must agree")
-            if "thinking_mode" in kwargs and kwargs["thinking_mode"] is not None:
-                mode = kwargs["thinking_mode"]
-                if mode not in ("chat", "thinking"):
-                    raise ValueError("thinking_mode must be chat/thinking")
-                if flags and (mode == "thinking") != flags[0]:
-                    raise ValueError("thinking_mode conflicts with the supplied thinking flag")
-                flags.append(mode == "thinking")
-            kw_effort = kwargs.get("reasoning_effort")
-            if kw_effort == "none":
-                if flags and flags[0]:
-                    raise ValueError("reasoning_effort='none' conflicts with enabled thinking")
-                return kwargs, False
-            if kw_effort is not None:
-                self._validate_v41_effort(kw_effort, allow_none_str=False)
-                if flags and not flags[0]:
-                    raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
-                return kwargs, True
-            return kwargs, bool(flags and flags[0])
 
         if isinstance(reasoning_effort, int):
             raise ValueError("numeric reasoning_effort is supported only for DeepSeek V4.1")
@@ -1404,6 +1373,13 @@ def create_serving_app(
     async_engine: AsyncLLMEngine,
     model_id: str,
     generate_config: GenerateConfig,
+    *,
+    chat_default_max_new_tokens: int | None = None,
 ) -> FastAPI:
-    server = ServingServer(async_engine, model_id, generate_config)
+    server = ServingServer(
+        async_engine,
+        model_id,
+        generate_config,
+        chat_default_max_new_tokens=chat_default_max_new_tokens,
+    )
     return server.app

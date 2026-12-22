@@ -143,14 +143,103 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 """
 
 
+# Matches DeepSeek-V4.1-Flash-1017 chat_template.jinja
+# (commit 08c8657f02291e11b6f6b63e0e16014f8e748518), where "medium" maps to 75
+# (unlike the initial DeepSeek-V4.1-Flash release which mapped "medium" to 62).
+_REASONING_EFFORT_BUDGETS: dict[str, int] = {
+    "minimal": 50,
+    "low": 50,
+    "medium": 75,
+    "high": 75,
+    "xhigh": 75,
+    "max": 100,
+}
+
+
 def _reasoning_budget(effort: str | int | None) -> int:
     if effort is None:
         return 75
     if type(effort) is int and 1 <= effort <= 100:
         return effort
-    if isinstance(effort, str) and effort in {"low", "high", "max"}:
-        return {"low": 50, "high": 75, "max": 100}[effort]
-    raise ValueError("V4.1 reasoning_effort must be low/high/max or an integer in [1, 100]")
+    if isinstance(effort, str) and effort in _REASONING_EFFORT_BUDGETS:
+        return _REASONING_EFFORT_BUDGETS[effort]
+    raise ValueError(
+        "V4.1 reasoning_effort must be minimal/low/medium/high/xhigh/max or an integer in [1, 100]"
+    )
+
+
+def _validate_effort(effort: object, *, allow_none_str: bool = True) -> None:
+    if type(effort) is int and 1 <= effort <= 100:
+        return
+    if isinstance(effort, str) and (effort in _REASONING_EFFORT_BUDGETS or (allow_none_str and effort == "none")):
+        return
+    expected = (
+        "none/minimal/low/medium/high/xhigh/max"
+        if allow_none_str
+        else "minimal/low/medium/high/xhigh/max"
+    )
+    raise ValueError(f"V4.1 reasoning_effort must be {expected} or an integer in [1, 100]")
+
+
+def resolve_chat_kwargs(
+    chat_template_kwargs: Mapping[str, object] | None,
+    *,
+    reasoning_effort: str | int | None = None,
+    thinking: object = None,
+) -> tuple[dict[str, object], bool]:
+    """Resolve V4.1 thinking mode and reasoning_effort with top-level precedence."""
+    top_thinking = None if thinking is None else parse_thinking_option(thinking, field_name="thinking")
+    if top_thinking is False and reasoning_effort is not None and reasoning_effort != "none":
+        raise ValueError("thinking=False conflicts with non-none reasoning_effort")
+    if top_thinking is True and reasoning_effort == "none":
+        raise ValueError("thinking=True conflicts with reasoning_effort='none'")
+
+    kwargs: dict[str, object] = dict(chat_template_kwargs or {})
+    if reasoning_effort is not None:
+        _validate_effort(reasoning_effort, allow_none_str=True)
+    if top_thinking is not None or reasoning_effort is not None:
+        for key in ("thinking", "enable_thinking", "thinking_mode"):
+            kwargs.pop(key, None)
+        if top_thinking is False or reasoning_effort == "none":
+            kwargs.pop("reasoning_effort", None)
+            kwargs["thinking_mode"] = "chat"
+            return kwargs, False
+        kwargs["thinking_mode"] = "thinking"
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
+        elif kwargs.get("reasoning_effort") == "none":
+            kwargs.pop("reasoning_effort", None)
+        elif kwargs.get("reasoning_effort") is not None:
+            _validate_effort(kwargs["reasoning_effort"], allow_none_str=False)
+        return kwargs, True
+
+    flags: list[bool] = []
+    if "thinking" in kwargs and kwargs["thinking"] is not None:
+        flags.append(parse_thinking_option(kwargs["thinking"], field_name="chat_template_kwargs.thinking"))
+    if "enable_thinking" in kwargs:
+        if type(kwargs["enable_thinking"]) is not bool:
+            raise ValueError("V4.1 enable_thinking must be bool")
+        flags.append(kwargs["enable_thinking"])
+    if len(set(flags)) > 1:
+        raise ValueError("thinking and enable_thinking must agree")
+    if "thinking_mode" in kwargs and kwargs["thinking_mode"] is not None:
+        mode = kwargs["thinking_mode"]
+        if mode not in ("chat", "thinking"):
+            raise ValueError("thinking_mode must be chat/thinking")
+        if flags and (mode == "thinking") != flags[0]:
+            raise ValueError("thinking_mode conflicts with the supplied thinking flag")
+        flags.append(mode == "thinking")
+    kw_effort = kwargs.get("reasoning_effort")
+    if kw_effort == "none":
+        if flags and flags[0]:
+            raise ValueError("reasoning_effort='none' conflicts with enabled thinking")
+        return kwargs, False
+    if kw_effort is not None:
+        _validate_effort(kw_effort, allow_none_str=False)
+        if flags and not flags[0]:
+            raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
+        return kwargs, True
+    return kwargs, (not flags or flags[0])
 
 
 def _check_no_image_markers(text: str) -> None:
@@ -426,7 +515,7 @@ def _normalize_and_merge_messages(
 def encode_messages(
     messages: Sequence[Mapping[str, object]],
     *,
-    thinking_mode: str = "chat",
+    thinking_mode: str = "thinking",
     reasoning_effort: str | int | None = None,
     tools: Sequence[Mapping[str, object]] | None = None,
     response_format: Mapping[str, object] | None = None,
@@ -509,11 +598,24 @@ def parse_thinking_option(value: object, *, field_name: str = "thinking") -> boo
 
 # tokenizer
 class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
-    """Text and tool-calling adapter; the checkpoint has no Jinja chat_template."""
+    """Text and tool-calling adapter aligned with DeepSeek-V4.1-Flash-1017 encoding."""
 
     @property
     def output_parser_id(self) -> str:
         return "deepseek_v41"
+
+    @staticmethod
+    def resolve_chat_kwargs(
+        chat_template_kwargs: Mapping[str, object] | None,
+        *,
+        reasoning_effort: str | int | None = None,
+        thinking: object = None,
+    ) -> tuple[dict[str, object], bool]:
+        return resolve_chat_kwargs(
+            chat_template_kwargs,
+            reasoning_effort=reasoning_effort,
+            thinking=thinking,
+        )
 
     def apply_chat_template(self, messages: Sequence[Mapping[str, object]], **kwargs):
         allowed = {
@@ -536,34 +638,9 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
         if not kwargs.get("add_generation_prompt", True):
             raise ValueError("V4.1 currently supports add_generation_prompt=True only")
 
-        flags: list[bool] = []
-        if "thinking" in kwargs and kwargs["thinking"] is not None:
-            flags.append(parse_thinking_option(kwargs["thinking"], field_name="thinking"))
-        if "enable_thinking" in kwargs:
-            flags.append(kwargs["enable_thinking"])
-        if len(set(flags)) > 1:
-            raise ValueError("thinking and enable_thinking must agree")
-
-        explicit_mode = kwargs.get("thinking_mode")
-        if explicit_mode is not None:
-            if explicit_mode not in ("chat", "thinking"):
-                raise ValueError("thinking_mode must be chat/thinking")
-            if flags and (explicit_mode == "thinking") != flags[0]:
-                raise ValueError("thinking_mode conflicts with the supplied thinking flag")
-            flags.append(explicit_mode == "thinking")
-
-        effort = kwargs.get("reasoning_effort")
-        if effort == "none":
-            if flags and flags[0]:
-                raise ValueError("reasoning_effort='none' conflicts with enabled thinking")
-            mode, effort = "chat", None
-        elif effort is not None:
-            _reasoning_budget(effort)
-            if flags and not flags[0]:
-                raise ValueError("non-none reasoning_effort conflicts with disabled thinking")
-            mode = "thinking"
-        else:
-            mode = "thinking" if flags and flags[0] else "chat"
+        resolved_kwargs, is_thinking = resolve_chat_kwargs(kwargs)
+        mode = "thinking" if is_thinking else "chat"
+        effort = None if mode == "chat" else resolved_kwargs.get("reasoning_effort")
 
         prompt = encode_messages(
             messages,

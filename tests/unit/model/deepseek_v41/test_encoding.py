@@ -192,8 +192,11 @@ def test_v41_rejects_delimiter_and_image_token_injections(value, result):
 
 @pytest.mark.parametrize(("effort", "budget"), [
     (None, 75),
+    ("minimal", 50),
     ("low", 50),
+    ("medium", 75),
     ("high", 75),
+    ("xhigh", 75),
     ("max", 100),
     (1, 1),
     (42, 42),
@@ -210,13 +213,35 @@ def test_v41_adapter_effort_and_thinking_aliases(effort, budget):
     assert prompt.endswith("<｜Assistant｜><think>")
 
 
+def test_v41_defaults_to_thinking_high_and_allows_explicit_disable():
+    messages = [{"role": "user", "content": "hi"}]
+    adapter = DeepSeekV41TokenizerAdapter(tokenizer=object())
+
+    default_encoded = encode_messages(messages)
+    default_templated = adapter.apply_chat_template(messages)
+    assert default_encoded == default_templated
+    assert "Reasoning Effort: 75 " in default_templated
+    assert default_templated.endswith("<｜Assistant｜><think>")
+
+    for kwargs in (
+        {"thinking": False},
+        {"thinking": {"type": "disabled"}},
+        {"enable_thinking": False},
+        {"thinking_mode": "chat"},
+        {"reasoning_effort": "none"},
+    ):
+        disabled = adapter.apply_chat_template(messages, **kwargs)
+        assert "Reasoning Effort:" not in disabled
+        assert disabled.endswith("<｜Assistant｜></think>")
+
+
 @pytest.mark.parametrize("kwargs", [
     {"thinking": True, "enable_thinking": False},
     {"thinking": {"type": "disabled"}, "thinking_mode": "thinking"},
     {"thinking": True, "reasoning_effort": "none"},
     {"thinking": False, "reasoning_effort": "high"},
     {"thinking_mode": "chat", "reasoning_effort": 50},
-    {"reasoning_effort": "medium"},
+    {"reasoning_effort": "extreme"},
     {"reasoning_effort": 0},
     {"reasoning_effort": 101},
     {"reasoning_effort": True},
