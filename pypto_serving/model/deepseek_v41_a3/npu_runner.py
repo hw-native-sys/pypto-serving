@@ -23,6 +23,7 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     PrefillBatch,
     PrefillResult,
     RuntimeConfig,
@@ -174,6 +175,7 @@ class PreparedFusedDSparkSlot:
     requires_host_token: bool = False
     assumed_seeded_rids: frozenset[str] = frozenset()
     host_prepare_ms: float = 0.0
+    index_views: tuple[torch.Tensor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1627,6 +1629,8 @@ class A3ModelRunner:
                 except BaseException as exc:
                     with self._lock:
                         self._quarantined_slots[:0] = pending_resets[idx:]
+                    if isinstance(exc, ExecutorFatalError):
+                        raise
                     if not raise_on_error and isinstance(exc, Exception):
                         logger.warning(
                             "Deferred quarantine slot reset failed; leaving %d slot(s) quarantined",
@@ -2403,6 +2407,22 @@ class A3ModelRunner:
             return False
         return True
 
+    def _decode_index_views(self, bufs, groups):
+        """Narrow only dynamic index dimensions, using the owned slot's contiguous storage."""
+        if (self.c1a_table_pages, self.c2a_table_pages) != (8192, 4096):
+            return ()
+        # Preserve the 1M scoring and tie-breaking branches. The C1A selector
+        # changes at 512K. Six C2A verify rows must exceed the 128.25 MiB
+        # expanded-key limit. Non-speculative single rows retain full width.
+        def view(name, minimum):
+            table = bufs[name + "_index_block_table"]
+            used = max((len(row[3][name]) for group in groups.values() for row in group), default=0)
+            pages = max(minimum, (used + 127) // 128 * 128)
+            shape = (*table.shape[:-1], pages)
+            return table.view(-1)[:math.prod(shape)].view(shape)
+
+        return view("c1a", 4224), view("c2a", 768)
+
     def _prepare_fused_dspark_decode(
         self, batch: DecodeBatch, *, buffer_slot: int, t_prep0: float
     ) -> PreparedFusedDSparkSlot | PreparedFallbackSpeculativeSlot:
@@ -2475,6 +2495,18 @@ class A3ModelRunner:
                     )
 
         bufs = self._fused_dspark_host_slots[buffer_slot]
+        views = self._decode_index_views(bufs, dp_groups)
+        if views and views[1].size(-1) < self.c2a_table_pages:
+            for group in dp_groups.values():
+                if len(group) != 1:
+                    continue
+                idx, _, state, tables = group[0]
+                pos = max(state.committed, state.optimistic_committed, int(seq_lens[idx]) - 1)
+                if not self._can_speculate(pos, tables):
+                    views = ()
+                    break
+        if views:
+            bufs = dict(bufs, c1a_index_block_table=views[0], c2a_index_block_table=views[1])
         row_map: list[tuple[int, str, int, int, bool]] = []
         max_reqs = self.fused_dspark_max_reqs
         for dp in range(self.dp_size):
@@ -2534,6 +2566,7 @@ class A3ModelRunner:
             row_map=tuple(row_map),
             requires_host_token=not all_seeded,
             assumed_seeded_rids=frozenset(assumed_seeded),
+            index_views=views,
             host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
         )
 
@@ -2772,6 +2805,12 @@ class A3ModelRunner:
             timing = getattr(self, "_timing", None)
             submit_ts_ms = timing.now_ms() if timing is not None else 0.0
             args = self._fused_dspark_bound_args[prepared.buffer_slot]
+            if prepared.index_views:
+                names = self.programs["decode_dspark"].param_names
+                dynamic = list(args)
+                for name, view in zip(("c1a", "c2a"), prepared.index_views, strict=True):
+                    dynamic[names.index(name + "_index_block_table")] = view
+                args = tuple(dynamic)
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 handle = self.worker.submit(self.programs["decode_dspark"].compiled, *args, config=self.run_config)

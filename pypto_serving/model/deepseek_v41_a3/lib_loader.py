@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import logging
 import os
 from pathlib import Path
 import sys
@@ -67,6 +68,10 @@ def load_w8a8_modules(
         if entry not in sys.path:
             sys.path.insert(0, entry)
 
+    # Precompilation and the service must bind the same graph and routed weight layout.
+    fused_moe = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
+    if fused_moe not in ("0", "1"):
+        raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
     cfg = importlib.import_module("config")
     cfg.configure(
         input_dtype=attention_format.input_dtype,
@@ -78,6 +83,7 @@ def load_w8a8_modules(
         decode_capacity=decode_capacity,
         capture_decode_taps=capture_decode_taps,
         engram_storage=engram_storage,
+        fused_moe=phases == ("decode",) and fused_moe == "1",
     )
     loaded: dict[str, ModuleType] = {
         "config": cfg,
@@ -90,6 +96,11 @@ def load_w8a8_modules(
         loaded["prefill_fwd"] = importlib.import_module("prefill_fwd")
     if "decode" in phases:
         loaded["decode_fwd"] = importlib.import_module("decode_fwd")
+        if cfg.FUSED_MOE:
+            importlib.import_module("decode_moe").validate_fused_rows(decode_capacity)
+        logging.getLogger(__name__).info(
+            "[a3-decode] fused_moe=%s packed_routed_weights=%s", cfg.FUSED_MOE, cfg.PACKED_ROUTED_WEIGHTS
+        )
         loaded["input_pack"] = importlib.import_module("input_pack")
     if include_dspark_context or include_dspark_drafter:
         loaded["dspark_context"] = importlib.import_module("dspark_context")

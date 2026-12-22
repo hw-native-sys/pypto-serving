@@ -31,7 +31,7 @@ from pypto_serving.model.model_loader import SafetensorsDirectoryLoader, _build_
 from pypto_serving.model.tokenizer import load_tokenizer
 
 from .dspark import DSPARK_SPEC_TOKENS
-from .npu_runner import A3ModelRunner, PREFILL_CAPACITY
+from .npu_runner import A3ModelRunner, PREFILL_CAPACITY, PreparedFusedDSparkSlot
 
 
 class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
@@ -254,6 +254,23 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         return all(
             runner.can_defer_finished_release(finished_request_ids, batch)
             for runner in self._runners.values()
+        )
+
+    def can_overlap_decode_join(self, prepared, batch, registrations) -> bool:
+        # Only a dedicated Decode runner can consume an imported seed on dispatch.
+        if self.execution_role != "decode" or len(self._runners) != 1:
+            return False
+        runner, = self._runners.values()
+        if (not runner.fused_dspark or runner.extension is None
+                or not isinstance(prepared, PreparedFusedDSparkSlot)
+                or prepared.requires_host_token or batch.constraint_states or batch.stop_token_masks):
+            return False
+        handoffs = dict(batch.prefill_first_tokens)
+        return all(
+            item.initialize_from_cache and item.constraint_spec is None and not item.min_tokens
+            and item.initial_output_token_ids == (handoffs.get(item.request_id),)
+            and item.request_id in batch.request_ids
+            for item in registrations
         )
 
     def prepared_decode_requires_token(self, prepared) -> bool:

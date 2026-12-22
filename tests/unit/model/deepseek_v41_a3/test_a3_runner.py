@@ -490,11 +490,87 @@ def test_executor_async_and_device_sampling_capabilities():
     assert _select_decode_capacity(32) == 32
 
 
+def test_decode_join_requires_disjoint_seeded_requests():
+    from threading import Condition
+    from types import SimpleNamespace as NS
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    worker = object.__new__(WorkerProcess)
+    worker.executor = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode", num_speculative_tokens=5, tp_size=1, engram_storage="device",
+    )
+    runner = NS(fused_dspark=True, extension=object())
+    worker.executor._runners = {"m": runner}
+    worker._pending_decode_condition = Condition()
+    worker._pending_decode_request_counts = {"old": 1}
+    join = NS(request_id="b", initialize_from_cache=True, initial_output_token_ids=(42,),
+              constraint_spec=None, min_tokens=0)
+    cmd = NS(new_requests=[join], finished_request_ids=[])
+    batch = NS(request_ids=["b"], prefill_first_tokens=(("b", 42),), constraint_states={}, stop_token_masks={})
+    prepared = NS(prepared=PreparedFusedDSparkSlot(0, ((0, "b", 0, 1, True),)), batch=batch)
+    assert worker._can_overlap_decode_join(cmd, prepared)
+    for obj, field, value in [
+        (worker.executor, "execution_role", "mixed"),
+        (worker.executor, "_runners", {"m": runner, "other": runner}),
+        (runner, "fused_dspark", False), (runner, "extension", None),
+        (prepared, "prepared", PreparedFusedDSparkSlot(0, (), requires_host_token=True)),
+        (batch, "prefill_first_tokens", ()), (batch, "stop_token_masks", {"b": 1}),
+        (join, "initial_output_token_ids", (41,)), (join, "min_tokens", 1),
+        (cmd, "finished_request_ids", ["old"]), (batch, "constraint_states", {"b": 1}),
+        (worker, "_pending_decode_request_counts", {"b": 1}),
+    ]:
+        original = getattr(obj, field)
+        setattr(obj, field, value)
+        assert not worker._can_overlap_decode_join(cmd, prepared)
+        setattr(obj, field, original)
+
+
 def test_resolve_w8a8_dir_uses_repo_submodule(monkeypatch):
     monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
     path = resolve_w8a8_dir()
     assert path.name == "deepseek_v4_1_flash_w8a8"
     assert (path / "config.py").is_file()
+
+
+@pytest.mark.parametrize("value,phases,expected", [
+    (None, ("decode",), False), ("1", ("decode",), True),
+    ("1", ("prefill",), False), ("1", ("prefill", "decode"), False),
+])
+def test_fused_moe_opt_in_is_scoped_to_dedicated_decode(monkeypatch, value, phases, expected):
+    from types import SimpleNamespace
+    from pypto_serving.model.deepseek_v41_a3 import lib_loader
+
+    cfg = SimpleNamespace(PACKED_ROUTED_WEIGHTS=True)
+    cfg.configure = lambda **kw: setattr(cfg, "FUSED_MOE", kw["fused_moe"])
+    checked = []
+    cfg.validate_fused_rows = checked.append
+    monkeypatch.setattr(lib_loader, "importlib", SimpleNamespace(import_module=lambda name: cfg))
+    monkeypatch.setattr(lib_loader.sys, "path", list(lib_loader.sys.path))
+    if value is None:
+        monkeypatch.delenv("PYPTO_V41_A3_FUSED_MOE", raising=False)
+    else:
+        monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", value)
+    lib_loader.load_w8a8_modules(attention_format=AttentionFormat(), phases=phases, decode_capacity=32)
+    assert cfg.FUSED_MOE is expected
+    assert checked == ([32] if expected else [])
+
+
+def test_decode_index_views_preserve_algorithm_boundaries_and_slot_ownership():
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
+
+    runner = object.__new__(A3ModelRunner)
+    runner.c1a_table_pages, runner.c2a_table_pages = 8192, 4096
+    tables = {f"{key}_index_block_table": torch.empty(2, 4, size, dtype=torch.int32)
+              for key, size in (("c1a", 8192), ("c2a", 4096))}
+    for pages, expected in [(1, (4224, 768)), (4225, (4352, 2176)), (8192, (8192, 4096))]:
+        group = {1: [(0, "r", None, {"c1a": range(pages), "c2a": range((pages + 1) // 2)})]}
+        views = runner._decode_index_views(tables, group)
+        assert tuple(v.size(-1) for v in views) == expected
+        for base, view in zip(tables.values(), views):
+            assert view.is_contiguous() and view.data_ptr() == base.data_ptr()
+    runner.c1a_table_pages = 256
+    assert not runner._decode_index_views(tables, group)
 
 
 def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
@@ -3403,6 +3479,21 @@ def test_reclaim_preserves_decode_output_when_quarantine_reset_fails():
     assert fused_res.accepted_token_ids == [[11, 12]]
     assert fused_runner._quarantined_slots == [(0, f_a.state_slot)]
     assert f_a.state_slot not in fused_runner._free_slots[0]
+
+
+def test_deferred_reset_propagates_fatal_error_and_retains_unreset_slots():
+    from pypto_serving.config.types import ExecutorFatalError
+
+    def fail_reset(dp, slot, zero_meta):
+        raise ExecutorFatalError("device unusable")
+
+    runner = _make_stub_a3_runner(
+        _free_slots=[[]], _quarantined_slots=[(0, 0), (0, 1)], _reset_slot_hardware=fail_reset,
+    )
+    with pytest.raises(ExecutorFatalError, match="device unusable"):
+        runner._flush_quarantined_slots(raise_on_error=False)
+    assert runner._quarantined_slots == [(0, 0), (0, 1)]
+    assert runner._free_slots == [[]]
 
 
 def test_nonblocking_quarantine_flush_does_not_drain_newly_submitted_decode():

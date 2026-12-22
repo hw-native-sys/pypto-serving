@@ -383,6 +383,14 @@ snapshot into strided copies. `pd.decode_prefix_balance` lets Decode trade
 at most one chunk of prefix reuse for a less loaded partition at admission.
 Both options default to `false`.
 
+To use the V4.1 A3 W8A8 fused target MoE, set
+`PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)
+and the dedicated Decode service. The default is `0`. The enabled graph
+uses NZ routed weights and supports at most 64 owned rows per rank.
+The DSpark drafter retains its own ND expert weights. Prefill and mixed
+workers ignore this switch. Check the Decode startup log for
+`fused_moe=True packed_routed_weights=True` before benchmarking.
+
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode
 reservation failure moves that request one position closer to the front.
