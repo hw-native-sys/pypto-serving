@@ -197,7 +197,9 @@ def build_parser() -> argparse.ArgumentParser:
             "temperature, top_p, top_k, stop, stream, ignore_eos. Generate "
             "mode: the run's sampling config. Serve mode: server-wide defaults "
             "for request fields that are omitted (default: GenerateConfig "
-            "defaults, e.g. max_new_tokens 256, temperature 0.0, top_p 1.0)."
+            "defaults; DeepSeek V4.1 chat defaults max_new_tokens to "
+            "--max-model-len while /v1/completions keeps 256, and A5 defaults "
+            "temperature to 1.0 vs 0.0 otherwise)."
         ),
     )
     parser.add_argument(
@@ -247,17 +249,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-num-batched-tokens", type=int, default=None,
         help=(
             "Max tokens scheduled per DP partition per iteration "
-            "(default: 4096; V4.1: 1024; global step budget scales by DP size)."
+            "(default: 4096; global step budget scales by DP size)."
         ),
     )
     parser.add_argument(
         "--long-prefill-token-threshold",
         type=int,
-        default=2048,
+        default=None,
         help=(
             "Maximum tokens per request in one chunked-prefill scheduling step. "
             "DeepSeek V4 accepts 1024, 2048, 4096, or 8192; the final prompt "
-            "chunk may be smaller (default: 2048). Ignored by PD decode nodes."
+            "chunk may be smaller (default: 2048, or per-DP --max-num-batched-tokens "
+            "for DeepSeek V4.1). Ignored by PD decode nodes."
         ),
     )
     parser.add_argument(
@@ -353,10 +356,14 @@ def _parse_json_object(value: str) -> dict[str, object]:
     return parsed
 
 
-def _build_generate_config(data: dict[str, object] | None) -> GenerateConfig:
+def _build_generate_config(
+    data: dict[str, object] | None,
+    *,
+    default_temperature: float = 0.0,
+) -> GenerateConfig:
     """Materialise the parsed --generate-config into a GenerateConfig."""
     if data is None:
-        return GenerateConfig()
+        return GenerateConfig(temperature=default_temperature)
     valid_fields = {field.name for field in dataclasses.fields(GenerateConfig)}
     unknown = set(data) - valid_fields
     if unknown:
@@ -366,6 +373,8 @@ def _build_generate_config(data: dict[str, object] | None) -> GenerateConfig:
         )
     options = dict(data)
     _validate_generate_config_options(options)
+    if "temperature" not in options:
+        options["temperature"] = default_temperature
     if isinstance(options.get("stop"), list):
         options["stop"] = tuple(options["stop"])
     return GenerateConfig(**options)
@@ -382,8 +391,7 @@ def _build_runtime_config(
     from pypto_serving.model.serving_config import SelectedModel
 
     default_tokens = 0 if num_speculative_tokens is None else num_speculative_tokens
-    default_budget = 1024 if model_family == "deepseek_v41" else 4096
-    selected = SelectedModel(lambda _options: None, default_tokens, default_budget)
+    selected = SelectedModel(lambda _options: None, default_tokens, 4096)
     return build_runtime_config(args, selected)
 
 
@@ -448,6 +456,7 @@ def run_serve(
     *,
     host: str = "0.0.0.0",
     port: int = 8000,
+    chat_default_max_new_tokens: int | None = None,
 ) -> None:
     import logging
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -473,7 +482,12 @@ def run_serve(
         tokenizer=tokenizer
     )
 
-    app = create_serving_app(async_engine, model_id, generate_config)
+    app = create_serving_app(
+        async_engine,
+        model_id,
+        generate_config,
+        chat_default_max_new_tokens=chat_default_max_new_tokens,
+    )
 
     @app.on_event("startup")
     async def startup():
@@ -679,12 +693,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with _startup_log_context(enabled=not args.show_startup_logs):
         config = build_serving_engine_config(args)
-        generate_config = _build_generate_config(args.generate_config)
+        generate_config = _build_generate_config(
+            args.generate_config,
+            default_temperature=config.default_temperature,
+        )
+        config.sampling_capabilities().validate(generate_config)
+        chat_default_max_new_tokens = (
+            None
+            if args.generate_config and "max_new_tokens" in args.generate_config
+            else config.default_chat_max_new_tokens
+        )
 
     if args.pd_role:
         from pypto_serving.pd.integration import run
 
-        run(args, config, generate_config)
+        run(args, config, generate_config, chat_default_max_new_tokens=chat_default_max_new_tokens)
     elif args.pd_config or args.pd_node_id:
         raise ValueError("PD options require --pd-role")
     elif args.prompt:
@@ -695,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             generate_config,
             host=args.host,
             port=args.port,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
         )
     return 0
 

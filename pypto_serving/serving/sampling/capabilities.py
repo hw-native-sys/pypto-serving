@@ -19,11 +19,18 @@ class SamplingCapabilities:
     decode_stop_mask: Literal["host", "device"] = "host"
     honor_min_tokens: bool = True
     top_p_on_device: bool = False
+    supports_top_k: bool = True
     supports_stochastic_speculation: bool = False
     constraint_mode: Literal["none", "host", "device"] = "none"
 
     def stop_mask_on_device(self, phase: Literal["prefill", "decode"]) -> bool:
         return getattr(self, f"{phase}_stop_mask") == "device"
+
+    def validate(self, config=None, *, top_k: int | None = None) -> None:
+        """Reject sampling options unsupported by this executor path."""
+        effective_top_k = top_k if config is None else getattr(config, "top_k", None)
+        if effective_top_k is not None and not self.supports_top_k:
+            raise ValueError("top_k is not supported by this model")
 
 
 def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> SamplingCapabilities:
@@ -39,6 +46,7 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
         return SamplingCapabilities(
             honor_min_tokens=num_speculative_tokens == 0,
             top_p_on_device=True,
+            supports_top_k=False,
             supports_stochastic_speculation=num_speculative_tokens > 0,
             constraint_mode=(
                 "host"

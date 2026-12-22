@@ -151,6 +151,8 @@ class EngineConfig:
     max_num_scheduled_tokens: int = 4096
     long_prefill_token_threshold: int = 2048
     engine_loop_interval: float = 0.001
+    default_temperature: float = 0.0
+    default_chat_max_new_tokens: int | None = None
 
     # Feature flags
     enable_prefix_cache: bool = True
@@ -775,6 +777,9 @@ class ReplicaEngineCore:
         """Add a request and yield token outputs as they are generated."""
         if getattr(self, "_executor_fatal_error", None) is not None:
             raise RuntimeError(self._executor_fatal_error)
+        caps_fn = getattr(self.config, "sampling_capabilities", None)
+        if callable(caps_fn):
+            caps_fn().validate(config)
         with profile_span(
             "ReplicaEngineCore.add_request",
             cat="serving",
@@ -941,6 +946,9 @@ class ReplicaEngineCore:
         """Continue from an initialized cache lease using normal output delivery."""
         if getattr(self, "_executor_fatal_error", None) is not None:
             raise RuntimeError(self._executor_fatal_error)
+        caps_fn = getattr(self.config, "sampling_capabilities", None)
+        if callable(caps_fn):
+            caps_fn().validate(top_k=top_k)
         request, first_output = self.scheduler.admit_prefilled(
             reservation_id=reservation_id,
             request_id=request_id,
