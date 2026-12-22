@@ -25,6 +25,7 @@ from pypto_serving.model.qwen3_8_27b.npu_runner import (
     QWEN38_KV_WIDTH,
     Qwen38Layout,
     Qwen38ModelRunner,
+    _static_tables,
     resident_view,
 )
 from pypto_serving.model.qwen3_8_27b.task_args import (
@@ -35,6 +36,7 @@ from pypto_serving.model.qwen3_8_27b.task_args import (
     decode_task_args,
     embedding_task_args,
     final_head_task_args,
+    prefill_order,
     prefill_task_args,
 )
 from pypto_serving.model.qwen3_8_27b.weight_spec import (
@@ -186,7 +188,19 @@ def test_rule_names_and_task_signatures_match_pypto_lib():
             if isinstance(node, ast.FunctionDef) and node.name in (kernel_entry, host_entry)
         }
         assert found[kernel_entry] == found[host_entry]
+        if host_entry == "l3_prefill_fwd":
+            task_names = prefill_order(found[host_entry])
         assert sorted(found[host_entry]) == sorted(task_names)
+
+
+def test_prefill_solver_tables_follow_host_signature():
+    legacy = {"eye", "m_diag", "m_low"}
+    assert legacy <= _static_tables(set(prefill_order(()))).keys()
+    order = prefill_order(("neg_eye_block",))
+    assert set(order) == (set(_PREFILL_ORDER) - legacy) | {"neg_eye_block"}
+    tables = _static_tables(set(order))
+    assert legacy.isdisjoint(tables)
+    torch.testing.assert_close(tables["neg_eye_block"], -torch.eye(128, dtype=torch.float16))
 
 
 def test_kernel_capabilities_match_dispatch_geometry():
