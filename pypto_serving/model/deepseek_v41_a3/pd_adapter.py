@@ -461,17 +461,42 @@ class A3Extension:
         state = self.runner.reserve_request(rid, partition, len(tokens))
         if state is None:
             return {"capacity_exhausted": True}
+        reserved_gen = getattr(state, "generation", None)
+        runner_lock = getattr(self.runner, "_lock", None)
+        state_lock = getattr(self, "_state_lock", None)
+        use_deferred_reset = bool(
+            getattr(self.runner, "fused_dspark", False)
+            and hasattr(self.runner, "record_pending_partial_reset")
+        )
         try:
-            if getattr(self.runner, "fused_dspark", False) and hasattr(
-                self.runner, "record_pending_partial_reset"
-            ):
-                self.runner.record_pending_partial_reset(rid, len(tokens), value["tail_blocks"])
-            else:
+            if not use_deferred_reset:
                 self.reset_partial_pages(partition, len(tokens), value["tail_blocks"])
+            # Serialize pending registration with A3ModelRunner.release() using the same
+            # runner._lock -> extension._state_lock order and verify slot identity/generation.
+            with runner_lock if runner_lock is not None else nullcontext():
+                requests = getattr(self.runner, "_requests", None)
+                if requests is not None:
+                    current = requests.get(rid)
+                    if current is not state or getattr(current, "generation", None) != reserved_gen:
+                        raise RuntimeError(
+                            f"A3 reserved state for {rid!r} was released before handoff registration"
+                        )
+                if use_deferred_reset:
+                    self.runner.record_pending_partial_reset(rid, len(tokens), value["tail_blocks"])
+                with state_lock if state_lock is not None else nullcontext():
+                    self.pending[rid] = tokens
         except Exception:
-            self.runner.release((rid,))
+            should_release = True
+            with runner_lock if runner_lock is not None else nullcontext():
+                requests = getattr(self.runner, "_requests", None)
+                if requests is not None:
+                    current = requests.get(rid)
+                    should_release = (
+                        current is state and getattr(current, "generation", None) == reserved_gen
+                    )
+            if should_release:
+                self.runner.release((rid,))
             raise
-        self.pending[rid] = tokens
         if getattr(self.runner, "has_draft_cache", False):
             return {"state": state.state_slot, "draft_kv": state.state_slot}
         return {"state": state.state_slot}
@@ -479,18 +504,26 @@ class A3Extension:
     def restore(self, batch) -> None:
         """Finalize handed-off Decode requests; KV pages were already RDMA-written into native pools."""
         handoffs = {rid: tok for rid, tok in getattr(batch, "prefill_first_tokens", ())}
-        for rid in batch.request_ids:
-            if rid not in self.pending:
-                continue
-            if rid not in handoffs:
-                raise ValueError("A3 Decode requires a committed initial handoff")
-            tokens = self.pending.pop(rid)
-            self.runner.seed_handoff_request(rid, tokens, first_token=handoffs[rid])
+        to_seed: list[tuple[str, tuple[int, ...], int]] = []
+        state_lock = getattr(self, "_state_lock", None)
+        with state_lock if state_lock is not None else nullcontext():
+            for rid in batch.request_ids:
+                if rid not in self.pending:
+                    continue
+                if rid not in handoffs:
+                    raise ValueError("A3 Decode requires a committed initial handoff")
+                to_seed.append((rid, self.pending[rid], handoffs[rid]))
+        for rid, tokens, first_token in to_seed:
+            self.runner.seed_handoff_request(rid, tokens, first_token=first_token)
+            with state_lock if state_lock is not None else nullcontext():
+                if self.pending.get(rid) is tokens:
+                    self.pending.pop(rid, None)
 
     def release_request(self, request_id: str) -> None:
-        with self._state_lock:
+        state_lock = getattr(self, "_state_lock", None)
+        with state_lock if state_lock is not None else nullcontext():
             self.ready_states.pop(request_id, None)
-        self.pending.pop(request_id, None)
+            self.pending.pop(request_id, None)
 
     def set_profile_active(self, active: bool) -> None:
         for owner in self.transfer.owners:
