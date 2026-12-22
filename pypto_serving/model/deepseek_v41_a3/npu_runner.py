@@ -1402,20 +1402,33 @@ class A3ModelRunner:
                 dst_offset=slot * zero_meta.nbytes,
             )
 
-    def _flush_quarantined_slots(self, *, drain_if_needed: bool = False) -> None:
-        """Reset quarantined hardware slots once no in-flight decode touches the NPU."""
+    def _flush_quarantined_slots(
+        self, *, drain_if_needed: bool = False, raise_on_error: bool = True
+    ) -> None:
+        """Reset quarantined hardware slots once no in-flight work touches the NPU."""
         quarantined = getattr(self, "_quarantined_slots", None)
         if not quarantined:
             return
         with self._lock:
-            has_in_flight = bool(self._in_flight_decode)
-        if has_in_flight:
-            if not drain_if_needed:
-                return
-            self._drain_in_flight_decode()
-        with self.device_control():
+            has_in_flight = (
+                bool(self._in_flight_decode)
+                or getattr(self, "_in_flight_prefill", None) is not None
+            )
+        if has_in_flight and not drain_if_needed:
+            return
+        io_lock = getattr(self, "_device_io_lock", None)
+        control_ctx = (
+            self.device_control()
+            if drain_if_needed
+            else (io_lock if io_lock is not None else nullcontext())
+        )
+        with control_ctx:
             with self._lock:
-                if self._in_flight_decode or not self._quarantined_slots:
+                if (
+                    self._in_flight_decode
+                    or getattr(self, "_in_flight_prefill", None) is not None
+                    or not self._quarantined_slots
+                ):
                     return
                 pending_resets = list(self._quarantined_slots)
                 self._quarantined_slots.clear()
@@ -1423,9 +1436,16 @@ class A3ModelRunner:
             for idx, (dp, slot) in enumerate(pending_resets):
                 try:
                     self._reset_slot_hardware(dp, slot, zero_meta)
-                except BaseException:
+                except BaseException as exc:
                     with self._lock:
                         self._quarantined_slots[:0] = pending_resets[idx:]
+                    if not raise_on_error and isinstance(exc, Exception):
+                        logger.warning(
+                            "Deferred quarantine slot reset failed; leaving %d slot(s) quarantined",
+                            len(pending_resets) - idx,
+                            exc_info=True,
+                        )
+                        return
                     raise
                 with self._lock:
                     self._free_slots[dp].append(slot)
@@ -1510,13 +1530,41 @@ class A3ModelRunner:
                     pending_prefill.scratch_released.set()
         self._drain_in_flight_decode(request_ids=request_ids)
 
+    def can_defer_finished_release(self, finished_request_ids, batch: DecodeBatch) -> bool:
+        """Return whether ``finished_request_ids`` can be released on the FIFO output lane."""
+        active_ids = set(batch.request_ids)
+        if any(rid in active_ids for rid in finished_request_ids):
+            return False
+        with self._lock:
+            can_recycle_nonblocking = (
+                getattr(self, "_quarantined_slots", None) is not None
+                or (getattr(self, "phases", None) == ("decode",) and self.extension is not None)
+            )
+            if not can_recycle_nonblocking:
+                return False
+            finished_slots = {
+                (state.dp, state.state_slot)
+                for rid in finished_request_ids
+                if (state := self._requests.get(rid)) is not None
+            }
+            if not finished_slots:
+                return True
+            for rid in active_ids:
+                state = self._requests.get(rid)
+                if state is not None and (state.dp, state.state_slot) in finished_slots:
+                    return False
+        return True
+
     def release(self, request_ids) -> None:
         ids = tuple(request_ids)
         if not ids:
             return
-        # When fused 2-slot async decode is active, wait only for in-flight steps touching `ids`
-        # and quarantine released slots instead of stalling unrelated in-flight decodes.
-        defer_quarantine = bool(getattr(self, "fused_dspark", False))
+        # When 2-slot async decode is active, wait only for in-flight steps touching `ids`
+        # and recycle/quarantine released slots instead of stalling unrelated in-flight decodes.
+        defer_quarantine = bool(getattr(self, "fused_dspark", False)) or (
+            getattr(self, "_quarantined_slots", None) is not None
+            and "decode" in getattr(self, "phases", ())
+        )
         self._drain_in_flight(request_ids=ids if defer_quarantine else None)
         pd_decode_direct_recycle = (
             defer_quarantine
@@ -2115,7 +2163,13 @@ class A3ModelRunner:
         }
         all_seeded = True
         assumed_seeded: set[str] = set()
-        pending_handoffs = getattr(self.extension, "pending", None) or ()
+        pending_handoffs: frozenset[str] = frozenset()
+        if self.extension is not None:
+            ext_pending = getattr(self.extension, "pending", None)
+            if ext_pending is not None:
+                state_lock = getattr(self.extension, "_state_lock", None)
+                with state_lock if state_lock is not None else nullcontext():
+                    pending_handoffs = frozenset(ext_pending)
         with self._lock:
             for row_idx, (rid, raw_tables, dp) in enumerate(
                 zip(batch.request_ids, batch.block_ids_by_group, partitions, strict=True)
@@ -2344,7 +2398,8 @@ class A3ModelRunner:
             )
         with profile_span("a3.dispatch_fused_dspark", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
-            prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
+            with self._lock:
+                prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
             if prior is not None and prior.handle is not None:
                 _wait_ordered_handles(prior.handle, prior.producer_handle)
             t_disp0 = time.perf_counter()
@@ -2485,7 +2540,8 @@ class A3ModelRunner:
 
         with profile_span("a3.dispatch_decode", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
-            prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
+            with self._lock:
+                prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
             if prior is not None and prior.handle is not None:
                 _wait_ordered_handles(prior.handle, prior.producer_handle)
             t_disp0 = time.perf_counter()
@@ -2646,7 +2702,8 @@ class A3ModelRunner:
                     host_submit_ms=host_submit_ms,
                     submit_ts_ms=submit_ts_ms,
                 )
-                self._in_flight_decode[prepared.buffer_slot] = pending
+                with self._lock:
+                    self._in_flight_decode[prepared.buffer_slot] = pending
             return pending
 
     def _commit_decoded_engram_state(
@@ -2709,7 +2766,7 @@ class A3ModelRunner:
                             next_anchor_token=emitted[-1],
                         )
 
-            self._flush_quarantined_slots(drain_if_needed=False)
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
@@ -2752,7 +2809,9 @@ class A3ModelRunner:
                 _wait_ordered_handles(pending.handle, pending.producer_handle, pending.embed_handle)
             t_wait_done = time.perf_counter()
             wait_done_ts_ms = timing.now_ms() if timing is not None else 0.0
-            self._in_flight_decode.pop(pending.buffer_slot, None)
+            with self._lock:
+                if self._in_flight_decode.get(pending.buffer_slot) is pending:
+                    self._in_flight_decode.pop(pending.buffer_slot, None)
             selections: list[tuple[int, int] | None] = [
                 (owner, slot_idx) for _rid, _dp, _pos, owner, slot_idx in pending.prepared.rows
             ]
@@ -2764,6 +2823,7 @@ class A3ModelRunner:
                 self.vocab_size,
                 allow_device_greedy=pending.allow_device_greedy,
             )
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
