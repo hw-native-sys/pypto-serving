@@ -27,7 +27,7 @@ _PREFILL_ORDER = (
     "w_qkv", "w_qkv_scale", "w_z", "w_z_scale", "w_ab", "conv_w", "a_log",
     "dt_bias", "norm_w", "w_out", "w_q", "w_q_scale", "w_k", "w_k_scale",
     "w_v", "w_v_scale", "w_o", "w_o_scale", "q_norm_w", "k_norm_w",
-    "tril", "mask_strict", "eye", "m_diag", "m_low", "rope_cos", "rope_sin",
+    "tril", "mask_strict", "neg_eye_block", "rope_cos", "rope_sin",
     "mask_bias", "row_base", "row_owner", "row_ends", "state_rows",
     "page_bases", "visible_pages", "block_table", "conv_state",
     "final_state", "k_pages", "v_pages", "final_norm_w", "lm_w", "logit_ids",

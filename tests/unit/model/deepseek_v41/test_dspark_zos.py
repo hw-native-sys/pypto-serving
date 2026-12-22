@@ -1522,7 +1522,7 @@ def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
         *prefill_slot0.full_arguments().keys(),
         "freqs_cos", "freqs_sin",
         "final_norm_weight", "lm_head_weight",
-        "x_hc_out", "pre_mix_out", "logits", "sampled_ids",
+        "hidden_states", "logits", "sampled_ids",
     )
     seg = rr.PrefillForwardSegment(
         worker, SimpleNamespace(compiled=None), prefill_params, {}, topo,

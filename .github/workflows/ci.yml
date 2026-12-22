@@ -121,8 +121,8 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # PyPTO cfab8c9 (simpler@c01d044ab, pypto#3890, pypto#3951); aligned with A5 pin.
-          pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
+          # PyPTO bd242fb (simpler@286ec0e5, pypto#3973, #3992, #3999, #4003); aligned with A5 pin.
+          pypto-revision: ${{ inputs.pypto-revision || '0b6d7f34adb8698dc921ea4eb2b4052d2d93c35b' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           # CI_CACHE_ROOT is shared with pypto and pypto-lib, whose jobs already
@@ -292,10 +292,10 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # PyPTO cfab8c9 pins simpler@c01d044ab (automatic AICPU scheduling #3674,
-          # A5 HBG metadata staging #3593, URMA/calendar waits #3648/#3659);
-          # paired with pypto-lib >= c13c8208.
-          pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
+          # PyPTO bd242fb pins simpler@286ec0e5 (Calendar dispatch #3992/#3999/#4012,
+          # ordered L3 windows #4003, live L3 program registration #3979);
+          # paired with pypto-lib >= d514928c.
+          pypto-revision: ${{ inputs.pypto-revision || '0b6d7f34adb8698dc921ea4eb2b4052d2d93c35b' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
