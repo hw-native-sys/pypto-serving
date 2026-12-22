@@ -29,7 +29,7 @@ from pypto_serving.config.types import (
     RuntimeConfig,
     RuntimeModel,
 )
-from pypto_serving.model.common.compiler.l3_callable import align_positional_args
+from pypto_serving.model.common.compiler.l3_callable import align_positional_args, callable_param_names
 from pypto_serving.model.common.runner.buffer_set import StaticDeviceTensor, resolve_l3_arg
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.common.runner.model_runner import ModelRunner
@@ -226,7 +226,6 @@ logger = logging.getLogger(__name__)
 _GDN_COUNT = len(QWEN38_GDN_LAYERS)
 _COMMON_NAMES = frozenset(rule.name for rule in QWEN38_COMMON_RULES)
 _GDN_NAMES = frozenset(rule.name for rule in QWEN38_GDN_RULES)
-_TABLE_NAMES = frozenset(("tril", "mask_strict", "eye", "m_diag", "m_low", "mask_bias", "tail_mask"))
 
 
 @dataclass
@@ -246,23 +245,27 @@ def _rotary_tables(positions: torch.Tensor, theta: float) -> tuple[torch.Tensor,
     return angles.cos().float(), angles.sin().float()
 
 
-def _static_tables() -> dict[str, torch.Tensor]:
+def _static_tables(names: set[str]) -> dict[str, torch.Tensor]:
     """Build the small masks accepted by the tested PyPTO kernel fixtures."""
     rows = torch.arange(128)
-    block = rows // 16
     bias_rows = torch.arange(64)[:, None]
     bias_cols = torch.arange(448)[None, :]
     tail_cols = rows[None, :]
     tail_valid = torch.arange(129)[:, None]
-    return {
+    tables = {
         "tril": torch.tril(torch.ones(128, 128, dtype=torch.float32)),
         "mask_strict": (rows[:, None] > rows[None, :]).float(),
-        "eye": torch.eye(128, dtype=torch.float16),
-        "m_diag": -(block[:, None] == block[None, :]).to(torch.float16),
-        "m_low": -(block[:, None] > block[None, :]).to(torch.float16),
         "mask_bias": torch.where(bias_cols <= bias_rows + 192, 0.0, -1.0e30).float(),
         "tail_mask": torch.where(tail_cols < tail_valid, 0.0, -1.0e30).float(),
     }
+    if "neg_eye_block" in names:
+        tables["neg_eye_block"] = -torch.eye(128, dtype=torch.float16)
+    if "eye" in names:
+        block = rows // 16
+        tables["eye"] = torch.eye(128, dtype=torch.float16)
+        tables["m_diag"] = -(block[:, None] == block[None, :]).to(torch.float16)
+        tables["m_low"] = -(block[:, None] > block[None, :]).to(torch.float16)
+    return tables
 
 
 class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
@@ -282,7 +285,20 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         self._scratch: dict[str, DeviceTensor] = {}
         self._active_values: dict[str, Any] = {}
         self._run_config: Any | None = None
-        self._static_host = {**compiled.weights, **compiled.globals, **_static_tables()}
+        from pypto_serving.model.qwen3_8_27b.task_args import (  # noqa: PLC0415
+            decode_task_args,
+            embedding_task_args,
+            final_head_task_args,
+            prefill_order,
+            prefill_task_args,
+        )
+
+        orders = {
+            rows: prefill_order(callable_param_names(kernel))
+            for rows, kernel in compiled.prefill_by_rows.items()
+        }
+        tables = _static_tables(set().union(*orders.values()))
+        self._static_host = {**compiled.weights, **compiled.globals, **tables}
         self._static_host["zero_prefill_residual"] = torch.zeros(
             self._layout.prefill_tokens, QWEN38_HIDDEN_SIZE, dtype=torch.float32
         )
@@ -299,17 +315,10 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 tensor = tensor.contiguous()
             self._static_host[name] = tensor if tensor.is_shared() else tensor.share_memory_()
 
-        from pypto_serving.model.qwen3_8_27b.task_args import (  # noqa: PLC0415
-            decode_task_args,
-            embedding_task_args,
-            final_head_task_args,
-            prefill_task_args,
-        )
-
         source = lambda name: self._active_values[name]
         self._prefill_tasks = {
-            rows: prefill_task_args(self._layout, source, rows)
-            for rows in compiled.prefill_by_rows
+            rows: prefill_task_args(self._layout, source, rows, order=order)
+            for rows, order in orders.items()
         }
         self._tasks = {
             "decode": decode_task_args(self._layout, source),
