@@ -8,7 +8,7 @@ P and D require identical model weights and compatible cache layouts. The DeepSe
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. The Mooncake path uses the released SDK interfaces. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
-Control protocol version 4 adds source/destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. All participants must use the same protocol version; older schemas are rejected. Every destination cache replica selects a complete source replica from the request's Prefill partition. Page/ring formats must remain compatible: this is replica mapping, not a general sharded-layout conversion.
+Router, Prefill and Decode use control protocol version 6. The protocol supports resending Mooncake probe-stop confirmations across control reconnects. It carries source and destination write admission for EPLB maintenance and separates the common replicated-page data contract from each node's local rank groups. Every destination cache replica selects a complete source replica from the request's Prefill partition. The replica mapping requires compatible page and ring formats.
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
@@ -31,6 +31,29 @@ HTTP proxy variables for its node clients. Health, generation and cancellation
 must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
+
+## Native HCCS on A3 (experimental)
+
+For an A3 pair in the same SuperPoD, set `"provider": "hccs"` in the shared
+`pd` section on the Router and both model nodes. The default remains
+`mooncake`. HCCS uses Simpler Fabric V2 exports and ACL device-to-device
+copies. IPC-only exports, different SuperPoD IDs and failed probes block
+the pair. There is no automatic switch to another provider.
+
+Both model nodes require Linux with `os.pidfd_open` and an SDK that returns
+Fabric handles for the exported allocations. On each model node set
+`PYPTO_PD_HCCS_TLS_DIR` to a private directory with `ca.pem`, `cert.pem` and
+`key.pem`. Use a dedicated cluster CA and a distinct certificate per node
+valid for TLS 1.3 client and server authentication. The certificate SAN must
+match the configured host (exact DNS name or IP). Allow the control ports
+in both directions. Keep HTTP endpoints on a trusted network. Only the
+P/D control connections use mutual TLS. The Router never needs the keys.
+
+P imports the destination allocations lazily and caches them per D boot.
+Drain requests before stopping a node. P confirms unmapping to D before D
+drops its exports. If D stops first it requests the same confirmation from
+P. Missing confirmation blocks release. Check the old owners and mappings
+before reusing resources. Fabric does not use Mooncake's 600-second expiry.
 
 ## DeepSeek V4.1 Flash on A3
 
@@ -352,41 +375,54 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
   -d '{"model":"dsv4","messages":[{"role":"user","content":"Tell me about the Forbidden City."}],"temperature":0,"max_tokens":128,"stream":true}'
 ```
 
-Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
+Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. The Router publishes SSE headers only after handoff confirmation. If P loses its HTTP reply, the Router checks the same request and D instance for a committed lease with a confirmed source stop and no error or cancellation. A successful final non-streaming Decode response also confirms the handoff. SSE headers alone do not. Clients must check for later Decode errors in the stream even after HTTP 200.
 
-HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `hccs` for native A3 Fabric, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`.
+
+For Mooncake and A3 HCCS, the Router verifies compatible P/D pairs in the background before routing to them. Prefill uses its existing transfer owners to write to dedicated probe buffers on the rank paths used by handoffs. A configured node can start later or return with a new boot. The new pair identities must pass verification. A probe with unknown completion keeps its destination buffer leased even if the control session closes. A5 Fabric uses its allocation-owner registration and receiver access grants during the control handshake.
+
+After a confirmed stop, the original Prefill boot can resend the matching probe digest over a new control connection. Decode releases that probe's write permit after the worker acknowledges the release. A draining Decode node still accepts these stop confirmations.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
-chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
-compute work. Assignment removes the request from the global queue. A request
-that needs DDR restores its prefix asynchronously in the selected group.
-Once all its KV and state are ready, it joins the tail of that group's compute
-queue. An already-ready request joins the compute queue immediately.
+chunked Prefill, the scheduler checks page and slot capacity before choosing
+a group. Existing chunks stay with their original group.
 
-When the global queue head cannot be placed, the scheduler can assign one
-later request per round and reduces the head's remaining lookahead by one.
-When the head leaves the queue, the lookahead resets. Set the window to 1 to
-assign new Prefill requests in queue order.
+- On DeepSeek V4 Flash with DDR off, prefix caching on and DPLB off,
+  prefer the longest reusable HBM prefix. Break ties by remaining work,
+  then rotation.
+  `pd.prefill_hbm_admission_limit` (default 8) caps running plus prepared
+  requests across groups, subject to the physical limit. Unassigned requests
+  stay in the global queue without holding pages. This applies from startup.
+  V4.1 A3 keeps its model-specific limit and aligned replay policy.
+- With DDR on, compare remaining compute and restore time, including queued
+  work, even when the tier is empty. A request awaiting a restore joins its
+  group's compute queue once the KV and state are ready. The HBM-only limit
+  does not apply to DDR or to DPLB.
+
+If the head cannot be placed, at most one later request can bypass it per
+round. With V4 Flash HBM-only priority, a busy preferred group can leave a
+gap in another group. Only a request that can finish its remaining Prefill
+there this round may fill that gap. Each bypass shrinks the window by one.
+The window resets when the head changes. Set it to 1 for queue order.
 
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode
 reservation failure moves that request one position closer to the front.
 At position 1 it keeps priority until reservation, cancellation or timeout.
 Set the position to 1 for immediate priority. The queue holds at most
-`pd.capacity` requests and uses one `request_timeout` for admission and retries.
-After that deadline, already-dispatched JSON requests still use their existing
-execution timeout when Decode reservation status could not be confirmed.
+`pd.capacity` requests and shares one `request_timeout` deadline across
+admission, response-header waits, and retries.
 
-`handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. Non-streaming JSON response headers also wait under `request_timeout`, because they follow generation; streaming setup headers retain `handoff_timeout`. Expiry still follows the normal abort and lease-retirement rules.
+`handoff_timeout` bounds individual control, transfer, and stop-confirmation operations. Waiting for the full Prefill before Decode uses `request_timeout`, so a long, progressing Prefill is not mistaken for a stalled transfer. The upstream Decode streaming setup retains `handoff_timeout`, and the Router waits for Prefill confirmation within the request deadline before publishing the response. Expiry still follows the normal abort and lease-retirement rules.
 
 An SSE response whose body iterator has not started within `handoff_timeout` is
 retired through the same abort and cleanup path. The guard is cancelled when
 iteration begins; it does not limit the duration of an active stream.
 
 The Router preserves its configured HTTP connect and write/pool timeouts. PD
-generation reads use `pd.request_timeout` as a read-idle timeout, with a separate
-response-header wait as described above. These are not an end-to-end generation
-deadline. HTTP abort probes cap each HTTP phase at five seconds.
+generation reads use the remaining request budget at dispatch as their read-idle
+timeout. The response-header wait uses the shared deadline, while streaming body
+reads retain the read-idle timeout. HTTP abort probes cap each HTTP phase at five seconds.
 
 When no compatible healthy pair is available, requests can wait up to 15 seconds
 for node recovery. The health poller and waiting requests share one probe round
@@ -474,11 +510,9 @@ Nested spans overlap and must not be added as independent latency components.
 Detailed spans add no default log records or per-request timing history.
 
 Region indexes and registry fingerprints are reused only within their node boot;
-accepted plan digests live only with the active request. Peer registrations are
-bounded, but old peer boots currently remain installed until the local node
-retires. Repeated peer restarts can exhaust that capacity even after their control
-sessions close; coordinate node retirement rather than evicting a registry that
-may still be referenced by native work. Log and trace files are not automatically
+accepted plan digests live only with the active request. Installing a new peer
+boot replaces obsolete local registry metadata once its predecessor has no
+active or uncertain transfer. Log and trace files are not automatically
 rotated. Use bounded profiling windows and manage file retention externally.
 
 ### Internal request status
@@ -502,9 +536,18 @@ stale request reuse. Worker release confirmation is separate from the cache leas
 and `RELEASED` does not imply prefix eviction. Cross-process observations are not
 an atomic global snapshot. The Router does not cache or aggregate these records.
 
-Node health and descriptors share the Engine-loop/worker readiness and existing
-gate/closing checks. New HTTP, begin and plan operations recheck readiness;
-unavailable HTTP admission returns 503 with `pd_node_unavailable`. Existing
+The node's `/health` reports local engine and worker readiness, including
+gate and shutdown checks. This allows P and D to start before the Router.
+For Mooncake and A3 HCCS, `/internal/pd/descriptor` also requires a verified peer. Until
+then a locally ready node returns HTTP 503 with `healthy=false`, its identity
+and `x-pypto-pd-link-pending: 1`. The Router can use that identity to run
+`/internal/pd/link`. A failed probe or a stop acknowledgement alone does
+not establish readiness. Each route still requires verification of the
+specific P/D boot and registry pair. A working pair can serve requests
+while another peer is unavailable.
+
+New HTTP, begin and plan operations recheck local readiness.
+Unavailable HTTP admission returns 503 with `pd_node_unavailable`. Existing
 completion, abort and stop-confirmation handling does not require a functioning
 compute engine, but still validates identity, plans and native stop proofs.
 
@@ -536,4 +579,12 @@ P also captures the last 128 prompt tokens' target hidden states, without loadin
 
 Terminal output waits for request retirement, including the local state-release acknowledgement, before the Router can admit a replacement. Normal Decode completion reuses Serving's FIFO worker-release ACK without an extra control barrier. Initial-token termination and cancellation without that ACK still explicitly discard reserved state. HTTP cancellation does not cancel the owned retirement task. A confirmed abort for a request that was never admitted consumes no capacity and authorizes no writes.
 
-To shut down normally, stop admitting requests at the Router, let active requests finish, then stop P before D. Confirm sender registrations and pins have retired before freeing receiver memory. Each consumer drains native work, unregisters and disconnects Mooncake, unmaps its VMM imports, and only then releases source export leases. An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.
+When a control connection drops, D rejects further Plans on that session and continues committed handoffs. It retires incomplete requests without pending writes and quarantines only the pages and state slots exposed to uncertain writes. P retains source pins and stops admitting requests if it cannot confirm a local write.
+
+D releases a quarantine on validated completion or confirmed stop. Mooncake also applies a 600-second timeout independently on each node. D clears writable KV metadata, returns pages to the tail of their free queues and frees the state slot. P aborts local work and drops its source pins but stays unavailable until restart. **Late DMA can corrupt reused pages after timeout.** D retains the receive permit to block EPLB until a matching stop arrives or D drains for shutdown. A5 Fabric requires confirmed retirement.
+
+For a planned shutdown, stop admission at the Router, drain requests, then stop P before D. A graceful shutdown rejected during Decode leaves the engine and control channels available to finish active work. D can wait for quarantine retirement and release expired permits before unregistering memory. Independent DDR copy owners can drain even if other PD resources remain protected.
+
+On Linux, SIGINT or SIGTERM to a Mooncake P or D CLI stops that node immediately, interrupting its requests without waiting for quarantine. The CLI allows up to 90 seconds for its workers to exit, releases DDR backing after they exit, then gives its resource tracker up to 30 seconds to clean up. Each step returns as soon as it finishes. Check the exit status and verify any remaining resources if shutdown fails. A peer that already committed a Decode handoff can finish it.
+
+P can resubmit a Plan once if no rank received it. Before sending a response, the Router can replay a request once under the original deadline. It waits for retirement after a confirmed drain or for both nodes to accept cancellation on an uncertain write. The replay uses a fresh binding and D reservation and joins the front of a healthy P queue.

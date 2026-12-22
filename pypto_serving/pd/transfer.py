@@ -30,6 +30,9 @@ from .config import PROVIDERS
 from .protocol import Copy, MAX_FRAME, decode
 
 logger = logging.getLogger(__name__)
+LINK_PROBE_REGION = "link_probe"
+LINK_PROBE_SIZE = 64 * 1024
+LINK_PROBE_WIDTH = 64
 
 
 def configure_ports():
@@ -41,6 +44,10 @@ class TransferError(RuntimeError):
     def __init__(self, message, *, uncertain=False):
         super().__init__(message)
         self.uncertain = uncertain
+
+
+class SubmitRejected(TransferError):
+    """A temporary rejection before any rank of this Plan was submitted."""
 
 
 class Region(msgspec.Struct, frozen=True):
@@ -57,12 +64,14 @@ class Region(msgspec.Struct, frozen=True):
 
 class Provider(Protocol):
     def register(self, boot: str, rank: int, name: str, address: int, extent: int) -> Region: ...
-    def install(self, regions: tuple[Region, ...]) -> None: ...
+    def install(self, regions: tuple[Region, ...], replaces: str | None = None) -> None: ...
     def write(self, peer: str, copies: tuple[Copy, ...]) -> None: ...
     def release(self) -> None: ...
 
 
 class Mooncake:
+    supports_link_probe = True
+
     @staticmethod
     def check_available():
         # Import in a disposable process, before weights/fork, without starting an engine.
@@ -91,6 +100,11 @@ else:
         self.poisoned = False
         self.local, self.remote = {}, {}
         self.engine = (engine_factory or importlib.import_module("mooncake.engine").TransferEngine)()
+        # TENT scatter requires transport cancellation support. Keep its regular batch API.
+        tent = any(os.environ.get(name, "0") not in ("0", "false", "off", "no")
+                   for name in ("MC_USE_TENT", "MC_USE_TEV1"))
+        self.ticketed = not tent and callable(getattr(self.engine, "scatter_transfer_sync_write_with_ticket", None))
+        self.unfinished_ticket = None
         self._code(self.engine.initialize(hostname, "P2PHANDSHAKE", "ascend", ""))
         port = int(self.engine.get_rpc_port())
         if not 0 < port < 65536:
@@ -117,7 +131,7 @@ else:
         self.local[name] = region
         return region
 
-    def install(self, regions):
+    def install(self, regions, replaces=None):
         self._check()
         for region in regions:
             address, endpoint = region.handle.get("address"), region.handle.get("endpoint")
@@ -128,26 +142,44 @@ else:
             old = self.remote.get(region.key)
             if old is not None and old != region:
                 raise ValueError("registration changed within the same boot identity")
+        if replaces is not None:
+            self.remote = {key: region for key, region in self.remote.items() if region.boot != replaces}
         self.remote.update((r.key, r) for r in regions)
 
     def write(self, peer, copies):
         self._check()
-        with span(logger, "pd.provider.lower", log=False, thread_cpu=True,
-                  peer=peer, segments=len(copies)):
-            source, destination, lengths, endpoints = self._lower(peer, copies)
         if not copies:
             return
+        with span(logger, "pd.provider.lower", log=False, thread_cpu=True,
+                  peer=peer, segments=len(copies)):
+            endpoint, args = self._lower(peer, copies)
+        native = "scatter_transfer_sync_write_with_ticket" if self.ticketed else "batch_transfer_sync_write"
+        byte_count = sum(copy.length for copy in copies) if self.ticketed else sum(args[-1])
         try:
-            with span(logger, "MooncakeTransferEngine.batch_transfer_sync_write", cat="native-transfer",
-                      log=False, segments=len(copies), bytes=sum(lengths)):
-                self._code(self.engine.batch_transfer_sync_write(
-                    endpoints.pop(), source, destination, lengths), uncertain=True)
+            with span(logger, "MooncakeTransferEngine." + native, cat="native-transfer",
+                      log=False, segments=len(copies), bytes=byte_count):
+                result = getattr(self.engine, native)(endpoint, *args)
+                if self.ticketed:
+                    # Retain an unfinished ticket: its destructor can block while DMA is in flight.
+                    self.unfinished_ticket = result
+                    if result.drained is not True:
+                        raise TransferError("Mooncake write has not drained", uncertain=True)
+                    self.unfinished_ticket = None
+                    if result.status.name == "FAILED_DRAINED":
+                        raise TransferError("Mooncake write failed and drained")
+                    if result.status.name != "COMPLETED":
+                        raise TransferError("Mooncake write returned an unknown status", uncertain=True)
+                else:
+                    self._code(result, uncertain=True)
         except BaseException as exc:
+            if isinstance(exc, TransferError) and not exc.uncertain:
+                raise
             self.poisoned = True
             raise TransferError(f"native completion uncertain: {exc}", uncertain=True) from exc
 
     def _lower(self, peer, copies):
         source, destination, lengths, endpoints = [], [], [], set()
+        fragments = {} if self.ticketed else None
         for copy in copies:
             src = self.local[copy.component]
             dst = self.remote[peer, copy.destination_rank, copy.component]
@@ -155,13 +187,23 @@ else:
                     or copy.length <= 0 or copy.source_offset + copy.length > src.extent
                     or copy.destination_offset + copy.length > dst.extent):
                 raise ValueError("transfer exceeds registered owner/region")
-            source.append(src.handle["address"] + copy.source_offset)
-            destination.append(dst.handle["address"] + copy.destination_offset)
-            lengths.append(copy.length)
+            if fragments is None:
+                source.append(src.handle["address"] + copy.source_offset)
+                destination.append(dst.handle["address"] + copy.destination_offset)
+                lengths.append(copy.length)
+            else:
+                item = fragments.get(dst.key)
+                if item is None:
+                    item = fragments[dst.key] = (src.handle["address"], src.extent,
+                        dst.handle["address"], dst.extent, [], [], [])
+                item[4].append(copy.source_offset)
+                item[5].append(copy.destination_offset)
+                item[6].append(copy.length)
             endpoints.add(dst.handle["endpoint"])
-        if copies and len(endpoints) != 1:
+        if len(endpoints) != 1:
             raise ValueError("one native batch must target one rank owner")
-        return source, destination, lengths, endpoints
+        args = (source, destination, lengths) if fragments is None else tuple(zip(*fragments.values()))
+        return endpoints.pop(), args
 
     def release(self):
         self._check()
@@ -182,6 +224,10 @@ def provider_class(name):
 
 def provider_factory(name, hostname):
     return provider_class(name)(hostname)
+
+
+def supports_link_probe(name):
+    return getattr(provider_class(name), "supports_link_probe", False)
 
 
 def _send(channel, value):
@@ -208,17 +254,48 @@ def _receive(channel):
     return msgspec.msgpack.decode(exact(size))
 
 
-class TransferWorker:
+class ExportOwner:
+    """Retain one allocation-owner lease for all views of a rank's backing."""
+
+    def __init__(self, boot, rank):
+        self.boot, self.rank = boot, rank
+        self.retained = []
+        self._exported_buffers = {}
+
+    def _export(self, runtime, tensor):
+        from simpler.buffer_export import BufferExportError
+
+        backing = getattr(tensor, "buffer", None)
+        key = f"buf:{id(backing)}" if backing is not None else None
+        if key in self._exported_buffers:
+            return key, self._exported_buffers[key], False
+        try:
+            exported = runtime.export_buffer(tensor, worker_id=self.rank)
+        except BufferExportError as error:
+            self.retained.append((runtime, error.exported))
+            raise
+        self.retained.append((runtime, exported))
+        if key is not None:
+            self._exported_buffers[key] = exported
+        return key, exported, True
+
+    def release(self):
+        self._exported_buffers.clear()
+        while self.retained:
+            runtime, exported = self.retained[0]
+            runtime.release_export(exported)
+            self.retained.pop(0)
+
+
+class TransferWorker(ExportOwner):
     """Controller for one fixed transfer process and its allocation-owner leases."""
     def __init__(self, boot, rank, hostname, provider="mooncake", factory=provider_factory):
-        self.boot, self.rank = boot, rank
+        super().__init__(boot, rank)
         self.hostname, self.provider, self.provider_factory = hostname, provider, factory
         self.parent, self.child = socket.socketpair()
         self.parent.settimeout(45)
         self.lock = threading.Lock()
         self.sequence = 0
-        self.retained = []
-        self._exported_buffers = {}
         self.uncertain = False
         self.profile_config = get_profiler(initially_active=False).config
         self.monitor_stop = threading.Event()
@@ -277,40 +354,22 @@ class TransferWorker:
         return pid
 
     def register(self, runtime, tensor, name):
-        from simpler.buffer_export import BufferExportError
-        byte_offset = int(getattr(tensor, "byte_offset", 0))
-        backing = getattr(tensor, "buffer", None)
-        buffer_key = f"buf:{id(backing)}" if backing is not None else None
-        exported_payload = None
-        if buffer_key is None or buffer_key not in self._exported_buffers:
-            try:
-                exported = runtime.export_buffer(tensor, worker_id=self.rank)
-            except BufferExportError as error:
-                self.retained.append((runtime, error.exported))
-                raise
-            self.retained.append((runtime, exported))
-            exported_payload = asdict(exported)
-            if buffer_key is not None:
-                self._exported_buffers[buffer_key] = exported
+        buffer_key, exported, first = self._export(runtime, tensor)
         return decode(
             self.call(
                 "register",
-                exported=exported_payload,
+                exported=asdict(exported) if first else None,
                 buffer_key=buffer_key,
                 name=name,
                 extent=tensor.nbytes,
-                byte_offset=byte_offset,
+                byte_offset=int(getattr(tensor, "byte_offset", 0)),
             ),
             Region,
         )
 
     def release(self):
         self.call("release")
-        self._exported_buffers.clear()
-        while self.retained:
-            runtime, exported = self.retained[0]
-            runtime.release_export(exported)
-            self.retained.pop(0)
+        super().release()
 
     def close(self, *, startup_failed=False):
         if self.retained:
@@ -387,6 +446,8 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                         exported = BufferExport(**request["exported"])
                         if exported.device_id != device_id:
                             raise ValueError("export belongs to a different device")
+                        if provider_name == "hccs":
+                            provider.check_source(exported)
                         mapping = BufferMapping(exported)
                         mappings.append(mapping)
                         if buffer_key is not None:
@@ -402,7 +463,10 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                     reply["result"] = provider.register(boot, rank, request["name"],
                                                         mapping.base + byte_offset, extent)
                 elif op == "install":
-                    provider.install(tuple(decode(r, Region) for r in request["regions"]))
+                    provider.install(tuple(decode(r, Region) for r in request["regions"]), request.get("replaces"))
+                elif op == "detach" and provider_name == "hccs":
+                    if provider is not None:
+                        provider.detach(request["peer"])
                 elif op == "write":
                     with span(logger, "pd.owner.decode", log=False, thread_cpu=True,
                               **request["observation"]):

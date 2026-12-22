@@ -23,7 +23,8 @@ import msgspec
 from pypto_serving.tools.observe import record, span
 from .protocol import Completion, MAX_FRAME, Plan, Topology, decode, digest
 from .maintenance import TransferGate
-from .transfer import Region, TransferError, TransferWorker
+from .transfer import (LINK_PROBE_REGION, LINK_PROBE_SIZE, Region, SubmitRejected, TransferError,
+                       TransferWorker, supports_link_probe)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,8 @@ class WorkerRuntime:
         self.settings, self.model = settings, model
         self.owners = ()
         self.peers, self.peer_fingerprints, self.jobs = {}, {}, {}
+        self.peer_boots = {}
+        self.link_probe_enabled = supports_link_probe(settings.provider)
         self.registry = None
         self.registry_digest = None
         self.local_regions, self.peer_regions = {}, {}
@@ -87,6 +90,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
+        if not self.owners and self.settings.provider == "hccs" and self.settings.role == "decode":
+            from .hccs import FabricReceiver
+            self.owners = tuple(FabricReceiver(self.settings.boot, i) for i in range(self.model.ranks))
         self.owners = self.owners or tuple(
             TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
             for i in range(self.model.ranks))
@@ -109,10 +115,19 @@ class WorkerRuntime:
         self._check_accepting()
         try:
             geometry = self.model.geometry()
+            runtime = self.model.worker()
             tensors = self.model.regions()
-            regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
+            regions = tuple(owner.register(runtime, tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
                             for name, tensor in tensors.items())
+            if self.link_probe_enabled:
+                import torch
+
+                zeros = torch.zeros(LINK_PROBE_SIZE, dtype=torch.uint8)
+                probes = tuple(runtime.alloc_tensor(zeros.shape, zeros.dtype, init=zeros, worker_id=rank,
+                                                    exportable=True) for rank in range(len(self.owners)))
+                regions += tuple(owner.register(runtime, probe, LINK_PROBE_REGION)
+                                 for owner, probe in zip(self.owners, probes))
             if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
                     owner.call("prepare")
@@ -146,9 +161,9 @@ class WorkerRuntime:
     def install(self, value):
         with self.lock:
             self._check_accepting()
-            self._install(value)
+            self._install(value["node_id"], value["registry"], value.get("replace_previous") is True)
 
-    def _install(self, value):
+    def _install(self, node_id, value, replace_previous):
         regions = tuple(decode(r, Region) for r in value["regions"])
         topology = decode(value["topology"], Topology)
         boots = {r.boot for r in regions}
@@ -160,17 +175,43 @@ class WorkerRuntime:
             if self.peer_fingerprints[peer] != fingerprint:
                 raise ValueError("peer registry changed within boot")
             return
-        if len(self.peers) >= self.settings.peer_capacity:
+        previous = self.peer_boots.get(node_id)
+        if previous is not None:
+            if not replace_previous:
+                raise ValueError("peer boot cannot be replaced by a request session")
+            if any(plan.binding.decode[1] == previous for plan, _ in self.jobs.values()):
+                raise ValueError("previous peer boot still has active writes")
+        elif len(self.peers) >= self.settings.peer_capacity:
             raise ValueError("peer registry capacity exhausted")
         names = set(self.model.regions())
+        if self.link_probe_enabled:
+            names.add(LINK_PROBE_REGION)
         if ({(r.rank, r.name) for r in regions} != {(i, n) for i in range(topology.ranks) for n in names}
                 or len(regions) != len(names) * topology.ranks):
             raise ValueError("peer registry has missing or duplicate rank/region")
+        replacement = {"replaces": previous} if previous is not None else {}
         for owner in self.owners:
-            owner.call("install", regions=regions)
+            owner.call("install", regions=regions, **replacement)
+        if previous is not None:
+            del self.peers[previous], self.peer_fingerprints[previous], self.peer_regions[previous]
+        if self.link_probe_enabled:
+            self.peer_boots[node_id] = peer
         self.peers[peer] = regions
         self.peer_fingerprints[peer] = fingerprint
         self.peer_regions[peer] = {(r.rank, r.name): r for r in regions}
+
+    def _detach(self, value):
+        node_id, boot, registry = value
+        with self.lock:
+            if self.peer_boots.get(node_id) != boot:
+                return  # A retired generation has no remaining imports.
+            if self.uncertain or self.peer_fingerprints[boot] != registry:
+                raise TransferError("cannot confirm peer mapping identity or drain", uncertain=True)
+            if any(plan.binding.decode[1] == boot for plan, _ in self.jobs.values()):
+                raise ValueError("peer still has active writes")
+            for owner in self.owners:
+                owner.call("detach", peer=boot)
+            del self.peer_boots[node_id], self.peers[boot], self.peer_fingerprints[boot], self.peer_regions[boot]
 
     def _lower(self, plan):
         if (plan.binding.prefill[1] != self.settings.boot
@@ -212,8 +253,10 @@ class WorkerRuntime:
                       request=plan.binding.request, chunk=plan.chunk) as timing:
                 peer, batches, job, observation = self._lower(plan)
             self.gate.require("out:" + job)
-            if len(self.jobs) >= self.settings.capacity or job in self.jobs:
-                raise ValueError("transfer capacity exceeded or duplicate submission")
+            if job in self.jobs:
+                raise TransferError("duplicate submission for an active Plan", uncertain=True)
+            if len(self.jobs) >= self.settings.capacity:
+                raise SubmitRejected("transfer capacity exceeded before rank submission")
             # Every rank was validated before the first native task is enqueued.
             try:
                 futures = tuple(self.pool.submit(self.owners[rank].call, "write", peer=peer,
@@ -267,8 +310,6 @@ class WorkerRuntime:
             value = msgspec.msgpack.decode(payload) if payload else None
         if operation == "registry":
             result = self.prepare()
-        elif operation == "install":
-            result = self.install(value)
         elif operation == "release":
             with self.lock:
                 self.accepting = False
@@ -302,6 +343,10 @@ class WorkerRuntime:
                         raise ValueError("native write must be confirmed before releasing its permit")
                     self.gate.release(key)
                 result = None
+            elif operation == "install":
+                result = self.install(value)
+            elif operation == "detach" and self.settings.provider == "hccs":
+                result = self._detach(value)
             elif operation == "submit":
                 with span(logger, "pd.worker.decode_plan", log=False, thread_cpu=True):
                     plan = decode(value, Plan)
@@ -321,7 +366,7 @@ class WorkerRuntime:
                 with self.lock:
                     self.uncertain = True
                     self.gate.leave(exc)
-            result = dict(error=str(exc), uncertain=uncertain)
+            result = dict(error=str(exc), uncertain=uncertain, rejected=isinstance(exc, SubmitRejected))
         return msgspec.msgpack.encode(result)
 
     def close(self):
@@ -458,9 +503,12 @@ class Progress:
     async def call(self, operation, payload):
         if self.closed or (not self.accepting and operation != "poll"):
             raise TransferError("transfer observer is closing", uncertain=False)
-        if operation != "poll" and self.calls >= self.capacity:
-            raise TransferError("transfer command capacity exceeded", uncertain=False)
-        counted = operation != "poll"
+        # Completion and permit release must be able to retire admitted work
+        # even while all ordinary command slots are occupied.
+        counted = operation not in ("poll", "release_write", "detach")
+        if counted and self.calls >= self.capacity:
+            error = SubmitRejected if operation == "submit" else TransferError
+            raise error("transfer command capacity exceeded")
         self.calls += counted
         self.sequence += 1
         sequence = self.sequence
@@ -507,7 +555,8 @@ class Progress:
             finally:
                 self.lock.release()
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            raise TransferError("transfer command waited for channel", uncertain=False) from exc
+            error = SubmitRejected if operation == "submit" else TransferError
+            raise error("transfer command waited for channel") from exc
         finally:
             self.calls -= counted
 

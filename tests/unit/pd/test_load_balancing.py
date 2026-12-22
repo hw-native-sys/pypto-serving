@@ -16,12 +16,17 @@ from types import SimpleNamespace
 import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
-from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
+from pypto_serving.pd.adapter import DeepSeekDSpark
+from pypto_serving.pd.config import Config, Endpoint
+from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore, _prefill_options
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
+from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
 from pypto_serving.serving.memory.reservation import GroupReservationState
+from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+from tests.unit.serving.memory.test_cache_offload import Backend
 
 
 def cache(*, enabled=True, partitions=2, slots=8):
@@ -34,11 +39,14 @@ def cache(*, enabled=True, partitions=2, slots=8):
 
 
 def scheduler(manager, *, batch_tokens=8192, **kwargs):
+    engine = EngineConfig(enable_dplb=manager.enable_dplb, enable_prefix_cache=manager.enable_prefix_cache,
+                          runtime_config=SimpleNamespace(kv_offload_bytes=int(manager.tiering is not None)))
+    options, _ = _prefill_options(DeepSeekDSpark(), engine, Config((Endpoint("p", 1),), (Endpoint("d", 2),)))
     return PrefillScheduler(config=SchedulerConfig(
         max_num_running_reqs=16, max_num_scheduled_tokens=batch_tokens,
         max_prefill_tokens_per_request=8192, long_prefill_token_threshold=8192,
         max_seq_len=65536, **kwargs,
-    ), kv_cache_manager=manager)
+    ), kv_cache_manager=manager, **options)
 
 
 def owner(sched, name, length, computed, partition, **kwargs):
@@ -66,7 +74,7 @@ def apply(sched, output):
 
 
 @pytest.mark.parametrize("enabled,available_hit,wait", [
-    (False, 8192, False),
+    (False, 8192, False),  # With DDR, even an empty tier lets Prefill favor the idle group.
     (True, 8192, True),
     (True, 8224, False),
     (True, 16384, False),
@@ -74,6 +82,8 @@ def apply(sched, output):
 def test_prefill_compares_available_prefix_with_busy_prefix(enabled, available_hit, wait):
     manager = cache(enabled=enabled)
     tokens = list(range(32769))
+    if not enabled:
+        manager.tiering = TieredCache(manager, Backend(), 200_000)
     warm(manager, tokens, available_hit, 0)
     warm(manager, tokens, 32736, 1)
     sched = scheduler(manager)
@@ -107,21 +117,45 @@ def test_prefill_preserves_busy_prefix_when_only_one_blocker_chunk_remains(enabl
     first = sched.schedule()
     assert first.scheduled_requests[0].request is blocker
     assert first.scheduled_requests[0].num_new_tokens == 8192
-    if not enabled:
-        cold = first.scheduled_requests[1]
-        assert cold.request is incoming
-        assert (cold.cache_partition, cold.num_computed_tokens, cold.num_new_tokens) == (0, 0, 8192)
-    else:
-        assert len(first.scheduled_requests) == 1
-        assert incoming.status == RequestStatus.WAITING
+    assert len(first.scheduled_requests) == 1
+    sched.prepare_after_dispatch()
+    if enabled:
         assert incoming.request_id not in manager._group_request_partitions
+    else:
+        assert incoming.cache_partition == 1 and incoming.request_id in sched._prepared
 
     apply(sched, first)
     final_chunk, admitted = sched.schedule().scheduled_requests
     assert final_chunk.request is blocker and final_chunk.num_new_tokens == 320
     assert admitted.request is incoming
-    expected = (1, 32736, 33) if enabled else (0, 8192, 8192)
-    assert (admitted.cache_partition, admitted.num_computed_tokens, admitted.num_new_tokens) == expected
+    assert (admitted.cache_partition, admitted.num_computed_tokens, admitted.num_new_tokens) == (1, 32736, 33)
+
+
+def test_hbm_busy_prefix_allows_one_finishing_request_without_binding_the_head():
+    manager = cache(enabled=False)
+    tokens = list(range(32769))
+    warm(manager, tokens, 32736, 1)
+    sched = scheduler(manager, batch_tokens=16384)
+    owner(sched, "busy", 24576, 8192, 1)
+    for name, prompt in (("head", tokens), ("long", [3] * 8193), ("short", [4]), ("next", [5])):
+        sched.add_request(Request(name, prompt, max_new_tokens=1))
+    assert [s.request.request_id for s in sched.schedule().scheduled_requests] == ["busy", "short"]
+    sched.prepare_after_dispatch()
+    assert sched.waiting[0].request_id == "head" and sched.waiting[0].cache_partition is None
+    assert sched._lookahead == 3
+
+
+@pytest.mark.parametrize("tiered,limit", [(False, 8), (True, 16)])
+def test_prefill_early_binding_limit(tiered, limit):
+    manager = cache(enabled=False, partitions=4, slots=4)
+    if tiered:
+        manager.tiering = TieredCache(manager, Backend(), 200_000)
+    sched = scheduler(manager, batch_tokens=32768)
+    for i in range(17):
+        sched.add_request(Request(str(i), [i] * 16384, max_new_tokens=1))
+    assert len(sched.schedule().scheduled_requests) == 4
+    sched.prepare_after_dispatch()
+    assert len(sched.running) + len(sched._prepared) == len(manager._group_request_partitions) == limit
 
 
 @pytest.mark.parametrize("in_flight,left,prefix_tokens,wait", [

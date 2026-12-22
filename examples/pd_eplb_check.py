@@ -164,6 +164,17 @@ def json_request(url, payload=None, timeout=300):
         return json.load(response)
 
 
+def initial_descriptor(url):
+    # The Router that initiates the link probe is started after discovery.
+    try:
+        return json_request(url + "/internal/pd/descriptor")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 503 or exc.headers.get("x-pypto-pd-link-pending") != "1":
+            raise
+        with exc:
+            return json.load(exc)
+
+
 def stream_request(url, payload, *, cancel_after_first=False):
     started = time.monotonic_ns()
     chunk_times = []
@@ -441,7 +452,7 @@ def attached_router_config(config, directory, urls, descriptors):
 
 def check_nodes(args, directory, urls, config, mode, reference, processes, files):
     wait_ready(processes, urls, time.monotonic() + args.startup_timeout)
-    descriptors = [json_request(url + "/internal/pd/descriptor") for url in urls]
+    descriptors = [initial_descriptor(url) for url in urls]
     model = "pd-eplb"
     if args.prefill_url:
         config = attached_router_config(config, directory, urls, descriptors)

@@ -17,9 +17,11 @@ import uuid
 
 PROVIDERS = {
     "mooncake": ("pypto_serving.pd.transfer", "Mooncake"),
+    "hccs": ("pypto_serving.pd.hccs", "HCCS"),
     "fabric_v2": ("pypto_serving.pd.a5_fabric", "FabricOwner"),
 }
 DEFAULT_CAPACITY = 256
+DEFAULT_PREFILL_HBM_ADMISSION_LIMIT = 8
 
 
 def default_max_num_seqs(role):
@@ -65,6 +67,7 @@ class Config:
     run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
     log_enabled: bool = True
     log_root: str = "serving_log/pd_disag"
+    prefill_hbm_admission_limit: int = DEFAULT_PREFILL_HBM_ADMISSION_LIMIT
 
     @property
     def http_connections(self):
@@ -88,6 +91,8 @@ class Config:
             raise ValueError("capacity must be positive")
         if type(self.prefill_waiting_window) is not int or self.prefill_waiting_window < 1:
             raise ValueError("prefill_waiting_window must be a positive integer")
+        if type(self.prefill_hbm_admission_limit) is not int or self.prefill_hbm_admission_limit < 1:
+            raise ValueError("prefill_hbm_admission_limit must be a positive integer")
         if type(self.reservation_retry_position) is not int or self.reservation_retry_position < 1:
             raise ValueError("reservation_retry_position must be a positive integer")
         if not 0 < self.handoff_timeout <= self.request_timeout < float("inf"):
@@ -109,7 +114,7 @@ class Config:
         logs = config.observability if config.observability is not None else {}
         if not isinstance(runtime, dict) or set(runtime) - {
                 "provider", "policy", "capacity", "handoff_timeout", "request_timeout", "run_id",
-                "prefill_waiting_window", "reservation_retry_position"}:
+                "prefill_waiting_window", "prefill_hbm_admission_limit", "reservation_retry_position"}:
             raise ValueError("invalid PD options")
         if not isinstance(logs, dict):
             raise ValueError("invalid observability options")

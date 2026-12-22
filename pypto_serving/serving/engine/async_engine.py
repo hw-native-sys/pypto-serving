@@ -627,18 +627,24 @@ class ReplicaEngineCore:
             and detok_ok
         )
 
+    async def retire_cache_tiering(self, *, stop_detokenizer: bool = False) -> None:
+        """Drain local cache copies without stopping the model or its other owners."""
+        self._running = False
+        await self._drain_loop_task()
+        if stop_detokenizer:
+            await self._shutdown_detokenizer()
+        if self._cache_tiering is not None:
+            await self._cache_tiering.close()
+            self._cache_tiering = None
+
     async def stop(self) -> bool:
         """Stop engine loop and worker process.
 
         False means the worker outlived every signal, so its devices are still
         held and the caller must not report a clean stop.
         """
-        self._running = False
-        await self._drain_loop_task()
-        await self._shutdown_detokenizer()
         try:
-            if self._cache_tiering is not None:
-                await self._cache_tiering.close()
+            await self.retire_cache_tiering(stop_detokenizer=True)
         except BaseException:
             try:
                 await asyncio.to_thread(self._shutdown_worker, timeout=WORKER_SHUTDOWN_TIMEOUT_SECONDS)
