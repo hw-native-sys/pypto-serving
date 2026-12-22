@@ -46,6 +46,12 @@ def collection_issues(metadata: dict) -> list[str]:
         issues.append("recorded_window")
     if any(source.get("verdict") not in (None, "published") for source in (collection, metadata)):
         issues.append("verdict")
+    end = collection.get("execution_end")
+    if end is not None:
+        if end.get("status") != 0:
+            issues.append("execution_status")
+        if end.get("dropped_records") != 0:
+            issues.append("execution_dropped_records")
     return issues
 
 
@@ -136,30 +142,9 @@ def build_invocation_manifest(
     return result
 
 
-def summarize_capture(raw: dict, identity: dict) -> dict:
-    """Validate a runtime sidecar/native join before interpreting timestamps."""
-    if not isinstance(raw, dict):
-        raise ValueError("native capture must be an object")
-    metadata = raw.get("metadata", {})
-    if not isinstance(metadata, dict):
-        raise ValueError("capture metadata must be an object")
-    collection = metadata.get("collection", {})
-    if collection is None:
-        collection = {}
-    if not isinstance(collection, dict):
-        raise ValueError("collection metadata must be an object")
-    dispatch = collection.get("dispatch")
-    if dispatch is None:
-        dispatch = dict(identity)
-        dispatch["capture_index"] = identity.get("local_capture_index")
-        dispatch["status"] = "identified"
-        coverage_state = "unavailable"
-    else:
-        if not isinstance(dispatch, dict):
-            raise ValueError("dispatch identity must be an object")
-        coverage_state = "available"
-    if raw.get("chip_swimlane_level") not in (1, 2, 3, 4):
-        raise ValueError("unsupported capture level")
+def _validate_dispatch(dispatch: dict, identity: dict) -> None:
+    if not isinstance(dispatch, dict):
+        raise ValueError("dispatch identity must be an object")
     if dispatch.get("status") != "identified":
         raise ValueError("native capture has no stated dispatch identity")
     for key in IDENTITY_FIELDS:
@@ -179,8 +164,46 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
         raise ValueError("invalid owner nonce")
     if not any(c != "0" for c in owner):
         raise ValueError("unstated owner nonce")
+
+
+def execution_sequence(collection: dict, identity: dict) -> int | None:
+    """Execution-scoped exports identify the dispatch once, not on each task row."""
+    if "execution_end" not in collection:
+        return None
+    _validate_dispatch(collection.get("dispatch"), identity)
+    end = collection["execution_end"]
+    if not isinstance(end, dict) or not _positive_int(end.get("sequence")):
+        raise ValueError("missing device execution sequence")
+    return end["sequence"]
+
+
+def summarize_capture(raw: dict, identity: dict) -> dict:
+    """Validate a runtime sidecar/native join before interpreting timestamps."""
+    if not isinstance(raw, dict):
+        raise ValueError("native capture must be an object")
+    metadata = raw.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("capture metadata must be an object")
+    collection = metadata.get("collection", {})
+    if collection is None:
+        collection = {}
+    if not isinstance(collection, dict):
+        raise ValueError("collection metadata must be an object")
+    if raw.get("chip_swimlane_level") not in (1, 2, 3, 4):
+        raise ValueError("unsupported capture level")
+    sequence = execution_sequence(collection, identity)
+    dispatch = collection.get("dispatch")
+    if dispatch is None:
+        dispatch = dict(identity, capture_index=identity.get("local_capture_index"), status="identified")
+        coverage_state = "unavailable"
+    else:
+        coverage_state = "available"
+    if sequence is None:
+        _validate_dispatch(dispatch, identity)
     frequency = metadata.get("clock_freq_hz")
     epoch = collection.get("run_epoch") or identity.get("run_epoch")
+    if sequence is not None:
+        epoch = dispatch["run_id"]
     if not _positive_int(frequency):
         raise ValueError("missing device frequency")
     rows = raw.get("aicore_tasks", [])
@@ -197,11 +220,13 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
     intervals = []
     seen = set()
     invalid_rows = 0
+    row_width = 6 if sequence is not None else 7
     for row in rows:
-        if not isinstance(row, list) or len(row) != 7 or any(type(v) is not int for v in row):
+        if not isinstance(row, list) or len(row) != row_width or any(type(v) is not int for v in row):
             invalid_rows += 1
             continue
-        core, token, registration, start, end, receive_delta, row_epoch = row
+        core, token, registration, start, end, receive_delta = row[:6]
+        row_epoch = epoch if sequence is not None else row[6]
         key = (row_epoch, core, registration)
         if row_epoch != epoch or core < 0 or registration < 0 or token < 0 or start <= 0 or end <= start:
             invalid_rows += 1

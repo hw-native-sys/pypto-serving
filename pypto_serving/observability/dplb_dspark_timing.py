@@ -19,7 +19,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .dplb_device_timing import collection_issues, interval_union_cycles
+from .dplb_device_timing import collection_issues, execution_sequence, interval_union_cycles
 
 
 def enable_single_pass_capture(config) -> None:
@@ -89,22 +89,29 @@ def retain_capture(
 
 
 def _retain_artifacts(runtime_root: Path, compiled_root: Path, destination: Path) -> None:
-    artifacts = (
-        "chip_swimlane_records.json",
+    sidecars = (
         "dispatch_identity.json",
         "dispatch_identity.timing.json",
         "dispatch_program.json",
         "dispatch_program.timing.json",
-        "scope_stats/scope_stats.jsonl",
     )
+    device_files = ("chip_swimlane_records.json", "scope_stats/scope_stats.jsonl")
     programs = set()
     for dispatch in sorted(runtime_root.glob("rank[0-9]*/d[0-9]*")):
-        if not (dispatch / artifacts[0]).is_file():
+        # Simpler keeps the sidecars at the dispatch root, but now emits
+        # device files per execution. Never pair scopes from another run.
+        executions = list(dispatch.glob("recording_[0-9]*/execution_[0-9]*"))
+        if len(executions) > 1:
+            raise ValueError(f"ambiguous device executions in {dispatch}")
+        execution = executions[0] if executions else dispatch
+        if not (execution / "chip_swimlane_records.json").is_file():
             continue
-        for filename in artifacts:
-            candidate = dispatch / filename
-            if candidate.is_file():
-                _retain(candidate, destination / dispatch.relative_to(runtime_root) / filename)
+        target_dir = destination / dispatch.relative_to(runtime_root)
+        for folder, names in ((dispatch, sidecars), (execution, device_files)):
+            for filename in names:
+                candidate = folder / filename
+                if candidate.is_file():
+                    _retain(candidate, target_dir / filename)
         marker = dispatch / "dispatch_program.timing.json"
         if not marker.is_file():
             marker = dispatch / "dispatch_program.json"
@@ -164,17 +171,30 @@ def semantic_scope_sites(source: Path) -> dict[str, str]:
     return sites
 
 
-def _semantic_task_ranges(path: Path, epoch: int, sites: dict[str, str]) -> dict[int, list]:
+def _semantic_task_ranges(
+    path: Path, epoch: int, sites: dict[str, str], sequence: int | None,
+) -> dict[int, list]:
     records = [json.loads(line) for line in path.read_text().splitlines() if line]
     if not records or records[0].get("fatal") is not False or records[0].get("dropped") != 0:
         raise ValueError("missing, incomplete or dropped runtime scope records")
     if records[0].get("total") != len(records) - 1:
         raise ValueError("scope record count differs from runtime metadata")
+    if sequence is not None:
+        header = records[0]
+        if header.get("execution_sequence") != sequence:
+            raise ValueError("scope and AICore records carry different execution sequences")
+        if (
+            header.get("execution_status") != 0
+            or header.get("execution_dropped_records") != 0
+            or header.get("counts_unknown")
+            or header.get("collection_verdict") != "published"
+        ):
+            raise ValueError("incomplete execution scope records")
     open_scopes = []
     ranges = defaultdict(list)
     seen_sites = set()
     for record in records[1:]:
-        if record.get("run_epoch") != epoch:
+        if sequence is None and record.get("run_epoch") != epoch:
             raise ValueError("scope and AICore records carry different run epochs")
         phase = record["phase"]
         site = record["site"]
@@ -224,22 +244,30 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
         marker = dispatch / "dispatch_identity.json"
     identity = json.loads(marker.read_text())
     metadata = raw["metadata"]
+    sequence = execution_sequence(metadata.get("collection") or {}, identity)
     coverage_issues = collection_issues(metadata)
     reliable = not coverage_issues
     rows = raw["aicore_tasks"]
     if not rows or metadata["runtime"] != "tensormap_and_ringbuffer":
         raise ValueError("expected one timed DSpark task-ring launch")
-    epochs = {row[6] for row in rows}
-    if len(epochs) != 1 or identity.get("run_id") not in epochs or min(epochs) <= 0:
+    epoch = identity["run_id"]
+    scheduler_rows = raw.get("scheduler_tasks", {}).get("records", [])
+    def matches_run(row: list, width: int) -> bool:
+        if sequence is not None:
+            return len(row) == width
+        return len(row) == width + 1 and row[-1] == epoch
+
+    if epoch <= 0 or not all(matches_run(row, 6) for row in rows):
         raise ValueError("timed dispatch and AICore epochs disagree")
-    epoch = epochs.pop()
+    if not all(matches_run(row, 4) for row in scheduler_rows):
+        raise ValueError("timed dispatch and scheduler epochs disagree")
     raw_frequency = raw["metadata"]["clock_freq_hz"]
     if type(raw_frequency) is not int or raw_frequency <= 0:
         raise ValueError("invalid device frequency")
 
     scope_error = None
     try:
-        ranges = _semantic_task_ranges(dispatch / "scope_stats/scope_stats.jsonl", epoch, sites)
+        ranges = _semantic_task_ranges(dispatch / "scope_stats/scope_stats.jsonl", epoch, sites, sequence)
     except (OSError, ValueError, KeyError) as error:
         ranges = {}
         scope_error = str(error)
@@ -249,13 +277,13 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
     all_times = []
     waits = []
     received_waits = []
-    scheduler_rows = raw.get("scheduler_tasks", {}).get("records", [])
-    scheduled = {(row[4], row[0], row[1]): (row[2], row[3]) for row in scheduler_rows}
+    scheduled = {(row[0], row[1]): (row[2], row[3]) for row in scheduler_rows}
     if len(scheduled) != len(scheduler_rows):
         raise ValueError("ambiguous scheduler registration")
     scheduler_matches = 0
-    for core, token, registration, start, end, receive_wait, epoch in rows:
-        key = (epoch, core, registration)
+    for row in rows:
+        core, token, registration, start, end, receive_wait = row[:6]
+        key = (core, registration)
         if key in seen or min(core, token, registration, receive_wait) < 0 or not 0 < start < end:
             raise ValueError("invalid or duplicate AICore record")
         seen.add(key)

@@ -17,6 +17,7 @@ from pypto_serving.config.types import DispatchInvocation
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.observability.dplb_dspark_timing import (
     enable_single_pass_capture,
+    retain_capture,
     semantic_scope_sites,
     summarize_dispatch,
 )
@@ -93,6 +94,64 @@ def test_timing_joins_same_run_scopes_and_partitions_overlapping_spans(capture):
     assert timing["in_window_idle_us"] == 15.0
     assert timing["dispatch_to_start_us"] == 18.0
     assert timing["dispatch_to_start_status"] == "observed"
+
+
+def test_execution_scoped_capture_joins_sidecars_and_rejects_unrelated_scopes(capture):
+    path, sites, scope = capture
+    dispatch = path / "runtime/rank0/d8"
+    execution = dispatch / "recording_0/execution_9"
+    (execution / "scope_stats").mkdir(parents=True)
+    identity = dict(
+        owner_instance_id="a1" * 8, chip_rank=0, run_id=12, endpoint_dispatch_id=12,
+        task_slot=0, group_index=0, group_size=1, pipeline_slot=0, pipeline_generation=12,
+    )
+    (dispatch / "dispatch_identity.json").write_text(json.dumps(dict(identity, local_capture_index=8)))
+    (dispatch / "dispatch_program.json").write_text(json.dumps({"program": "decode"}))
+    source = path / "next_levels/decode/orchestration/decode.cpp"
+    source.parent.mkdir(parents=True)
+    source.write_text(_scope_layout())
+    raw = json.loads((path / "chip_swimlane_records.json").read_text())
+    raw["metadata"]["collection"] = dict(
+        dispatch=dict(identity, status="identified", capture_index=8),
+        execution_end=dict(sequence=9, status=0, dropped_records=0),
+    )
+    for row in raw["aicore_tasks"] + raw["scheduler_tasks"]["records"]:
+        row.pop()
+    (execution / "chip_swimlane_records.json").write_text(json.dumps(raw))
+    header, *records = map(json.loads, scope.read_text().splitlines())
+    header.update(execution_sequence=9, execution_status=0, execution_dropped_records=0,
+                  collection_verdict="published", counts_unknown=False)
+    for record in records:
+        del record["run_epoch"]
+    (execution / "scope_stats/scope_stats.jsonl").write_text("\n".join(map(json.dumps, [header, *records])))
+
+    retain_capture(path / "device", SimpleNamespace(output_dir=path), DispatchInvocation("case:22", 22),
+                   capture_directory=path / "runtime")
+    retained = path / "device/step-22-0"
+    assert (retained / "source/decode.cpp").read_text() == source.read_text()
+    timing = summarize_dispatch(retained / "rank0/d8", sites)
+    assert timing["attention_kind_us"] == {"swa": 35.0, "hca": 10.0, "csa": 15.0}
+    assert timing["dispatch_to_start_us"] == 18.0
+    assert timing["run_epoch"] == 12
+
+    header["execution_sequence"] = 10
+    (retained / "rank0/d8/scope_stats/scope_stats.jsonl").write_text(
+        "\n".join(map(json.dumps, [header, *records]))
+    )
+    timing = summarize_dispatch(retained / "rank0/d8", sites)
+    assert timing["attention_busy_us"] is None
+    assert "execution sequences" in timing["scope_error"]
+
+
+def test_multiple_executions_cannot_be_attributed_to_one_decode(tmp_path):
+    for sequence in (1, 2):
+        folder = tmp_path / f"runtime/rank0/d1/recording_0/execution_{sequence}"
+        folder.mkdir(parents=True)
+        (folder / "chip_swimlane_records.json").write_text("{}")
+    with pytest.raises(ValueError, match="ambiguous device executions"):
+        retain_capture(tmp_path / "device", SimpleNamespace(output_dir=tmp_path), DispatchInvocation("case:3", 3),
+                       capture_directory=tmp_path / "runtime")
+    assert not (tmp_path / "device/step-3-0").exists()
 
 
 @pytest.mark.parametrize("nested", [False, True])

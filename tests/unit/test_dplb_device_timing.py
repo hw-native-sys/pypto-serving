@@ -70,6 +70,21 @@ def test_parallel_cores_are_not_added():
     assert result["envelope_us"] == 50
 
 
+def test_execution_scoped_rows_require_the_dispatch_identity_and_lossless_execution():
+    raw, identity = capture()
+    collection = raw["metadata"]["collection"]
+    del collection["run_epoch"]
+    collection["execution_end"] = dict(sequence=9, status=0, dropped_records=0)
+    for row in raw["aicore_tasks"]:
+        row.pop()
+    assert summarize_capture(raw, identity)["busy_union_us"] == 40
+    collection["execution_end"]["dropped_records"] = 1
+    assert summarize_capture(raw, identity)["busy_union_us"] is None
+    collection["dispatch"]["run_id"] += 1
+    with pytest.raises(ValueError, match="dispatch identity mismatch: run_id"):
+        summarize_capture(raw, identity)
+
+
 def test_raw_swimlane_uses_sidecar_identity_and_marks_coverage_unknown():
     raw, identity = capture()
     raw["metadata"].pop("collection")
