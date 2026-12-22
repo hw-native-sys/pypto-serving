@@ -74,7 +74,8 @@ def resident_graph_argument(shards, worker_ids, parameter):
     from pypto.runtime import StackedDeviceTensor
 
     stacked = StackedDeviceTensor(shards, (len(shards), *shards[0].shape), worker_ids)
-    physical_shape = tuple(parameter.shape)
+    extent = getattr(parameter, "array_extent", None)
+    physical_shape = (extent, *parameter.shape) if extent is not None else tuple(parameter.shape)
     if parameter.layout != "NZ" or physical_shape == stacked.full_shape:
         return stacked
 

@@ -150,21 +150,34 @@ class EngramLayout:
         return self.hash_columns * self.head_dim
 
 
-class _EngramShardStream(io.RawIOBase):
-    """Expose each layer's rank-local checkpoint rows followed by zero padding."""
+class _PackedEngramShardStream(io.RawIOBase):
+    """Stream each layer's rank-local rows packed as [payload | scale], zero-padded."""
 
-    def __init__(self, spans, *, rank, shard_rows, row_bytes):
+    def __init__(self, payload_spans, scale_spans, *, rank, shard_rows, payload_bytes, scale_bytes):
         super().__init__()
         self._files = ExitStack()
         self._position = 0
-        self._layer_bytes = shard_rows * row_bytes
+        self._payload_bytes = payload_bytes
+        self._scale_bytes = scale_bytes
+        self._row_bytes = payload_bytes + scale_bytes
+        self._layer_bytes = shard_rows * self._row_bytes
         first_row = rank * shard_rows
         try:
             self._layers = []
-            for path, offset, shape, _ in spans:
-                rows = max(0, min(shard_rows, shape[0] - first_row))
-                file = self._files.enter_context(open(path, "rb", buffering=0)) if rows else None
-                self._layers.append((file, offset + first_row * row_bytes, rows * row_bytes))
+            for p_span, s_span in zip(payload_spans, scale_spans, strict=True):
+                p_path, p_offset, p_shape, _ = p_span
+                s_path, s_offset, _, _ = s_span
+                rows = max(0, min(shard_rows, p_shape[0] - first_row))
+                if rows:
+                    p_file = self._files.enter_context(open(p_path, "rb", buffering=0))
+                    s_file = self._files.enter_context(open(s_path, "rb", buffering=0))
+                else:
+                    p_file = s_file = None
+                self._layers.append((
+                    p_file, p_offset + first_row * payload_bytes,
+                    s_file, s_offset + first_row * scale_bytes,
+                    rows,
+                ))
         except BaseException:
             self.close()
             raise
@@ -197,19 +210,48 @@ class _EngramShardStream(io.RawIOBase):
         self._position = offset
         return offset
 
+    @staticmethod
+    def _read_exact(file, offset, nbytes):
+        file.seek(offset)
+        buf = bytearray(nbytes)
+        view = memoryview(buf)
+        done = 0
+        while done < nbytes:
+            count = file.readinto(view[done:])
+            if not count:
+                raise EOFError("truncated Engram checkpoint shard")
+            done += count
+        return buf
+
+    def _pack_rows(self, p_file, p_base, s_file, s_base, start_row, row_count):
+        p_raw = np.frombuffer(
+            self._read_exact(p_file, p_base + start_row * self._payload_bytes, row_count * self._payload_bytes),
+            dtype=np.uint8,
+        ).reshape(row_count, self._payload_bytes)
+        s_raw = np.frombuffer(
+            self._read_exact(s_file, s_base + start_row * self._scale_bytes, row_count * self._scale_bytes),
+            dtype=np.uint8,
+        ).reshape(row_count, self._scale_bytes)
+        packed = np.empty((row_count, self._row_bytes), dtype=np.uint8)
+        packed[:, :self._payload_bytes] = p_raw
+        packed[:, self._payload_bytes:] = s_raw
+        return memoryview(packed).cast("B")
+
     def readinto(self, buffer):
         position = self.tell()
         if position >= self._size or not len(buffer):
             return 0
         layer, offset = divmod(position, self._layer_bytes)
-        file, start, data_bytes = self._layers[layer]
+        p_file, p_base, s_file, s_base, live_rows = self._layers[layer]
+        data_bytes = live_rows * self._row_bytes
         with memoryview(buffer).cast("B") as target:
             if offset < data_bytes:
-                file.seek(start + offset)
-                with target[:data_bytes - offset] as chunk:
-                    count = file.readinto(chunk)
-                if not count:
-                    raise EOFError("truncated Engram checkpoint shard")
+                limit = min(len(target), data_bytes - offset)
+                start_row, row_offset = divmod(offset, self._row_bytes)
+                end_row = (offset + limit + self._row_bytes - 1) // self._row_bytes
+                packed = self._pack_rows(p_file, p_base, s_file, s_base, start_row, end_row - start_row)
+                target[:limit] = packed[row_offset:row_offset + limit]
+                count = limit
             else:
                 count = min(len(target), self._layer_bytes - offset)
                 target[:count] = bytes(count)
@@ -222,30 +264,32 @@ class _EngramShardStream(io.RawIOBase):
 
 
 class EngramWindowSources:
-    """Validate checkpoint spans and bind them to the kernel's Host windows."""
+    """Validate checkpoint spans and bind packed 264B rows to the Host window."""
 
     def __init__(self, store, layout, ranks, *, compiled_rows):
         self.ranks = ranks
         self.num_layers = len(layout.layer_ids)
         self.head_dim = layout.head_dim
+        self.scale_bytes = layout.head_dim // 32
+        self.row_bytes = self.head_dim + self.scale_bytes
         self.shard_rows = (max(layout.num_embeddings) + ranks - 1) // ranks
         if compiled_rows != self.shard_rows * ranks:
             raise ValueError("Engram table shape must match the forward compilation")
         if self.num_layers != len(layout.num_embeddings):
             raise ValueError("Engram requires a table size for each layer")
-        self._bindings = {}
-        for key, field, row_bytes, dtype in (
-            ("engram_payload", "weight", layout.head_dim, torch.float8_e4m3fn),
-            ("engram_scales", "scale", layout.head_dim // 32, torch.float8_e8m0fnu),
-        ):
-            spans = []
-            for layer, rows in zip(layout.layer_ids, layout.num_embeddings, strict=True):
-                name = f"layers.{layer}.engram.embed.{field}"
-                span = store.tensor_span(name)
-                if span[2:] != ((rows, row_bytes), dtype):
-                    raise ValueError(f"unsupported Engram checkpoint layout: {name}")
-                spans.append(span)
-            self._bindings[key] = (spans, row_bytes)
+        self._payload_spans = []
+        self._scale_spans = []
+        for layer, rows in zip(layout.layer_ids, layout.num_embeddings, strict=True):
+            p_name = f"layers.{layer}.engram.embed.weight"
+            p_span = store.tensor_span(p_name)
+            if p_span[2:] != ((rows, self.head_dim), torch.float8_e4m3fn):
+                raise ValueError(f"unsupported Engram checkpoint layout: {p_name}")
+            s_name = f"layers.{layer}.engram.embed.scale"
+            s_span = store.tensor_span(s_name)
+            if s_span[2:] != ((rows, self.scale_bytes), torch.float8_e8m0fnu):
+                raise ValueError(f"unsupported Engram checkpoint layout: {s_name}")
+            self._payload_spans.append(p_span)
+            self._scale_spans.append(s_span)
 
     def domain_buffer_specs(self):
         """Return Host CommDomain buffer specs matching ``open()`` keys."""
@@ -254,21 +298,21 @@ class EngramWindowSources:
 
         rows = self.num_layers * self.shard_rows
         return (
-            DomainBufferSpec("engram_scales", (rows, self.head_dim // 32), DataType.UINT8),
-            DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
+            DomainBufferSpec("engram_payload", (rows, self.row_bytes), DataType.UINT8),
         )
 
     @contextmanager
     def open(self):
         with ExitStack() as files:
             yield {
-                key: tuple(
-                    files.enter_context(_EngramShardStream(
-                        spans, rank=rank, shard_rows=self.shard_rows, row_bytes=row_bytes,
+                "engram_payload": tuple(
+                    files.enter_context(_PackedEngramShardStream(
+                        self._payload_spans, self._scale_spans,
+                        rank=rank, shard_rows=self.shard_rows,
+                        payload_bytes=self.head_dim, scale_bytes=self.scale_bytes,
                     ))
                     for rank in range(self.ranks)
                 )
-                for key, (spans, row_bytes) in self._bindings.items()
             }
 
 

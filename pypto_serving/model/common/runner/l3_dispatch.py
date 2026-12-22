@@ -38,12 +38,61 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 from pypto_serving.config.types import RuntimeConfig
 from pypto_serving.tools.profile import profile_span
 
 from .buffer_set import resolve_l3_arg
 
 __all__ = ["L3DispatchMixin", "PendingL3Dispatch"]
+
+
+def _bind_l3_array_args(
+    worker: Any,
+    compiled: Any,
+    l3_args: tuple[Any, ...],
+) -> tuple[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+    """Bind shared CPU tensors as per-rank Simpler tuples for HOST ``pl.Array`` params.
+
+    Returns ``(bound_args, host_keepalive)`` so async dispatches can keep the
+    backing CPU tensor views alive until completion is reclaimed.
+    """
+    raw_worker = getattr(worker, "_w", None)
+    if raw_worker is None:
+        return l3_args, ()
+    get_metadata = getattr(compiled, "_get_metadata", None)
+    if not callable(get_metadata):
+        return l3_args, ()
+    try:
+        infos, _, _ = get_metadata()
+    except (AttributeError, TypeError, ValueError):
+        return l3_args, ()
+    if len(infos) != len(l3_args):
+        return l3_args, ()
+    indices = [
+        index
+        for index, (info, arg) in enumerate(zip(infos, l3_args, strict=True))
+        if getattr(info, "array_extent", None) is not None and isinstance(arg, torch.Tensor)
+    ]
+    if not indices:
+        return l3_args, ()
+    from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+
+    bound = list(l3_args)
+    keepalive: list[torch.Tensor] = []
+    for index in indices:
+        tensor = l3_args[index]
+        if tensor.device.type != "cpu" or not tensor.is_shared() or tensor.ndim < 2:
+            name = getattr(infos[index], "name", f"arg[{index}]")
+            raise ValueError(
+                f"HOST tensor array {name!r} requires a shared CPU tensor shaped [ranks, *element_shape]"
+            )
+        bound[index] = tuple(
+            bind_host_tensors(raw_worker, {"shards": list(tensor.unbind(0))})["shards"]
+        )
+        keepalive.append(tensor)
+    return tuple(bound), tuple(keepalive)
 
 
 @dataclass
@@ -54,6 +103,7 @@ class PendingL3Dispatch:
     handle: Any
     uploaded: tuple[Any, ...]
     name: str
+    host_keepalive: tuple[Any, ...] = ()
     _released: bool = False
     _error: BaseException | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -81,6 +131,7 @@ class PendingL3Dispatch:
                 except BaseException as exc:
                     if error is None:
                         error = exc
+            self.host_keepalive = ()
             self._error = error
             self._released = True
             if error is not None:
@@ -162,6 +213,11 @@ class L3DispatchMixin:
                     )
                     for arg in args
                 )
+                l3_args, _host_keepalive = _bind_l3_array_args(
+                    worker,
+                    callable_spec.compiled,
+                    l3_args,
+                )
                 with profile_span(
                     f"{callable_spec.name}.worker_run",
                     cat="kernel",
@@ -205,6 +261,11 @@ class L3DispatchMixin:
                 )
                 for arg in args
             )
+            l3_args, host_keepalive = _bind_l3_array_args(
+                worker,
+                callable_spec.compiled,
+                l3_args,
+            )
             with profile_span(
                 f"{callable_spec.name}.worker_submit",
                 cat="kernel",
@@ -223,6 +284,7 @@ class L3DispatchMixin:
             handle=handle,
             uploaded=tuple(uploaded),
             name=callable_spec.name,
+            host_keepalive=host_keepalive,
         )
 
     def _reset_l3_dispatch(self) -> None:

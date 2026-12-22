@@ -2977,8 +2977,12 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
                     # Prewarm a covering arena before reading free HBM, rather
                     # than leaving a larger Decode profile for first dispatch.
-                    run_config = replace(run_config or RunConfig(),
-                                         ring_heap=[max(values) for values in zip(*heaps, strict=True)])
+                    covering_heap = [max(values) for values in zip(*heaps, strict=True)]
+                    run_config = replace(run_config or RunConfig(), ring_heap=covering_heap)
+                    for attr in ("_decode_run_config", "_drafter_run_config", "_markov_run_config"):
+                        profile = getattr(self, attr, None)
+                        if profile is not None and getattr(profile, "ring_heap", None) != covering_heap:
+                            setattr(self, attr, replace(profile, ring_heap=covering_heap))
                 if run_config is not None:
                     worker_kwargs["config"] = run_config
                 worker = DistributedWorker(compiled, **worker_kwargs)
