@@ -542,3 +542,42 @@ def test_local_scheduler_retains_original_policy():
     manager = cache()
     Scheduler(SchedulerConfig(), manager)
     assert manager.dplb_partition_load is None
+
+
+@pytest.mark.parametrize("hit,expected", [(0, 1), (256, 1), (16384, 0)])
+def test_a3_decode_congestion_discount_preserves_long_hits(hit, expected):
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import DeepSeekV41A3
+
+    manager = cache(enabled=False, partitions=16, slots=4)
+    cfg = SimpleNamespace(max_num_running_reqs=64, runtime_config=SimpleNamespace(num_speculative_tokens=5))
+    tokens = list(range(16384))
+    if hit:
+        warm(manager, tokens, hit, 0)
+    for rid in ("a", "b"):
+        manager.reserve_group_cache(rid, rid, 256, partition=0)
+        ready(manager, rid)
+    score = DeepSeekV41A3.decode_score(manager, {}, cfg)
+    lease = manager.reserve_group_cache(
+        "c", "c", len(tokens), partitions=(0, 1), prefix_block_hashes=manager.compute_group_block_hashes(tokens),
+        shareable_group_names=("kv",), placement_score=score,
+    )
+    assert (lease.partition, lease.prefix_hit_tokens) == (expected, hit if expected == 0 else 0)
+    assert manager._next_group_partition == (expected + 1) % 16
+    manager.enable_dplb = True
+    assert DeepSeekV41A3.decode_score(manager, {}, cfg) is None
+    manager.enable_dplb = False
+    manager.tiering = object()
+    assert DeepSeekV41A3.decode_score(manager, {}, cfg) is None
+
+
+def test_decode_placement_score_cannot_override_capacity_or_quarantine():
+    manager = cache(enabled=False, partitions=3, slots=1)
+    manager.reserve_group_cache("active", "active", 256, partition=0)
+    manager.quarantine_group_cache("active")
+    args = dict(partitions=(0, 1), prefix_block_hashes=manager.compute_group_block_hashes(list(range(256))),
+                shareable_group_names=("kv",), placement_score=lambda p, hit: p)
+    lease = manager.reserve_group_cache("next", "next", 256, **args)
+    assert lease.partition == 1
+    with pytest.raises(KVCacheCapacityError):
+        manager.reserve_group_cache("overflow", "overflow", 256, **args)
+    assert manager.group_cache_reservation("active").state is GroupReservationState.QUARANTINED

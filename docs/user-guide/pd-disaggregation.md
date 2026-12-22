@@ -369,6 +369,11 @@ later request per round and reduces the head's remaining lookahead by one.
 When the head leaves the queue, the lookahead resets. Set the window to 1 to
 assign new Prefill requests in queue order.
 
+For V4.1 A3, `pd.prefill_swa_2d` batches the layers of a sliding-window
+snapshot into strided copies. `pd.decode_prefix_balance` lets Decode trade
+at most one chunk of prefix reuse for a less loaded partition at admission.
+Both options default to `false`.
+
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode
 reservation failure moves that request one position closer to the front.

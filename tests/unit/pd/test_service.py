@@ -217,11 +217,13 @@ def test_mooncake_preflight_requires_location_without_initializing(tmp_path, mon
             Mooncake.check_available()
 
 
-def test_pd_unmap_retries_after_provider_disconnect(monkeypatch):
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_pd_unmap_retries_after_provider_disconnect(monkeypatch, snapshot):
     from simpler import buffer_export
     from pypto_serving.pd import transfer
 
     engine, context, channel = Mock(), Mock(), Mock()
+    context.check = transfer.DeviceContext.check
     first, second = (Mock(base=4096, descriptor=SimpleNamespace(nbytes=64)) for _ in range(2))
     second.close.side_effect = [RuntimeError("incomplete unmap"), None]
     calls = Mock()
@@ -235,14 +237,27 @@ def test_pd_unmap_retries_after_provider_disconnect(monkeypatch):
     monkeypatch.setattr(buffer_export, "BufferExport", SimpleNamespace)
     monkeypatch.setattr(buffer_export, "BufferMapping", Mock(side_effect=[first, second]))
     commands = [dict(operation="register", exported={"device_id": 0}, extent=64, name=name)
-                for name in ("kv", "state")] + [dict(operation=op) for op in ("release", "stop")]
+                for name in ("kv", "state")]
+    if snapshot:
+        engine.local = {name: Region("boot", 0, name, 64, {"address": 4096})
+                        for name in ("window_payload", "window_scale")}
+        context.acl.aclrtCreateStream.return_value = 0
+        context.acl.aclrtMallocHost.return_value = 1
+        context.acl.aclrtDestroyStream.return_value = 2
+        commands.append(dict(operation="window_snapshot", layout=[1, 1, 64, 64], items=[[1, 0]], live=[]))
+    commands.extend(dict(operation=op) for op in ("release", "stop"))
     monkeypatch.setattr(transfer, "_receive", Mock(side_effect=[
         dict(boot="boot", sequence=i, **cmd) for i, cmd in enumerate(commands, 1)]))
     send = Mock()
     monkeypatch.setattr(transfer, "_send", send)
     transfer._serve(channel, "boot", 0, 0, "host", "test", lambda *_: engine, None)
     assert [c[0] for c in calls.mock_calls] == ["disconnect", "close_first", "close_second", "close_second"]
-    assert all("error" not in c.args[1] for c in send.call_args_list)
+    failures = [c.args[1] for c in send.call_args_list if "error" in c.args[1]]
+    assert [f["uncertain"] for f in failures] == ([False] if snapshot else [])
+    if snapshot:
+        assert failures[0]["sequence"] == 3
+        context.acl.aclrtMemcpy2dAsync.assert_not_called()
+        context.acl.aclrtDestroyStream.assert_called_once()
     context.close.assert_called_once()
 
 
@@ -705,3 +720,27 @@ def test_cancelled_submit_ack_is_observed_until_native_completion(shutdown):
             await progress.close()
             server.close()
     asyncio.run(run())
+
+
+def test_optional_decode_placement_refreshes_after_rejected_slot():
+    svc, p, d = service()
+    assert not svc.config.prefill_swa_2d and not svc.config.decode_prefix_balance
+    with pytest.raises(ValueError, match="boolean"):
+        replace(svc.config, decode_prefix_balance="false")
+    svc.config = replace(svc.config, decode_prefix_balance=True)
+    svc.core.config = SimpleNamespace(max_num_running_reqs=4)
+    svc.cache = svc.core.kv_cache_manager = KvCacheManager(enable_prefix_cache=True)
+    svc.cache.init_groups((KVCacheGroupSpec("kv", (0,), KVCacheSpec(32, 64), 32,
+                                          num_blocks=64, num_partitions=2),), max_batch_size=4)
+    tokens = tuple(range(128))
+    keys = svc.cache.compute_group_block_hashes(list(tokens))
+    svc.adapter = Mock(needs_prompt_history=False, partial_pages=False)
+    svc.adapter.prefix_spec.return_value = SimpleNamespace(hashes={"kv": [h.hex() for h in keys["kv"]]})
+    svc.adapter.decode_score.return_value = lambda owner, hit: -owner
+    svc.worker = AsyncMock(side_effect=[{"capacity_exhausted": True}, {"state": 0}])
+    entry = svc.register_http(Binding.create(p, d, {}), {})
+    entry.continuation = Continuation(tokens, {}, None, None)
+    result = asyncio.run(svc._reserve_decode(entry, len(tokens), 1))
+    assert result.partition == 0 and svc.adapter.decode_score.call_count == 2
+    assert [call.args[1]["partition"] for call in svc.worker.await_args_list] == [1, 0]
+    assert len(svc.cache.reservations._group_reservations) == 1

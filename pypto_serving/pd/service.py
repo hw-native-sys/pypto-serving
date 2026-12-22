@@ -280,6 +280,10 @@ class Service:
                 if restored_partition is not None and restored_partition not in partitions:
                     excluded.add(restored_partition)
                     continue
+            if getattr(self.config, "decode_prefix_balance", False):
+                score = getattr(self.adapter, "decode_score", None)
+                if score is not None:
+                    requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
                 reservation = self.cache.reserve_group_cache(
                     request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)

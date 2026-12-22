@@ -957,6 +957,7 @@ class KvCacheManager:
         prefill_target: Callable[[int, int], int] | None = None,
         probe_slot_blocked_prefixes: bool = False,
         candidate_filter=None,
+        placement_score=None,
     ) -> tuple[dict[str, list[int]], int, int | None]:
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
@@ -973,10 +974,12 @@ class KvCacheManager:
             preferred_partition=preferred_partition, partitions=partitions,
             score=capacity_score, load_tokens=load_tokens, allocation_tokens=allocation_tokens,
             prefill_target=prefill_target, probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
-            candidate_filter=candidate_filter,
+            candidate_filter=candidate_filter, placement_score=placement_score,
         )
+        if placement_score is not None and best_partition is not None:
+            self._next_group_partition = (best_partition + 1) % self.group_partition_count
         if best_partition is None or not best_hit_tokens:
-            return {}, 0, None
+            return {}, 0, best_partition
         return self.claim_group_prefix_blocks(
             request_id, best_blocks, best_hit_tokens, best_partition, load_tokens=load_tokens,
         )
@@ -1012,7 +1015,7 @@ class KvCacheManager:
         lookup=None, shared_checkpoint_boundaries=(), score=None, preferred_partition=None,
         equivalent_partitions=(), partitions=None, load_tokens=None,
         allocation_tokens=None, prefill_target=None, page_needs_block=None,
-        probe_slot_blocked_prefixes=False, candidate_filter=None,
+        probe_slot_blocked_prefixes=False, candidate_filter=None, placement_score=None,
     ):
         """Select the longest feasible grouped prefix without mutating ownership.
 
@@ -1034,6 +1037,8 @@ class KvCacheManager:
         """
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
+        if placement_score is not None and score is None:
+            raise ValueError("placement scoring requires a prompt capacity check")
         if lookup is None:
             lookup = lambda pool, owner, value: pool.hash_to_block.get((owner, value))
         selected_names = (
@@ -1229,16 +1234,27 @@ class KvCacheManager:
                 if equivalent:
                     equivalent_match = candidate, candidate_blocks
 
-            if candidate and candidate >= best_hit_tokens:
+            if placement_score is not None:
+                # Include cold alternatives, subject to the same prompt-capacity check.
+                rank = placement_score(candidate_partition, candidate)
+                if best_partition is not None and rank >= best_score:
+                    continue
+                if not candidate:
+                    candidate_blocks = {}
+                if score(candidate_partition, candidate_blocks, candidate) is None:
+                    continue
+            else:
+                if not candidate or candidate < best_hit_tokens:
+                    continue
                 rank = score(candidate_partition, candidate_blocks, candidate) if score is not None else ()
                 if rank is None or (candidate == best_hit_tokens and rank >= best_score):
                     continue
-                best_partition = candidate_partition
-                best_hit_tokens = candidate
-                best_blocks = candidate_blocks
-                best_score = rank
+            best_partition = candidate_partition
+            best_hit_tokens = candidate
+            best_blocks = candidate_blocks
+            best_score = rank
 
-        if best_partition is None or best_hit_tokens == 0:
+        if best_partition is None:
             return {}, 0, None
 
         return best_blocks, best_hit_tokens, best_partition
@@ -2338,12 +2354,13 @@ class KvCacheManager:
         shareable_group_names: tuple[str, ...] = (),
         preferred_partition: int | None = None,
         partitions: Sequence[int] | None = None,
+        placement_score=None,
     ) -> GroupCacheReservation:
         return self.reservations.reserve_group_cache(
             reservation_id, request_id, token_capacity, partition=partition,
             prompt_token_count=prompt_token_count, prefix_block_hashes=prefix_block_hashes,
             shareable_group_names=shareable_group_names,
-            preferred_partition=preferred_partition, partitions=partitions,
+            preferred_partition=preferred_partition, partitions=partitions, placement_score=placement_score,
         )
 
     def group_cache_reservation(self, reservation_id: str) -> GroupCacheReservation | None:

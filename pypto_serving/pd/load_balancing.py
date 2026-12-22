@@ -19,6 +19,19 @@ def decode_partition_load(cache, requests, incoming_tokens=0):
     count fully toward imminent compute, while CONSTRUCTING leases contribute
     their confirmed Prefill fraction. Physical capacity is checked separately.
     """
+    loads = _decode_loads(cache, requests)
+    short = incoming_tokens * sum(row[2] for row in loads) <= sum(row[3] for row in loads)
+
+    def score(row):
+        imminent_count, imminent_tokens, assigned_count, assigned_tokens = row
+        if short:
+            return assigned_count, imminent_count, -assigned_tokens, -imminent_tokens
+        return assigned_tokens, imminent_tokens, assigned_count, imminent_count
+
+    return {partition: score(row) for partition, row in enumerate(loads)}
+
+
+def _decode_loads(cache, requests):
     loads = [[0.0, 0.0, 0, 0] for _ in range(cache.group_partition_count)]
     reservations = {
         r.request_id: r for r in cache.reservations._group_reservations.values()
@@ -42,12 +55,19 @@ def decode_partition_load(cache, requests, incoming_tokens=0):
         row[1] += weight * length
         row[2] += 1
         row[3] += length
-    short = incoming_tokens * sum(row[2] for row in loads) <= sum(row[3] for row in loads)
+    return loads
 
-    def score(row):
-        imminent_count, imminent_tokens, assigned_count, assigned_tokens = row
-        if short:
-            return assigned_count, imminent_count, -assigned_tokens, -imminent_tokens
-        return assigned_tokens, imminent_tokens, assigned_count, imminent_count
 
-    return {partition: score(row) for partition, row in enumerate(loads)}
+def decode_prefix_score(cache, requests, chunk):
+    """Prefer a short handoff unless it concentrates imminent Decode work."""
+    loads = _decode_loads(cache, requests)
+    first = cache._next_group_partition
+
+    def rank(partition, hit):
+        imminent, active_tokens, assigned, tokens = loads[partition]
+        # Count both reserved slots and their progress. Bound the price of
+        # escaping congestion so a long local prefix still wins.
+        penalty = min(1, max(0, assigned + imminent - 2)) * chunk
+        return penalty - hit, assigned, imminent, active_tokens, tokens, (partition - first) % len(loads)
+
+    return rank

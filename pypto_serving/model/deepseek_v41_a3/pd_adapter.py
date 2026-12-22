@@ -13,14 +13,17 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import count
 import logging
 import threading
 
 import torch
 
 from pypto_serving.pd.adapter import MooncakeAdapter
+from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
+from pypto_serving.pd.transfer import TransferError
 from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import BLOCK_SIZE, PREFILL_TAIL_PAGES
@@ -29,6 +32,8 @@ from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
 
 _MIN_PREFIX_CHECKPOINTS = 512
+_ALIGNED_PREFIX_CHECKPOINTS = 1280
+_CHECKPOINT_INTERVAL = 32 * 1024
 _PREFIX_CHECKPOINTS_PER_SLOT = 8
 _C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 
@@ -93,6 +98,16 @@ class DeepSeekV41A3(MooncakeAdapter):
             scheduling.get("prefer_hbm", False),
         )
         return scheduling, dict(aligned_replay=True)
+
+    @staticmethod
+    def decode_score(cache, requests, config):
+        if (
+            cache.group_partition_count == 16 and config.max_num_running_reqs == 64
+            and cache.enable_prefix_cache and not cache.enable_dplb and cache.tiering is None
+            and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
+        ):
+            return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS)
+        return None
 
     def contract(self, model, geometry):
         by_name = {g.name: g for g in geometry}
@@ -194,6 +209,9 @@ class A3Extension:
         )
         self.cache_prefix = False
         self.checkpoints: OrderedDict = OrderedDict()
+        self._window_snapshots = None
+        self._image_ids = count()
+        self._image_counts = {}
         self._state_lock = threading.Lock()
         self.ready_states: dict[str, int] = {}
         self.pending: dict[str, tuple[int, ...]] = {}
@@ -226,6 +244,16 @@ class A3Extension:
 
     def _copy_checkpoints(self, items, *, saving: bool) -> None:
         """Use the same layout in both directions, serial within a rank and parallel across ranks."""
+        # Pick once. A later registration must never reinterpret a legacy image.
+        if getattr(self, "_window_snapshots", None) is None:
+            transfer = getattr(self, "transfer", None)
+            self._window_snapshots = (
+                self.aligned_replay and transfer is not None and transfer.registry is not None
+                and transfer.settings.provider == "mooncake" and transfer.settings.prefill_swa_2d
+            )
+        if self._window_snapshots:
+            self._copy_windows(items, saving)
+            return
         pools = self.runner.cache_pools
         specs = pools.layout.prefill_specs()
         jobs = {}
@@ -254,10 +282,56 @@ class A3Extension:
                     else:
                         worker.copy_to(ptr, image[layer].data_ptr(), size, worker_id=rank, dst_offset=offset)
 
+        self._run_checkpoint_jobs(jobs, copy_rank)
+
+    def _copy_windows(self, items, saving):
+        """One command per rank. Keep the existing LRU as the only image directory."""
+        transfer = self.transfer
+        transfer._check_accepting()
+        pools = self.runner.cache_pools
+        layout = (len(pools.layout.window_layers), pools.layout.window_pages,
+                  pools.reset_templates["window_cache"].nbytes, pools.reset_templates["window_scales"].nbytes)
+        jobs = {}
+        live = {}
+        if saving:
+            for (dp, _), image in self.checkpoints.items():
+                live.setdefault(dp, []).append(image["id"])
+            # Also reclaim evictions in groups not publishing in this round.
+            for dp, old in self._image_counts.items():
+                if old > len(live.get(dp, ())):
+                    jobs[dp] = []
+        for dp, _, block, image in items:
+            if saving:
+                image["id"] = next(self._image_ids)
+            jobs.setdefault(dp, []).append((image["id"], block))
+
+        def copy_rank(rank):
+            dp = rank // self.tp
+            transfer.owners[rank].call("window_snapshot", layout=layout, items=jobs[dp],
+                                       live=live.get(dp, ()) if saving else None)
+
+        ranks = [rank for dp in jobs for rank in range(dp * self.tp, (dp + 1) * self.tp)]
+        try:
+            self._run_checkpoint_jobs(ranks, copy_rank)
+        except BaseException as exc:
+            if any(transfer.owners[rank].uncertain for rank in ranks):
+                transfer.uncertain = True
+                transfer.gate.leave(exc)
+            raise
+        if saving:
+            for dp, batch in jobs.items():
+                self._image_counts[dp] = len(live.get(dp, ())) + len(batch)
+
+    def _run_checkpoint_jobs(self, jobs, copy_rank):
         control = getattr(self.runner, "device_control", None)
         with control() if callable(control) else nullcontext():
             if self._checkpoint_pool is not None and len(jobs) > 1:
-                await_all_results([self._checkpoint_pool.submit(copy_rank, rank) for rank in jobs])
+                futures = []
+                try:
+                    for rank in jobs:
+                        futures.append(self._checkpoint_pool.submit(copy_rank, rank))
+                finally:
+                    await_all_results(futures)
             else:
                 for rank in jobs:
                     copy_rank(rank)
@@ -265,7 +339,7 @@ class A3Extension:
     def _checkpoint_limit(self) -> int:
         # Hold enough rolling checkpoints for high-concurrency multi-turn sessions
         return max(
-            _MIN_PREFIX_CHECKPOINTS,
+            _ALIGNED_PREFIX_CHECKPOINTS if self.aligned_replay else _MIN_PREFIX_CHECKPOINTS,
             self.runner.request_slots * (self.ranks // self.tp) * _PREFIX_CHECKPOINTS_PER_SLOT,
         )
 
@@ -335,11 +409,8 @@ class A3Extension:
         key = (dp_rank, tables["c1a"][page])
         window_table = tables["window"]
         window_block = window_table[page % len(window_table)] if tail is None else tail
-        self.checkpoints[key] = self._checkpoint_images(dp_rank, state_slot, window_block)
-        self.checkpoints.move_to_end(key)
-        limit = self._checkpoint_limit()
-        while len(self.checkpoints) > limit:
-            self.checkpoints.popitem(last=False)
+        self.checkpoints.pop(key, None)
+        self._save_checkpoints({key: (dp_rank, state_slot, window_block, {})})
 
     def _publish_checkpoints_batch(
         self, items: list[tuple[int, int, dict[str, tuple[int, ...]], int, int, int]]
@@ -353,7 +424,10 @@ class A3Extension:
         pending = {}
         for dp, slot, tables, start, end, length in items:
             points = []
-            if end > 0 and end % alignment == 0 and length - end < self.runner.prefill_capacity:
+            # Only the live chunk boundary still owns its SWA page. Never round
+            # back into scratch or split a chunk just to hit a 32K multiple.
+            crossed = self.aligned_replay and start // _CHECKPOINT_INTERVAL < end // _CHECKPOINT_INTERVAL
+            if end > 0 and end % alignment == 0 and (crossed or length - end < self.runner.prefill_capacity):
                 points.append(end)
             if self.aligned_replay and end == length:
                 # The next turn replays one alignment before its hit. Only SWA survives
@@ -370,15 +444,24 @@ class A3Extension:
                 if key not in self.checkpoints and ring[page % len(ring)] >= 0:
                     pending[key] = (dp, slot, ring[page % len(ring)], {})
 
-        if not pending:
+        if pending:
+            self._save_checkpoints(pending)
+
+    def _save_checkpoints(self, pending):
+        try:
+            if len(pending) == 1:
+                key, (dp, slot, block, _) = next(iter(pending.items()))
+                self.checkpoints[key] = self._checkpoint_images(dp, slot, block)
+            else:
+                self._copy_checkpoints(pending.values(), saving=True)
+                for key, (_, _, _, images) in pending.items():
+                    self.checkpoints[key] = images
+        except TransferError as exc:
+            # A failed save is a future cache miss. A failed restore must still abort the request.
+            if not self._window_snapshots or exc.uncertain or self.transfer.uncertain:
+                raise
+            logging.getLogger(__name__).warning("Skipping incomplete SWA checkpoints: %s", exc)
             return
-        if len(pending) == 1:
-            key, (dp, slot, block, _) = next(iter(pending.items()))
-            self.checkpoints[key] = self._checkpoint_images(dp, slot, block)
-        else:
-            self._copy_checkpoints(pending.values(), saving=True)
-            for key, (_, _, _, images) in pending.items():
-                self.checkpoints[key] = images
         limit = self._checkpoint_limit()
         while len(self.checkpoints) > limit:
             self.checkpoints.popitem(last=False)

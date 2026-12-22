@@ -354,6 +354,7 @@ class WorkerSettings:
     peer_capacity: int
     handoff_timeout: float = 300.0
     role: str = ""
+    prefill_swa_2d: bool = False
 
 
 class Services:
