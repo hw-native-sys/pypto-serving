@@ -127,9 +127,9 @@ def make_segment_worker(
     )
 
     class SegmentWorker(DistributedWorker):
-        def _register_and_start_worker(self, loaded, config):
+        def _register_and_start_worker(self, loaded, config, *registration_options):
             if not disable_pgo_compiled:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *registration_options)
                 return
             w = self._w
             try:
@@ -144,7 +144,7 @@ def make_segment_worker(
                 and cfg.get("platform") in ("a5", "a5sim")
                 and cfg.get("runtime") == "host_build_graph"
             ):
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *registration_options)
                 return
             disabled_ccs = {
                 id(cc): name
@@ -154,7 +154,7 @@ def make_segment_worker(
                 if isinstance(cc, ChipCallable)
             }
             if not disabled_ccs:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *registration_options)
                 return
             orig_register = w.register
 
@@ -169,7 +169,7 @@ def make_segment_worker(
 
             w.register = _register_with_pgo_policy
             try:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *registration_options)
             finally:
                 w.register = orig_register
 
@@ -582,14 +582,20 @@ class PrefillForwardSegment:
         self.failed = False
         self._owned = []
         try:
-            self.residual = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4,
-                         final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
-            self._owned.append(self.residual)
-            self.pre_mix = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4),
-                torch.float32, stacked=True)
-            self._owned.append(self.pre_mix)
+            rows = (topology.world, topology.local_capacity)
+            hidden = final.host.head_weight.shape[1]
+            if "hidden_states" in self.param_names:
+                # Lib writes only counts[rank, 1] normalized decoder rows per rank.
+                states = alloc_device_buffer(worker, (*rows, hidden), torch.bfloat16, stacked=True)
+                self._owned.append(states)
+                outputs = {"hidden_states": states}
+            else:
+                self.residual = alloc_device_buffer(
+                    worker, (*rows, 4, hidden), torch.bfloat16, stacked=True)
+                self._owned.append(self.residual)
+                self.pre_mix = alloc_device_buffer(worker, (*rows, 4), torch.float32, stacked=True)
+                self._owned.append(self.pre_mix)
+                outputs = {"x_hc_out": self.residual, "pre_mix_out": self.pre_mix}
             meta_args = dict(metadata.full_arguments())
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
@@ -616,7 +622,7 @@ class PrefillForwardSegment:
                 },
                 **cache.prefill_full_views(),
                 final_norm_weight=final.norm_weight, lm_head_weight=final.head_weight,
-                x_hc_out=self.residual, pre_mix_out=self.pre_mix,
+                **outputs,
                 logits=final.host.logits, sampled_ids=final.host.sampled_ids,
             )
             if ("dspark_target_hidden" in self.param_names
@@ -710,6 +716,9 @@ class PrefillForwardSegment:
             except BaseException:
                 self.failed = True
                 raise
+            # The fused head already produced logits/IDs. Normalized rows are not HC state.
+            if "hidden_states" in self.param_names:
+                return None
             return LayerState(self.residual, self.pre_mix, "tp_local_token")
 
     def submit(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
@@ -1024,6 +1033,25 @@ class ResidentDSparkBuffers:
             self.close()
             raise
 
+    def bind_engram_tables(self, host, program, param_names):
+        """Upload rank-indexed tables once, preserving the shared-input L3 ABI."""
+        infos, _, _ = program.compiled._get_metadata()
+        params = dict(zip(param_names, infos, strict=True))
+        world = self.host.state.tokens.shape[0]
+        tables = {}
+        for field in ("token_map", "multipliers", "primes", "offsets"):
+            name = f"engram_{field}"
+            table = getattr(host, field)
+            expected = tuple(params[name].shape)
+            if expected == tuple(table.shape):
+                tables[name] = table
+            elif expected == (world, *table.shape):
+                # Expand only the host view. Each device receives an independent copy.
+                tables[name] = self._alloc(table.expand(expected))
+            else:
+                raise ValueError(f"{name}: incompatible DSpark table shape {expected}")
+        return tables
+
     def _alloc(self, host):
         value = alloc_device_buffer(self.worker, tuple(host.shape), host.dtype, stacked=True)
         self._owned.append(value)
@@ -1319,6 +1347,10 @@ class V41ResidentResources:
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
                 )
+                if engram_host is not None:
+                    self.dspark_engram_tables = self.dspark_buffers.bind_engram_tables(
+                        engram_host, self.dspark_programs["decode"], self.dspark_param_names["decode"],
+                    )
             elif (prefill_program is not None and model_dir is not None
                     and prefill_param_names is not None
                     and "embedding_weight" in prefill_param_names):
@@ -1390,12 +1422,7 @@ class V41ResidentResources:
         target["c2a_index_block_table"] = tables["target_c2a"]
         target["c1a_index_block_table"] = tables["target_c1a"]
         if self.engram_host is not None:
-            target.update(
-                engram_token_map=self.engram_host.token_map,
-                engram_multipliers=self.engram_host.multipliers,
-                engram_primes=self.engram_host.primes,
-                engram_offsets=self.engram_host.offsets,
-            )
+            target.update(self.dspark_engram_tables)
         return target
 
     def _resolve_dspark_state(self, request_id):

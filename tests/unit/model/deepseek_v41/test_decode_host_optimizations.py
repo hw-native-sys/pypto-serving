@@ -692,7 +692,8 @@ def test_select_disable_pgo_programs_policy(monkeypatch):
     assert _select_disable_pgo_programs([decode_prog], None) == ()
 
 
-def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch):
+@pytest.mark.parametrize("registration_options", [(), (frozenset(),)])
+def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch, registration_options):
     """A5 disable_pgo wiring must pass disable_pgo=True only for selected ChipCallables."""
     import sys
     import types
@@ -720,13 +721,15 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
     class _FakeDistributedWorker:
         def __init__(self, compiled_programs, **kwargs):
             self._w = _FakeInnerWorker()
+            self.expected_registration_options = registration_options
             loaded = [
                 (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
                 (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
             ]
-            self._register_and_start_worker(loaded, kwargs.get("config"))
+            self._register_and_start_worker(loaded, kwargs.get("config"), *registration_options)
 
-        def _register_and_start_worker(self, loaded, config):
+        def _register_and_start_worker(self, loaded, config, *options):
+            assert options == self.expected_registration_options
             for _, chip_callables, _ in loaded:
                 for cc in chip_callables.values():
                     self._w.register(cc)
@@ -775,6 +778,7 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
     class _LegacyDistributedWorker(_FakeDistributedWorker):
         def __init__(self, compiled_programs, **kwargs):
             self._w = _LegacyInnerWorker()
+            self.expected_registration_options = ()
             loaded = [
                 (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
                 (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),

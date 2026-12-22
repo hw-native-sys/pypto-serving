@@ -43,6 +43,7 @@ from pypto_serving.model.deepseek_v41.npu_runner import (
     V41PreparedDecode,
     V41ResidentResources,
 )
+from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkBuffers
 from pypto_serving.model.deepseek_v41.task_args import RequestLedger, V41CacheGroups
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
@@ -55,6 +56,37 @@ from pypto_serving.serving.server.ipc import (
     encode_command,
 )
 from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_dspark_engram_table_binding(world):
+    host = SimpleNamespace(
+        token_map=torch.arange(32, dtype=torch.int32),
+        multipliers=torch.arange(8).reshape(2, 4),
+        primes=torch.arange(48, dtype=torch.int32).reshape(2, 24),
+        offsets=torch.arange(48, dtype=torch.int32).reshape(2, 24) + 1,
+    )
+    tables = {f"engram_{name}": value for name, value in vars(host).items()}
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buffers.host = SimpleNamespace(state=SimpleNamespace(tokens=torch.empty(world, 1)))
+    infos = [SimpleNamespace(shape=t.shape) for t in tables.values()]
+    program = SimpleNamespace(compiled=SimpleNamespace(_get_metadata=lambda: (infos, None, None)))
+
+    # Legacy entries must keep the original shared CPU tensors.
+    legacy = buffers.bind_engram_tables(host, program, tuple(tables))
+    assert all(legacy[name] is value for name, value in tables.items())
+
+    for info in infos:
+        info.shape = (world, *info.shape)
+    buffers._alloc = torch.clone
+    resident = buffers.bind_engram_tables(host, program, tuple(tables))
+    for name, value in tables.items():
+        assert torch.equal(resident[name], value.expand(world, *value.shape))
+        assert resident[name].stride(0) > 0
+
+    infos[0].shape = (world + 1, 32)
+    with pytest.raises(ValueError, match="engram_token_map"):
+        buffers.bind_engram_tables(host, program, tuple(tables))
 
 
 def _make_cache_groups(dp_size: int = 4, max_seq_len: int = 512, request_slots: int = 4):
@@ -1415,7 +1447,8 @@ def test_prefill_ring_heap_4096_budgets_rings_0_and_2():
     assert prefill_ring_heap(4096) == (8 * g, 4 * g, 4 * g, 2 * g)
 
 
-def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
+@pytest.mark.parametrize("outputs", [("hidden_states",), ("x_hc_out", "pre_mix_out")])
+def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch, outputs):
     import ctypes
     from types import SimpleNamespace
     from pypto_serving.model.deepseek_v41 import resident_resources as rr
@@ -1522,7 +1555,7 @@ def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
         *prefill_slot0.full_arguments().keys(),
         "freqs_cos", "freqs_sin",
         "final_norm_weight", "lm_head_weight",
-        "x_hc_out", "pre_mix_out", "logits", "sampled_ids",
+        *outputs, "logits", "sampled_ids",
     )
     seg = rr.PrefillForwardSegment(
         worker, SimpleNamespace(compiled=None), prefill_params, {}, topo,
@@ -1530,6 +1563,11 @@ def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
     )
     slot0_args = seg._build_arguments()
     slot1_args = seg._build_arguments(metadata=prefill_slot1)
+    if "hidden_states" in outputs:
+        states = slot0_args["hidden_states"]
+        assert states.shape == (world, topo.local_capacity, 8)
+        assert states.dtype == torch.bfloat16
+        assert slot1_args["hidden_states"] is states
     for args in (slot0_args, slot1_args):
         assert args["freqs_cos"] is rope.freqs_cos
         assert args["freqs_sin"] is rope.freqs_sin
@@ -1546,6 +1584,8 @@ def test_v41_resident_rope_tables_shared_across_prefill_and_decode(monkeypatch):
     rope.close()
     assert rope.freqs_cos in freed and rope.freqs_sin in freed and rope.qkv_rope_tables in freed
     assert seg._initial_pre in freed
+    for name in outputs:
+        assert freed.count(slot0_args[name]) == 1
 
 
 def test_v41_prefill_device_logits_used_for_device_sampling_and_async_chunks():

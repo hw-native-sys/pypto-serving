@@ -121,7 +121,7 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # PyPTO cfab8c9 (simpler@c01d044ab, pypto#3890, pypto#3951); aligned with A5 pin.
+          # Keep A2/A3 on the existing per-dispatch ring sizing API.
           pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
@@ -292,10 +292,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # PyPTO cfab8c9 pins simpler@c01d044ab (automatic AICPU scheduling #3674,
-          # A5 HBG metadata staging #3593, URMA/calendar waits #3648/#3659);
-          # paired with pypto-lib >= c13c8208.
-          pypto-revision: ${{ inputs.pypto-revision || 'cfab8c9afd45949d9131854df7edd6641f4aaf6a' }}
+          # PyPTO 818cac23 supports HOST-to-CHIP outer Calendar buckets (pypto#4012),
+          # required by the V4.1 Flash decode graphs in pypto-lib #2336.
+          pypto-revision: ${{ inputs.pypto-revision || '818cac23f7e2377b0de9f5174c4a52590561f6b8' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
