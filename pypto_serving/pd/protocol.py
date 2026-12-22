@@ -15,7 +15,7 @@ import uuid
 
 import msgspec
 
-VERSION = 5
+VERSION = 6
 MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 DECODE_RESERVATION = "decode_reservation"
@@ -149,6 +149,7 @@ class AgentContext(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     blocks_parent: bool | None = None
     parent_is_inferred: bool = False
     task_id_is_inferred: bool = False
+    lifecycle_mode: str = "explicit"
 
 
 class AgentEvent(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

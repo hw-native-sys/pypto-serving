@@ -2,19 +2,21 @@
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of
 # CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
-# or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose,
-# and non-infringement. See the License for the specific language governing permissions and limitations under the
-# License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
 
+import asyncio
 from types import SimpleNamespace
 
 import msgspec
 import pytest
 
 from pypto_serving.pd.protocol import AgentContext, AgentEvent, Binding, Continuation, VERSION
+from pypto_serving.pd.service import Service
 from pypto_serving.serving.agent_scheduling.agent_identity import AgentIdentity
-from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+from pypto_serving.serving.engine.async_engine import ReplicaEngineCore, TokenOutput
 from pypto_serving.serving.sched.scheduler import Request
 
 
@@ -29,8 +31,60 @@ def test_agent_context_is_part_of_the_versioned_continuation():
 
     decoded = msgspec.convert(msgspec.to_builtins(continuation), Continuation)
 
-    assert VERSION == 5
+    assert VERSION == 6
     assert decoded == continuation
+
+
+def test_pd_lifecycle_mode_matches_agent_contract():
+    output = TokenOutput(finished=True, finish_reason="FINISHED_EOS")
+    explicit = SimpleNamespace(continuation=Continuation(
+        (1,), {}, None, None, AgentContext("program", lifecycle_mode="explicit")))
+    chat = SimpleNamespace(continuation=Continuation(
+        (1,), {}, None, None, AgentContext("program", lifecycle_mode="chat")))
+
+    assert Service._agent_lifecycle(explicit, output) == "unknown"
+    assert Service._agent_lifecycle(chat, output) == "terminal"
+    assert Service._agent_lifecycle(chat, TokenOutput(
+        finished=True, finish_reason="FINISHED_LENGTH")) == "unknown"
+    assert Service._agent_lifecycle(chat, TokenOutput(
+        finished=True, finish_reason="tool_calls")) == "continue"
+
+
+def test_failed_agent_event_is_retried_before_retirement():
+    async def run():
+        service = Service.__new__(Service)
+        service._agent_event_tasks = {}
+        service.closing = False
+        entry = SimpleNamespace(binding=SimpleNamespace(request="request"), agent_lifecycle="unknown")
+        attempts = 0
+
+        async def notify(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("temporary peer failure")
+
+        retired = []
+
+        async def retire(*args):
+            retired.append(args)
+
+        service.notify_agent_event = notify
+        service._retire_after_agent_event = retire
+        import pypto_serving.pd.service as service_module
+        original_delay = service_module.AGENT_EVENT_RETRY_DELAY_SECONDS
+        service_module.AGENT_EVENT_RETRY_DELAY_SECONDS = 0
+        try:
+            service._retry_agent_event(entry, action="complete", lifecycle="unknown", terminal=True)
+            await service._agent_event_tasks["request"]
+        finally:
+            service_module.AGENT_EVENT_RETRY_DELAY_SECONDS = original_delay
+
+        assert attempts == 2
+        assert retired == [(entry, True)]
+        assert not service._agent_event_tasks
+
+    asyncio.run(run())
 
 
 def test_deferred_agent_completion_updates_prefill_admission():

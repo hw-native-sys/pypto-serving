@@ -135,6 +135,7 @@ class Server(ServingServer):
         if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
             config = replace(config, max_new_tokens=remaining)
         identity = self._agent_identity(public, http_request)
+        hint = self._validated_agent_hint(public)
         agent = (AgentContext(
             program_id=identity.program_id,
             task_id=identity.task_id,
@@ -142,6 +143,7 @@ class Server(ServingServer):
             blocks_parent=identity.blocks_parent,
             parent_is_inferred=identity.parent_is_inferred,
             task_id_is_inferred=identity.task_id_is_inferred,
+            lifecycle_mode=hint.lifecycle_mode if hint is not None else "explicit",
         ) if identity is not None else None)
         continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                     constraint.to_wire() if constraint else None, agent)

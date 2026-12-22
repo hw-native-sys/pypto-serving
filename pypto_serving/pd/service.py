@@ -104,6 +104,7 @@ class Service:
         self.closing = False
         self.listener = None
         self.connections = set()
+        self._agent_event_tasks = {}
         self.preflight = None
 
     async def worker(self, operation, value=None):
@@ -763,6 +764,7 @@ class Service:
                     self.gated = True
                     logger.exception("failed to notify Prefill Agent cancellation request=%s",
                                      entry.binding.request)
+                    self._retry_agent_event(entry, action="cancel")
             await self.release_transfer_permit(entry)
         if reservation is not None:
             if (reservation.write_authorized and not stopped
@@ -1011,11 +1013,7 @@ class Service:
                 async for output in outputs:
                     if output.finished:
                         entry.completion_tokens = output.completion_tokens
-                        entry.agent_lifecycle = (
-                            "continue"
-                            if output.tool_calls or output.finish_reason == "tool_calls"
-                            else "terminal"
-                        )
+                        entry.agent_lifecycle = self._agent_lifecycle(entry, output)
                         if output.finish_reason == "error":
                             error = ExecutionError(request)
                             self.fail(entry, error)
@@ -1038,6 +1036,55 @@ class Service:
             entry.task = asyncio.create_task(self.retire_output(entry, terminal))
         await asyncio.shield(entry.task)
 
+    @staticmethod
+    def _agent_lifecycle(entry, output):
+        agent = getattr(entry.continuation, "agent", None)
+        if agent is None:
+            return "unknown"
+        if output.tool_calls or output.finish_reason == "tool_calls":
+            return "continue"
+        if agent.lifecycle_mode == "chat" and output.finish_reason in ("FINISHED_EOS", "FINISHED_STOP"):
+            return "terminal"
+        return "unknown"
+
+    def _retry_agent_event(self, entry, *, action, lifecycle="unknown", terminal=None):
+        request_id = entry.binding.request
+        if request_id in self._agent_event_tasks:
+            return
+
+        async def retry():
+            delay = AGENT_EVENT_RETRY_DELAY_SECONDS
+            try:
+                while not self.closing:
+                    await asyncio.sleep(delay)
+                    try:
+                        await self.notify_agent_event(
+                            entry, action=action, lifecycle=lifecycle)
+                    except Exception:
+                        delay = min(delay * 2, AGENT_EVENT_TIMEOUT_SECONDS)
+                        logger.exception("retrying Prefill Agent admission request=%s", request_id)
+                        continue
+                    if terminal is not None:
+                        await self._retire_after_agent_event(entry, terminal)
+                    return
+            finally:
+                self._agent_event_tasks.pop(request_id, None)
+
+        self._agent_event_tasks[request_id] = asyncio.create_task(retry())
+
+    async def _retire_after_agent_event(self, entry, terminal):
+        if not entry.source_done.is_set():
+            await self.abort(entry)
+            return
+        if entry.error is None or not isinstance(entry.error, TransferError) or not entry.error.uncertain:
+            if not terminal:
+                await self.abort(entry, stopped=True)
+            reservation = self.cache.group_cache_reservation(entry.binding.request)
+            if reservation is not None:
+                self.cache.retire_group_cache_reservation(entry.binding.request)
+            await self.discard_state(entry)
+            self.finish(entry)
+
     async def retire_output(self, entry, terminal):
         entry.admitted = False
         entry.response_closed = True
@@ -1049,17 +1096,10 @@ class Service:
             except Exception:
                 self.gated = True
                 logger.exception("failed to notify Prefill Agent admission request=%s", entry.binding.request)
-        if not entry.source_done.is_set():
-            await self.abort(entry)
-            # Keep the request and lease until the sender proves native stop.
-        elif entry.error is None or not isinstance(entry.error, TransferError) or not entry.error.uncertain:
-            if not terminal:
-                await self.abort(entry, stopped=True)
-            reservation = self.cache.group_cache_reservation(entry.binding.request)
-            if reservation is not None:
-                self.cache.retire_group_cache_reservation(entry.binding.request)
-            await self.discard_state(entry)
-            self.finish(entry)
+                self._retry_agent_event(
+                    entry, action="complete", lifecycle=entry.agent_lifecycle, terminal=terminal)
+                return
+        await self._retire_after_agent_event(entry, terminal)
 
     async def close(self):
         self.closing = True

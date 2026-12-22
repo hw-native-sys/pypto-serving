@@ -25,7 +25,7 @@ from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, Binding, MAX_FRAME, N
                        RequestCancelled, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
 from pypto_serving.router.http import (
-    SESSION_HEADER, Retirement, RouterError, close_requests, error_response, failure,
+    Retirement, RouterError, close_requests, error_response, failure,
     request_headers, response_headers, resolve_session_id, send, wait_for_disconnect,
 )
 from pypto_serving.router.routing import RoundRobin
@@ -481,8 +481,7 @@ class PDCoordinator:
         try:
             def headers(peer):
                 return request_headers(request.headers, drop=("content-encoding", "content-type", "x-pd-context"),
-                    extra={SESSION_HEADER: session_id,
-                           "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
+                    extra={"x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
             p_task.add_done_callback(release_prefill)
