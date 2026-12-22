@@ -23,7 +23,7 @@ from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
-from .cache_pools import BLOCK_SIZE
+from .cache_pools import BLOCK_SIZE, PREFILL_TAIL_PAGES
 from .device_views import await_all_results
 from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
@@ -269,6 +269,14 @@ class A3Extension:
             self.runner.request_slots * (self.ranks // self.tp) * _PREFIX_CHECKPOINTS_PER_SLOT,
         )
 
+    def _restore_window(self, request_id, table, page):
+        if getattr(self.runner, "shared_window", False):
+            state = self.runner.request_state(request_id)
+            if page < (state.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES:
+                state.window_tail = self.runner.cache_layout.window_usable_blocks + 2 * state.state_slot
+                return state.window_tail
+        return table[page % len(table)]
+
     def restore_prefix_partial(
         self, request_id: str, dp_rank: int, state_slot: int, tokens, tables
     ) -> int:
@@ -293,7 +301,7 @@ class A3Extension:
             if images is None:
                 continue
             self.checkpoints.move_to_end(key)
-            window_block = window_table[page % len(window_table)]
+            window_block = self._restore_window(request_id, window_table, page)
             self._checkpoint_images(dp_rank, state_slot, window_block, images)
             self.runner._commit_engram_history(tokens[:pos], 0, request_id)
             return pos
@@ -311,12 +319,12 @@ class A3Extension:
             return False
         self.checkpoints.move_to_end(key)
         window_table = tables["window"]
-        window_block = window_table[(boundary // BLOCK_SIZE - 1) % len(window_table)]
+        window_block = self._restore_window(request_id, window_table, boundary // BLOCK_SIZE - 1)
         self._checkpoint_images(dp_rank, state_slot, window_block, images)
         self.runner._commit_engram_history(tokens, 0, request_id)
         return True
 
-    def save_prefix_checkpoint(self, dp_rank: int, state_slot: int, tables, end: int) -> None:
+    def save_prefix_checkpoint(self, dp_rank: int, state_slot: int, tables, end: int, tail=None) -> None:
         """Save one aligned rolling checkpoint (e.g. at the end of an incremental prefix replay)."""
         if not self.cache_prefix:
             return
@@ -326,7 +334,7 @@ class A3Extension:
         page = end // 128 - 1
         key = (dp_rank, tables["c1a"][page])
         window_table = tables["window"]
-        window_block = window_table[page % len(window_table)]
+        window_block = window_table[page % len(window_table)] if tail is None else tail
         self.checkpoints[key] = self._checkpoint_images(dp_rank, state_slot, window_block)
         self.checkpoints.move_to_end(key)
         limit = self._checkpoint_limit()
@@ -393,6 +401,11 @@ class A3Extension:
             if self.cache_prefix:
                 # Match prepare_prefill's write mask. Replayed history still owns its checkpoint.
                 write_start = max(start, prefix_hits[i]) if prefix_hits else start
+                if getattr(state, "window_tail", None) is not None:
+                    # Only the checkpoint sees this live boundary. Keep the original PD snapshot immutable.
+                    ring = list(tables["window"])
+                    ring[(end // BLOCK_SIZE - 1) % len(ring)] = state.window_tail
+                    tables = {**tables, "window": ring}
                 checkpoint_items.append((state.dp, state.state_slot, tables, write_start, end, length))
             if end == length:
                 ready_updates.append((rid, state.state_slot))

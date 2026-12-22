@@ -14,6 +14,7 @@ from dataclasses import replace
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
+from .cache_pools import PREFILL_TAIL_PAGES
 from .dspark import DSPARK_SPEC_TOKENS
 
 A3_MAX_PREFILL_TOKENS = 8192
@@ -80,6 +81,10 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     # w8a8 stores 128 compressed rows per physical page: 256 original tokens for C2A, 128 for C1A/SWA.
     c2a_blocks = (runtime.max_seq_len + 255) // 256
     window_blocks = min(c1a_blocks, max(3, (max_prefill_per_req + 127) // 128 + 2))
+
+    if (options.pd_role == "prefill" and options.enable_prefix_caching and not runtime.kv_offload_bytes
+            and max_prefill_per_req == A3_MAX_PREFILL_TOKENS and slots >= 2):
+        window_blocks = min(window_blocks, PREFILL_TAIL_PAGES)
 
     groups = (
         KVCacheGroupSpec(

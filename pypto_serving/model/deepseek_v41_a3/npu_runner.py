@@ -31,7 +31,7 @@ from pypto_serving.config.types import (
 from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
-from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
+from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, PREFILL_TAIL_PAGES
 from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
 from .dspark import (
     A3DSparkEngine,
@@ -48,6 +48,8 @@ from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, Res
 
 logger = logging.getLogger(__name__)
 
+# First dispatch takes another ~1.3 GiB on A3. Allow for PD registration and VMM alignment too.
+PREFILL_RESERVE_BYTES = 2 * 1024**3
 PIPELINE_SLOTS = 2
 PREFILL_REPLAY_SLOT = PIPELINE_SLOTS
 PREFILL_HOST_SLOTS = PIPELINE_SLOTS + 1
@@ -73,6 +75,7 @@ class RequestState:
     generation: int = 1
     device_seeded: bool = False
     engram_tail: tuple[int, ...] = ()
+    window_tail: int | None = None
     last_anchor_token: int | None = None
     optimistic_committed: int = 0
     in_flight_steps: int = 0
@@ -293,6 +296,56 @@ def _window_slots_and_indices(
         raise ValueError("A3 window read block has no physical allocation")
     indices = read_block * BLOCK_SIZE + absolute.remainder(BLOCK_SIZE)
     return slots, indices.masked_fill(~valid, -1).to(torch.int32)
+
+
+def _prefill_budget(samples: list[tuple[int, int]], limit: float) -> tuple[int, int]:
+    """Use the same page geometry on all TP peers, even with asymmetric available HBM."""
+    budgets = [int(total * limit) - (total - free) - PREFILL_RESERVE_BYTES for free, total in samples]
+    return min(enumerate(budgets), key=lambda pair: pair[1])
+
+
+def _chunk_window(ring, start, count, prompt, scratch):
+    """Map this chunk's transient rows into a disjoint slice of the DP workspace."""
+    if start % C2A_BLOCK_TOKENS or (start + count < prompt and count % C2A_BLOCK_TOKENS):
+        raise ValueError("A3 shared SWA requires 256-token chunk boundaries")
+    first = start // BLOCK_SIZE
+    stop = (start + count + BLOCK_SIZE - 1) // BLOCK_SIZE
+    keep = (prompt + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES
+    # Only the preceding page is read. Dispatch patches the two live boundaries
+    # once the previous step (or a synchronous prefix restore) has completed.
+    table = [-1] * (stop - first + 1)
+    for page in range(max(0, first - 1), stop):
+        table[page % len(table)] = (scratch + page - first if first <= page < keep
+                                    else ring[page % len(ring)])
+    return tuple(table)
+
+
+def _bind_window_edges(bufs, peers, offset, state, start, count, base):
+    """Patch at most 127 read rows and 128 write rows without redoing the 8K lookup."""
+    keep = ((state.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES) * BLOCK_SIZE
+    end = start + count
+    reads = bufs["window_indices"]
+    slots = bufs["window_slots"]
+    if start and start <= keep:
+        if state.window_tail is None:
+            raise ValueError("A3 continuation has no live SWA page")
+        rows = min(count, BLOCK_SIZE - 1)
+        target = reads[peers, :, offset:offset + rows]
+        # Each successive row reads one fewer column of the preceding page.
+        indices = torch.arange(1, BLOCK_SIZE + rows).unfold(0, BLOCK_SIZE, 1)
+        torch.where(indices < BLOCK_SIZE, indices.int() + state.window_tail * BLOCK_SIZE, target, out=target)
+    if end <= keep:
+        first = base + 2 * state.state_slot
+        page = first + int(state.window_tail == first)
+        target = reads[peers, :, offset + count - BLOCK_SIZE:offset + count]
+        indices = torch.arange(1 - BLOCK_SIZE, BLOCK_SIZE).unfold(0, BLOCK_SIZE, 1)
+        torch.where(indices >= 0, indices.int() + page * BLOCK_SIZE, target, out=target)
+        slots[peers, :, offset + count - BLOCK_SIZE:offset + count].copy_(
+            torch.arange(BLOCK_SIZE) + page * BLOCK_SIZE
+        )
+        state.window_tail = page
+    else:
+        state.window_tail = None
 
 
 def _prefill_window_indices(positions, query_ends, window_tables, *, origins=None):
@@ -640,10 +693,19 @@ class A3ModelRunner:
             self.engram_window_sources = None
 
         # Cache layout & block table widths.
+        # Private terminal pages are scheduler-owned. Intermediate pages are only
+        # live during one forward. Two pages per slot bridge adjacent forwards.
+        self.shared_window = (
+            execution_role == "prefill" and self.groups["window"].max_blocks_per_seq == PREFILL_TAIL_PAGES
+            and self.groups["c1a"].max_blocks_per_seq > PREFILL_TAIL_PAGES
+            and runtime.max_prefill_tokens_per_request == PREFILL_CAPACITY
+        )
         self.cache_layout = A3CacheLayout.from_groups(
             self.groups,
             request_slots=self.request_slots,
             include_draft_cache=self.has_draft_cache,
+            compact_history=execution_role == "prefill",
+            window_scratch=self.prefill_capacity // BLOCK_SIZE + 2 * self.request_slots if self.shared_window else 0,
         )
         self.window_table_pages = self.groups["window"].max_blocks_per_seq
         self.c2a_table_pages = self.groups["c2a"].max_blocks_per_seq
@@ -715,14 +777,6 @@ class A3ModelRunner:
                     )
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
-
-            # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
-            self.cache_pools = A3CachePools(
-                self.worker,
-                self.cache_layout,
-                ranks=self.ep_size,
-                exportable=True,
-            )
 
             # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
             self._resident_args: dict[str, object] = {}
@@ -1156,12 +1210,27 @@ class A3ModelRunner:
             t_dspark0 = time.perf_counter()
             self.dspark.attach(
                 self.worker,
-                self.cache_pools,
                 rope_cos_cpu=rope_cos,
                 rope_sin_cpu=rope_sin,
             )
             logger.info("[a3-startup] dspark weights uploaded in %.2fs", time.perf_counter() - t_dspark0)
 
+        if self.execution_role == "prefill":
+            # Simpler prewarms the ring arena at worker creation. It is already in device usage.
+            samples = [self.worker.device_memory_info(i) for i in range(self.ep_size)]
+            limit = self.runtime_config.npu_memory_utilization
+            rank, budget = _prefill_budget(samples, limit)
+            self.cache_layout = self.cache_layout.fit_history(budget, self.c2a_table_pages)
+            logger.info(
+                "[a3-prefill] rank=%d free=%d total=%d utilization=%s reserve=%d budget=%d "
+                "cache_bytes=%d pages=%s history_tokens_per_dp=%d",
+                rank, *samples[rank], limit, PREFILL_RESERVE_BYTES, budget,
+                self.cache_layout.allocation_bytes(), self.cache_group_sizes(),
+                self.cache_layout.c1a_usable_blocks * BLOCK_SIZE,
+            )
+        self.cache_pools = A3CachePools(self.worker, self.cache_layout, ranks=self.ep_size, exportable=True)
+        if self.dspark is not None:
+            self.dspark.cache_pools = self.cache_pools
         if self.fused_dspark:
             self._init_fused_dspark_resources()
 
@@ -1841,7 +1910,11 @@ class A3ModelRunner:
                     positions.extend(range(start, start + chunk_len))
                     owners.extend([local_req] * chunk_len)
                     query_ends.append(len(all_tokens))
-                    window_tables.append(tuple(tables["window"]))
+                    ring = tuple(tables["window"])
+                    if getattr(self, "shared_window", False) and chunk_len:
+                        scratch = self.cache_layout.window_usable_blocks + 2 * self.request_slots + req_row_start // BLOCK_SIZE
+                        ring = _chunk_window(ring, start, chunk_len, prompt_len, scratch)
+                    window_tables.append(ring)
                     c2a_t = tuple(tables["c2a"])
                     c1a_t = tuple(tables["c1a"])
                     c2a_tables.append(c2a_t)
@@ -2064,6 +2137,7 @@ class A3ModelRunner:
                 hash_tokens: list[tuple[int, ...]] = []
                 hash_starts: list[int] = []
                 hash_requests: list[str] = []
+                offset = 0
                 for local_req, (rid, _row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
                     state = self._admit_or_get(rid, dp, prompt_len)
                     if start > 0 and state.committed != start:
@@ -2072,6 +2146,12 @@ class A3ModelRunner:
                             f"committed={state.committed} start={start}"
                         )
                     state_bt[local_req, 0] = state.state_slot
+                    if chunk and getattr(self, "shared_window", False):
+                        _bind_window_edges(
+                            bufs, slice(owner, owner + self.tp_size), offset, state, start, len(chunk),
+                            self.cache_layout.window_usable_blocks,
+                        )
+                        offset += len(chunk)
                     if chunk:
                         tail = tuple(int(t) for t in reversed(chunk[-3:]))
                         state.engram_tail = (tail + state.engram_tail)[:3]
@@ -2246,7 +2326,7 @@ class A3ModelRunner:
         self.mark_committed(request_id, total)
         if self.extension is not None:
             state = self._requests[request_id]
-            self.extension.save_prefix_checkpoint(dp, state.state_slot, tables, total)
+            self.extension.save_prefix_checkpoint(dp, state.state_slot, tables, total, state.window_tail)
 
     def reclaim_prepared_prefill(self, pending: PendingPrefill) -> PrefillResult:
         """Wait for prefill completion, project DSpark tail taps, extract outputs, and publish PD metadata."""
