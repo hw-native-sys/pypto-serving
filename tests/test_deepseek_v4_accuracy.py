@@ -306,7 +306,7 @@ def _request_json(
     raise TimeoutError(f"DeepSeek {request_kind} exceeded the end-to-end timeout")
 
 
-def _stop_process_group(process: subprocess.Popen) -> None:
+def _stop_process_group(process: subprocess.Popen, *, graceful_timeout: float = 60) -> None:
     """Gracefully stop the server, then force-kill its process group if needed."""
     try:
         # Signal only the uvicorn parent first. Its shutdown hook stops the
@@ -320,7 +320,7 @@ def _stop_process_group(process: subprocess.Popen) -> None:
         return
 
     try:
-        process.wait(timeout=60)
+        process.wait(timeout=graceful_timeout)
     except subprocess.TimeoutExpired:
         try:
             # SIGTERM is still sent to the parent only; this gives uvicorn a

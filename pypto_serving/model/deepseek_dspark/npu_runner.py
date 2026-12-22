@@ -27,6 +27,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, IntFlag
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -1330,6 +1331,7 @@ class _DSparkPendingDecode:
     inputs: DSparkPreparedDecodeInputs
     sampled_ids: torch.Tensor
     draft_count_limits: tuple[int, ...] | None = None
+    capture_work: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1575,6 +1577,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self.cache_metadata = DSparkCacheMetadataBuilder(layout=compiled.layout)
         self._init_l3_dispatch(stacked=True)
         self._decode_run_config: Any = None
+        self._dplb_device_capture_dir: Path | None = None
         self._cache_group_specs: tuple[KVCacheGroupSpec, ...] = ()
         self._cache_group_num_blocks: dict[str, int] = {}
         self._decode_device_cache: dict[str, StackedDeviceTensor] | None = None
@@ -1599,6 +1602,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._prefill_prepare_buffers: _DSparkPrefillPrepareBuffers | None = None
         self._prefill_descriptor_slots: list[torch.Tensor] = []
         self._prefill_prepared_device: dict[str, StackedDeviceTensor] = {}
+        self._last_serial_prefill_plan: DSparkPreparedPrefillPlan | None = None
         self._decode_task_args: list[TaskArgs] = []
         self._decode_table_rows: list[dict[tuple[int, str], DecodeTableRows]] = []
         self._default_grammar_args: dict[str, StaticDeviceTensor] = {}
@@ -1695,11 +1699,23 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         decode_dep_gen = os.environ.get("PYPTO_DSPARK_ENABLE_DEP_GEN", "0") == "1"
         decode_chip_swimlane = int(os.environ.get("PYPTO_DSPARK_CHIP_SWIMLANE", "0"))
         base_config = self._l3_run_config or RunConfig()
+        capture_dir = os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR")
+        if capture_dir and not self._compiled.decode_full_fused:
+            capture_dir = None
+        self._dplb_device_capture_dir = Path(capture_dir) if capture_dir else None
         self._decode_run_config = replace(
             base_config, ring_heap=decode_ring_heap,
             enable_dep_gen=decode_dep_gen,
             enable_chip_swimlane=decode_chip_swimlane,
         )
+        if capture_dir:
+            from pypto_serving.observability.dplb_dspark_timing import enable_single_pass_capture
+
+            self._decode_run_config = replace(
+                self._decode_run_config, enable_dep_gen=False,
+                enable_chip_swimlane=max(decode_chip_swimlane, 2), enable_scope_stats=True,
+            )
+            enable_single_pass_capture(self._decode_run_config)
         if self.speculative:
             # Markov does not allocate the target's HCA attention partials.
             self._drafter_run_config = replace(
@@ -2987,7 +3003,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 self.runtime_extension.worker_ready()
         return worker
 
-    def _submit_l3(self, callable_spec, *args, config=None):
+    def _submit_l3(self, callable_spec, *args, config=None, invocation=None):
         guard = getattr(self.runtime_extension, "before_compute", None)
         if callable(guard):
             guard()
@@ -3008,7 +3024,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 if not context.record_enabled:
                     args = (*args[:load_index], self._eplb.unrecorded_output, *args[load_index + 1:])
         try:
-            dispatch = super()._submit_l3(callable_spec, *args, config=config)
+            dispatch = super()._submit_l3(callable_spec, *args, config=config, invocation=invocation)
         except BaseException:
             if context is not None:
                 self._eplb.complete(context, success=False)
@@ -3253,6 +3269,24 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             else:
                 inputs = self.prepare_prefill_inputs(model, batch)
                 self._stage_prefill_inputs(inputs, task_args=task_args)
+                self._last_serial_prefill_plan = None
+                if batch.invocation is not None and batch.invocation.collect_prepared_work:
+                    self._last_serial_prefill_plan = DSparkPreparedPrefillPlan(
+                        buffer_slot=buffer_slot,
+                        inputs=inputs,
+                        request_ids=tuple(batch.request_ids),
+                        chunk_starts=tuple(batch.chunk_starts),
+                        chunk_lens=tuple(batch.chunk_lens),
+                        prompt_lens=tuple(batch.prompt_lens),
+                        token_ids=tuple(int(token) for token in batch.token_ids.tolist()),
+                        groups=tuple(batch.cache_partitions),
+                        blocks=tuple(
+                            self._normalize_group_block_ids(
+                                batch.block_ids_by_group,
+                                actual_batch=len(batch.request_ids),
+                            )
+                        ),
+                    )
             if self._compiled.prefill_capture is not None:
                 self._grant_prefill_generations(inputs.request_ids)
                 self._stage_prefill_capture_descriptors(inputs, buffer_slot=buffer_slot)
@@ -4097,6 +4131,129 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 plan = replace(plan, dispatch_inputs=inputs)
             return plan
 
+    def describe_prepared_work(self, batch: DecodeBatch | PrefillBatch, prepared: object) -> dict | None:
+        """Return JSON-safe effective and physical row counts for DPLB DFX.
+
+        The values come from the runner-owned prepared plan.  Host scheduler
+        estimates are intentionally not used here because they cannot see the
+        TP-aligned kernel extents or owner rows.
+        """
+        layout = self._compiled.layout
+        if isinstance(prepared, DSparkPreparedPrefillPlan):
+            inputs = prepared.inputs
+            actual_tokens = [int(value) for value in inputs.actual_tokens]
+            groups = [int(value) for value in inputs.groups]
+            group_valid = [0] * layout.partitions
+            for group, value in zip(groups, actual_tokens, strict=True):
+                group_valid[group] += value
+            physical = int(inputs.physical_tokens)
+            group_rows = [
+                {
+                    "group_id": group,
+                    "valid_rows": valid,
+                    "physical_rows": physical,
+                    "padded_rows": max(0, physical - valid),
+                }
+                for group, valid in enumerate(group_valid)
+            ]
+            request_rows = [
+                {
+                    "request_id": request_id,
+                    "group_id": group,
+                    "valid_rows": valid,
+                    "physical_rows": None,
+                    "padded_rows": None,
+                    "table_extent": {name: len(values) for name, values in blocks.items()},
+                }
+                for request_id, group, valid, blocks in zip(
+                    inputs.request_ids, groups, actual_tokens, prepared.blocks, strict=True
+                )
+            ]
+            return {
+                "status": "observed",
+                "phase": "prefill",
+                "source": type(prepared).__name__,
+                "request_ids": list(inputs.request_ids),
+                "groups": groups,
+                "request_rows": request_rows,
+                "group_rows": group_rows,
+                "valid_rows": sum(actual_tokens),
+                "physical_rows": physical * layout.partitions,
+                "padded_rows": sum(row["padded_rows"] for row in group_rows),
+                "physical_extent": "per_logical_dp_group",
+            }
+
+        if isinstance(prepared, (DSparkPreparedDecodePlan, DSparkPreparedDecodeInputs)):
+            inputs = prepared if isinstance(prepared, DSparkPreparedDecodeInputs) else prepared.dispatch_inputs
+            request_ids = list(prepared.request_ids)
+            groups = [int(value) for value in prepared.groups]
+            owner_ranks = list(inputs.owner_ranks if inputs is not None else prepared.owner_ranks)
+            owner_rows = list(inputs.owner_rows if inputs is not None else prepared.owner_rows)
+            speculative = list(
+                inputs.speculative_flags if inputs is not None
+                else (False,) * len(request_ids)
+            )
+            decode_seq = int(layout.decode_seq)
+            valid_rows_by_rank = [0] * layout.ranks
+            request_rows = []
+            for index, (request_id, group, rank, row, is_speculative) in enumerate(zip(
+                request_ids, groups, owner_ranks, owner_rows, speculative, strict=True
+            )):
+                valid = decode_seq if is_speculative else 1
+                if 0 <= rank < layout.ranks:
+                    valid_rows_by_rank[rank] += valid
+                request_rows.append(
+                    {
+                        "request_id": request_id,
+                        "group_id": group,
+                        "owner_rank": int(rank),
+                        "owner_row": int(row),
+                        "valid_rows": valid,
+                        "physical_rows": None,
+                        "padded_rows": None,
+                        "table_extent": ({name: len(values) for name, values in prepared.request_blocks[index].items()}
+                                         if isinstance(prepared, DSparkPreparedDecodePlan) else None),
+                    }
+                )
+            physical_rows = int(layout.ranks * layout.decode_local_batch * decode_seq)
+            valid_rows = sum(valid_rows_by_rank)
+            group_rows = []
+            for group in range(layout.partitions):
+                ranks = range(group * layout.tp_size, (group + 1) * layout.tp_size)
+                valid = sum(valid_rows_by_rank[rank] for rank in ranks)
+                physical = int(layout.tp_size * layout.decode_local_batch * decode_seq)
+                group_rows.append(
+                    {
+                        "group_id": group,
+                        "valid_rows": valid,
+                        "physical_rows": physical,
+                        "padded_rows": max(0, physical - valid),
+                    }
+                )
+            return {
+                "status": "observed",
+                "phase": "decode",
+                "source": type(prepared).__name__,
+                "request_ids": request_ids,
+                "groups": groups,
+                "request_rows": request_rows,
+                "group_rows": group_rows,
+                "valid_rows": valid_rows,
+                "physical_rows": physical_rows,
+                "padded_rows": max(0, physical_rows - valid_rows),
+                "valid_rows_by_rank": valid_rows_by_rank,
+                "physical_extent": "fixed_decode_tile",
+            }
+        return None
+
+    def describe_last_prefill_work(self) -> dict | None:
+        """Describe the most recent synchronous prefill prepare once."""
+        prepared = self._last_serial_prefill_plan
+        self._last_serial_prefill_plan = None
+        if prepared is None:
+            return None
+        return self.describe_prepared_work(None, prepared)
+
     def run_prepared_decode(
         self, model: RuntimeModel, batch: DecodeBatch, prepared: object
     ) -> DecodeResult:
@@ -4328,6 +4485,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     self._compiled.decode,
                     *args,
                     config=self._decode_run_config,
+                    invocation=batch.invocation,
                 )
         except RuntimeError as exc:
             raise RuntimeError(
@@ -4335,12 +4493,39 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 f"(actual_batch={len(batch.request_ids)})"
             ) from exc
         self._track_pending_decode_dispatch(inputs.buffer_slot, dispatch)
+        capture_work = None
+        if self._dplb_device_capture_dir is not None and dispatch.invocation is not None:
+            capture_work = self.describe_prepared_work(batch, inputs)
+            if getattr(dispatch.handle, "capture_directory", None) is None:
+                # Older PyPTO builds reuse one artifact directory between launches.
+                try:
+                    dispatch.wait()
+                except BaseException:
+                    try:
+                        self._consume_eplb_dispatch(dispatch, success=False)
+                    finally:
+                        self._forget_pending_decode_dispatch(inputs.buffer_slot, dispatch)
+                    raise
+                self._retain_decode_capture(dispatch, capture_work)
+                capture_work = None
         return _DSparkPendingDecode(
             dispatch=dispatch,
             inputs=inputs,
             sampled_ids=self._decode_task_args[inputs.buffer_slot].tensors["sampled_ids"],
             draft_count_limits=draft_count_limits,
+            capture_work=capture_work,
         )
+
+    def _retain_decode_capture(self, dispatch: PendingL3Dispatch, capture_work: dict | None) -> None:
+        from pypto_serving.observability.dplb_dspark_timing import retain_capture
+
+        try:
+            retain_capture(
+                self._dplb_device_capture_dir, self._compiled.decode.compiled, dispatch.invocation, capture_work,
+                capture_directory=getattr(dispatch.handle, "capture_directory", None),
+            )
+        except (OSError, ValueError):
+            logger.exception("Cannot retain DSpark DPLB device capture for step %d", dispatch.invocation.step_id)
 
     def _reclaim_fused_decode(self, pending: _DSparkPendingDecode) -> DecodeResult:
         """Read ping-ponged acceptance and diagnostic draft outputs."""
@@ -4354,6 +4539,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 pending.inputs.buffer_slot,
                 pending.dispatch,
             )
+        if pending.capture_work is not None:
+            self._retain_decode_capture(pending.dispatch, pending.capture_work)
         with profile_span("DSparkModelRunner.decode.reclaim", cat="executor"):
             num_draft_tokens = self._verified_draft_counts(
                 pending.inputs, pending.draft_count_limits

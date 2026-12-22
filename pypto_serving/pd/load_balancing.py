@@ -11,7 +11,7 @@
 from pypto_serving.serving.memory.reservation import GroupReservationState
 
 
-def decode_partition_load(cache, requests, incoming_tokens=0):
+def decode_partition_load(cache, requests, incoming_tokens=0, observation=None):
     """Rank assigned load first, then use handoff progress to break ties.
 
     Every assigned request contributes to the primary count or KV length,
@@ -43,6 +43,8 @@ def decode_partition_load(cache, requests, incoming_tokens=0):
         row[2] += 1
         row[3] += length
     short = incoming_tokens * sum(row[2] for row in loads) <= sum(row[3] for row in loads)
+    if observation is not None:
+        observation["short_sequence"] = short
 
     def score(row):
         imminent_count, imminent_tokens, assigned_count, assigned_tokens = row

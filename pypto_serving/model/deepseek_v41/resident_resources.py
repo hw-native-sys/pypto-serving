@@ -14,7 +14,8 @@ import ctypes
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -23,7 +24,7 @@ from pypto.runtime import StackedDeviceTensor
 
 from pypto_serving.tools.profile import profile_span
 
-from pypto_serving.config.types import DecodeResult, PrefillResult
+from pypto_serving.config.types import DecodeResult, DispatchInvocation, PrefillResult
 from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
 
 from .dspark_resources import (
@@ -85,6 +86,24 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
         if max_requests <= bucket:
             return min(bucket, max_slots)
     return max_slots
+
+
+_dispatch_invocation: ContextVar[DispatchInvocation | None] = ContextVar("v41_dispatch_invocation", default=None)
+
+
+@contextmanager
+def profile_dispatch_invocation(batch):
+    """Scope the serving identity to the runner call that dispatches the work."""
+    token = _dispatch_invocation.set(getattr(batch, "invocation", None))
+    try:
+        yield
+    finally:
+        _dispatch_invocation.reset(token)
+
+
+def _worker_span(name: str):
+    invocation = _dispatch_invocation.get()
+    return profile_span(name, cat="v41.host", level="verbose", args=invocation.as_profile_args() if invocation else None)
 
 
 def _select_disable_pgo_programs(programs, prefill_program):
@@ -400,7 +419,7 @@ class DecodeForwardSegment:
             if not getattr(self.worker, "_persistent", False):
                 raise RuntimeError("full decode requires a persistent worker")
             try:
-                with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+                with _worker_span("v41.worker.run"):
                     self.worker.run(self.program.compiled,
                                     *(bound[name] for name in self.param_names), config=self.run_config)
             except BaseException:
@@ -703,7 +722,7 @@ class PrefillForwardSegment:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
                 )
-                with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+                with _worker_span("v41.worker.run"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
                                     config=self.run_config)
@@ -724,7 +743,7 @@ class PrefillForwardSegment:
                     metadata=metadata, sampling_inputs=sampling_inputs,
                     logits=logits, sampled_ids=sampled_ids,
                 )
-                with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
+                with _worker_span("v41.worker.submit"):
                     return self.worker.submit(self.program.compiled,
                                               *(arguments[name] for name in self.param_names),
                                               config=self.run_config)
@@ -2113,7 +2132,7 @@ class V41ResidentResources:
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
-            with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+            with _worker_span("v41.worker.run"):
                 self.worker.run(program.compiled,
                                 *(bound[name] for name in param_names), config=self.run_config)
 
@@ -2220,7 +2239,7 @@ class V41ResidentResources:
 
     def submit_dspark_decode(self, bound_args: tuple[object, ...]):
         """Submit one pre-bound DSpark decode L3 run asynchronously."""
-        with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
+        with _worker_span("v41.worker.submit"):
             if self.closed or self.failed:
                 raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
             try:
@@ -2236,7 +2255,7 @@ class V41ResidentResources:
 
     def run_dspark_decode_bound(self, bound_args: tuple[object, ...]) -> None:
         """Synchronously execute one pre-bound DSpark decode L3 run."""
-        with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+        with _worker_span("v41.worker.run"):
             if self.closed or self.failed:
                 raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
             try:

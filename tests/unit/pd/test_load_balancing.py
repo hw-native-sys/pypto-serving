@@ -16,12 +16,14 @@ from types import SimpleNamespace
 import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
 from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
 from pypto_serving.serving.memory.reservation import GroupReservationState
 from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+from tests.unit.serving.test_dplb_dfx import records
 
 
 def cache(*, enabled=True, partitions=2, slots=8):
@@ -65,14 +67,32 @@ def apply(sched, output):
     sched.update_from_output(output, tokens)
 
 
+@pytest.fixture(params=["off", "load"])
+def observed_cache(request, tmp_path):
+    recorders = []
+
+    def create(*, enabled):
+        manager = cache(enabled=enabled)
+        if request.param == "load":
+            recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+            assert recorder.start()
+            manager.dplb_dfx = recorder
+            recorders.append(recorder)
+        return manager
+
+    yield create
+    for recorder in recorders:
+        assert recorder.close()
+
+
 @pytest.mark.parametrize("enabled,available_hit,wait", [
     (False, 8192, False),
     (True, 8192, True),
     (True, 8224, False),
     (True, 16384, False),
 ])
-def test_prefill_compares_available_prefix_with_busy_prefix(enabled, available_hit, wait):
-    manager = cache(enabled=enabled)
+def test_prefill_compares_available_prefix_with_busy_prefix(enabled, available_hit, wait, observed_cache):
+    manager = observed_cache(enabled=enabled)
     tokens = list(range(32769))
     warm(manager, tokens, available_hit, 0)
     warm(manager, tokens, 32736, 1)
@@ -92,6 +112,53 @@ def test_prefill_compares_available_prefix_with_busy_prefix(enabled, available_h
 
     assert step.request is incoming
     assert (step.cache_partition, step.num_computed_tokens, step.num_new_tokens) == (0, available_hit, 8192)
+
+
+def test_no_dplb_does_not_commit_cold_pd_plan_after_zero_budget_dispatch():
+    manager = cache(enabled=False, partitions=1)
+    sched = scheduler(manager, batch_tokens=8192, async_scheduling=True)
+    first = Request("first", list(range(8193)), max_new_tokens=1)
+    second = Request("second", list(range(10000, 18193)), max_new_tokens=1)
+    sched.add_request(first)
+    sched.add_request(second)
+
+    output = sched.schedule()
+    assert [step.request.request_id for step in output.scheduled_requests] == ["first"]
+    sched.advance_after_schedule(output)
+    sched.prepare_after_dispatch()
+
+    assert second in sched.waiting
+    assert manager.group_request_partition(second.request_id) is None
+    assert not sched._prepared
+
+
+def test_dfx_does_not_commit_cold_pd_plan_after_zero_budget_dispatch(tmp_path):
+    manager = cache(enabled=False)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start()
+    manager.dplb_dfx = recorder
+    tokens = list(range(32769))
+    warm(manager, tokens, 8192, 0)
+    sched = scheduler(manager, async_scheduling=True)
+    owner(sched, "blocker", 16704, 8192, 1)
+    incoming = Request("incoming", tokens, max_new_tokens=1)
+    sched.add_request(incoming)
+
+    output = sched.schedule()
+    assert [step.request.request_id for step in output.scheduled_requests] == ["blocker"]
+    sched.advance_after_schedule(output)
+    sched.prepare_after_dispatch()
+
+    assert incoming in sched.waiting
+    assert manager.group_request_partition(incoming.request_id) is None
+    assert incoming.num_computed_tokens == 0
+    assert not sched._prepared
+
+    apply(sched, output)
+    next_output = sched.schedule()
+    incoming_step = next(step for step in next_output.scheduled_requests if step.request is incoming)
+    assert (incoming_step.cache_partition, incoming_step.num_computed_tokens) == (0, 8192)
+    assert recorder.close()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -158,8 +225,8 @@ def test_prefill_waits_for_inflight_progress_only_when_one_warm_chunk_can_finish
     (8320, 512, 1),    # Reuse saves a chunk.
     (16384, 8192, 1),  # Preserve long prefix affinity even when both need two chunks.
 ])
-def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
-    manager = cache(enabled=False)
+def test_hbm_first_balances_short_hits_after_replay(length, hit, expected, observed_cache):
+    manager = observed_cache(enabled=False)
     tokens = list(range(length))
     warm(manager, tokens, hit, 1)
     config = scheduler(manager, prefill_chunk_alignment=256, prefix_cache_replay_before_hit=True,
@@ -171,6 +238,12 @@ def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
     batch = sched.schedule()
     assert incoming.cache_partition == expected
     assert batch.is_empty == (expected == 1)
+    if manager.dplb_dfx is not None:
+        placement, = [row for row in records(manager.dplb_dfx)
+                      if row["event"] == "placement_commit" and row["request_id"] == "new"]
+        assert placement["reason"] == "pd_prefill_prefer_hbm"
+        assert placement["ranked"][0] == placement["selected_group"] == expected
+        assert placement["groups"][1]["prefix_hit_tokens"] == hit
 
 
 @pytest.mark.parametrize("slots, expected", [(1, 0), (8, 1)])
@@ -541,4 +614,4 @@ def test_decode_reservations_spread_with_uneven_runnable_load():
 def test_local_scheduler_retains_original_policy():
     manager = cache()
     Scheduler(SchedulerConfig(), manager)
-    assert manager.dplb_partition_load is None
+    assert manager.dplb_role == "local" and manager.dplb_partition_load is None
