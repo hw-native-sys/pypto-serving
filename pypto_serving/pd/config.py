@@ -67,6 +67,7 @@ class Config:
     log_root: str = "serving_log/pd_disag"
     prefill_swa_2d: bool = False
     decode_prefix_balance: bool = False
+    prefill_inflight_limit: int | None = None
 
     @property
     def http_connections(self):
@@ -90,6 +91,9 @@ class Config:
             raise ValueError("node control endpoints must be unique")
         if type(self.capacity) is not int or self.capacity < 1:
             raise ValueError("capacity must be positive")
+        if self.prefill_inflight_limit is not None and (
+                type(self.prefill_inflight_limit) is not int or self.prefill_inflight_limit < 1):
+            raise ValueError("prefill_inflight_limit must be a positive integer")
         if type(self.prefill_waiting_window) is not int or self.prefill_waiting_window < 1:
             raise ValueError("prefill_waiting_window must be a positive integer")
         if type(self.reservation_retry_position) is not int or self.reservation_retry_position < 1:
@@ -113,7 +117,8 @@ class Config:
         logs = config.observability if config.observability is not None else {}
         if not isinstance(runtime, dict) or set(runtime) - {
                 "provider", "policy", "capacity", "handoff_timeout", "request_timeout", "run_id",
-                "prefill_waiting_window", "reservation_retry_position", "prefill_swa_2d", "decode_prefix_balance"}:
+                "prefill_waiting_window", "prefill_inflight_limit", "reservation_retry_position",
+                "prefill_swa_2d", "decode_prefix_balance"}:
             raise ValueError("invalid PD options")
         if not isinstance(logs, dict):
             raise ValueError("invalid observability options")

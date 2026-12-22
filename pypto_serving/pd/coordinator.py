@@ -51,8 +51,12 @@ class _RouterAtCapacity(RouterError):
     pass
 
 
+class _PrefillAtCapacity(Exception):
+    """Wait before binding either peer, without advancing Decode retry priority."""
+
+
 def _reservation_timeout():
-    return RouterError(503, "capacity_exhausted", "Timed out waiting for Decode reservation capacity")
+    return RouterError(503, "capacity_exhausted", "Timed out waiting for PD admission capacity")
 
 
 def _upstream_error(response, *, before_placement):
@@ -83,7 +87,8 @@ class PDCoordinator:
         self.pair_ids = tuple((p.node_id, config.decode[(i + offset) % len(config.decode)].node_id)
                               for offset in range(len(config.decode)) for i, p in enumerate(config.prefill))
         self.active = {}
-        self.reservations = ReservationQueue(config.capacity, config.reservation_retry_position)
+        self.reservations = ReservationQueue(config.capacity, config.reservation_retry_position,
+            can_start=self._prefill_ready if config.prefill_inflight_limit is not None else None)
         self.closing = False
 
     def _timeout(self, read, *, control=False):
@@ -93,8 +98,10 @@ class PDCoordinator:
         return httpx.Timeout(**{**values, "read": read})
 
     def _unready(self, name):
-        self.nodes.pop(name, None)
+        previous = self.nodes.pop(name, None)
         self.registry.set_ready(name, False)
+        if previous is not None and self.config.prefill_inflight_limit is not None:
+            self.reservations.wake_next()
         return False
 
     def _probe_read_timed_out(self, name):
@@ -154,6 +161,9 @@ class PDCoordinator:
             if not node.healthy:
                 return self._unready(spec.name)
             self.nodes[spec.name] = node
+            if self.reservations and self.config.prefill_inflight_limit is not None:
+                # HealthMonitor records readiness immediately after this probe returns.
+                asyncio.get_running_loop().call_soon(self.reservations.wake_next)
             return True
         except httpx.PoolTimeout:
             raise  # The shared HealthMonitor classifies local pool pressure.
@@ -177,20 +187,35 @@ class PDCoordinator:
     def pairs(self, model=None):
         return [pair for pair in self._candidates(model) if pair is not None]
 
+    def _available(self, candidates):
+        """Preserve RoundRobin indices and distinguish hard capacity from a full Prefill window."""
+        available = [pair if pair and all(self.registry.state(n.node_id).outstanding < self.config.capacity
+                                          for n in pair) else None for pair in candidates]
+        limit = self.config.prefill_inflight_limit
+        if limit is None or not any(available):
+            return available, False
+        available = [pair if pair and self.registry.state(pair[0].node_id).outstanding < limit
+                     else None for pair in available]
+        return available, not any(available)
+
+    def _prefill_ready(self, model):
+        # Health and hard capacity errors still belong to _admit.
+        _, blocked = self._available(self._candidates(model))
+        return not blocked
+
     def _admit(self, payload):
         """Select current immutable node snapshots and reserve counts without yielding."""
         if self.closing:
             raise RouterError(503, "router_closing", "Router is closing")
         model = payload.get("model")
-        if model is not None and not isinstance(model, str):
-            raise ValueError("model must be a string")
         candidates = self._candidates(model or None)
         if not any(candidates):
             if model and model not in self.models and len(self.discovered) == len(self.registry.states):
                 raise RouterError(404, "model_not_found", f"Unknown model: {model}")
             return None
-        available = [pair if pair and all(self.registry.state(n.node_id).outstanding < self.config.capacity
-                                          for n in pair) else None for pair in candidates]
+        available, blocked = self._available(candidates)
+        if blocked:
+            raise _PrefillAtCapacity
         if not any(available):
             raise _RouterAtCapacity(503, "capacity_exhausted", "All compatible P/D pairs are at capacity. Retry later.")
         pair, reason = self.policy.select(available)
@@ -294,9 +319,12 @@ class PDCoordinator:
         deadline = loop.time() + self.config.request_timeout
         queue = self.reservations
         waiter = None
+        model = payload.get("model")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string")
         try:
             if queue:
-                waiter = ReservationWaiter()
+                waiter = ReservationWaiter(model=model or None)
                 queue.put(waiter)
             while True:
                 if waiter is not None:
@@ -305,11 +333,15 @@ class PDCoordinator:
                 generation = queue.generation
                 try:
                     return await self._attempt(request, path, owner, payload, session_id, waiter, deadline)
+                except _PrefillAtCapacity:
+                    if waiter is None:
+                        waiter = ReservationWaiter(model=model or None)
+                    queue.put(waiter)
                 except _DecodeAtCapacity:
                     if loop.time() >= deadline:
                         raise _reservation_timeout() from None
                     if waiter is None:
-                        waiter = ReservationWaiter()
+                        waiter = ReservationWaiter(model=model or None)
                     queue.put(waiter, generation=generation, rejected=True)
                 except _RouterAtCapacity:
                     if waiter is None or not waiter.position:
@@ -418,8 +450,16 @@ class PDCoordinator:
             release()
             if finished:
                 self.reservations.released()
+            elif self.config.prefill_inflight_limit is not None:
+                self.reservations.wake_next()
             record(logger, "http.retire", request=binding.request, finished=finished,
                    status=response.status_code if response is not None else "unknown")
+
+        def release_prefill(_):
+            release(endpoints[0].name)
+            # Opening a Prefill slot does not mean a failed D reservation can retry.
+            if self.config.prefill_inflight_limit is not None:
+                self.reservations.wake_next()
 
         retirement = Retirement(self.active, owner, release_all, before_close)
 
@@ -443,7 +483,7 @@ class PDCoordinator:
                            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
-            p_task.add_done_callback(lambda _: release(endpoints[0].name))
+            p_task.add_done_callback(release_prefill)
             d_task = asyncio.create_task(send(self.client, self.registry, endpoints[1], path,
                 json=payload, headers=headers(p), timeout=self._timeout(self.config.request_timeout)))
             # JSON headers follow generation; SSE headers only acknowledge setup.

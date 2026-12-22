@@ -369,6 +369,15 @@ later request per round and reduces the head's remaining lookahead by one.
 When the head leaves the queue, the lookahead resets. Set the window to 1 to
 assign new Prefill requests in queue order.
 
+`pd.prefill_inflight_limit` is an optional positive integer per Prefill node
+in one Router. For example, set it to 32 to limit how many requests can wait
+for Decode placement, queue on that Prefill node or be handed off at once.
+When all eligible Prefill windows are full, requests wait in the existing
+bounded admission queue before either node is bound. The Prefill HTTP task
+returns its slot when it ends. Decode retains its own slot through generation,
+and the nodes still require native completion before releasing memory.
+Omit this setting to use only the existing per-node `pd.capacity` limit.
+
 For V4.1 A3, `pd.prefill_swa_2d` batches the layers of a sliding-window
 snapshot into strided copies. `pd.decode_prefix_balance` lets Decode trade
 at most one chunk of prefix reuse for a less loaded partition at admission.

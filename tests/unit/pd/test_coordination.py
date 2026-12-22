@@ -133,7 +133,7 @@ def test_default_pd_client_reaches_nodes_despite_ambient_proxy(monkeypatch):
 def test_decode_retry_retires_the_attempt_before_requeue(outcome):
     async def run():
         cfg = config()
-        cfg.pd_options["reservation_retry_position"] = 1
+        cfg.pd_options.update(reservation_retry_position=1, capacity=4, prefill_inflight_limit=1)
         peers = Peers(cfg)
         peers.errors = {name: httpx.Response(503, json={"code": "capacity_exhausted", "stage": DECODE_RESERVATION})
                         for name in peers.nodes}
@@ -319,6 +319,57 @@ def test_sse_error_keeps_stream_boundary(prefill_error):
                 assert errors[0]["source"] == "upstream"
             else:
                 assert errors[0] == {"message": "decode failed"}
+            assert_idle(router)
+    asyncio.run(run())
+
+
+def test_prefill_window_waits_before_binding_and_reopens_while_decode_streams():
+    async def run():
+        cfg = config()
+        cfg.pd_options.update(capacity=4, prefill_inflight_limit=1, handoff_timeout=1)
+        peers = Peers(cfg)
+        peers.p_hold = asyncio.Event()
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            queue = router.proxy.reservations
+            path = "/v1/completions"
+            active = await asyncio.create_task(router.proxy.forward(request({"stream": True}), path))
+            assert "answer" in await anext(active.body_iterator)
+            disconnect = asyncio.Event()
+            first = asyncio.create_task(router.proxy.forward(request({}, disconnect), path))
+            second = asyncio.create_task(router.proxy.forward(request({}), path))
+            while len(queue.pending) < 2 and not any(t.done() for t in (first, second)):
+                await asyncio.sleep(0)
+            assert len(queue.pending) == 2 and len(peers.requests) == 2
+            assert [s.outstanding for s in router.registry.states] == [1, 1]
+            disconnect.set()
+            assert (await first).status_code == 499 and len(queue.pending) == 1
+            assert not second.done() and len(peers.requests) == 2
+            peers.p_hold.set()
+            assert (await second).status_code == 200 and len(peers.requests) == 4
+            assert not queue and [s.outstanding for s in router.registry.states] == [0, 1]
+            assert "[DONE]" in "".join([part async for part in active.body_iterator])
+            assert_idle(router)
+    asyncio.run(run())
+
+
+def test_prefill_window_is_per_peer_and_rechecks_health_before_binding():
+    async def run():
+        cfg = config(p=2)
+        cfg.pd_options.update(capacity=4, prefill_inflight_limit=1)
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            release = router.registry.acquire("p0")
+            router.proxy._unready("p1")
+            task = asyncio.create_task(router.proxy.forward(request({}), "/v1/completions"))
+            while not router.proxy.reservations.pending and not task.done():
+                await asyncio.sleep(0)
+            assert not peers.requests
+            await router.health.probe_once()
+            assert (await task).status_code == 200
+            assert {r.url.host for r in peers.requests} == {"p1", "d0"}
+            release()
             assert_idle(router)
     asyncio.run(run())
 

@@ -91,11 +91,12 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
-            scheduling = dict(binding_limit=16, prefer_hbm=True)
+            scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
         logging.getLogger(__name__).info(
-            "[a3-prefill] binding_limit=%d prefer_hbm=%s aligned_replay=True",
+            "[a3-prefill] binding_limit=%d prefer_hbm=%s aligned_replay=True short_turns=%s",
             scheduling.get("binding_limit", engine_config.max_num_running_reqs),
             scheduling.get("prefer_hbm", False),
+            scheduling.get("short_turns", False),
         )
         return scheduling, dict(aligned_replay=True)
 

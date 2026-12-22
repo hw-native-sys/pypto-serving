@@ -94,7 +94,8 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
     engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
     settings = select_adapter(cfg.executor_cls).prefill_options
     with caplog.at_level("INFO"):
-        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), dict(aligned_replay=True))
+        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True),
+                                    dict(aligned_replay=True))
     assert "binding_limit=16 prefer_hbm=True aligned_replay=True" in caplog.text
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
