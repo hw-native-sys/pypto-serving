@@ -379,7 +379,7 @@ def test_async_shared_restore_cancel_and_unknown(outcome):
 
 
 @pytest.mark.parametrize('cancelled', [False, True])
-@pytest.mark.parametrize('v41', [False, True], ids=['v4', 'v41'])
+@pytest.mark.parametrize('v41', [None, 'a5', 'a3'], ids=['v4', 'v41', 'v41-a3'])
 def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
     from pypto_serving.pd.adapter import DeepSeekDSpark
     from pypto_serving.pd.protocol import Binding, Continuation, RequestCancelled
@@ -392,9 +392,19 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
             from pypto_serving.serving.memory.kv_cache import KvCacheManager
             from tests.unit.pd.test_v41_handoff import geometry
 
-            adapter, history = V41Adapter(), ("c2a", "c1a")
             cache, backend = KvCacheManager(enable_prefix_cache=True), Backend()
-            cache.init_groups(geometry(2)[0], max_batch_size=8, primary_num_blocks=6)
+            history = ("c2a", "c1a")
+            if v41 == 'a3':
+                from pypto_serving.model.deepseek_v41_a3.pd_adapter import DeepSeekV41A3
+                from pypto_serving.model.deepseek_v41_a3.serving_config import configure
+                from tests.unit.model.deepseek_v41_a3.test_a3_runner import _options
+
+                adapter = DeepSeekV41A3()
+                config = configure(_options(pd_role="decode", dp=16, tp=1, enable_prefix_caching=True))
+                cache.init_groups(config.runtime.kv_cache_groups, max_batch_size=16)
+            else:
+                adapter = V41Adapter()
+                cache.init_groups(geometry(2)[0], max_batch_size=8, primary_num_blocks=6)
             cache.tiering = tier = TieredCache(cache, backend, 1 << 20)
             warm_history(cache, tokens, 512, group_names=history)
             tier.progress()  # Submit the STOREs, then retire their completed copies.
@@ -413,6 +423,9 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
         async def worker(operation, payload):
             calls.append(operation)
             assert not tier.pending
+            if v41 == 'a3' and operation == 'reserve_state':
+                assert set(payload["tail_blocks"]) == {"window", "c2a", "c1a"}
+                return {"state": 0, "draft_kv": 0}
             return {'compressor': 0} if v41 else {'bootstrap': 0}
         node.worker = worker
         entry = node.register_http(Binding.create(source, destination, {}), {})

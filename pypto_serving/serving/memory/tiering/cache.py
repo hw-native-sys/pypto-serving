@@ -64,6 +64,7 @@ class PendingPrefix:
 class TieredCache:
     def __init__(self, cache, backend, capacity, *, trace=None, notify=None):
         self.cache, self.backend = cache, backend
+        self.fanout = getattr(backend, "fanout", 1)
         self.trace = trace
         self.tier = CacheTier(capacity, backend, cache.release_group_block_snapshot, trace=trace, notify=notify)
         self.archive = None
@@ -86,6 +87,7 @@ class TieredCache:
 
     async def restore(
         self, request, hashes, tokens, *, maximum, groups=None, partitions=None, cancelled=lambda: False,
+        placement_score=None,
     ) -> int | None:
         try:
             while True:
@@ -93,7 +95,7 @@ class TieredCache:
                     raise RestoreCancelled("request cancelled during cache restore")
                 ready, destination = self.prepare(
                     request, hashes, tokens, maximum=maximum, groups=groups, partitions=partitions,
-                    allocation_tokens=tokens if self.cache.enable_dplb else None)
+                    allocation_tokens=tokens if self.cache.enable_dplb else None, placement_score=placement_score)
                 if ready:
                     return destination
                 pending = self.pending[request]
@@ -154,7 +156,7 @@ class TieredCache:
             if load is None or load.ready:
                 continue
             try:
-                self.tier.completed(load.future, load.page.size)
+                self.tier.completed(load.future, load.page.size * self.fanout)
             except FileReadError:
                 # The reader stopped before H2D. Any intact HBM prefix remains usable.
                 load.failed = True
@@ -169,14 +171,14 @@ class TieredCache:
                 published_pages += 1
             if not load.failed:
                 self.tier.counters["loads"] += 1
-                self.tier.counters["loaded_bytes"] += load.page.size
+                self.tier.counters["loaded_bytes"] += load.page.size * self.fanout
             if isinstance(load.page, Page):
                 self.tier.release((load.page,))
             load.ready = True
             if self.trace is not None:
                 reaped_pages += 1
                 if not load.failed:
-                    reaped_bytes += load.page.size
+                    reaped_bytes += load.page.size * self.fanout
                 requests.update(load.waiters)
             for request in load.waiters:
                 pending = self.pending[request]
@@ -262,7 +264,7 @@ class TieredCache:
         return remaining
 
     def _select(self, hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None):
+                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None, placement_score=None):
         pressure = Counter(self.cache._group_request_partitions.values())
         pressure.update(value.partition for value in self.pending.values())
         allocation_tokens = token_count if self.cache.enable_dplb else None
@@ -298,7 +300,7 @@ class TieredCache:
             allocation_tokens=allocation_tokens, prefill_target=prefill_target,
             page_needs_block=self._page_needs_block,
             probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
-            candidate_filter=candidate_filter,
+            candidate_filter=candidate_filter, placement_score=placement_score,
         )
 
     def _page_needs_block(self, partition, page):
@@ -306,7 +308,7 @@ class TieredCache:
 
     def prepare(self, request, hashes, tokens, *, maximum, groups=None, partition=None,
                 partitions=None, allocation_tokens=None, prefill_target=None,
-                probe_slot_blocked_prefixes=False, candidate_filter=None) -> tuple[bool, int | None]:
+                probe_slot_blocked_prefixes=False, candidate_filter=None, placement_score=None) -> tuple[bool, int | None]:
         """Report readiness and the partition of a completed restore, if any."""
         started_ns = time.monotonic_ns() if self.trace is not None else 0
         if self.tier.error:
@@ -322,7 +324,7 @@ class TieredCache:
                                   token_count=tokens if partitions is not None else allocation_tokens,
                                   prefill_target=prefill_target,
                                   probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
-                                  candidate_filter=candidate_filter)
+                                  candidate_filter=candidate_filter, placement_score=placement_score)
         return self.start_restore(
             request, hashes, tokens, match, started_ns=started_ns,
             headroom=int(partitions is None and prefill_target is None and allocation_tokens is None),
@@ -344,7 +346,7 @@ class TieredCache:
     def match_prefix(self, hashes, maximum, *, groups=None, partition=None, score=True,
                      partitions=None, token_count=None, checkpoint_boundaries=None,
                      load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False,
-                     candidate_filter=None):
+                     candidate_filter=None, placement_score=None):
         """Read a candidate, reusing DDR boundaries only within the same selection pass."""
         if maximum <= 0 or not self.has_offloaded_pages:
             return {}, 0, None
@@ -352,7 +354,8 @@ class TieredCache:
                       if checkpoint_boundaries is None else checkpoint_boundaries)
         if score:
             return self._select(hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter)
+                                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter,
+                                placement_score)
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, shared_checkpoint_boundaries=boundaries, partitions=partitions,
@@ -461,7 +464,7 @@ class TieredCache:
                 self.trace.emit("restore_start", request_id=request, prompt_tokens=tokens,
                     prefix_tokens=boundary, partition=selected, pages=len(missing),
                     new_pages=len(fresh), groups=counts,
-                    restore_bytes=sum(page.size for page in missing.values()),
+                    restore_bytes=sum(page.size for page in missing.values()) * self.fanout,
                     ssd_pages=sum(isinstance(self.loads[key].page, FilePage) for key in missing),
                     shared_with=sorted(shared_with), prepare_ns=time.monotonic_ns()-started_ns)
             logger.info("kv_offload_restore request_id=%s prefix_tokens=%d partition=%d pages=%d",

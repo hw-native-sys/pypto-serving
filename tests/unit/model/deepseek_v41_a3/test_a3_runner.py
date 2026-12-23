@@ -2663,6 +2663,7 @@ def _make_stub_a3_runner(**overrides):
         "_in_flight_decode": {},
         "_timing": None,
         "extension": None,
+        "cache_offload": None,
     }
     defaults.update(overrides)
     for key, val in defaults.items():

@@ -258,12 +258,15 @@ class Service:
             if requirements is None:
                 entry.prefix = self.adapter.prefix_spec(entry.continuation.tokens, self.cache)
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
+            score = (getattr(self.adapter, "decode_score", None)
+                     if getattr(self.config, "decode_prefix_balance", False) else None)
             restored_partition = None
             if self.cache.tiering is not None:
                 try:
                     restored_partition = await self.cache.tiering.restore(
                         request, requirements["prefix_block_hashes"], prompt_tokens, maximum=prompt_tokens,
                         groups=requirements["shareable_group_names"], partitions=partitions,
+                        placement_score=score(self.cache, self.requests, self.core.config) if score else None,
                         cancelled=lambda: entry.cancelled or not self.is_ready())
                 except RestoreCancelled as exc:
                     if not entry.cancelled and not self.is_ready():
@@ -280,10 +283,8 @@ class Service:
                 if restored_partition is not None and restored_partition not in partitions:
                     excluded.add(restored_partition)
                     continue
-            if getattr(self.config, "decode_prefix_balance", False):
-                score = getattr(self.adapter, "decode_score", None)
-                if score is not None:
-                    requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
+            if score is not None:
+                requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
                 reservation = self.cache.reserve_group_cache(
                     request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)

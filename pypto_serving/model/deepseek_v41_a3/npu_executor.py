@@ -118,6 +118,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         pypto_build_dir: str | None = None,
         execution_role: str = "mixed",
         runner_extension_factory=None,
+        cache_offload_factory=None,
         num_speculative_tokens: int = 0,
         capture_prefill_tail: bool = False,
         engram_storage: str = "host",
@@ -147,6 +148,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self.engram_storage = engram_storage
         self.requires_prefill_prefix_tokens = execution_role in ("prefill", "mixed") and prefill_prefix_cache
         self._extension_factory = runner_extension_factory
+        self._offload_factory = cache_offload_factory
         self.device_ids = tuple(device_ids)
         self.pypto_build_dir = pypto_build_dir
         self.tp_size = tp_size
@@ -155,6 +157,8 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self._runners: dict[str, A3ModelRunner] = {}
 
     def register_model(self, model_id: str, record) -> int:
+        if self._offload_factory is not None and self._runners:
+            raise ValueError("DDR offload requires a single A3 runner")
         if model_id in self._runners:
             raise ValueError("model already registered")
         runtime = record.runtime
@@ -176,13 +180,17 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             ring_task_window=runtime.ring_task_window,
         )
         self._runners[model_id] = runner
+        if self._offload_factory is not None:
+            runner.cache_offload = self._offload_factory(runner=runner)
         if self._extension_factory is not None:
             runner.extension = self._extension_factory(runner=runner)
             runner.extension.worker_ready()
         return self.cache_group_sizes(model_id)["window"]
 
     def runtime_extensions(self):
-        return tuple(r.extension for r in self._runners.values() if r.extension is not None)
+        # PD delegates the single model-ready notification to the local tier.
+        return tuple(ext for r in self._runners.values()
+                     if (ext := r.extension or r.cache_offload) is not None)
 
     @property
     def supports_device_embedding(self) -> bool:

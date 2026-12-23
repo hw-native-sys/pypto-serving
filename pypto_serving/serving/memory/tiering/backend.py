@@ -136,6 +136,9 @@ class SimplerBackend:
     def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None, restore_windows=False):
         self.owners, self.geometry = owners, geometry
         self.tp = geometry["tp"]
+        # Replicated pages have one DDR extent but still need every TP destination.
+        self.fanout = self.tp if geometry.get("replicated") else 1
+        self.copies = self.tp // self.fanout
         self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
         self.largest_page = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < self.largest_page:
@@ -181,12 +184,12 @@ class SimplerBackend:
 
     def size(self, source):
         group, _, _ = source
-        return self.tp * sum(layers * page_bytes
-                             for _, layers, _, page_bytes, _ in self.geometry["groups"][group])
+        return self.copies * sum(layers * page_bytes
+                                 for _, layers, _, page_bytes, _ in self.geometry["groups"][group])
 
     def footprint(self, source):
-        size = self.size(source) // self.tp
-        return self.tp * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
+        size = self.size(source) // self.copies
+        return self.copies * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
 
     def plan(self, source):
         group, partition, page = source
@@ -207,7 +210,7 @@ class SimplerBackend:
         with self.lock:
             if self.closing:
                 raise RuntimeError("cache backend is closing")
-            extents = self.extents.reserve(handle, len(ranks), size)
+            extents = self.extents.reserve(handle, self.copies, size)
             if extents is None:
                 return False
             self.records[handle] = Storage(source[0], size, extents)
@@ -280,7 +283,7 @@ class SimplerBackend:
         future.set_result(None)
         return future
 
-    def _finish(self, jobs, calls, dispatched, batch_id):
+    def _finish(self, jobs, ranks, calls, dispatched, batch_id):
         try:
             replies = [call.result() for call in calls]
             for reply in replies:
@@ -295,11 +298,11 @@ class SimplerBackend:
                 with self.lock:
                     job.storage.active -= 1
                     job.storage.complete = True
-                job.future.set_result(dict(bytes=self.tp * job.storage.size,
+                job.future.set_result(dict(bytes=len(ranks) * job.storage.size,
                                            stopped=True, native_completed=True))
             logger.debug("kv_offload_batch direction=%s pages=%d owners=%d bytes=%d rpc_ms=%.3f",
                          jobs[0].operation, len(jobs), len(replies),
-                         self.tp * sum(job.storage.size for job in jobs),
+                         len(ranks) * sum(job.storage.size for job in jobs),
                          (time.monotonic_ns() - dispatched) / 1e6)
         except BaseException as error:
             # An uncertain batch retains all ranges and the caller's HBM pins.
@@ -336,7 +339,7 @@ class SimplerBackend:
                     queue_ns=sum(dispatched-job.enqueued for job in jobs),
                     queue_max_ns=max(dispatched-job.enqueued for job in jobs),
                     rpc_start_ns=dispatched, rpc_end_ns=ended)
-                for rank, reply in zip(jobs[0].ranks, replies):
+                for rank, reply in zip(ranks, replies):
                     self.trace.emit("batch", **common, partition=rank // self.tp, owner=rank,
                         prepare_start_ns=reply["prepare_start_ns"], prepare_end_ns=reply["prepare_end_ns"],
                         native_start_ns=reply["started_ns"], submitted_ns=reply["submitted_ns"],
@@ -345,16 +348,29 @@ class SimplerBackend:
                 self.trace.emit("diagnostic_failed", batch_id=batch_id, reason="batch_metadata")
                 logger.warning("DDR batch diagnostics unavailable; native result is unchanged", exc_info=True)
 
+    def _dispatch(self, executor, jobs, ranks, direction):
+        dispatched = time.monotonic_ns()
+        calls = []
+        for lane, rank in enumerate(ranks):
+            index = lane if self.copies > 1 else 0
+            payload = tuple((job.handle, *job.storage.extents[index], job.spans) for job in jobs)
+            call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
+            call.add_done_callback(lambda _: self.wake.set())
+            calls.append(call)
+        return jobs, ranks, calls, dispatched, next(self.batch_ids)
+
     def _run(self):
         pending = [dict(store=deque(), load=deque()) for _ in range(len(self.owners) // self.tp)]
         previous_direction = {}
+        next_writer = [0] * len(pending)
         active = {}
         with ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="cache-owner-rpc") as executor:
             while True:
                 self.wake.clear()
-                for partition, (jobs, calls, dispatched, batch_id) in tuple(active.items()):
-                    if all(call.done() for call in calls):
-                        self._finish(jobs, calls, dispatched, batch_id)
+                for partition, batches in tuple(active.items()):
+                    if all(call.done() for _, _, calls, _, _ in batches for call in calls):
+                        for batch in batches:
+                            self._finish(*batch)
                         del active[partition]
                 while True:
                     try:
@@ -390,14 +406,17 @@ class SimplerBackend:
                         descriptors += count
                     if not jobs:
                         continue
-                    dispatched = time.monotonic_ns()
-                    calls = []
-                    for copy_index, rank in enumerate(jobs[0].ranks):
-                        payload = tuple((job.handle, *job.storage.extents[copy_index], job.spans) for job in jobs)
-                        call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
-                        call.add_done_callback(lambda _: self.wake.set())
-                        calls.append(call)
-                    active[partition] = jobs, calls, dispatched, next(self.batch_ids)
+                    ranks = jobs[0].ranks
+                    if direction == "store" and self.fanout > 1:
+                        # Stripe whole pages, never have two ranks write the same extent.
+                        first = next_writer[partition]
+                        active[partition] = [
+                            self._dispatch(executor, jobs[i::self.tp], (ranks[(first + i) % self.tp],), direction)
+                            for i in range(min(self.tp, len(jobs)))
+                        ]
+                        next_writer[partition] = (first + len(jobs)) % self.tp
+                    else:
+                        active[partition] = [self._dispatch(executor, jobs, ranks, direction)]
                     previous_direction[partition] = direction
                 if self.closing and not active and self.queue.empty() and all(not any(q.values()) for q in pending):
                     try:

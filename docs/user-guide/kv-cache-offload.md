@@ -2,11 +2,11 @@
 
 DeepSeek V4 DSpark can retain immutable prefix-cache pages and their matching
 compression state in host DDR in ordinary serving and PD. DeepSeek V4.1 Flash on
-A5 supports DDR offload in both modes for complete C1A and C2A history pages,
+A3 and A5 supports DDR offload in both modes for complete C1A and C2A history pages,
 including KV, index and scale. Prefill replays from up to 128 tokens before the
 hit boundary to rebuild the sliding-window cache and compressor state. In PD,
 Decode restores reusable history from its own DDR pool and receives
-request-local state over Fabric.
+request-local state over the PD transport.
 Offload is disabled by default.
 The DDR pool lasts for the lifetime of the model process.
 
@@ -39,6 +39,22 @@ A C++17 compiler (`CXX`, default `g++`) and CANN headers under `ASCEND_HOME_PATH
 are required when offload is enabled. A small temporary copy helper is built
 before owners start and removed after they retire; disabled offload does not build it.
 
+## V4.1 Flash on A3
+
+Only complete history pages enter the pool. A reusable 256-token prefix
+needs two C1A pages and one C2A page, including both KV and Indexer K
+with their scales. The full DDR budget is available for these pages.
+No SWA checkpoints are needed. Prefill rebuilds the private window from
+the last 128 tokens of the hit, using the same approximate replay and
+shared-page write protection as an HBM hit. The final PD handoff still
+delivers the active window, compressor state and any K5 draft data.
+
+For replicated TP4 history each page has one writer and one DDR copy.
+Restoring that page requires all four readers to finish before publication.
+With 4 KiB system pages an 8192-token prefix occupies 7.875 MiB and a full
+TP4 restore copies 30.3125 MiB. TP2 uses separate copies per lane.
+Pending transfers keep their pages pinned until completion is confirmed.
+
 ## Local SSD tier for A5 V4.1
 
 V4.1 Flash serving on A5 with TP1 can extend its prefix cache to local SSD in
@@ -70,10 +86,11 @@ the missing history into Decode's HBM and hands off the final request state.
 ## Sizing a retention target
 
 For each **unique** page in the union of the desired recovery sets, charge
-`TP * ceil(component_bytes_per_owner / system_page_size) * system_page_size`.
+`copies * ceil(component_bytes_per_owner / system_page_size) * system_page_size`.
+Use one copy for replicated A3 V4.1 TP4 history, otherwise use TP.
 Sum every component in the group before rounding: `idx` includes KV and scale.
 Within one instance, overlapping checkpoints and matching prefixes across DP
-partitions count their common DDR pages once. Each TP lane is charged separately.
+partitions count their common DDR pages once.
 Full-history KV is a union, not one full-history copy per checkpoint. Rolling KV
 and state require the union of each retained checkpoint's complete windows.
 

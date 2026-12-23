@@ -890,6 +890,7 @@ class A3ModelRunner:
         self._prefill_engram_last_counts = torch.zeros((self.ep_size,), dtype=torch.int32)
         self._timing = A3StepTimingTracker(role=execution_role)
         self.extension = None
+        self.cache_offload = None
 
     def _alloc_prefill_host_slot(self) -> dict[str, torch.Tensor]:
         ranks = self.ep_size
@@ -3597,7 +3598,12 @@ class A3ModelRunner:
         timing = getattr(self, "_timing", None)
         if timing is not None:
             _run_cleanup(timing.close)
-        if getattr(self, "extension", None) is not None:
+        if getattr(self, "cache_offload", None) is not None:
+            # Both consumers must stop accessing the allocation before its owner can close.
+            self.cache_offload.close()
+            if self.extension is not None:
+                self.extension.transfer.close()
+        elif getattr(self, "extension", None) is not None:
             _run_cleanup(self.extension.transfer.close)
         engram_domain = getattr(self, "_engram_domain", None)
         if engram_domain is not None:

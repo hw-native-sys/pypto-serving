@@ -32,6 +32,13 @@ PREFILL_TAIL_PAGES = 5
 DRAFT_LAYERS = 3
 DRAFT_CACHE_ROWS = 3 * BLOCK_SIZE
 
+HISTORY_FIELDS = (
+    ("payload", "compressed_cache"),
+    ("scale", "compressed_scales"),
+    ("index", "index_cache"),
+    ("index_scale", "index_scales"),
+)
+
 DECODE_CACHE_NAMES = {
     "window_cache": "window_cache_pool",
     "window_scales": "window_cache_scale_pool",
@@ -250,12 +257,7 @@ class A3CachePools:
         if self.layout.include_draft_cache:
             _direct("draft_kv", "draft_cache")
 
-        for suffix, tensor_name in (
-            ("payload", "compressed_cache"),
-            ("scale", "compressed_scales"),
-            ("index", "index_cache"),
-            ("index_scale", "index_scales"),
-        ):
+        for suffix, tensor_name in HISTORY_FIELDS:
             shape, dtype = specs[tensor_name]
             elem_bytes = torch.empty((), dtype=dtype).element_size()
             source_bytes = prod(shape[1:]) * elem_bytes

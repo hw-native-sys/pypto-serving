@@ -38,8 +38,9 @@ class Session:
     def __init__(self, core):
         self.core = core
         config = core.config
-        self.is_v41 = config.executor_cls == "PyptoDeepSeekV41Executor"
-        if (config.executor_cls not in ("PyptoDeepSeekV4DSparkExecutor", "PyptoDeepSeekV41Executor")
+        self.a3 = config.executor_cls == "PyptoDeepSeekV41A3Executor"
+        self.is_v41 = self.a3 or config.executor_cls == "PyptoDeepSeekV41Executor"
+        if ((not self.is_v41 and config.executor_cls != "PyptoDeepSeekV4DSparkExecutor")
                 or config.runtime_config.kv_offload_backend != "simpler"
                 or not config.enable_prefix_cache):
             raise ValueError("DDR offload requires V4 DSpark or V4.1 prefix caching and the simpler backend")
@@ -80,7 +81,10 @@ class Session:
     def configure(self, config):
         kwargs = dict(config.executor_kwargs)
         options = dict(endpoints=self.owners, metadata=self.metadata, pool=self.pool_wire)
-        if self.is_v41:
+        if self.a3:
+            from pypto_serving.model.deepseek_v41_a3.cache_offload import A3CacheOffload
+            kwargs["cache_offload_factory"] = partial(A3CacheOffload, **options)
+        elif self.is_v41:
             from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
             kwargs["cache_offload_factory"] = partial(V41CacheOffload, **options)
         else:
@@ -101,6 +105,7 @@ class Session:
         manager = self.core.kv_cache_manager
         expected = {group.name for group in self.offload_groups} if self.is_v41 else set(manager.group_names)
         if (geometry["ranks"] != len(self.owners) or geometry["tp"] <= 0
+                or (self.a3 and geometry["tp"] != self.core.config.executor_kwargs["tp_size"])
                 or manager.group_partition_count * geometry["tp"] != len(self.owners)
                 or set(geometry["groups"]) != expected):
             raise RuntimeError("offload worker/cache-manager geometry mismatch")
@@ -123,7 +128,7 @@ class Session:
         backend.set_notify(self._notify)
         manager.tiering = self.cache
         if self.trace is not None:
-            self.trace.emit("ready", capacity_bytes=self.pool.nbytes, ranks=geometry["ranks"],
+            self.trace.emit("ready", capacity_bytes=self.pool.nbytes, ranks=geometry["ranks"], fanout=backend.fanout,
                             tp=geometry["tp"], groups=geometry["groups"])
             self.trace.snapshot(self.cache, force=True)
         logger.info("kv_offload_ready backend=simpler capacity_bytes=%d ssd_bytes=%d ranks=%d tp=%d",

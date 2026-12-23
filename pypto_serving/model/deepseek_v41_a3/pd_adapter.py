@@ -20,7 +20,7 @@ from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
-from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, REPLAY_TOKENS
+from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, HISTORY_FIELDS, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
 
@@ -33,12 +33,7 @@ POOLS = {
     **{
         f"{group}_{suffix}": (group, tensor)
         for group in ("c2a", "c1a")
-        for suffix, tensor in (
-            ("payload", "compressed_cache"),
-            ("scale", "compressed_scales"),
-            ("index", "index_cache"),
-            ("index_scale", "index_scales"),
-        )
+        for suffix, tensor in HISTORY_FIELDS
     },
     "state": ("state", "state_cache"),
 }
@@ -90,7 +85,7 @@ class DeepSeekV41A3(MooncakeAdapter):
     def decode_score(cache, requests, config):
         if (
             cache.group_partition_count == 16 and config.max_num_running_reqs == 64
-            and cache.enable_prefix_cache and not cache.enable_dplb and cache.tiering is None
+            and cache.enable_prefix_cache and not cache.enable_dplb
             and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
         ):
             return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS)
@@ -197,6 +192,9 @@ class A3Extension:
     def worker_ready(self):
         self.transfer.worker_ready()
         self.worker()._w._ensure_comm_base()
+
+    def model_ready(self):
+        self.runner.cache_offload.model_ready()
 
     def geometry(self):
         return self.runner.cache_pools.pd_geometry
