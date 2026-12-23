@@ -44,13 +44,33 @@ jobs:
           build-namespace: pypto-serving-qwen35
           pip-cache-name: pip-pypto-serving-qwen35
 
-      - name: Run Qwen3.5-0.8B packed prefill and decode accuracy test
+      - name: Download Qwen3.5-0.8B weights
+        working-directory: qwen35-checkout
         shell: bash
         run: |
-          cd "$GITHUB_WORKSPACE/qwen35-checkout"
           source activate.sh
+
+          MODEL_DIR="${CI_CACHE_ROOT}/models/Qwen3.5-0.8B"
+
+          uv tool run --from huggingface_hub hf download \
+            Qwen/Qwen3.5-0.8B \
+            --local-dir "$MODEL_DIR"
+
+          echo "PYPTO_QWEN35_MODEL_DIR=$MODEL_DIR" >> "$GITHUB_ENV"
+
+      - name: Run Qwen3.5-0.8B packed prefill and decode accuracy test
+        working-directory: qwen35-checkout
+        shell: bash
+        run: |
+          source activate.sh
+          checkpoint="$PYPTO_QWEN35_MODEL_DIR"
+          if [[ ! -f "$checkpoint/config.json" || ! -f "$checkpoint/tokenizer.json" ||
+                ( ! -f "$checkpoint/model.safetensors" && ! -f "$checkpoint/model.safetensors.index.json" ) ]]; then
+            echo "::error::Incomplete Qwen3.5-0.8B checkpoint at $checkpoint."
+            exit 1
+          fi
           printf -v checkout '%q' "$PWD"
-          printf -v model '%q' "$PYPTO_QWEN35_MODEL_DIR"
+          printf -v model '%q' "$checkpoint"
           run_cmd="cd $checkout && source activate.sh"
           run_cmd+=' && DEVICE_ID=$TASK_DEVICE PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"'
           run_cmd+=' PYPTO_LIB_ROOT="$PWD/pypto-lib" OMP_NUM_THREADS=8'

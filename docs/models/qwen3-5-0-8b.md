@@ -49,3 +49,7 @@ the serving repository root with the variables above.
 ```bash
 python -m pytest -q -s tests/test_qwen35_accuracy.py
 ```
+
+The accuracy workflow downloads `Qwen/Qwen3.5-0.8B` from Hugging Face into
+`${CI_CACHE_ROOT}/models/Qwen3.5-0.8B` and sets `PYPTO_QWEN35_MODEL_DIR` to
+that directory for the test.
