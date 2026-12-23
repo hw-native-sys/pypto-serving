@@ -63,11 +63,13 @@ def decode_prefix_score(cache, requests, chunk):
     loads = _decode_loads(cache, requests)
     first = cache._next_group_partition
 
-    def rank(partition, hit):
+    def rank(partition, hit, restore_bytes=0):
         imminent, active_tokens, assigned, tokens = loads[partition]
         # Count both reserved slots and their progress. Bound the price of
         # escaping congestion so a long local prefix still wins.
         penalty = min(1, max(0, assigned + imminent - 2)) * chunk
-        return penalty - hit, assigned, imminent, active_tokens, tokens, (partition - first) % len(loads)
+        # Preserve load balance before preferring already resident history.
+        return (penalty - hit, assigned, imminent, restore_bytes, active_tokens, tokens,
+                (partition - first) % len(loads))
 
     return rank

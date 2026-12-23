@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """A3 shared history, bounded replay, and completion boundaries."""
 
+import asyncio
 from collections import Counter
 from concurrent.futures import wait
 from queue import Queue
@@ -15,13 +16,20 @@ from threading import Event
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 
 from pypto_serving.model.deepseek_v41_a3.cache_offload import A3CacheOffload, history_regions
 from pypto_serving.model.deepseek_v41_a3.cache_pools import A3CacheLayout
 from pypto_serving.model.deepseek_v41_a3.pd_adapter import _history_score
 from pypto_serving.model.deepseek_v41_a3.serving_config import configure
+from pypto_serving.pd.adapter import select_adapter
+from pypto_serving.pd.integration import Chunk
+from pypto_serving.pd.load_balancing import decode_prefix_score
+from pypto_serving.pd.planner import plan_chunk
+from pypto_serving.pd.protocol import Binding, Completion, Continuation, Node, RequestCancelled, Topology
 from pypto_serving.pd.scheduler import PrefillScheduler
+from pypto_serving.pd.service import Service
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.memory.tiering.backend import SimplerBackend
 from pypto_serving.serving.memory.tiering.cache import TieredCache
@@ -184,3 +192,175 @@ def test_prefill_compares_load_and_busy_time_for_the_same_prefix(work, queued, e
     tier.progress()
     sched.abort_request("resume")
     assert not tier.loads and not tier.pending and "resume" not in cache._group_request_partitions
+
+
+def _receiver(draft, *, retry=False):
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    cache = KvCacheManager(enable_prefix_cache=True)
+    groups = configure(_options(pd_role="decode", dp=16, tp=1, max_batch_size=64,
+                                enable_prefix_caching=True)).runtime.kv_cache_groups
+    cache.init_groups(groups, max_batch_size=64)
+    geometry = A3CacheLayout.from_groups({g.name: g for g in groups}, request_slots=4,
+                                         include_draft_cache=draft).pd_geometry()
+    contract = adapter.contract("a3", geometry)
+    p, d = (Node(role, role, role, contract, role, Topology.for_tp(16, tp))
+            for role, tp in (("prefill", 4), ("decode", 1)))
+    core = NS(kv_cache_manager=cache, is_ready=lambda: True, scheduler=NS(requests={}),
+              config=NS(max_num_running_reqs=64, runtime_config=NS(max_seq_len=4096, num_speculative_tokens=5)))
+    cfg = NS(prefill=(0,), decode=(0,), capacity=64, handoff_timeout=2, decode_prefix_balance=False)
+    node = Service(cfg, None, "decode", adapter, core, None)
+    node.node, node.geometry, node.state_slot_capacity = d, geometry, 4
+    tier = cache.tiering = TieredCache(cache, Backend(), 1 << 20)
+    tokens = tuple(range(1025))
+    warm(cache, tokens, 512)
+    tier.progress()
+    tier.progress()
+    evict(cache)
+    tier.backend.hold = True
+
+    rejected = set()
+
+    async def worker(op, payload):
+        if op == "reserve_state":
+            if retry and not rejected:
+                rejected.add(payload["partition"])
+                return {"capacity_exhausted": True}
+            assert payload["partition"] not in rejected
+            assert set(payload["tail_blocks"]) == {"window", "c2a", "c1a"}
+            return {"state": 0, "draft_kv": 0} if draft else {"state": 0}
+        return {"admitted": True}
+
+    node.worker = worker
+
+    async def begin():
+        binding = Binding.create(p, d, {})
+        entry = node.register_http(binding, {})
+        wire = msgspec.to_builtins(binding)
+        cont = Continuation(tokens, {"max_new_tokens": 3}, None, None)
+        target = await node.control(p, geometry, "begin", dict(binding=wire, continuation=msgspec.to_builtins(cont)))
+        assert target.hit == 512 and tier.pending[binding.request].remaining == 6
+        assert not set(entry.reservation.shared_block_ids_by_group['c1a']).intersection(
+            entry.reservation.writable_block_ids_by_group['c1a'])
+        chunk = Chunk(binding.request, 0, 0, len(tokens), True, 42, target.blocks, 0, target.state_slots)
+        mapping = adapter.mapping(p.topology, d.topology, 0, target.partition)
+        plan = plan_chunk(binding, chunk, target, contract, groups, geometry, geometry, 0,
+                          mapping, entry.normalized_digest, {}, partial_pages=True)
+        digest = await node.control(p, geometry, "plan", dict(binding=wire, plan=msgspec.to_builtins(plan), p_hit=0))
+        return entry, dict(binding=wire, completion=msgspec.to_builtins(Completion(digest, plan.units)))
+    return node, p, tier, begin
+
+
+@pytest.mark.parametrize("order", ["local", "remote", "retry", "cancel", "unknown"])
+def test_decode_overlaps_prefix_and_pd_with_independent_retirement(order):
+    async def run():
+        node, peer, tier, begin = _receiver(order != "local", retry=order == "retry")
+        entry, payload = await begin()
+        rid = entry.binding.request
+        proof = dict(bytes=1, stopped=True, native_completed=True)
+        if order == "retry":
+            assert len(tier.backend.waiting) == 12  # Rejected partition still has six in-flight writers.
+        for future in tier.backend.waiting[:-1]:
+            future.set_result(proof)
+        tier.progress()
+        assert tier.pending[rid].remaining == 1
+        with pytest.raises(RuntimeError, match="loading"):
+            node.cache.commit_group_cache(rid)
+        if order == "local":
+            tier.backend.hold = False
+            tier.backend.waiting[-1].set_result(proof)
+            tier.progress()
+            assert not entry.transferred.is_set() and not tier.pending and not tier.loads
+            assert not node.cache.group_cache_reservation(rid).restore_pending
+        await node.control(peer, (), "complete", payload)
+        assert entry.source_done.is_set() and entry.transfer_permit is None
+        waiter = asyncio.create_task(node._wait_for_handoff(entry))
+        await asyncio.sleep(0)
+        if order != "local":
+            assert not waiter.done() and node.cache.group_cache_reservation(rid).state.name == "CONSTRUCTING"
+            if order == "cancel":
+                await node.cancel_binding(entry.binding)
+                with pytest.raises(RequestCancelled, match="cancelled"):
+                    await waiter
+                assert all(l.block.ref_cnt and not l.waiters for l in tier.loads.values())
+            if order == "unknown":
+                tier.backend.waiting[-1].set_result(dict(proof, stopped=False))
+                with pytest.raises(RuntimeError):
+                    tier.progress()
+                with pytest.raises(RuntimeError, match="quarantined"):
+                    await waiter
+                await node.abort(entry, stopped=True)
+                assert all(l.block.ref_cnt and l.page.readers for l in tier.loads.values())
+                return
+            tier.backend.hold = False
+            tier.backend.waiting[-1].set_result(proof)
+            tier.progress()
+        if order != "cancel":
+            await waiter
+            assert node.cache.adopt_group_cache(rid).state.name == "IN_USE"
+            await node.abort(entry, stopped=True)
+        tier.progress()
+        tier.progress()
+        assert not tier.loads and not tier.pending and not node.cache.group_cache_reservation(rid)
+        assert all(not b.ref_cnt for p in node.cache._group_pools.values() for b in p.blocks)
+    asyncio.run(run())
+
+
+def test_cancelled_load_cannot_publish_after_last_remote_write():
+    async def run():
+        node, peer, tier, begin = _receiver(True)
+        entry, payload = await begin()
+        rid = entry.binding.request
+        tier.cancel(rid)
+        await node.control(peer, (), "complete", payload)
+        with pytest.raises(RequestCancelled):
+            await node._wait_for_handoff(entry)
+        with pytest.raises(RuntimeError, match="loading"):
+            node.cache.commit_group_cache(rid)
+        await node.abort(entry, stopped=True)
+        assert all(load.block.ref_cnt and not load.waiters for load in tier.loads.values())
+        for future in tier.backend.waiting:
+            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        tier.progress()
+        assert not tier.loads and not node.cache.group_cache_reservation(rid)
+        assert all(not block.ref_cnt for pool in node.cache._group_pools.values() for block in pool.blocks)
+    asyncio.run(run())
+
+
+def test_decode_restore_prefers_residency_only_after_balancing():
+    node, _, tier, _ = _receiver(True)
+    cache, tokens = node.cache, tuple(range(1025))
+    warm(cache, tokens, 512, 3)
+    hashes = cache.compute_group_block_hashes(tokens)
+    def choose():
+        return tier.match_prefix(hashes, 1025, partitions=(0, 3), token_count=1025,
+                                 placement_score=decode_prefix_score(cache, {}, 8192))[2]
+    assert choose() == 3
+    cache.ensure_group_blocks("other", 512, partition=3)
+    assert choose() == 0
+
+
+def test_shared_decode_load_survives_cancel_before_remote_stop():
+    async def run():
+        node, peer, tier, begin = _receiver(True)
+        a, proof_a = await begin()
+        b, proof_b = await begin()
+        assert len(tier.loads) == len(tier.backend.waiting) == 6
+        assert a.reservation.shared_block_ids_by_group == b.reservation.shared_block_ids_by_group
+        await node.abort(a)
+        assert all(l.waiters == {b.binding.request} for l in tier.loads.values())
+        assert node.cache.group_cache_reservation(a.binding.request).write_authorized
+        await node.control(peer, (), "complete", proof_a)
+        assert not node.cache.group_cache_reservation(a.binding.request)
+        await node.control(peer, (), "complete", proof_b)
+        tier.backend.hold = False
+        for future in tier.backend.waiting:
+            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        tier.progress()
+        await node._wait_for_handoff(b)
+        assert node.cache.group_cache_reservation(b.binding.request).state.name == "READY"
+        await node.abort(b, stopped=True)
+        tier.progress()
+        tier.progress()
+        assert not tier.loads and not tier.pending
+        assert all(not block.ref_cnt for pool in node.cache._group_pools.values() for block in pool.blocks)
+    asyncio.run(run())

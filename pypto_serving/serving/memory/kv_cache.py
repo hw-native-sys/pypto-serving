@@ -1241,8 +1241,15 @@ class KvCacheManager:
                     continue
                 if not candidate:
                     candidate_blocks = {}
-                if score(candidate_partition, candidate_blocks, candidate) is None:
+                cost = score(candidate_partition, candidate_blocks, candidate)
+                if cost is None:
                     continue
+                if cost and cost[0]:
+                    # The zero-copy rank above is an optimistic bound. Reuse the
+                    # tier's byte count instead of scanning the prefix again.
+                    rank = placement_score(candidate_partition, candidate, cost[0])
+                    if best_partition is not None and rank >= best_score:
+                        continue
             else:
                 if not candidate or candidate < best_hit_tokens:
                     continue
@@ -2354,13 +2361,14 @@ class KvCacheManager:
         shareable_group_names: tuple[str, ...] = (),
         preferred_partition: int | None = None,
         partitions: Sequence[int] | None = None,
-        placement_score=None,
+        placement_score=None, restoring_prefix=None,
     ) -> GroupCacheReservation:
         return self.reservations.reserve_group_cache(
             reservation_id, request_id, token_capacity, partition=partition,
             prompt_token_count=prompt_token_count, prefix_block_hashes=prefix_block_hashes,
             shareable_group_names=shareable_group_names,
             preferred_partition=preferred_partition, partitions=partitions, placement_score=placement_score,
+            restoring_prefix=restoring_prefix,
         )
 
     def group_cache_reservation(self, reservation_id: str) -> GroupCacheReservation | None:

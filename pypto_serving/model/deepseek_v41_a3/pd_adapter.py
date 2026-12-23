@@ -66,6 +66,7 @@ def _history_score(backend, dp, work, chunks, hit, needs_load, size):
 
 
 class DeepSeekV41A3(MooncakeAdapter):
+    overlap_decode_restore = True
     partial_pages = True
     needs_prompt_history = True
 

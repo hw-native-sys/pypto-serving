@@ -389,8 +389,12 @@ are shared between requests. The Decode placement option
 reuse for a less loaded partition at admission. It defaults to `false`.
 
 Either A3 node can use its own [DDR history pool](kv-cache-offload.md)
-with prefix caching. Decode completes its local restore before reserving
-the destination. Prefill sends the missing history and final private state.
+with prefix caching. With DDR enabled, Decode reserves the full prompt and
+immediately starts loading missing prefix pages. Prefill can write the
+disjoint suffix and final private state while the LOAD runs. Decode waits
+for both completions before it adopts the request. With
+`pd.decode_prefix_balance`, equal prefix and load scores favor the group
+that needs fewer bytes restored from DDR.
 
 To use the V4.1 A3 W8A8 fused target MoE, set
 `PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)

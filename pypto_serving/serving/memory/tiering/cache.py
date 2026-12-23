@@ -85,6 +85,43 @@ class TieredCache:
         pin = self.cache.pin_cached_group_blocks({name: (block,)}, partition)
         self.tier.capture(key, source, self.backend.size(source), pin, charge=self.backend.footprint(source))
 
+    def reserve_decode(self, request, partitions, **requirements):
+        """Claim the exact LOAD targets and remote suffix in one scheduler turn."""
+        hashes = requirements["prefix_block_hashes"]
+        tokens = requirements["prompt_token_count"]
+        match = self.match_prefix(hashes, tokens, groups=requirements["shareable_group_names"],
+                                  partitions=partitions, token_count=tokens, load_tokens=tokens,
+                                  placement_score=requirements.get("placement_score"))
+        _, hit, owner = match
+        reservation = None
+
+        def claim(tables):
+            nonlocal reservation
+            reservation = self.cache.reserve_group_cache(
+                request, request, partitions=partitions, restoring_prefix=(tables, hit, owner), **requirements)
+
+        self.start_restore(request, hashes, tokens, match, reserve_step=claim,
+                           on_complete=self.cache.reservations.finish_restore)
+        if reservation is not None:
+            return reservation
+        return self.cache.reserve_group_cache(
+            request, request, partitions=partitions, preferred_partition=owner, **requirements)
+
+    async def wait_restore(self, request):
+        """Join the LOAD already promised to a remote sender. Never rematch on cancellation."""
+        pending = self.pending.get(request)
+        if pending is not None:
+            while pending.remaining and self.pending.get(request) is pending:
+                if self.tier.error:
+                    raise RuntimeError("DDR work is quarantined") from self.tier.error
+                pending.changed.clear()
+                await pending.changed.wait()
+            if pending.failed:
+                raise RuntimeError("promised prefix could not be restored")
+        lease = self.cache.group_cache_reservation(request)
+        if lease is None or lease.restore_pending:
+            raise RestoreCancelled("request cancelled during cache restore")
+
     async def restore(
         self, request, hashes, tokens, *, maximum, groups=None, partitions=None, cancelled=lambda: False,
         placement_score=None,
@@ -266,7 +303,8 @@ class TieredCache:
     def _select(self, hashes, maximum, groups, partition, boundaries, partitions, token_count,
                 load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None, placement_score=None):
         pressure = Counter(self.cache._group_request_partitions.values())
-        pressure.update(value.partition for value in self.pending.values())
+        pressure.update(value.partition for rid, value in self.pending.items()
+                        if rid not in self.cache._group_request_partitions)
         allocation_tokens = token_count if self.cache.enable_dplb else None
         capacity_checked = prefill_target is not None or allocation_tokens is not None
         ddr_only = (self._ddr_only_partitions(hashes, maximum, partitions)

@@ -55,6 +55,13 @@ With 4 KiB system pages an 8192-token prefix occupies 7.875 MiB and a full
 TP4 restore copies 30.3125 MiB. TP2 uses separate copies per lane.
 Pending transfers keep their pages pinned until completion is confirmed.
 
+On a dedicated A3 Decode node, the reservation includes local LOAD targets
+and separate destinations for the Prefill writer. The two transfers can run
+in either order. Prefill releases its source pages after confirmed handoff
+even if the local LOAD is still running. Decode requires both completion
+records before admitting the request. Cancelling a reader leaves shared
+copies and all unconfirmed writes protected.
+
 For dedicated A3 K5 Prefill with DP4, 32 slots, an 8192-token budget
 per group and per request, prefix caching enabled and DPLB disabled,
 DDR allows binding up to the physical limit of 32 requests. The scheduler

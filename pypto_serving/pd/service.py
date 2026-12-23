@@ -59,6 +59,7 @@ class Request:
     reservation: object = None
     pending: object = None
     pending_digest: str | None = None
+    deferred_commit: tuple[dict, str] | None = None
     error: Exception | None = None
     chunk: int = 0
     produced_chunks: int = 0
@@ -261,7 +262,9 @@ class Service:
             score = (getattr(self.adapter, "decode_score", None)
                      if getattr(self.config, "decode_prefix_balance", False) else None)
             restored_partition = None
-            if self.cache.tiering is not None:
+            tier = self.cache.tiering
+            overlap = tier is not None and self.adapter.overlap_decode_restore
+            if tier is not None and not overlap:
                 try:
                     restored_partition = await self.cache.tiering.restore(
                         request, requirements["prefix_block_hashes"], prompt_tokens, maximum=prompt_tokens,
@@ -286,8 +289,11 @@ class Service:
             if score is not None:
                 requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
-                reservation = self.cache.reserve_group_cache(
-                    request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
+                if overlap:
+                    reservation = tier.reserve_decode(request, partitions, **requirements)
+                else:
+                    reservation = self.cache.reserve_group_cache(
+                        request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
             except KVCacheCapacityError as exc:
                 raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
             entry.reservation = reservation
@@ -317,6 +323,8 @@ class Service:
                 return reservation
             # The Worker explicitly confirmed no lease was taken. No source
             # has received this allocation or been authorized to write to it.
+            if overlap:
+                tier.cancel(request)
             self.cache.release_group_cache(request)
             self.cache.retire_group_cache_reservation(request)
             entry.reservation = entry.state_task = None
@@ -526,13 +534,14 @@ class Service:
                     # cancellation can retire the reservation and state.
                     await self.abort(entry, stopped=True)
                     return {}
-                self.cache.commit_group_cache(request, valid_from=plan.valid_from)
-                # Final coverage and definitive native completion close this
-                # binding's write sequence; P-local retirement is independent.
+                # The sender can retire immediately. A late local LOAD belongs to the
+                # receiver and must not hold a source pin or block the control channel.
+                if self.cache.tiering is not None and self.cache.group_cache_reservation(request).restore_pending:
+                    entry.deferred_commit = plan.valid_from, completion.plan_digest
+                else:
+                    self._commit_decode(entry, plan.valid_from, completion.plan_digest)
                 entry.source_done.set()
                 self.observe("source_done", entry, confirmation_source="final_completion")
-                self.observe("commit", entry, plan_digest=completion.plan_digest, end=entry.end,
-                             state=self.cache.group_cache_reservation(request).state.value)
                 try:
                     if entry.continuation.constraint is not None:
                         await self.preflight(ConstraintSpec.from_wire(entry.continuation.constraint),
@@ -680,6 +689,9 @@ class Service:
             if queue is not None and queue.empty():
                 queue.put_nowait(None)  # Wake the sender; this is not native stop proof.
             return
+        # A deferred commit already has the final sender receipt. Only the
+        # independently pinned local LOAD may still be writing.
+        stopped = stopped or entry.deferred_commit is not None
         if stopped:
             entry.source_done.set()
         entry.prepared.set()
@@ -890,12 +902,27 @@ class Service:
                 if request not in self.pins.active:
                     self.finish(entry)
 
+    def _commit_decode(self, entry, valid_from, plan_digest):
+        lease = self.cache.commit_group_cache(entry.binding.request, valid_from=valid_from)
+        self.observe("commit", entry, plan_digest=plan_digest, end=entry.end, state=lease.state.value)
+
+    async def _wait_for_handoff(self, entry):
+        await entry.transferred.wait()
+        if entry.error is not None or entry.cancelled or entry.deferred_commit is None:
+            return
+        try:
+            await self.cache.tiering.wait_restore(entry.binding.request)
+        except RestoreCancelled as exc:
+            raise RequestCancelled(str(exc)) from exc
+        self._commit_decode(entry, *entry.deferred_commit)
+        entry.deferred_commit = None
+
     async def outputs(self, request, *args, **kwargs):
         entry = self.requests[request]
         terminal = False
         try:
             try:
-                await asyncio.wait_for(entry.transferred.wait(), self.config.request_timeout)
+                await asyncio.wait_for(self._wait_for_handoff(entry), self.config.request_timeout)
             except asyncio.TimeoutError as exc:
                 raise TimeoutError("Prefill data did not arrive within request_timeout") from exc
             if entry.error is not None:

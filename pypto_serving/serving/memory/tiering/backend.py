@@ -125,7 +125,7 @@ class Job:
     ranks: tuple
     operation: str
     handle: int
-    spans: tuple
+    page: int
     storage: Storage
     enqueued: int
     request: str | None
@@ -139,6 +139,10 @@ class SimplerBackend:
         # Replicated pages have one DDR extent but still need every TP destination.
         self.fanout = self.tp if geometry.get("replicated") else 1
         self.copies = self.tp // self.fanout
+        self._routes = tuple(tuple(range(i, i + self.tp)) for i in range(0, len(owners) - self.tp + 1, self.tp))
+        self._sizes = {name: sum(layers * size for _, layers, _, size, _ in fields)
+                       for name, fields in geometry["groups"].items()}
+        self._limits = {name: min(field[2] for field in fields) for name, fields in geometry["groups"].items()}
         self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
         self.largest_page = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < self.largest_page:
@@ -203,29 +207,34 @@ class SimplerBackend:
                 return
 
     def size(self, source):
-        group, _, _ = source
-        return self.copies * sum(layers * page_bytes
-                                 for _, layers, _, page_bytes, _ in self.geometry["groups"][group])
+        return self.copies * self._sizes[source[0]]
 
     def footprint(self, source):
         size = self.size(source) // self.copies
         return self.copies * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
 
-    def plan(self, source):
+    def _route(self, source):
         group, partition, page = source
-        if not 0 <= partition < len(self.owners) // self.tp:
+        if not 0 <= partition < len(self._routes):
             raise ValueError("offload cache partition out of range")
+        if not 0 <= page < self._limits[group]:
+            raise ValueError("offload page outside physical region")
+        return self._routes[partition]
+
+    def _spans(self, group, page):
         spans, offset = [], 0
         for name, layers, blocks, page_bytes, base in self.geometry["groups"][group]:
-            if not 0 <= page < blocks:
-                raise ValueError("offload page outside physical region")
             spans.append((name, base + page * page_bytes, offset, page_bytes, layers, blocks * page_bytes))
             offset += layers * page_bytes
-        return tuple(range(partition * self.tp, (partition + 1) * self.tp)), tuple(spans), offset
+        return tuple(spans)
+
+    def plan(self, source):
+        return self._route(source), self._spans(source[0], source[2]), self._sizes[source[0]]
 
     def reserve(self, handle, source):
-        ranks, spans, size = self.plan(source)
-        if size > min(self.batch_bytes.values()) or len(spans) > BATCH_SPANS:
+        self._route(source)
+        size = self.size(source) // self.copies
+        if size > min(self.batch_bytes.values()) or len(self.geometry["groups"][source[0]]) > BATCH_SPANS:
             raise ValueError("cache page exceeds native batch capacity")
         with self.lock:
             if self.closing:
@@ -242,13 +251,13 @@ class SimplerBackend:
                 raise RuntimeError("cache backend is closing")
             jobs = []
             for handle, source in copies:
-                ranks, spans, size = self.plan(source)
+                ranks = self._route(source)
                 storage = self.records[handle]
-                if (source[0] != storage.group or size != storage.size or storage.uncertain
+                if (source[0] != storage.group or self._sizes[source[0]] != storage.size or storage.uncertain
                         or (operation == "load" and not storage.complete)
                         or (operation == "store" and (storage.complete or storage.active))):
                     raise ValueError("cache storage layout or generation mismatch")
-                jobs.append(Job(Future(), ranks, operation, handle, spans, storage, 0, request))
+                jobs.append(Job(Future(), ranks, operation, handle, source[2], storage, 0, request))
             if jobs:
                 enqueued = time.monotonic_ns()
                 for job in jobs:
@@ -283,12 +292,13 @@ class SimplerBackend:
                 raise ValueError("unknown DDR restore window")
             jobs, offset, queued = [], window.offset, time.monotonic_ns()
             for handle, destination, request in copies:
-                ranks, spans, size = self.plan(destination)
+                ranks = self._route(destination)
+                size = self.size(destination)
                 length = self.footprint(destination)
                 if offset + length > window.offset + window.size:
                     raise ValueError("restore exceeds the DDR work window")
                 storage = Storage(destination[0], size, ((offset, length),), active=1, complete=True)
-                jobs.append(Job(Future(), ranks, "load", handle, spans, storage, queued, request, work=True))
+                jobs.append(Job(Future(), ranks, "load", handle, destination[2], storage, queued, request, work=True))
                 offset += length
             self.queue.put_nowait(jobs)
             self.wake.set()
@@ -376,10 +386,13 @@ class SimplerBackend:
 
     def _dispatch(self, executor, jobs, ranks, direction):
         dispatched = time.monotonic_ns()
+        # Materialize field descriptors once, off the admission thread.
+        spans = [self._spans(job.storage.group, job.page) for job in jobs]
         calls = []
         for lane, rank in enumerate(ranks):
             index = lane if self.copies > 1 else 0
-            payload = tuple((job.handle, *job.storage.extents[index], job.spans) for job in jobs)
+            payload = tuple((job.handle, *job.storage.extents[index], fields)
+                            for job, fields in zip(jobs, spans, strict=True))
             call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
             call.add_done_callback(lambda _: self.wake.set())
             calls.append(call)
@@ -416,7 +429,7 @@ class SimplerBackend:
                     jobs, payload_bytes, descriptors = [], 0, 0
                     while queue:
                         job = queue.popleft()
-                        size, count = job.storage.size, len(job.spans)
+                        size, count = job.storage.size, len(self.geometry["groups"][job.storage.group])
                         if jobs and (payload_bytes + size > self.batch_bytes[direction]
                                      or descriptors + count > BATCH_SPANS):
                             queue.appendleft(job)
