@@ -666,7 +666,7 @@ def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
         assert cfg.supports_async_scheduling is expected_async
         assert cfg.supports_prefix_cache is True
         assert cfg.runtime.prefill_chunk_alignment == 256
-        assert cfg.runtime.speculative_prefix_cache_replay_tokens == 256
+        assert cfg.runtime.speculative_prefix_cache_replay_tokens == 128
         assert cfg.runtime.prefix_cache_replay_before_hit is True
 
 
@@ -1195,22 +1195,24 @@ def test_a3_prefix_hit_seeds_engram_and_preserves_shared_pages():
     runner = _make_lightweight_prefill_runner(prefill_capacity=512)
     runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
     assert runner.runtime_config.prefix_cache_replay_before_hit
-    assert runner.runtime_config.speculative_prefix_cache_replay_tokens == 256
+    assert runner.runtime_config.speculative_prefix_cache_replay_tokens == 128
     runner.engram.commit_tokens = Mock()
     runner.worker = Mock()
-    batch = _replay_batch([(256, 512, 768)])
+    batch = _replay_batch([(384, 384, 768)])
     batch.prefix_cache_hit_tokens = [512]
-    batch.prefix_token_ids = {"r0": tuple(range(256))}
+    batch.prefix_token_ids = {"r0": tuple(range(384))}
     plan = runner.prepare_prefill(batch, buffer_slot=0)
     buf = runner._prefill_host_slots[0]
-    assert buf["counts"][0].tolist() == [512, 128]
+    assert buf["counts"][0].tolist() == [384, 128]
     for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
-        assert buf[key][:2, :256].eq(-1).all()
-        assert buf[key][:2, 257:512:2].ge(0).all()
-    assert buf["window_indices"][0, 0, 0, 0] == 256
+        assert buf[key][:2, :128].eq(-1).all()
+        assert buf[key][:2, 129:384:2].ge(0).all()
+    assert buf["c2a_compressed_slots"][0, 129] == 256
+    assert buf["c1a_compressed_slots"][0, 128] == 512
+    assert buf["window_indices"][0, 0, 0, 0] == 384
     assert buf["window_indices"][0, 0, 0, 1:].eq(-1).all()
     pending = runner.dispatch_prepared_prefill(batch, plan)
-    runner.engram.commit_tokens.assert_called_once_with(tuple(range(256)), start_pos=0, request_id="r0")
+    runner.engram.commit_tokens.assert_called_once_with(tuple(range(384)), start_pos=0, request_id="r0")
     runner.reclaim_prepared_prefill(pending)
     assert runner.request_state("r0").committed == 768
 
@@ -1223,18 +1225,59 @@ def test_a3_prefix_hit_continuation_prepared_before_reclaim():
     runner.runtime_config = configure(options).runtime
     runner.worker = Mock()
     runner.engram.commit_tokens = Mock()
-    first = _replay_batch([(0, 256, 512)])
+    first = _replay_batch([(128, 128, 512)])
+    first.prefix_token_ids = {"r0": tuple(range(128))}
     second = _replay_batch([(256, 256, 512)])
     first.prefix_cache_hit_tokens = second.prefix_cache_hit_tokens = [256]
     second.prefix_token_ids = {"r0": tuple(range(256))}
 
     pending = runner.dispatch_prepared_prefill(first, runner.prepare_prefill(first, buffer_slot=0))
-    assert runner.request_state("r0").committed == 0
+    assert runner.request_state("r0").committed == 128
     plan = runner.prepare_prefill(second, buffer_slot=1)
     runner.reclaim_prepared_prefill(pending)
     runner.reclaim_prepared_prefill(runner.dispatch_prepared_prefill(second, plan))
-    runner.engram.commit_tokens.assert_not_called()
+    runner.engram.commit_tokens.assert_called_once_with(tuple(range(128)), start_pos=0, request_id="r0")
     assert runner.request_state("r0").committed == 512
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_shared_replay_clips_the_first_window_and_preserves_packed_decoder_rows(bounded):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    runner = _make_lightweight_prefill_runner(prefill_capacity=768)
+    runner.shared_window = True
+    runner.cache_layout = SimpleNamespace(window_usable_blocks=40)
+    runner.runtime_config = replace(configure(_options(enable_prefix_caching=True)).runtime,
+                                    bounded_decoder_replay=bounded)
+    runner.worker = Mock()
+    previous = None
+    for index, (start, count) in enumerate(((128, 384), (512, 768), (1280, 1))):
+        batch = _replay_batch([(start, count, 1281)])
+        batch.block_ids_by_group = [dict(window=(4, 2, 3, 0, 1), c1a=tuple(range(11)), c2a=tuple(range(6)))]
+        batch.prefix_cache_hit_tokens = [256]
+        if not index:
+            batch.prefix_token_ids = {"r0": tuple(range(start))}
+        slot = index % 2
+        plan = runner.prepare_prefill(batch, buffer_slot=slot)
+        buf = runner._prefill_host_slots[slot]
+        decoder = buf["window_indices"][0, 1].clone()
+        pending = runner.dispatch_prepared_prefill(batch, plan)
+        if bounded:
+            assert torch.equal(buf["window_indices"][0, 1], decoder)
+            assert buf["counts"][0, 1] == (0, 127, 1)[index]
+        else:
+            assert torch.equal(buf["window_indices"][0, 1], buf["window_indices"][0, 0])
+        reads, writes = buf["window_indices"][0, 0], buf["window_slots"][0, 0, :count]
+        if previous is None:
+            assert reads[0, 0] == writes[0] and reads[0, 1:].eq(-1).all()
+        else:
+            assert torch.equal(reads[:count], torch.cat([previous[-127:], writes]).unfold(0, 128, 1))
+        previous = writes.clone()
+        runner.reclaim_prepared_prefill(pending)
+    assert runner.worker.submit.call_count == 3
+    assert runner.request_state("r0").committed == 1281
 
 
 def test_a3_prefix_hit_requires_the_scheduled_replay_page():

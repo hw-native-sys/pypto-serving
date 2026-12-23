@@ -14,7 +14,7 @@ from dataclasses import replace
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
-from .cache_pools import PREFILL_TAIL_PAGES
+from .cache_pools import C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
 
 A3_MAX_PREFILL_TOKENS = 8192
@@ -121,8 +121,8 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             prefix_cacheable=True,
         ),
     )
-    # A3 C2A pages cover 256 source tokens. Replay a full aligned page before
-    # the hit to rebuild rolling state without restoring the entire prefix.
+    # History hits and publications use full C2A pages. Rebuild one SWA window
+    # starting on an even token, so the first compressed pair is independent.
     replay_prefix = bool(options.enable_prefix_caching or spec_tokens)
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1 device-Engram fused DSpark.
@@ -144,8 +144,8 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             requires_homogeneous_prefill_decode=True,
             kv_cache_groups=groups,
             num_speculative_tokens=spec_tokens,
-            prefill_chunk_alignment=256 if options.enable_prefix_caching else 1,
-            speculative_prefix_cache_replay_tokens=256 if replay_prefix else 0,
+            prefill_chunk_alignment=C2A_BLOCK_TOKENS if options.enable_prefix_caching else 1,
+            speculative_prefix_cache_replay_tokens=REPLAY_TOKENS if replay_prefix else 0,
             prefix_cache_replay_before_hit=replay_prefix,
         ),
         executor_kwargs={

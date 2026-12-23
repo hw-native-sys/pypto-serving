@@ -378,8 +378,12 @@ returns its slot when it ends. Decode retains its own slot through generation,
 and the nodes still require native completion before releasing memory.
 Omit this setting to use only the existing per-node `pd.capacity` limit.
 
-For V4.1 A3, Prefill replays a bounded suffix of a prefix hit to rebuild
-private sliding-window state. Only the compressed history and index pages
+For V4.1 A3, Prefill replays the last 128 tokens of a nonempty prefix
+hit to rebuild private sliding-window state. Hits and nonterminal chunks
+end at 256-token C2A page boundaries. With an 8192-token budget, a hot
+nonterminal first chunk processes 8064 rows, including the replay. This
+is an approximate recovery of multi-layer state. It can change logits
+relative to a cold prompt. Only the compressed history and index pages
 are shared between requests. The Decode placement option
 `pd.decode_prefix_balance` lets Decode trade at most one chunk of prefix
 reuse for a less loaded partition at admission. It defaults to `false`.

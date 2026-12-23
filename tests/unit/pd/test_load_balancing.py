@@ -173,6 +173,32 @@ def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
     assert batch.is_empty == (expected == 1)
 
 
+@pytest.mark.parametrize("length,expected", [
+    (8319, [(7808, 511)]), (8320, [(8064, 256)]), (16256, [(8064, 8192)]),
+    (16257, [(8064, 8064), (16128, 129)]), (24577, [(8064, 8064), (16128, 8192), (24320, 257)]),
+])
+def test_replay_aligns_publication_without_rounding_the_terminal_chunk(length, expected):
+    manager = KvCacheManager(enable_prefix_cache=True)
+    manager.init_groups((
+        KVCacheGroupSpec("c1a", (20,), KVCacheSpec(128, 16), 512, num_blocks=512),
+        KVCacheGroupSpec("c2a", (2,), KVCacheSpec(256, 16, 2), 256, num_blocks=256),
+    ), max_batch_size=16)
+    tokens = list(range(length))
+    warm(manager, tokens, 8192, 0)
+    sched = scheduler(manager, prefill_chunk_alignment=256, prefix_cache_replay_before_hit=True,
+                      speculative_prefix_cache_replay_tokens=128)
+    req = Request("hot", tokens, max_new_tokens=1)
+    sched.add_request(req)
+    for start, size in expected:
+        out = sched.schedule()
+        step, = out.scheduled_requests
+        assert (step.num_computed_tokens, step.num_new_tokens) == (start, size)
+        assert req.prefix_cache_hit_tokens == expected[0][0] + 128
+        apply(sched, out)
+    sched.finish_prefilled_request("hot")
+    assert not sched.requests
+
+
 @pytest.mark.parametrize("slots, expected", [(1, 0), (8, 1)])
 def test_hbm_first_can_defer_a_busy_hit_but_never_exceeds_slots(slots, expected):
     manager = cache(enabled=False, slots=slots)

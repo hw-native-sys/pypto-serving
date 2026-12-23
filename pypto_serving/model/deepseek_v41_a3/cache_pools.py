@@ -25,6 +25,8 @@ from .weights import V41_A3_DEFAULTS, V41A3ModelDims
 STATE_CAPACITY = 8
 STATE_WIDTH = 1024
 BLOCK_SIZE = 128
+C2A_BLOCK_TOKENS = 2 * BLOCK_SIZE
+REPLAY_TOKENS = BLOCK_SIZE
 # The private ring holds the terminal window while earlier rows use shared scratch.
 PREFILL_TAIL_PAGES = 5
 DRAFT_LAYERS = 3

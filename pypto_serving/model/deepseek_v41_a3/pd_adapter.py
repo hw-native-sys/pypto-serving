@@ -20,12 +20,9 @@ from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
-from .cache_pools import BLOCK_SIZE
+from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
-
-_C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
-
 
 # Native w8a8 buffers: window_cache/window_scales hold all 40 layers; compressed/index
 # buffers pack 3 C2A sources + 1 C1A source into one exportable allocation per tensor
@@ -70,8 +67,8 @@ class DeepSeekV41A3(MooncakeAdapter):
         if (
             not engine_config.enable_prefix_cache or engine_config.resolve_dplb() or runtime.kv_offload_bytes
             or runtime.num_speculative_tokens != DSPARK_SPEC_TOKENS or not runtime.prefix_cache_replay_before_hit
-            or runtime.prefill_chunk_alignment != _C2A_BLOCK_TOKENS
-            or runtime.speculative_prefix_cache_replay_tokens != _C2A_BLOCK_TOKENS
+            or runtime.prefill_chunk_alignment != C2A_BLOCK_TOKENS
+            or runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS
         ):
             return {}, {}
         scheduling = {}
@@ -235,7 +232,7 @@ class A3Extension:
                 group, tensor_name = DSPARK_POOLS[g.name]
                 if group in ("state", "draft_kv"):
                     continue
-                token_capacity = _C2A_BLOCK_TOKENS if group == "c2a" else BLOCK_SIZE
+                token_capacity = C2A_BLOCK_TOKENS if group == "c2a" else BLOCK_SIZE
                 tail = length % token_capacity
                 if not tail:
                     continue

@@ -255,6 +255,22 @@ class PrefillScheduler(Scheduler):
                 partitions.add(partition)
         return frozenset(partitions)
 
+    def _prefill_rounds(self, start, remaining, first=None):
+        """Count a partial first page only when it shortens a nonterminal dispatch."""
+        alignment = self.config.prefill_chunk_alignment
+        if (not self.config.prefix_cache_replay_before_hit
+                or self.config.speculative_prefix_cache_replay_tokens % alignment == 0):
+            return ceil(remaining / self._chunk)
+        if first is None:
+            if remaining <= self._chunk:
+                return int(remaining > 0)
+            first = self._chunk - (start + self._chunk) % alignment
+        rest = remaining - first
+        if rest <= self._chunk:
+            return 1 + int(rest > 0)
+        stride = self._chunk - self._chunk % alignment
+        return 2 + ceil((rest - self._chunk) / max(1, stride))
+
     def _group_loads(self):
         cache = self.kv_cache_manager
         work = [0] * cache.group_partition_count
@@ -266,8 +282,10 @@ class PrefillScheduler(Scheduler):
             if not request.is_prefill or request.status.is_finished:
                 continue
             partition = request.cache_partition
-            work[partition] += ceil(request.num_new_tokens_needed / self._chunk)
             first = self._prepared.get(request.request_id)
+            work[partition] += self._prefill_rounds(
+                request.num_computed_tokens, request.num_new_tokens_needed, first.num_new_tokens if first else None
+            )
             if (request.request_id in self._tails or
                     (first is not None and request.num_computed_tokens + first.num_new_tokens >= request.num_prefill_tokens)):
                 continue
@@ -335,8 +353,8 @@ class PrefillScheduler(Scheduler):
         # destination that needs DDR cannot finish sooner, even at the maximum hit.
         last_start = self._prefill_start(request, boundary)
         start = self._prefill_start(request, hit)
-        if ceil((request.num_prefill_tokens - start) / self._chunk) > ceil(
-            (request.num_prefill_tokens - last_start) / self._chunk
+        if self._prefill_rounds(start, request.num_prefill_tokens - start) > self._prefill_rounds(
+            last_start, request.num_prefill_tokens - last_start
         ):
             return None
         plan = self._candidate(request, match, token_budget, full, headroom[partition],
@@ -402,13 +420,14 @@ class PrefillScheduler(Scheduler):
             suffix = request.num_prefill_tokens - start
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
                 continue
+            chunks = self._prefill_rounds(start, suffix, candidate[1])
             if self._prefer_hbm:
                 # Prefer an idle DP over a fully replayed hit or one block saved on a
                 # full-size prompt with no fewer chunks. Keep affinity when all DPs are busy.
                 weak_hit = not start or (
                     start <= self.config.prefill_chunk_alignment
                     and request.num_prefill_tokens >= self._chunk
-                    and ceil(suffix / self._chunk) == ceil(request.num_prefill_tokens / self._chunk)
+                    and chunks == self._prefill_rounds(0, request.num_prefill_tokens)
                 )
                 score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
                 if best_score is None or score < best_score:
@@ -417,7 +436,6 @@ class PrefillScheduler(Scheduler):
             # LOAD can run while earlier chunks execute. At this scale one
             # compute round is about 700 ms and copy throughput is 6.6 GB/s.
             copy = (max(1, size / 4.62e9) + tiering.restore_queue_rounds(partition)) if needs_load else 0
-            chunks = ceil(suffix / self._chunk)
             score = (max(work[partition], copy) + chunks, -hit, size, offset)
             if not runnable and not needs_load:
                 if not cache.enable_dplb and (deferred_score is None or score < deferred_score):

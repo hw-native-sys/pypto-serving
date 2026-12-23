@@ -32,7 +32,7 @@ from pypto_serving.config.types import (
 from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
-from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, PREFILL_TAIL_PAGES
+from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
 from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
 from .dspark import (
     A3DSparkEngine,
@@ -56,7 +56,6 @@ MAX_LOGIT_ROWS = 16
 SAMPLED_IDS_PAD = 8
 PREFILL_CAPACITY = 8192
 PREFILL_MOE_TOKENS = 2048
-C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 INDEX_TOPK = 512
 CANDIDATE_TOPK_BLOCKS = 2048
 TAP_WIDTH = 15360
@@ -305,8 +304,8 @@ def _prefill_budget(samples: list[tuple[int, int]], limit: float) -> tuple[int, 
 
 def _chunk_window(ring, start, count, prompt, scratch):
     """Map this chunk's transient rows into a disjoint slice of the DP workspace."""
-    if start % C2A_BLOCK_TOKENS or (start + count < prompt and count % C2A_BLOCK_TOKENS):
-        raise ValueError("A3 shared SWA requires 256-token chunk boundaries")
+    if start % BLOCK_SIZE or (start + count < prompt and (start + count) % C2A_BLOCK_TOKENS):
+        raise ValueError("A3 shared SWA requires a window-aligned start and a full nonterminal C2A page")
     first = start // BLOCK_SIZE
     stop = (start + count + BLOCK_SIZE - 1) // BLOCK_SIZE
     keep = (prompt + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES
@@ -339,8 +338,13 @@ def _bind_window_edges(bufs, peers, offset, state, start, count, base, *, origin
         first = base + 2 * state.state_slot
         page = first + int(state.window_tail == first)
         target = reads[peers, stages, offset + count - BLOCK_SIZE:offset + count]
-        indices = torch.arange(1 - BLOCK_SIZE, BLOCK_SIZE).unfold(0, BLOCK_SIZE, 1)
-        torch.where(indices >= 0, indices.int() + page * BLOCK_SIZE, target, out=target)
+        if start == origin and count == BLOCK_SIZE:
+            # The first window is left-aligned even for a replay-only chunk.
+            indices = torch.arange(BLOCK_SIZE, dtype=torch.int32)
+            torch.where(target >= 0, indices + page * BLOCK_SIZE, target, out=target)
+        else:
+            indices = torch.arange(1 - BLOCK_SIZE, BLOCK_SIZE).unfold(0, BLOCK_SIZE, 1)
+            torch.where(indices >= 0, indices.int() + page * BLOCK_SIZE, target, out=target)
         slots[peers, stages, offset + count - BLOCK_SIZE:offset + count].copy_(
             torch.arange(BLOCK_SIZE) + page * BLOCK_SIZE
         )
@@ -1814,8 +1818,8 @@ class A3ModelRunner:
             runtime = getattr(self, "runtime_config", None)
             bounded = getattr(runtime, "bounded_decoder_replay", False)
             replay_prefix = getattr(runtime, "prefix_cache_replay_before_hit", False)
-            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != C2A_BLOCK_TOKENS:
-                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={C2A_BLOCK_TOKENS} for replay")
+            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS:
+                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={REPLAY_TOKENS} for replay")
             prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if replay_prefix else ()
             if prefix_hits and len(prefix_hits) != len(batch.request_ids):
                 raise ValueError("A3 prefix_cache_hit_tokens must have one entry per request")
@@ -1839,7 +1843,7 @@ class A3ModelRunner:
                     hit = prefix_hits[row_idx]
                     if hit % C2A_BLOCK_TOKENS or hit > start + len(chunk):
                         raise ValueError("A3 Prefill requires a page-aligned hit covered by the first chunk")
-                    if start and start == hit - C2A_BLOCK_TOKENS and len(batch.prefix_token_ids.get(rid, ())) != start:
+                    if start and start == hit - REPLAY_TOKENS and len(batch.prefix_token_ids.get(rid, ())) != start:
                         raise ValueError("A3 bounded prefix replay requires matching prefix history")
                 dp_groups[dp].append((rid, row_idx, start, prompt_len, chunk, tables, is_terminal))
                 if is_terminal:
@@ -1893,7 +1897,7 @@ class A3ModelRunner:
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
                     hit = prefix_hits[row_idx] if prefix_hits else 0
-                    encoder_origins.append(max(0, hit - C2A_BLOCK_TOKENS) if replay_prefix else 0)
+                    encoder_origins.append(max(0, hit - REPLAY_TOKENS) if replay_prefix else 0)
                     if hit > start:
                         cached = min(chunk_len, hit - start)
                         shared_history.append(slice(req_row_start, req_row_start + cached))
@@ -2095,7 +2099,7 @@ class A3ModelRunner:
                 offset = 0
                 for local_req, (rid, row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
                     state = self._admit_or_get(rid, dp, prompt_len)
-                    origin = max(0, prefix_hits[row_idx] - C2A_BLOCK_TOKENS) if prefix_hits else 0
+                    origin = max(0, prefix_hits[row_idx] - REPLAY_TOKENS) if prefix_hits else 0
                     if start and start == origin and not state.committed:
                         # Only Engram needs the older token history. This forward rebuilds SWA and C2A.
                         prefix = batch.prefix_token_ids[rid]
