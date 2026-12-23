@@ -226,6 +226,7 @@ logger = logging.getLogger(__name__)
 _GDN_COUNT = len(QWEN38_GDN_LAYERS)
 _COMMON_NAMES = frozenset(rule.name for rule in QWEN38_COMMON_RULES)
 _GDN_NAMES = frozenset(rule.name for rule in QWEN38_GDN_RULES)
+_TABLE_NAMES = frozenset(("tril", "mask_strict", "neg_eye_block", "mask_bias", "tail_mask"))
 
 
 @dataclass
@@ -261,6 +262,7 @@ def _static_tables(names: set[str]) -> dict[str, torch.Tensor]:
     if "neg_eye_block" in names:
         tables["neg_eye_block"] = -torch.eye(128, dtype=torch.float16)
     if "eye" in names:
+        # TODO: this guard is to ensure backwards compatibility and could be removed in the future. See pypto-lib/pull/2126
         block = rows // 16
         tables["eye"] = torch.eye(128, dtype=torch.float16)
         tables["m_diag"] = -(block[:, None] == block[None, :]).to(torch.float16)

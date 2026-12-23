@@ -786,6 +786,11 @@ class A3ModelRunner:
             ).share_memory_(),
             "state_block_table": torch.full((ranks, slots, 1), -1, dtype=torch.int32).share_memory_(),
             "logit_rows": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int64).share_memory_(),
+            "sampling_positions": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int32).share_memory_(),
             "tap_row_indices": torch.full(
                 (ranks, getattr(self, "_prefill_tap_rows", 1)), -1, dtype=torch.int32
             ).share_memory_(),
@@ -829,6 +834,11 @@ class A3ModelRunner:
             "moe_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "attention_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "logit_row_indices": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int64).share_memory_(),
+            "sampling_positions": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int32).share_memory_(),
             "tap_row_indices": torch.full(
                 (ranks, getattr(self, "_decode_tap_rows", 1)), -1, dtype=torch.int32
             ).share_memory_(),
@@ -875,6 +885,10 @@ class A3ModelRunner:
             "propose_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "moe_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "attention_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, max_reqs), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, max_reqs), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, max_reqs), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, max_reqs), dtype=torch.int64).share_memory_(),
             "active_widths": torch.zeros((ranks, max_reqs), dtype=torch.int32).share_memory_(),
             "draft_ids": torch.zeros((ranks, max_reqs, DSPARK_SPEC_TOKENS), dtype=torch.int32).share_memory_(),
             "accepted_ids": torch.full(

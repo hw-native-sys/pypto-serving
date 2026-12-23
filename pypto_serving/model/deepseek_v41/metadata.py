@@ -586,7 +586,6 @@ class ResidentEngramWeights:
         self.host = host
         self._owned = []
         self._domain = None
-        self.scales = None
         self.payload = None
         try:
             for value in (host.wkv, host.wkv_scale, host.weight):
@@ -600,7 +599,6 @@ class ResidentEngramWeights:
                         workspace_engines=(),
                         window_sources=sources,
                     )
-                self.scales = self._domain.tensor("engram_scales")
                 self.payload = self._domain.tensor("engram_payload")
         except BaseException:
             self.close()
@@ -623,7 +621,6 @@ class ResidentEngramWeights:
         if self._domain is not None:
             domain = self._domain
             self._domain = None
-            self.scales = None
             self.payload = None
             try:
                 domain.release()
@@ -685,6 +682,26 @@ def _copy_main_map_entries(
             dst_2d[full_blks] = src_2d[full_blks]
         if tail is not None:
             dst_np[tail[0]:tail[1]] = src_np[tail[0]:tail[1]]
+
+
+def _pack_c1a_store_slots_int32(
+    slots_np: np.ndarray,
+    out_np: np.ndarray,
+    cache_rows: int,
+) -> None:
+    """Pack [world, capacity] C1A write slots to INT32 matching pypto-lib#2305."""
+    valid = (slots_np >= 0) & (slots_np < cache_rows)
+    writers = np.where(valid, slots_np, -1).astype(np.int32, copy=False)
+    for r in range(writers.shape[0]):
+        row = writers[r]
+        if row.size > 1 and np.any(row[1:] <= row[:-1]):
+            row = row.copy()
+            order = np.argsort(row, kind="stable")
+            ordered = row[order]
+            dup = (ordered[:-1] >= 0) & (ordered[:-1] == ordered[1:])
+            if np.any(dup):
+                row[order[:-1][dup]] = -1
+        out_np[r] = row
 
 
 def _fill_prefill_main_plan(
@@ -1252,6 +1269,8 @@ class PrefillMetadataResources:
             ):
                 if prefix == "c2a" or name in ("compressed_slots", "index_block_table"):
                     shared(prefix + "_" + name, shape, dtype, fill)
+            if full_hidden_size is not None and prefix == "c1a":
+                shared("full_c1a_compressed_slots", (world, tokens), torch.int32, -1)
             if full_hidden_size is not None:
                 key = prefix + "_index_block_table"
                 self._active_index_tables[key] = self.fields[key].view(-1)[:world * max_requests].view(
@@ -1352,6 +1371,12 @@ class PrefillMetadataResources:
                 names = ("position_ids", "request_ids", "query_start_loc", "state_block_table") if prefix == "c2a" else ()
                 for name in (*names, "compressed_slots"):
                     self.fields[prefix + "_" + name].copy_(getattr(metadata, name))
+                if prefix == "c1a" and "full_c1a_compressed_slots" in self.fields:
+                    _pack_c1a_store_slots_int32(
+                        metadata.compressed_slots.numpy(),
+                        self.fields["full_c1a_compressed_slots"].numpy(),
+                        self.compressed_pages["c1a"] * 128,
+                    )
                 table = self.fields[prefix + "_index_block_table"]
                 source = metadata.index_block_table
                 if source.shape[2] > table.shape[2]:
@@ -1775,7 +1800,7 @@ class PrefillMetadataResources:
             "token_to_req_indices": "full_token_requests",
             "query_start_loc": "full_query_starts",
             "c2a_compressed_slots": "c2a_compressed_slots",
-            "c1a_compressed_slots": "c1a_compressed_slots",
+            "c1a_compressed_slots": "full_c1a_compressed_slots",
             "state_block_table": "c2a_state_block_table",
         }
         if "full_freqs_cos" in f and "full_freqs_sin" in f:
