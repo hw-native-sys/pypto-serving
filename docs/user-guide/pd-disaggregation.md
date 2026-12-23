@@ -4,7 +4,7 @@ PD is opt-in. Without `--pd-role`, Serving does not load PD or Mooncake, create 
 
 ## Requirements
 
-P and D require identical model weights and compatible cache layouts. The DeepSeek V4 Flash DSpark adapter supports K5/K7 with greedy sampling. The DeepSeek V4.1 A3 adapter runs target-only and DSpark K5 generation on two 16-device nodes (symmetric TP4/DP4 or asymmetric TP4/DP4 Prefill to TP1/DP16 Decode). Greedy generation has been verified against mixed serving. Temperature and top-p sampling run on device, while host-only controls such as grammar constraints and stop-token masks fall back to host logits. The A5 path uses Fabric V2 with the configuration below. Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
+P and D require identical model weights and compatible cache layouts. The DeepSeek V4 Flash DSpark adapter supports K5/K7 with greedy sampling. The DeepSeek V4.1 A3 adapter runs target-only and DSpark K5 generation on two 16-device nodes (symmetric TP4/DP4 or asymmetric TP4/DP4 Prefill to TP1/DP16 Decode). Greedy generation has been verified against mixed serving. Temperature and top-p sampling run on device, while host-only controls such as grammar constraints and stop-token masks fall back to host logits. The A5 path uses Fabric V2 with the configuration in [DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5). Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. The Mooncake path uses the released SDK interfaces. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
@@ -89,244 +89,27 @@ If that acknowledgement is lost, the same receipt survives another restart.
 It covers only the recorded pair of boots and registries and contains no
 addresses or Fabric handles.
 
-## DeepSeek V4.1 Flash on A3
+## Model-specific deployment
 
-Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
-Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). The example uses
-TP4, DP4 and EP16 on 16 devices per node. For TP1 Decode use `--tp 1 --dp 16`
-on D. Configure [Mooncake](#mooncake-on-a3) or [native HCCS](#native-hccs-on-a3)
-on both hosts, using a shared PD configuration with one Prefill replica and
-one Decode replica. On each host, set `PD_ROLE` to its configured role and
-`PD_PORT` to the matching port.
+Model-specific Prefill/Decode launch commands and constraints live in each model's deployment guide:
 
-```bash
-task-submit --device auto --device-num 16 --run \
-  'pypto-serving --model "$MODEL_DIR" --platform a2a3 --devices "$TASK_DEVICE" \
-     --tp 4 --dp 4 --ep 16 --pd-config "$PD_CONFIG" --pd-role "$PD_ROLE" \
-     --host 0.0.0.0 --port "$PD_PORT" --max-model-len 8192 --max-num-seqs 16 \
-     --max-num-batched-tokens 4096 --async-scheduling'
-```
-
-Export the variables used in the command before submitting the job. Each role
-compiles only its own L3 phase (`l3_prefill_fwd` or `l3_decode_fwd`) through
-PyPTO's persistent JIT cache (`PYPTO_CACHE=1` / `PYPTO_CACHE_DIR`), or you can
-precompile on CPU via `python -m pypto_serving.model.deepseek_v41_a3.precompile`.
-Start the Router with the same PD configuration.
-
-Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
-and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
-C1A at 256-token alignment. On the final chunk, P also hands off the rolling
-window, recurrent state (`STATE_CAPACITY=8`), and draft KV for K5. The first token travels
-with the handoff metadata. Both providers share the same native cache layout. Greedy requests read device
-`sampled_ids` directly; stochastic requests fall back to host logits. D rebuilds the request's Engram history and continues
-decoding with 2-slot ping-pong pipelining. Use `--no-async-scheduling` on both
-nodes for a synchronous run.
+- [DeepSeek V4 Flash DSpark on A2/A3](../models/deepseek-v4/dspark.md#prefilldecode-disaggregation)
+- [DeepSeek V4.1 Flash on A3](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-a3)
+- [DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5)
 
 ## Expert load balancing
 
 See the [PD EPLB design assessment](../developer-guide/pd-eplb.md) for the
 maintenance transaction, capacity policy and remaining acceptance gates.
-
-DSpark PD nodes can independently enable `--enable-eplb` and configure
-`--eplb-config`. Enabled P nodes use TP4 with EP8 or EP16. Enabled D nodes use TP1 or TP4
-with EP8 or EP16, retaining independent LM-head TP4. Both
-launchers still specify K7: P internally runs target-only Prefill, while D uses
-K7 Decode and its existing bootstrap. Drafter experts keep their fixed layout.
-
-For example, add the following options to the appropriate node command:
-
-```bash
-# P: extra expert slots, Prefill-only load collection.
---enable-eplb --eplb-config '{"num_redundant_experts":8,"max_migration_bytes":17179869184}'
-
-# D: pure rearrangement, Decode-only load collection.
---enable-eplb --eplb-config '{"num_redundant_experts":0,"max_migration_bytes":8589934592}'
-```
-
-These examples require EP8 on P. At EP16, a nonzero redundant count must also
-be divisible by 16. Omitted `load_collection_phase` resolves from the role;
-an explicit conflicting phase is rejected. Bootstrap does not contribute to D's
-normal Decode load window. Budgets, windows and generation counters remain local
-to each node. The common model/cache contract contains no expert placement or
-EPLB generation, and maintenance keeps registered cache/hidden backing stable.
-
-By default the planner uses the last 128 successful selected steps in each
-interval of 1,024. The executor skips device counter writes and host readback
-when a submitted step is guaranteed to fall outside that window, including
-when earlier in-flight steps fail. Set `PYPTO_SERVING_EPLB_TRACE_STEPS=1` on
-the measured node to log per-dispatch reclaim time and rank load for every
-selected sample. Use the same trace setting on both sides of a timing comparison.
-
-Every native transfer now reserves a source permit before destination plan
-admission. The destination closes admission during maintenance and returns a
-retry response without authorizing a write. P returns its source permit before
-retrying. Already accepted writes continue through the independent progress
-channel on both roles. Destination permits retire only on validated completion
-or confirmed source stop; disconnects, timeouts and unknown native completion do
-not retire them. This covers incoming writes from every connected Prefill node.
-
-Maintenance drains local compute/reclaim, then holds exclusive DMA admission
-through expert migration and mapping publication. The wait budget and cooldown
-are described in [DSpark deployment](../models/deepseek-v4/dspark.md#expert-load-balancing).
-Timeout before installation postpones the candidate. Installation failures stop
-new compute and DMA admission and make the engine unhealthy; confirmed cleanup
-remains available. Unknown transfers retain their existing pin/quarantine rules.
-This implementation serializes migration with KV DMA; it does not claim safe or
-profitable overlap of these two operations.
-
-Reserve additional HBM for expert replicas, maintenance receive windows, rings,
-provider resources and bootstrap buffers before sizing cache capacity. Resident
-expert tables and maintenance windows are prepared before the cache free-memory
-snapshot. Do not borrow space from registered or leased cache allocations.
-The current implementation retains the existing provider and owner-service APIs.
-
-A bounded local integration driver allocates two EP8 groups from sixteen task
-submit devices and defaults to P TP4 / D TP1. Use `--decode-tp 4` for the
-homogeneous layout, or `--ep-size 16` with 32 allocated devices for two EP16 groups. It records node logs, descriptors, responses, layout generations,
-and request wall times. Supply the normal source-built PD environment and run:
-
-```bash
-task-submit --device auto --device-num 16 --max-time 0 --timeout 0 --run \
-  'python examples/pd_eplb_check.py --devices "$TASK_DEVICE" \
-    --model /path/to/dsv4-flash-dspark-w8a8 --output /tmp/pd-eplb-check'
-```
-
-The default modes are disabled, P-only, D-only and both; later modes compare
-responses with the disabled baseline. `--modes both` runs only the combined check.
-The optional `frozen` mode stops after one learned placement on each node; this
-is a one-rebalance control, not an all-layer optimized layout. The driver uses
-aggressive windows and intervals to exercise maintenance, not production tuning
-parameters. Request wall times are diagnostics rather than a TTFT/TPOT benchmark.
-Full performance acceptance requires production traffic and includes maintenance
-pauses, handoff time, TTFT, TPOT tails, throughput and memory peaks.
-
-To reuse nodes on separate hosts, supply their URLs, shared PD configuration,
-and readable node logs. This mode starts only a Router and leaves both model
-processes running when the check finishes:
-
-```bash
-python examples/pd_eplb_check.py \
-  --prefill-url http://PREFILL_HOST:19111 --decode-url http://DECODE_HOST:19112 \
-  --pd-config /shared/pd.json \
-  --prefill-log /shared/prefill.log --decode-log /shared/decode.log \
-  --modes both --ep-size 16 --decode-tp 1 \
-  --requests 24 --concurrency 2 --exercise-lifecycle --collect-metrics \
-  --startup-timeout 7200 --output /shared/pd-eplb-check
-```
-
-The mode must match the existing nodes' configuration; the driver does not
-change it. Generation requirements count commits during this check, excluding
-older log entries. Use a fresh output directory for each run. Add
-`--reference-responses /shared/disabled/responses.json` to compare with a prior
-disabled run using the same prompts, token limit, model and sampling settings.
-`--exercise-lifecycle` checks streamed output, disconnect after the first
-nonempty chunk, source-pin/destination-reservation retirement, and recovery.
-Stream records include client TTFT and mean time per output token using the
-server's completion-token count. They also include arrival times for every
-nonempty chunk. With the Decode log, the replay matches request IDs and chunk
-positions to report stream gaps that overlap a maintenance pause. Each host
-uses its own monotonic clock. K7 can emit several tokens per chunk. Latency summaries include
-sample counts, means and nearest-rank p50/p95/p99; TPOT percentiles summarize
-request means. The throughput field covers
-the main request loop, excluding startup and the cancellation/recovery probe.
-Optional metrics snapshots preserve the nodes' acceptance and latency counters;
-their cumulative values must be compared as deltas. Retain PD handoff logs and
-EPLB maintenance logs alongside the client results for a performance comparison.
-
-TP1 kernel ABI and host lifecycle tests cover the asymmetric configuration.
-Physical dual-node EPLB acceptance remains in progress; a passing host test or
-available launch option does not establish end-to-end correctness or speedup.
-
-## DeepSeek V4.1 Flash on Ascend A5
-
-Use separate Prefill and Decode hosts in the same SuperPoD and set
-`"provider": "fabric_v2"` in the shared PD configuration. Each instance
-uses TP1 with matching DP and EP sizes of 4 or 8. Both greedy and
-stochastic (`temperature`, `top_p`) sampling are supported on device
-(default `temperature: 1.0`, `top_p: 1.0`; `top_k` is rejected). Use the
-same speculative configuration on both nodes.
-
-Compute ranks own the exportable Fabric V2 pools. A data process on each
-Prefill device imports both windows into its ACL context and issues
-synchronous device-to-device copies in slices of up to 512 KiB.
-Prefill can schedule further chunks while the data process copies.
-Decode starts after native completion of the final chunk and state commit.
-
-Build the Fabric mapping and copy helper on each host before allocating devices.
-Use matching A5 CANN, PyPTO, Simpler and PTOAS builds with the V4.1
-[Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582) and
-[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611).
-PD also needs the per-rank service hooks proposed in [PyPTO #3545](https://github.com/hw-native-sys/pypto/pull/3545)
-and [Simpler #3231](https://github.com/hw-native-sys/simpler/pull/3231).
-The compute rank must also allocate and release its own exportable Fabric V2
-cache. [Simpler #3104](https://github.com/hw-native-sys/simpler/issues/3104)
-tracks the A5 VMM allocation lifecycle.
-
-The stock A5 CI pins lack these hooks. The example overlay expects the
-Simpler chip service code from #3231 and a compatible PyPTO revision that
-still needs the service factory argument. It patches a private SDK copy
-and stops if the source layout differs.
-
-```bash
-export PYPTO_A5_PD_FABRIC_BUILD="$PWD/build/a5-fabric"
-python examples/a5_pd/prepare_fabric.py "$PYPTO_A5_PD_FABRIC_BUILD"
-python examples/a5_pd/prepare_sdk_overlay.py "$PWD/build/a5-fabric-sdk"
-export PYTHONPATH="$PWD/build/a5-fabric-sdk${PYTHONPATH:+:$PYTHONPATH}"
-export HCCL_HOST_SOCKET_PORT_RANGE=auto
-export HCCL_NPU_SOCKET_PORT_RANGE=auto
-```
-
-Start Prefill with four assigned devices.
-
-```bash
-pypto-serving \
-  --model /path/to/deepseek-v4.1-flash --served-model-name dsv41 \
-  --backend npu --platform a5 --devices 0,1,2,3 \
-  --dp 4 --tp 1 --ep 4 --block-size 128 --max-num-seqs 8 \
-  --max-model-len 8320 --max-num-batched-tokens 4096 \
-  --enable-chunked-prefill --no-enable-prefix-caching \
-  --pd-config pd-a5.json --pd-role prefill --host 0.0.0.0 --port 8000
-```
-
-On the Decode host, use `--pd-role decode` and its configured port. For eight
-devices, use `--dp 8 --ep 8` and the assigned devices. Start the Router with the
-same file. After draining, stop the Router, Prefill, then Decode.
-
-The example runs with prefix caching disabled. To use DDR on either model node,
-replace `--no-enable-prefix-caching` with `--enable-prefix-caching` and set a
-positive `--kv-offload-bytes` budget. To extend either node's cache to SSD, follow
-the [cache offload guide](kv-cache-offload.md#local-ssd-tier-for-a5-v41).
-
-For DSpark K3, add `--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
-to both model commands. Prefill sends the private draft window in the final
-transfer. Decode initializes its local draft state after the received cache is
-confirmed, then continues with its regular proposal and verification steps.
+DSpark launch options and the integration check are in [DSpark deployment](../models/deepseek-v4/dspark.md#expert-load-balancing).
 
 ## Configure and start
 
 Copy [the minimal configuration](https://github.com/hw-native-sys/pypto-serving/blob/main/examples/pd.json), replace the example IPs, and use the same configuration on all processes. Each service/model has its own Router and node pools. Add replica entries with either role for multiple nodes; the policy defaults to round-robin over compatible healthy pairs. With multiple entries in one role, select the node using `--pd-node-id host:port` (or an explicit entry `name`).
 
-On **each** model host, start one process with its appropriate role and port:
+On **each** model host, start one process with its appropriate role and port. See [Model-specific deployment](#model-specific-deployment) for each model's launch command.
 
-```bash
-pypto-serving \
-  --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
-  --backend npu --platform a2a3 \
-  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
-  --dp 4 --ep 16 --tp 4 --block-size 32 \
-  --max-model-len 655360 --max-num-batched-tokens 8192 \
-  --long-prefill-token-threshold 8192 \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
-  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
-  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
-  --pd-config examples/pd.json --pd-role prefill --host 0.0.0.0 --port 8000
-```
-
-Use `--pd-role decode` on D; both launchers specify the chosen K, while P internally runs target-only prefill. Set `num_speculative_tokens` to `5` for K5 or retain `7` for K7. D can use `--max-num-batched-tokens 2048` while P keeps 8192. D plans rolling KV from the smaller of its token budget and 8192, and ignores `--long-prefill-token-threshold`; continuation-state rings are budgeted separately. D verifies K+1 positions per request and does not run a local Prefill. The global scheduling budget does not force a batch to fill it.
-
-P and D rings may differ in length. Handoff selects the model's required logical tail and checkpoint state, then maps each page through the two local tables; D receives directly into its reservation without copying or shrinking a ring at takeover. Full-history compressed KV and index suffixes retain their normal coverage, and final request-local state/bootstrap still transfers on a full KV hit. A model-contract fingerprint checks byte layouts and the matching/state policy. Revision-specific Host and device qualification is recorded in the [DDR offload PR validation](https://github.com/hw-native-sys/pypto-serving/pull/319). The historical topology and context checks below do not qualify every later revision.
-
-The context limit covers **prompt plus output**: 655360 allows a 524288-token prompt plus 131072 generated tokens, subject to actual device memory. Configuring this limit is not a full-length validation.
+P and D rings may differ in length. Handoff selects the model's required logical tail and checkpoint state, then maps each page through the two local tables; D receives directly into its reservation without copying or shrinking a ring at takeover. Full-history compressed KV and index suffixes retain their normal coverage, and final request-local state/bootstrap still transfers on a full KV hit. A model-contract fingerprint checks byte layouts and the matching/state policy. Revision-specific Host and device qualification is recorded in the [DDR offload PR validation](https://github.com/hw-native-sys/pypto-serving/pull/319).
 
 When omitted, `--max-num-seqs` defaults to **16 on P** and **72 on D**.
 The value configures both the local request limit and cache-pool planning;
@@ -336,42 +119,7 @@ fit in HBM. Ordinary Serving keeps its default of 16.
 Use separate compilation output directories for different deployments and
 topologies when setting `PYPTO_PROG_BUILD_DIR`.
 
-Each node chooses its own attention `--tp`, with `--dp = --ep / --tp`.
-The vocabulary head uses independent `--lm-head-tp` (default 4, retaining NZ).
-For example, keep P at `--dp 4 --tp 4 --ep 16` and set D to
-`--dp 16 --tp 1 --ep 16 --lm-head-tp 4`; no PD JSON mode changes are needed.
-Without PD, Prefill and Decode share the same local topology.
-Smaller attention TP does not multiply batch capacity: every rank still owns
-16 decode request slots. The Lib group ABI is `16 * attention TP`: 16 requests
-at TP1 and 64 at TP4. Padding to that shape does not create extra owner slots.
-
-Historical real-weight K7 validation covers ordinary DP4TP4, homogeneous PD DP4TP4,
-and asymmetric P DP4TP4 to D DP16TP1 with head TP4 and prefix caching enabled.
-It includes cache/state replay, rolling boundaries, cancellation, streaming
-and non-streaming APIs, and inputs through 1048320 tokens. Legal input/output
-boundaries of 1048575+1 and 1048560+16 are also covered. Other layouts and
-capacity/concurrency combinations require their own validation. These historical
-checks apply to their tested snapshots; consult the linked PR for candidate-specific
-topologies, revisions and limits. Repeat
-compilation and hardware validation after SDK or model-kernel changes.
-
 Each node independently accepts `--no-enable-prefix-caching`; all four P/D combinations are supported. No prefix mode belongs in JSON. P cache hits reduce computation; D hits reduce network traffic, independently.
-
-P restores only complete history KV, ori and recurrent-state checkpoints.
-The periodic cadence comes from `--prefix-cache-retention-interval` (default
-8192 tokens), independently of the effective Prefill chunk. Positive intervals
-must align to 128 tokens; zero retains replay/shared boundaries only. Chunk size
-determines which boundaries a dispatch crosses, while available KV/state pages
-limit which complete checkpoints can be retained. Request replay and discovered
-shared boundaries are also candidates. An unseen branch
-may replay from an earlier checkpoint before materializing its shared boundary
-for later requests. These pages use the existing cache pools and snapshot/COW
-lifetime rules; retention remains bounded by available capacity.
-
-D matches only the complete-history `cmp_c128`, `cmp_c4` and `idx` groups.
-It independently receives the current request's rolling KV, final state and
-bootstrap data, including when all complete history is shared. P and D hits
-need not agree; the Router does not query or manage physical cache.
 
 The common Serving Router uses `role: "prefill"` and `role: "decode"` in its `replicas` table. Entries without a role remain ordinary complete replicas. PD requires both roles and uses statically launched nodes; mixing complete replicas, PD nodes or launchable `hosts` is rejected. The Router never starts or stops these external P/D processes.
 
@@ -614,18 +362,6 @@ Prepared synchronous and asynchronous paths exclude explicit input preparation. 
 ## Execution, extension and shutdown
 
 The common Router refreshes PD descriptors through its existing background health monitor. It becomes ready only when a compatible healthy P/D pair exists. Ordinary session-affine routing is unchanged; PD retains round-robin pair selection without session pinning. The PD coordinator fixes a pair per request and sends two ordinary generation POSTs concurrently. P prepares input once; D reserves shared read-only prefix and writable suffix/state. P sends token IDs and generation/parser settings once; D derives its Prefix hashes locally from the agreed model layout. After each confirmed prefill chunk, P submits a rank-mapped transfer only when pages need copying. Empty chunks still confirm sequence progress without creating a native job or pinning source pages. Transfer-process communication and an independent progress channel overlap subsequent computation; taking a terminal result also retires its job record, without an extra command through the compute worker. D validates all required regions, commits through CacheManager, accepts the grammar seed, and adopts the request into ordinary speculative decode. Final request-local state is transferred even on a complete D prefix hit; output does not wait for P's source cleanup. Full-history compressed KV and index pages stream incrementally. Rolling target KV is sent at final handoff: its receive range covers the Decode tail and, where resident, the latest reusable Prefix checkpoint. The receiver validates that range and uses its actual publication floor, so uncopied older pages are never published. Physical ring periods and kernel shapes are unchanged. Final state and bootstrap hidden remain mandatory, including on a full D Prefix hit.
-
-DSpark sizes each cache group from the tightest post-resident rank budget using
-`--npu-memory-utilization` (default `0.90`), including filler/alignment, live rings,
-in-flight replacement pages and bounded checkpoint retention. Ring periods and
-kernel table limits do not change. Maximum context is a per-request limit, not
-a promise that every concurrent request can fill it. D reserves only received
-prompt pages and final state; its logical output limit does not preallocate future
-Decode pages. Ordinary scheduling grows those tables per step. With no in-flight
-work able to free capacity, an exhausted external request fails explicitly; it
-never falls back to local Prefill recomputation.
-
-P also captures the last 128 prompt tokens' target hidden states, without loading or running the drafter. Target-only P skips capture dispatches outside that window; a packed batch keeps the existing all-rank collective if any request needs capture. Ordinary K7 prefill is unchanged. The final asynchronous transfer includes this request-local bootstrap region, even on a complete D KV hit. D reconstructs absolute positions from the agreed prompt length and uses its own lease generation, then reuses ordinary terminal-prefill bootstrap before its first verification. This initializes D's local drafter with prompt history rather than an empty window. The fixed 128-row hidden region is 3 MiB per destination rank: 12 MiB for a TP4 cache group or 3 MiB for TP1, including short prompts. Bootstrap runs once at admission; steady-state decode keeps its existing asynchronous pipeline. The optional profiler span `pd.dspark.bootstrap` isolates this initialization cost.
 
 `pd/adapter.py` owns model-specific regions, prefix rules, mapping and decode bootstrap; register another executor in `ADAPTERS`. `pd/transfer.py` defines the owner-side provider contract; register another implementation in `config.PROVIDERS`. `router/routing.py` provides node pools and routing policies; `pd/coordinator.py` filters compatible pairs and coordinates their execution inside the common Router. The Router never manages physical cache; providers never implement model semantics. New adapters/providers require their own layout, lifecycle and native validation; changing JSON alone cannot add them.
 

@@ -74,6 +74,14 @@ length 110, `target-version = "py310"`, `F` checks enabled, and `F841` ignored.
 GitHub CI runs pre-commit plus the CLI and batching unit tests. Keep generated
 artifacts such as `build_output/`, caches, and compiled files out of commits.
 
+## Documentation
+
+Keep model-specific deployment instructions (launch commands, topologies,
+checkpoints, and per-model constraints) in the corresponding guide under
+`docs/models/`. Keep feature guides under `docs/user-guide/` focused on
+shared mechanisms, configuration, and lifecycle, linking to `docs/models/` for
+per-model setup.
+
 ## NPU Verification
 
 Device verification usually runs through `task-submit`. Preserve the runtime

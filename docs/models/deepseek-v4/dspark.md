@@ -89,6 +89,58 @@ Explicit `--ring-heap` values apply to all DSpark profiles and worker prewarm,
 including speculative bootstrap; available capacity still requires validation
 at the intended context and batch sizes.
 
+## Prefill/Decode Disaggregation
+
+```bash
+pypto-serving \
+  --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
+  --backend npu --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+  --dp 4 --ep 16 --tp 4 --block-size 32 \
+  --max-model-len 655360 --max-num-batched-tokens 8192 \
+  --long-prefill-token-threshold 8192 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
+  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
+  --pd-config examples/pd.json --pd-role prefill --host 0.0.0.0 --port 8000
+```
+
+Use `--pd-role decode` on D; both launchers specify the chosen K, while P internally runs target-only prefill. Set `num_speculative_tokens` to `5` for K5 or retain `7` for K7. D can use `--max-num-batched-tokens 2048` while P keeps 8192. D plans rolling KV from the smaller of its token budget and 8192, and ignores `--long-prefill-token-threshold`; continuation-state rings are budgeted separately. D verifies K+1 positions per request and does not run a local Prefill. The global scheduling budget does not force a batch to fill it.
+
+The context limit covers **prompt plus output**: 655360 allows a 524288-token prompt plus 131072 generated tokens, subject to actual device memory. Configuring this limit is not a full-length validation.
+
+Each node chooses its own attention `--tp`, with `--dp = --ep / --tp`.
+The vocabulary head uses independent `--lm-head-tp` (default 4, retaining NZ).
+For example, keep P at `--dp 4 --tp 4 --ep 16` and set D to
+`--dp 16 --tp 1 --ep 16 --lm-head-tp 4`; no PD JSON mode changes are needed.
+Without PD, Prefill and Decode share the same local topology.
+Smaller attention TP does not multiply batch capacity: every rank still owns
+16 decode request slots. The Lib group ABI is `16 * attention TP`: 16 requests
+at TP1 and 64 at TP4. Padding to that shape does not create extra owner slots.
+
+The historical topology and context checks below do not qualify every later revision.
+
+Historical real-weight K7 validation covers ordinary DP4TP4, homogeneous PD DP4TP4,
+and asymmetric P DP4TP4 to D DP16TP1 with head TP4 and prefix caching enabled.
+It includes cache/state replay, rolling boundaries, cancellation, streaming
+and non-streaming APIs, and inputs through 1048320 tokens. Legal input/output
+boundaries of 1048575+1 and 1048560+16 are also covered. Other layouts and
+capacity/concurrency combinations require their own validation. These historical
+checks apply to their tested snapshots; consult the [DDR offload PR validation](https://github.com/hw-native-sys/pypto-serving/pull/319) for candidate-specific
+topologies, revisions and limits. Repeat
+compilation and hardware validation after SDK or model-kernel changes.
+
+P restores only complete history KV, ori and recurrent-state checkpoints.
+The periodic cadence comes from `--prefix-cache-retention-interval` (default
+8192 tokens), independently of the effective Prefill chunk. Positive intervals
+must align to 128 tokens; zero retains replay/shared boundaries only. Chunk size
+determines which boundaries a dispatch crosses, while available KV/state pages
+limit which complete checkpoints can be retained. Request replay and discovered
+shared boundaries are also candidates. An unseen branch
+may replay from an earlier checkpoint before materializing its shared boundary
+for later requests. These pages use the existing cache pools and snapshot/COW
+lifetime rules; retention remains bounded by available capacity.
+
 ## Expert Load Balancing
 
 Add these options to a DSpark server using TP4/EP8 or TP4/EP16:
@@ -113,7 +165,7 @@ gain of 0.05. `--eplb-config` accepts these operator fields: `num_redundant_expe
 or `cumulative_greedy`). Sampling stride, layer budgets, cooldowns and safety
 ceilings are internal defaults and are not part of the public configuration.
 Drafter balancing is unsupported. PD roles independently select prefill or
-decode loads; D also supports TP1 with independent head TP4; see [PD EPLB](../../user-guide/pd-disaggregation.md#expert-load-balancing).
+decode loads; D also supports TP1 with independent head TP4; see [PD EPLB](../../developer-guide/pd-eplb.md#role-and-topology-policy).
 
 Maintenance waits at most one second for compute outputs and conflicting DMA to
 settle before postponing a candidate; cooldowns default to 30 seconds and
@@ -168,6 +220,81 @@ tokens/s, with one migration in the second batch. The fixed-layout EPLB
 control delivered 349.76 and 336.62 output tokens/s. Each configuration ran
 once. The throughput difference before migration limits what these measurements
 can establish about the effect of the new layout.
+
+### PD EPLB
+
+For example, add the following options to the appropriate node command:
+
+```bash
+# P: extra expert slots, Prefill-only load collection.
+--enable-eplb --eplb-config '{"num_redundant_experts":8,"max_migration_bytes":17179869184}'
+
+# D: pure rearrangement, Decode-only load collection.
+--enable-eplb --eplb-config '{"num_redundant_experts":0,"max_migration_bytes":8589934592}'
+```
+
+These examples require EP8 on P. At EP16, a nonzero redundant count must also
+be divisible by 16.
+
+By default the planner uses the last 128 successful selected steps in each
+interval of 1,024. The executor skips device counter writes and host readback
+when a submitted step is guaranteed to fall outside that window, including
+when earlier in-flight steps fail. Set `PYPTO_SERVING_EPLB_TRACE_STEPS=1` on
+the measured node to log per-dispatch reclaim time and rank load for every
+selected sample. Use the same trace setting on both sides of a timing comparison.
+
+A bounded local integration driver allocates two EP8 groups from sixteen task
+submit devices and defaults to P TP4 / D TP1. Use `--decode-tp 4` for the
+homogeneous layout, or `--ep-size 16` with 32 allocated devices for two EP16 groups. It records node logs, descriptors, responses, layout generations,
+and request wall times. Supply the normal source-built PD environment and run:
+
+```bash
+task-submit --device auto --device-num 16 --max-time 0 --timeout 0 --run \
+  'python examples/pd_eplb_check.py --devices "$TASK_DEVICE" \
+    --model /path/to/dsv4-flash-dspark-w8a8 --output /tmp/pd-eplb-check'
+```
+
+The default modes are disabled, P-only, D-only and both; later modes compare
+responses with the disabled baseline. `--modes both` runs only the combined check.
+The optional `frozen` mode stops after one learned placement on each node; this
+is a one-rebalance control, not an all-layer optimized layout. The driver uses
+aggressive windows and intervals to exercise maintenance, not production tuning
+parameters. Request wall times are diagnostics rather than a TTFT/TPOT benchmark.
+Full performance acceptance requires production traffic and includes maintenance
+pauses, handoff time, TTFT, TPOT tails, throughput and memory peaks.
+
+To reuse nodes on separate hosts, supply their URLs, shared PD configuration,
+and readable node logs. This mode starts only a Router and leaves both model
+processes running when the check finishes:
+
+```bash
+python examples/pd_eplb_check.py \
+  --prefill-url http://PREFILL_HOST:19111 --decode-url http://DECODE_HOST:19112 \
+  --pd-config /shared/pd.json \
+  --prefill-log /shared/prefill.log --decode-log /shared/decode.log \
+  --modes both --ep-size 16 --decode-tp 1 \
+  --requests 24 --concurrency 2 --exercise-lifecycle --collect-metrics \
+  --startup-timeout 7200 --output /shared/pd-eplb-check
+```
+
+The mode must match the existing nodes' configuration; the driver does not
+change it. Generation requirements count commits during this check, excluding
+older log entries. Use a fresh output directory for each run. Add
+`--reference-responses /shared/disabled/responses.json` to compare with a prior
+disabled run using the same prompts, token limit, model and sampling settings.
+`--exercise-lifecycle` checks streamed output, disconnect after the first
+nonempty chunk, source-pin/destination-reservation retirement, and recovery.
+Stream records include client TTFT and mean time per output token using the
+server's completion-token count. They also include arrival times for every
+nonempty chunk. With the Decode log, the replay matches request IDs and chunk
+positions to report stream gaps that overlap a maintenance pause. Each host
+uses its own monotonic clock. K7 can emit several tokens per chunk. Latency summaries include
+sample counts, means and nearest-rank p50/p95/p99; TPOT percentiles summarize
+request means. The throughput field covers
+the main request loop, excluding startup and the cancellation/recovery probe.
+Optional metrics snapshots preserve the nodes' acceptance and latency counters;
+their cumulative values must be compared as deltas. Retain PD handoff logs and
+EPLB maintenance logs alongside the client results for a performance comparison.
 
 ## Verify
 
