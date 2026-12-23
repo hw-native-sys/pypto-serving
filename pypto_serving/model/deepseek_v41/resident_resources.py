@@ -127,9 +127,9 @@ def make_segment_worker(
     )
 
     class SegmentWorker(DistributedWorker):
-        def _register_and_start_worker(self, loaded, config):
+        def _register_and_start_worker(self, loaded, config, *extra_args, **extra_kwargs):
             if not disable_pgo_compiled:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             w = self._w
             try:
@@ -144,7 +144,7 @@ def make_segment_worker(
                 and cfg.get("platform") in ("a5", "a5sim")
                 and cfg.get("runtime") == "host_build_graph"
             ):
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             disabled_ccs = {
                 id(cc): name
@@ -154,7 +154,7 @@ def make_segment_worker(
                 if isinstance(cc, ChipCallable)
             }
             if not disabled_ccs:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             orig_register = w.register
 
@@ -169,7 +169,7 @@ def make_segment_worker(
 
             w.register = _register_with_pgo_policy
             try:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
             finally:
                 w.register = orig_register
 
@@ -185,7 +185,7 @@ def make_segment_worker(
     )
 
 
-_ENGRAM_WINDOW_PARAMS = frozenset(("engram_scales", "engram_payload"))
+_ENGRAM_WINDOW_PARAMS = frozenset(("engram_payload",))
 
 
 def _uses_external_engram_windows(*param_name_sets):
@@ -196,10 +196,6 @@ def _uses_external_engram_windows(*param_name_sets):
             continue
         name_set = set(names)
         window_params = _ENGRAM_WINDOW_PARAMS & name_set
-        if window_params and window_params != _ENGRAM_WINDOW_PARAMS:
-            raise MissingCompositeInterface(
-                "V4.1 Engram external window ABI must declare both engram_scales and engram_payload"
-            )
         if window_params or "engram_ids" in name_set:
             modes.add(bool(window_params))
     if len(modes) > 1:
@@ -211,19 +207,59 @@ def _uses_external_engram_windows(*param_name_sets):
 
 
 def _bind_engram_window_arguments(arguments, param_names, engram, *, phase):
-    """Bind shared external Engram DomainTensors when declared by the program ABI."""
-    window_params = _ENGRAM_WINDOW_PARAMS & set(param_names)
-    if not window_params:
+    """Bind shared external Engram DomainTensor when declared by the program ABI."""
+    if "engram_payload" not in param_names:
         return
-    if window_params != _ENGRAM_WINDOW_PARAMS:
-        raise MissingCompositeInterface(
-            f"V4.1 {phase} Engram ABI must declare both engram_scales and engram_payload"
-        )
-    if engram is None or engram.scales is None or engram.payload is None:
+    if engram is None or engram.payload is None:
         raise MissingCompositeInterface(
             f"V4.1 {phase} requires shared external Engram Host windows"
         )
-    arguments.update(engram_scales=engram.scales, engram_payload=engram.payload)
+    arguments["engram_payload"] = engram.payload
+
+
+def _program_array_param_names(program, param_names):
+    compiled = getattr(program, "compiled", None)
+    get_metadata = getattr(compiled, "_get_metadata", None)
+    if not callable(get_metadata):
+        return frozenset()
+    try:
+        infos, _, _ = get_metadata()
+    except (AttributeError, TypeError, ValueError):
+        return frozenset()
+    if len(infos) != len(param_names):
+        return frozenset()
+    return frozenset(
+        name
+        for name, info in zip(param_names, infos, strict=True)
+        if getattr(info, "array_extent", None) is not None
+    )
+
+
+def _bind_program_array_args(worker, program, param_names, arguments):
+    """Bind shared CPU tensors as per-rank Simpler tensor tuples for HOST pl.Array params."""
+    raw_worker = getattr(worker, "_w", None)
+    if raw_worker is None:
+        return arguments
+    array_params = _program_array_param_names(program, param_names)
+    if not array_params:
+        return arguments
+    cpu_keys = [
+        name for name in array_params
+        if name in arguments and isinstance(arguments[name], torch.Tensor)
+    ]
+    if not cpu_keys:
+        return arguments
+    from pypto.runtime.distributed_runner import bind_host_tensors
+
+    bound = dict(arguments)
+    for name in cpu_keys:
+        tensor = arguments[name]
+        if tensor.device.type != "cpu" or not tensor.is_shared() or tensor.ndim < 2:
+            raise ValueError(
+                f"HOST tensor array {name!r} requires a shared CPU tensor shaped [ranks, *element_shape]"
+            )
+        bound[name] = tuple(bind_host_tensors(raw_worker, {"shards": list(tensor.unbind(0))})["shards"])
+    return bound
 
 
 def bind_routed_weight_panels(worker, program, param_names, arguments):
@@ -237,7 +273,8 @@ def bind_routed_weight_panels(worker, program, param_names, arguments):
         if name not in ("routed_w1", "routed_w2", "routed_w3"):
             continue
         base = arguments[name]
-        expected = tuple(info.shape)
+        extent = getattr(info, "array_extent", None)
+        expected = (extent, *info.shape) if extent is not None else tuple(info.shape)
         if base.dtype != torch.uint8 or _to_torch_dtype(info.dtype) != torch.uint8:
             raise ValueError(f"{name}: incompatible resident FP4 panel view dtype {base.dtype} -> {info.dtype}")
         if tuple(base.shape) == expected:
@@ -397,6 +434,7 @@ class DecodeForwardSegment:
             bound = dict(self.arguments, x_hc=state.residual, pre_mix=state.pre_mix)
             if not self.counts_are_tensor:
                 bound["attention_num_tokens"] = ctypes.c_int32(group_counts[0])
+            bound = _bind_program_array_args(self.worker, self.program, self.param_names, bound)
             if not getattr(self.worker, "_persistent", False):
                 raise RuntimeError("full decode requires a persistent worker")
             try:
@@ -582,14 +620,12 @@ class PrefillForwardSegment:
         self.failed = False
         self._owned = []
         try:
-            self.residual = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4,
+            self.hidden_states = alloc_device_buffer(
+                worker, (topology.world, topology.local_capacity,
                          final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
-            self._owned.append(self.residual)
-            self.pre_mix = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4),
-                torch.float32, stacked=True)
-            self._owned.append(self.pre_mix)
+            self._owned.append(self.hidden_states)
+            self.residual = self.hidden_states
+            self.pre_mix = None
             meta_args = dict(metadata.full_arguments())
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
@@ -616,8 +652,9 @@ class PrefillForwardSegment:
                 },
                 **cache.prefill_full_views(),
                 final_norm_weight=final.norm_weight, lm_head_weight=final.head_weight,
-                x_hc_out=self.residual, pre_mix_out=self.pre_mix,
-                logits=final.host.logits, sampled_ids=final.host.sampled_ids,
+                hidden_states=self.hidden_states,
+                logits=final.device_logits if getattr(final, "device_logits", None) is not None else final.host.logits,
+                sampled_ids=final.host.sampled_ids,
             )
             if ("dspark_target_hidden" in self.param_names
                     and "dspark_target_hidden" not in self.arguments):
@@ -691,7 +728,7 @@ class PrefillForwardSegment:
             arguments["logits"] = logits
         if sampled_ids is not None and "sampled_ids" in self.param_names:
             arguments["sampled_ids"] = sampled_ids
-        return arguments
+        return _bind_program_array_args(self.worker, self.program, self.param_names, arguments)
 
     def run(self, *, metadata=None, sampling_inputs=None, logits=None):
         with profile_span('v41.PrefillForwardSegment.run', cat='v41.host', level='verbose'):
@@ -1024,6 +1061,15 @@ class ResidentDSparkBuffers:
             self.close()
             raise
 
+    def bind_engram_tables(self, host):
+        """Upload rank-indexed Engram lookup tables once for DSpark decode."""
+        world = self.host.state.tokens.shape[0]
+        tables = {}
+        for field in ("token_map", "multipliers", "primes", "offsets"):
+            table = getattr(host, field).contiguous()
+            tables[f"engram_{field}"] = self._alloc(table.unsqueeze(0).expand(world, *table.shape))
+        return tables
+
     def _alloc(self, host):
         value = alloc_device_buffer(self.worker, tuple(host.shape), host.dtype, stacked=True)
         self._owned.append(value)
@@ -1194,6 +1240,7 @@ class V41ResidentResources:
         except Exception:  # noqa: BLE001
             pass
         self.run_config = run_config
+        self._topology = topology
         self.host_resources = (decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
@@ -1204,6 +1251,7 @@ class V41ResidentResources:
         self.dspark_embedding = None
         self.dspark_cache = None
         self.dspark_buffers = None
+        self.dspark_engram_tables = None
         self.rope = None
         self.ledger = None
         self._dspark_decode_arg_cache = {}
@@ -1319,6 +1367,8 @@ class V41ResidentResources:
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
                 )
+                if engram_host is not None:
+                    self.dspark_engram_tables = self.dspark_buffers.bind_engram_tables(engram_host)
             elif (prefill_program is not None and model_dir is not None
                     and prefill_param_names is not None
                     and "embedding_weight" in prefill_param_names):
@@ -1390,12 +1440,11 @@ class V41ResidentResources:
         target["c2a_index_block_table"] = tables["target_c2a"]
         target["c1a_index_block_table"] = tables["target_c1a"]
         if self.engram_host is not None:
-            target.update(
-                engram_token_map=self.engram_host.token_map,
-                engram_multipliers=self.engram_host.multipliers,
-                engram_primes=self.engram_host.primes,
-                engram_offsets=self.engram_host.offsets,
-            )
+            if self.dspark_engram_tables is None:
+                raise MissingCompositeInterface(
+                    "V4.1 DSpark Engram lookup tables were not initialized"
+                )
+            target.update(self.dspark_engram_tables)
         return target
 
     def _resolve_dspark_state(self, request_id):
@@ -2014,6 +2063,17 @@ class V41ResidentResources:
             if params is not None:
                 _stage_sampling(inputs, rank, slice(row, row + 1), request.request_id, params,
                                 position=request.end, width=1, vocab_size=vocab_size)
+        worker = getattr(self, "worker", None)
+        if hasattr(worker, "copy_to"):
+            staged = {}
+            for name, host_tensor in inputs.items():
+                device_tensor = getattr(self.final, name, None)
+                if hasattr(device_tensor, "shards"):
+                    _copy_stacked_host_to_device(worker, host_tensor, device_tensor)
+                    staged[name] = device_tensor
+                else:
+                    staged[name] = host_tensor
+            return staged
         return inputs
 
     def bind_decode_fwd(self, program, param_names, run_config, counts_are_tensor):
@@ -2069,6 +2129,9 @@ class V41ResidentResources:
             raise MissingCompositeInterface("V4.1 generation head program was not compiled")
         if head_arguments["logits"] is self.final.host.logits:
             self.final.host.logits.zero_()
+        head_arguments = _bind_program_array_args(
+            self.worker, self._decode_head_program, self._decode_head_param_names, head_arguments,
+        )
         self.worker.run(
             self._decode_head_program.compiled,
             *(head_arguments[name] for name in self._decode_head_param_names),
@@ -2113,6 +2176,7 @@ class V41ResidentResources:
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
+            bound = _bind_program_array_args(self.worker, program, param_names, bound)
             with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                 self.worker.run(program.compiled,
                                 *(bound[name] for name in param_names), config=self.run_config)
@@ -2196,6 +2260,9 @@ class V41ResidentResources:
         missing = [name for name in param_names if name not in arguments]
         if missing:
             raise ValueError(f"DSpark stage decode ABI mismatch: missing={sorted(missing)}")
+        arguments = _bind_program_array_args(
+            self.worker, self.dspark_programs["decode"], param_names, arguments,
+        )
         bound_tuple = tuple(arguments[name] for name in param_names)
         self._dspark_decode_arg_cache[buffer_slot] = bound_tuple
         return bound_tuple
@@ -2648,6 +2715,7 @@ class V41ResidentResources:
         cache = getattr(self, "_dspark_table_stage_cache", None)
         if cache is not None:
             cache.clear()
+        self.dspark_engram_tables = None
         try:
             if self._prefill_fwd is not None:
                 self._prefill_fwd.close()

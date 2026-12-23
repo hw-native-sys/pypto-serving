@@ -226,7 +226,7 @@ logger = logging.getLogger(__name__)
 _GDN_COUNT = len(QWEN38_GDN_LAYERS)
 _COMMON_NAMES = frozenset(rule.name for rule in QWEN38_COMMON_RULES)
 _GDN_NAMES = frozenset(rule.name for rule in QWEN38_GDN_RULES)
-_TABLE_NAMES = frozenset(("tril", "mask_strict", "eye", "m_diag", "m_low", "mask_bias", "tail_mask"))
+_TABLE_NAMES = frozenset(("tril", "mask_strict", "neg_eye_block", "mask_bias", "tail_mask"))
 
 
 @dataclass
@@ -249,7 +249,6 @@ def _rotary_tables(positions: torch.Tensor, theta: float) -> tuple[torch.Tensor,
 def _static_tables() -> dict[str, torch.Tensor]:
     """Build the small masks accepted by the tested PyPTO kernel fixtures."""
     rows = torch.arange(128)
-    block = rows // 16
     bias_rows = torch.arange(64)[:, None]
     bias_cols = torch.arange(448)[None, :]
     tail_cols = rows[None, :]
@@ -257,9 +256,7 @@ def _static_tables() -> dict[str, torch.Tensor]:
     return {
         "tril": torch.tril(torch.ones(128, 128, dtype=torch.float32)),
         "mask_strict": (rows[:, None] > rows[None, :]).float(),
-        "eye": torch.eye(128, dtype=torch.float16),
-        "m_diag": -(block[:, None] == block[None, :]).to(torch.float16),
-        "m_low": -(block[:, None] > block[None, :]).to(torch.float16),
+        "neg_eye_block": -torch.eye(128, dtype=torch.float16),
         "mask_bias": torch.where(bias_cols <= bias_rows + 192, 0.0, -1.0e30).float(),
         "tail_mask": torch.where(tail_cols < tail_valid, 0.0, -1.0e30).float(),
     }
