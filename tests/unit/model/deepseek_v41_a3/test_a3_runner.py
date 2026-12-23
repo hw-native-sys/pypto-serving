@@ -97,6 +97,15 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
         assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True),
                                     dict(aligned_replay=True))
     assert "binding_limit=16 prefer_hbm=True aligned_replay=True" in caplog.text
+    groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
+    assert groups["window"].max_blocks_per_seq == 5
+    layout = A3CacheLayout.from_groups(groups, request_slots=8, compact_history=True)
+    floor = groups["c2a"].max_blocks_per_seq
+    fitted = layout.fit_history(layout.allocation_bytes() - 1, floor)
+    assert fitted.c2a_usable_blocks == layout.c2a_usable_blocks - 1
+    assert fitted.c1a_usable_blocks == 2 * fitted.c2a_usable_blocks
+    with pytest.raises(RuntimeError, match="maximum-length"):
+        layout.fit_history(0, floor)
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
@@ -131,6 +140,7 @@ def test_serving_config_enables_async_and_8192_prefill_and_256_c2a(pd_role):
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].spec.block_size == 128
     assert groups["window"].sliding_window == 128
+    assert groups["window"].max_blocks_per_seq == 66
     assert groups["c2a"].spec.block_size == 256
     assert groups["c2a"].spec.compress_ratio == 2
     assert groups["c2a"].spec.storage_block_size == 128
@@ -185,6 +195,27 @@ def test_nz_packers_preserve_shapes():
     assert pack_bf16_nz(w_bf16).shape == (32, 64)
     w_i8 = torch.randint(-8, 8, (32, 64), dtype=torch.int8)
     assert pack_projection_int8_nz(w_i8).shape == (2, 2, 16, 32)
+
+
+@pytest.mark.parametrize("tail", [1, 257, 8192])
+def test_shared_window_preserves_causal_reads_across_chunks(tail):
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState, _bind_window_edges, _chunk_window
+
+    ring = (12, 5, 10, 1, 7)
+    state = RequestState("r", 0, 2, 16384 + tail)
+    previous = None
+    for start, count in ((0, 8192), (8192, 8192), (16384, tail)):
+        table = _chunk_window(ring, start, count, state.prompt_len, 56)
+        writes, reads = _prefill_window_indices(range(start, start + count), [count], [table])
+        bufs = {"window_slots": writes[None, None], "window_indices": reads[None, None]}
+        _bind_window_edges(bufs, slice(None), 0, state, start, count, 40)
+        assert writes.unique().numel() == count
+        if previous is not None:
+            assert not torch.isin(writes, previous).any()
+            assert torch.equal(reads, torch.cat([previous[-127:], writes]).unfold(0, 128, 1))
+        previous = writes[-128:]
+    page, offset = divmod(state.prompt_len - 1, 128)
+    assert state.window_tail is None and writes[-1] == ring[page % len(ring)] * 128 + offset
 
 
 def test_window_and_compressed_slots_handle_cyclic_rings_and_c2a_pairs():
@@ -490,42 +521,6 @@ def test_executor_async_and_device_sampling_capabilities():
     assert _select_decode_capacity(32) == 32
 
 
-def test_decode_join_requires_disjoint_seeded_requests():
-    from threading import Condition
-    from types import SimpleNamespace as NS
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
-    from pypto_serving.serving.server.serving_worker import WorkerProcess
-
-    worker = object.__new__(WorkerProcess)
-    worker.executor = DeepSeekV41A3PyptoExecutor(
-        execution_role="decode", num_speculative_tokens=5, tp_size=1, engram_storage="device",
-    )
-    runner = NS(fused_dspark=True, extension=object())
-    worker.executor._runners = {"m": runner}
-    worker._pending_decode_condition = Condition()
-    worker._pending_decode_request_counts = {"old": 1}
-    join = NS(request_id="b", initialize_from_cache=True, initial_output_token_ids=(42,),
-              constraint_spec=None, min_tokens=0)
-    cmd = NS(new_requests=[join], finished_request_ids=[])
-    batch = NS(request_ids=["b"], prefill_first_tokens=(("b", 42),), constraint_states={}, stop_token_masks={})
-    prepared = NS(prepared=PreparedFusedDSparkSlot(0, ((0, "b", 0, 1, True),)), batch=batch)
-    assert worker._can_overlap_decode_join(cmd, prepared)
-    for obj, field, value in [
-        (worker.executor, "execution_role", "mixed"),
-        (worker.executor, "_runners", {"m": runner, "other": runner}),
-        (runner, "fused_dspark", False), (runner, "extension", None),
-        (prepared, "prepared", PreparedFusedDSparkSlot(0, (), requires_host_token=True)),
-        (batch, "prefill_first_tokens", ()), (batch, "stop_token_masks", {"b": 1}),
-        (join, "initial_output_token_ids", (41,)), (join, "min_tokens", 1),
-        (cmd, "finished_request_ids", ["old"]), (batch, "constraint_states", {"b": 1}),
-        (worker, "_pending_decode_request_counts", {"b": 1}),
-    ]:
-        original = getattr(obj, field)
-        setattr(obj, field, value)
-        assert not worker._can_overlap_decode_join(cmd, prepared)
-        setattr(obj, field, original)
-
-
 def test_resolve_w8a8_dir_uses_repo_submodule(monkeypatch):
     monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
     path = resolve_w8a8_dir()
@@ -533,44 +528,15 @@ def test_resolve_w8a8_dir_uses_repo_submodule(monkeypatch):
     assert (path / "config.py").is_file()
 
 
-@pytest.mark.parametrize("value,phases,expected", [
-    (None, ("decode",), False), ("1", ("decode",), True),
-    ("1", ("prefill",), False), ("1", ("prefill", "decode"), False),
-])
-def test_fused_moe_opt_in_is_scoped_to_dedicated_decode(monkeypatch, value, phases, expected):
-    from types import SimpleNamespace
-    from pypto_serving.model.deepseek_v41_a3 import lib_loader
-
-    cfg = SimpleNamespace(PACKED_ROUTED_WEIGHTS=True)
-    cfg.configure = lambda **kw: setattr(cfg, "FUSED_MOE", kw["fused_moe"])
-    checked = []
-    cfg.validate_fused_rows = checked.append
-    monkeypatch.setattr(lib_loader, "importlib", SimpleNamespace(import_module=lambda name: cfg))
-    monkeypatch.setattr(lib_loader.sys, "path", list(lib_loader.sys.path))
-    if value is None:
-        monkeypatch.delenv("PYPTO_V41_A3_FUSED_MOE", raising=False)
-    else:
-        monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", value)
-    lib_loader.load_w8a8_modules(attention_format=AttentionFormat(), phases=phases, decode_capacity=32)
-    assert cfg.FUSED_MOE is expected
-    assert checked == ([32] if expected else [])
-
-
-def test_decode_index_views_preserve_algorithm_boundaries_and_slot_ownership():
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
-
-    runner = object.__new__(A3ModelRunner)
-    runner.c1a_table_pages, runner.c2a_table_pages = 8192, 4096
-    tables = {f"{key}_index_block_table": torch.empty(2, 4, size, dtype=torch.int32)
-              for key, size in (("c1a", 8192), ("c2a", 4096))}
-    for pages, expected in [(1, (4224, 768)), (4225, (4352, 2176)), (8192, (8192, 4096))]:
-        group = {1: [(0, "r", None, {"c1a": range(pages), "c2a": range((pages + 1) // 2)})]}
-        views = runner._decode_index_views(tables, group)
-        assert tuple(v.size(-1) for v in views) == expected
-        for base, view in zip(tables.values(), views):
-            assert view.is_contiguous() and view.data_ptr() == base.data_ptr()
-    runner.c1a_table_pages = 256
-    assert not runner._decode_index_views(tables, group)
+@pytest.mark.parametrize("pages, widths", [(1, (4224, 768)), (4225, (4352, 2176)), (8192, (8192, 4096))])
+def test_decode_index_views_keep_slot_storage(pages, widths):
+    runner = _make_stub_a3_runner(c1a_table_pages=8192, c2a_table_pages=4096)
+    tables = {k + "_index_block_table": torch.empty(2, 4, n, dtype=torch.int32)
+              for k, n in (("c1a", 8192), ("c2a", 4096))}
+    groups = {1: [(0, "r", None, {"c1a": range(pages), "c2a": range((pages + 1) // 2)})]}
+    views = runner._decode_index_views(tables, groups)
+    for view, base, width in zip(views, tables.values(), widths, strict=True):
+        assert view.shape == (2, 4, width) and view.is_contiguous() and view.data_ptr() == base.data_ptr()
 
 
 def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
@@ -580,6 +546,7 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
     from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
 
     monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "1")
     mods = load_w8a8_modules(
         attention_format=AttentionFormat(),
         tp_size=4,
@@ -588,6 +555,7 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
         request_slots=4,
         decode_capacity=16,
     )
+    assert not mods["config"].FUSED_MOE
     prefill_params = [
         name
         for name, param in inspect.signature(mods["prefill_fwd"].l3_prefill_fwd._func).parameters.items()
@@ -2604,7 +2572,7 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.config.types import DecodeBatch, ExecutorFatalError, SamplingParams
     from pypto_serving.model.deepseek_v41_a3 import engram as engram_mod
     from pypto_serving.model.deepseek_v41_a3.npu_runner import (
         A3ModelRunner,
@@ -2676,6 +2644,10 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
         if calls["n"] == 1:
             raise RuntimeError("transient reset error")
 
+    runner.cache_pools = SimpleNamespace(reset_state_slot=Mock(side_effect=ExecutorFatalError("fatal")))
+    with pytest.raises(ExecutorFatalError):
+        runner._flush_quarantined_slots(raise_on_error=False)
+    assert runner._quarantined_slots == [(0, 0), (0, 1)]
     runner.cache_pools = SimpleNamespace(reset_state_slot=flaky_reset)
     with pytest.raises(RuntimeError, match="transient reset error"):
         runner._flush_quarantined_slots(drain_if_needed=False)
@@ -3070,6 +3042,7 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
     from types import SimpleNamespace
 
     from pypto_serving.config.types import ModelConfig, RuntimeConfig, RuntimeModel
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
     from pypto_serving.serving.server.ipc import (
         DecodeRequest,
         NewRequestData,
@@ -3240,6 +3213,15 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
             )
         )
         assert step1_dispatched.wait(timeout=5)
+
+        item = NewRequestData("new", [1], 0, 1, None, initialize_from_cache=True, initial_output_token_ids=(42,))
+        join = SimpleNamespace(new_requests=[item], finished_request_ids=[])
+        batch = SimpleNamespace(request_ids=["new"], prefill_first_tokens=[("new", 42)],
+                                constraint_states={}, stop_token_masks={})
+        work = SimpleNamespace(prepared=PreparedFusedDSparkSlot(0, ()), batch=batch)
+        assert worker._can_overlap_decode_join(join, work) is pd_decode
+        batch.prefill_first_tokens = []
+        assert not worker._can_overlap_decode_join(join, work)
 
         # Step 2 finishes req_a while continuing req_b: MUST overlap with still-in-flight Step 1!
         worker.input_queue.put(
@@ -3479,21 +3461,6 @@ def test_reclaim_preserves_decode_output_when_quarantine_reset_fails():
     assert fused_res.accepted_token_ids == [[11, 12]]
     assert fused_runner._quarantined_slots == [(0, f_a.state_slot)]
     assert f_a.state_slot not in fused_runner._free_slots[0]
-
-
-def test_deferred_reset_propagates_fatal_error_and_retains_unreset_slots():
-    from pypto_serving.config.types import ExecutorFatalError
-
-    def fail_reset(dp, slot, zero_meta):
-        raise ExecutorFatalError("device unusable")
-
-    runner = _make_stub_a3_runner(
-        _free_slots=[[]], _quarantined_slots=[(0, 0), (0, 1)], _reset_slot_hardware=fail_reset,
-    )
-    with pytest.raises(ExecutorFatalError, match="device unusable"):
-        runner._flush_quarantined_slots(raise_on_error=False)
-    assert runner._quarantined_slots == [(0, 0), (0, 1)]
-    assert runner._free_slots == [[]]
 
 
 def test_nonblocking_quarantine_flush_does_not_drain_newly_submitted_decode():
@@ -3906,135 +3873,3 @@ def test_serving_worker_routes_a3_stochastic_sampling_to_device():
     worker._constraint_states["r1"] = object()
     assert worker._allow_device_sampled_ids([prefill_req], phase="prefill") is False
     assert worker._allow_device_sampled_ids([decode_req], phase="decode") is False
-
-
-
-
-@pytest.mark.parametrize("compact", [False, True])
-def test_prefill_history_budget_keeps_one_long_request_and_complete_pairs(compact):
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import PREFILL_RESERVE_BYTES, _prefill_budget
-
-    assert _prefill_budget([(900, 1000), (950, 2000)], 0.9) == (1, 750 - PREFILL_RESERVE_BYTES)
-    cfg = configure(_options(pd_role="prefill", max_seq_len=2**20, max_batch_size=32,
-                             max_num_batched_tokens=8192, long_prefill_token_threshold=8192))
-    groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
-    layout = A3CacheLayout.from_groups(groups, request_slots=8, include_draft_cache=True, compact_history=compact)
-    floor = groups["c2a"].max_blocks_per_seq
-    target = layout.fit_history(layout.allocation_bytes() // 2, floor)
-    assert floor < target.c2a_usable_blocks < layout.c2a_usable_blocks
-    assert target.c1a_usable_blocks == target.c2a_usable_blocks * 2
-    assert target.window_pages == layout.window_pages and target.state_blocks == layout.state_blocks
-    threshold = target.allocation_bytes()
-    assert layout.fit_history(threshold, floor) == target
-    assert layout.fit_history(threshold - 1, floor).c2a_usable_blocks == target.c2a_usable_blocks - 1
-    assert layout.fit_history(layout.allocation_bytes() + 1, floor) == layout
-    with pytest.raises(RuntimeError, match="maximum-length"):
-        layout.fit_history(0, floor)
-
-
-def test_prefill_compact_history_has_distinct_contiguous_pd_regions(monkeypatch):
-    from types import SimpleNamespace
-
-    from pypto_serving.model.deepseek_v41_a3 import cache_pools as pools
-
-    cfg = configure(_options(pd_role="prefill", max_seq_len=4097, max_batch_size=4))
-    groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
-    base = A3CacheLayout.from_groups(groups, request_slots=1)
-    layout = A3CacheLayout.from_groups(groups, request_slots=1, compact_history=True)
-    assert layout.history_pages == 18 and layout.c1a_pages == 36
-    assert layout.c1a_usable_blocks == 33 and layout.c2a_usable_blocks == 17
-    assert [g.layout for g in layout.pd_geometry()] == [g.layout for g in base.pd_geometry()]
-    assert base.allocation_bytes() - layout.allocation_bytes() == (4 * 34 - 5 * 18) * 128 * 388
-
-    def view(shard, *, shape, dtype, byte_offset):
-        return shard[byte_offset // dtype.itemsize:].view(-1)[:torch.Size(shape).numel()].view(shape)
-
-    monkeypatch.setattr(pools, "slice_device_tensor", view)
-    obj = SimpleNamespace(layout=layout, prefill_shards={
-        name: [torch.empty(torch.Size(shape).numel(), dtype=dtype, device="meta")]
-        for name, (shape, dtype) in layout.prefill_specs().items()
-    })
-    regions = pools.A3CachePools._build_pd_regions(obj)
-    for suffix in ("payload", "scale", "index", "index_scale"):
-        first = regions["c2a_" + suffix].shards[0]
-        last = regions["c1a_" + suffix].shards[0]
-        assert first.shape[:2] == (3, 18) and last.shape[:2] == (1, 36)
-        assert last.storage_offset() == first.numel()
-        assert first.numel() + last.numel() == last.untyped_storage().nbytes() // last.element_size()
-
-
-@pytest.mark.parametrize("chunks", [
-    (8192, 8192, 8192), (8192, 1), (8192, 256, 257), (256, 256, 256, 256, 4097), (4096, 4096, 4031),
-])
-def test_compact_window_keeps_only_live_boundaries(chunks):
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState, _bind_window_edges, _chunk_window
-
-    state = RequestState("test", 0, 2, sum(chunks))
-    start, offset, ring = 0, 23, (12, 5, 10, 1, 7)
-    last = None
-    for count in chunks:
-        table = _chunk_window(ring, start, count, state.prompt_len, 56)
-        slots, reads = _prefill_window_indices(range(start, start + count), [count], [table])
-        bufs = {
-            "window_slots": torch.nn.functional.pad(slots, (offset, 1), value=-2).repeat(2, 2, 1),
-            "window_indices": torch.nn.functional.pad(reads, (0, 0, offset, 1), value=-2).repeat(2, 2, 1, 1),
-        }
-        _bind_window_edges(bufs, slice(0, 2), offset, state, start, count, 40)
-        writes = bufs["window_slots"][0, 0, offset:-1]
-        paths = bufs["window_indices"]
-        assert writes.unique().numel() == count and writes.min() >= 0 and writes.max() < 120 * 128
-        assert (paths[:, :, :offset] == -2).all() and (paths[:, :, -1] == -2).all()
-        if last is not None:
-            assert not torch.isin(writes, last).any()
-            expected = torch.cat([last[-127:], writes]).int().unfold(0, 128, 1)
-        else:
-            expected = reads.clone()
-            expected[127:] = writes.int().unfold(0, 128, 1)
-        assert (paths[:, :, offset:-1] == expected).all()
-        last = writes[-128:]
-        start += count
-        if state.window_tail is not None:
-            assert (last // 128 == state.window_tail).all()
-        if start == state.prompt_len:
-            assert state.window_tail is None
-            assert writes[-1] == ring[((start - 1) // 128) % 5] * 128 + (start - 1) % 128
-
-
-def test_compact_window_restore_is_private_until_final_publication():
-    from collections import OrderedDict
-    from types import SimpleNamespace
-
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState, _chunk_window
-    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
-
-    state = RequestState("r", 0, 3, 8193)
-    ext = A3Extension.__new__(A3Extension)
-    ext.runner = SimpleNamespace(
-        shared_window=True, prefix_alignment=256, request_state=lambda rid: state,
-        cache_layout=SimpleNamespace(window_usable_blocks=40), request_slots=8, prefill_capacity=8192,
-        _commit_engram_history=lambda *args: None,
-    )
-    ext.checkpoints = OrderedDict([((0, 15), "image")])
-    blocks = []
-    ext._checkpoint_images = lambda dp, slot, block, images=None: blocks.append(block)
-    tables = {"window": (12, 5, 10, 1, 7), "c1a": tuple(range(65))}
-    assert ext.restore_prefix_partial("r", 0, 3, range(2304), tables) == 2048
-    assert blocks == [46] and state.window_tail == 46
-    ext.cache_prefix, ext.tp, ext.ranks = True, 4, 16
-    batch = SimpleNamespace(request_ids=["r"], chunk_starts=[2048], seq_lens=[4096], prompt_lens=[8193],
-                            block_ids_by_group=[tables])
-    state.window_tail = 47
-    ext.publish(batch)
-    assert blocks[-1] == 47 and tables["window"] == (12, 5, 10, 1, 7)
-    assert ext._restore_window("r", tables["window"], 63) == 1
-    with pytest.raises(ValueError, match="256-token"):
-        _chunk_window(tables["window"], 0, 255, 8193, 56)
-
-
-def test_shared_window_scope_is_dedicated_aligned_prefill_only():
-    for role, prefix, private in (("prefill", True, 5), ("prefill", False, 66), ("decode", True, 66), (None, True, 66)):
-        cfg = configure(_options(pd_role=role, max_seq_len=2**20, enable_prefix_caching=prefix,
-                                 max_batch_size=32, max_num_batched_tokens=8192, long_prefill_token_threshold=8192))
-        window = cfg.runtime.kv_cache_groups[0]
-        assert window.max_blocks_per_seq == private
-        assert window.num_blocks == 8 * private

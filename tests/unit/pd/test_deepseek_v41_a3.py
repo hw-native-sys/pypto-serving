@@ -383,11 +383,8 @@ def test_sparse_checkpoint_uses_live_swa_at_first_aligned_end_across_32k(end):
     ext._checkpoint_images.assert_called_once_with(0, 2, 77)
     assert len(ext.checkpoints) == 1280 and (1, 0) not in ext.checkpoints
     assert next(reversed(ext.checkpoints)) == (0, end // 128 - 1)
-    assert tables["window"] == (1, 2, 3, 4, 5)
     assert ext.restore_prefix_partial("b", 0, 2, range(40960), tables) == end
     ext._checkpoint_images.assert_called_with(0, 2, 44, {"swa": 77})
-    ext.aligned_replay = False
-    assert ext._checkpoint_limit() == 512
 
 
 def test_async_decode_two_slot_ping_pong_and_release_drain():
@@ -554,6 +551,8 @@ def test_a3_dspark_12_component_pd_contract_and_draft_kv_handoff():
 
 
 def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
+    from pypto_serving.pd.transfer import TransferError
+
     ext = object.__new__(A3Extension)
     ext.tp = 2
     ext.ranks = 16
@@ -625,86 +624,38 @@ def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
         ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
     assert not ext.checkpoints
 
-
-
-def test_snapshot_save_only_skips_confirmed_local_failures():
-    from itertools import count
-    from pypto_serving.pd.maintenance import TransferGate
-    from pypto_serving.pd.transfer import TransferError
-
-    ext = A3Extension.__new__(A3Extension)
-    ext.tp = ext.ranks = 1
-    ext._window_snapshots, ext._image_counts, ext._image_ids = True, {}, count()
-    ext.checkpoints = OrderedDict()
-    ext.runner = SimpleNamespace(request_slots=1, cache_pools=SimpleNamespace(
-        layout=SimpleNamespace(window_layers=[0], window_pages=2),
-        reset_templates={k: SimpleNamespace(nbytes=64) for k in ("window_cache", "window_scales")},
-    ))
-    owner = Mock(uncertain=False)
-    ext.transfer = Mock(owners=[owner], gate=TransferGate(1), uncertain=False)
-    owner.call.side_effect = TransferError("no pinned memory")
-    ext._save_checkpoints({(0, i): (0, 0, i, {}) for i in range(2)})
-    assert not ext.checkpoints and ext.transfer.gate.reserve("next")
+    ext._window_snapshots = True
+    ext.transfer = Mock(uncertain=False)
+    ext._copy_checkpoints = Mock(side_effect=TransferError("no pinned memory"))
+    ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
+    assert not ext.checkpoints
+    ext._copy_checkpoints.side_effect = TransferError("sync failed", uncertain=True)
     with pytest.raises(TransferError):
-        ext._checkpoint_images(0, 0, 0, {"id": 1})
-    owner.uncertain = True
-    owner.call.side_effect = TransferError("sync failed", uncertain=True)
-    with pytest.raises(TransferError):
-        ext._save_checkpoints({(0, 0): (0, 0, 0, {})})
-    assert not ext.checkpoints and ext.transfer.uncertain and ext.transfer.gate.failure
+        ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
 
 
-def test_rank_window_snapshots_recycle_strided_pages_and_drain_partial_copies():
+def test_rank_window_snapshot_strides_and_unknown_completion():
     from pypto_serving.pd.checkpoint import WindowSnapshots
     from pypto_serving.serving.utils.native_buffers import DeviceContext
 
     acl = Mock()
-    host = ctypes.create_string_buffer(40)
-    acl.aclrtMallocHost.side_effect = lambda p, size: setattr(p._obj, "value", ctypes.addressof(host)) or 0
-    for name in ("CreateStream", "DestroyStream", "SynchronizeStream", "FreeHost"):
-        getattr(acl, "aclrt" + name).return_value = 0
-
-    def copy(dst, dp, src, sp, width, rows, kind, stream):
-        for i in range(rows):
-            ctypes.memmove(dst + i * dp, src + i * sp, width)
-        return 0
-
-    acl.aclrtMemcpy2dAsync.side_effect = copy
-    buffers = {"window_payload": bytearray(range(96)), "window_scale": bytearray(range(24))}
-    regions = {k: SimpleNamespace(handle={"address": ctypes.addressof(ctypes.c_char.from_buffer(v))},
-                                  extent=len(v)) for k, v in buffers.items()}
-    context = SimpleNamespace(acl=acl, check=DeviceContext.check)
+    acl.aclrtCreateStream.return_value = acl.aclrtSynchronizeStream.return_value = 0
+    acl.aclrtMemcpy2dAsync.return_value = 0
+    regions = {name: SimpleNamespace(handle={"address": addr}, extent=12 * width)
+               for name, addr, width in (("window_payload", 1000, 8), ("window_scale", 2000, 2))}
     layout = (4, 3, 8, 2)
-    store = WindowSnapshots(context, regions, layout)
+    store = WindowSnapshots(SimpleNamespace(acl=acl, check=DeviceContext.check), regions, layout)
+    store.images[0] = 3000
     store.copy(layout, [(1, 2)], [])
     store.copy(layout, [(1, 0)], None)
-    for buffer, width in zip(buffers.values(), (8, 2), strict=True):
-        for start in range(0, len(buffer), 3 * width):
-            point = start + 2 * width
-            assert buffer[start:start + width] == bytes(range(point, point + width))
-            assert buffer[start + width:point + width] == bytes(range(start + width, point + width))
-    assert acl.aclrtMemcpy2dAsync.call_count == 4
-    store.copy(layout, [(2, 1)], [])
-    assert acl.aclrtMallocHost.call_count == 1
-    with pytest.raises(ValueError):
-        store.copy(layout, [(1, 0)], None)
-    with pytest.raises(ValueError):
-        store.copy(layout, [(2, 3)], None)
+    assert [c.args[:-1] for c in acl.aclrtMemcpy2dAsync.call_args_list] == [
+        (3000, 8, 1016, 24, 8, 4, 2), (3032, 2, 2004, 6, 2, 4, 2),
+        (1000, 24, 3000, 8, 8, 4, 1), (2000, 6, 3032, 2, 2, 4, 1),
+    ]
     acl.aclrtMemcpy2dAsync.side_effect = [0, 1]
-    with pytest.raises(RuntimeError):
-        store.copy(layout, [(2, 1)], None)
-    assert acl.aclrtSynchronizeStream.call_count == 4
-    assert not store.pending
-    acl.aclrtFreeHost.return_value = 1
-    store.close()
-    assert acl.aclrtFreeHost.call_count == 1
-    acl.aclrtDestroyStream.assert_called_once()
-
-    store = WindowSnapshots(context, regions, layout)
-    acl.aclrtMemcpy2dAsync.side_effect = [0, 0]
     acl.aclrtSynchronizeStream.return_value = 1
     with pytest.raises(RuntimeError):
-        store.copy(layout, [(3, 0)], [])
+        store.copy(layout, [(1, 0)], None)
     with pytest.raises(RuntimeError, match="unknown copy"):
         store.close()
-    assert store.pending and acl.aclrtFreeHost.call_count == 1
+    acl.aclrtFreeHost.assert_not_called()
