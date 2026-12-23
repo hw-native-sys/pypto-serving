@@ -72,6 +72,10 @@ def load_w8a8_modules(
     fused_moe = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
     if fused_moe not in ("0", "1"):
         raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
+    if fused_moe == "1" and phases != ("decode",):
+        logging.getLogger(__name__).warning(
+            "Ignoring PYPTO_V41_A3_FUSED_MOE=1 for phases=%s. Use --phase decode for precompilation.", phases
+        )
     cfg = importlib.import_module("config")
     cfg.configure(
         input_dtype=attention_format.input_dtype,

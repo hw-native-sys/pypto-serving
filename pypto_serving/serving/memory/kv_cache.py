@@ -1073,7 +1073,7 @@ class KvCacheManager:
         # and hash availability already prove that the shifted page is safe.
         max_candidate = max_hit_tokens
         max_candidate -= max_candidate % alignment
-        if max_candidate == 0:
+        if max_candidate == 0 and placement_score is None:
             return {}, 0, None
 
         best_partition: int | None = None

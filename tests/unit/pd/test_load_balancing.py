@@ -17,6 +17,7 @@ import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
+from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
 from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
@@ -500,9 +501,20 @@ def test_decode_keeps_count_and_kv_axes_for_runnable_requests(incoming, selected
     assert manager.select_group_partition("probe", incoming) == selected
 
 
-def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
-    from pypto_serving.pd.load_balancing import decode_prefix_score
+@pytest.mark.parametrize("length", [31, 32])
+def test_cold_decode_scores_both_sides_of_page_boundary(length):
+    manager = cache(enabled=False)
+    manager.ensure_group_blocks("long", 1024, partition=0)
+    manager.ensure_group_blocks("short", 32, partition=1)
+    lease = manager.reserve_group_cache(
+        "new", "new", length, partitions=(0, 1), shareable_group_names=("kv",),
+        prefix_block_hashes=manager.compute_group_block_hashes(list(range(length))),
+        placement_score=decode_prefix_score(manager, {}, 8192),
+    )
+    assert (lease.partition, lease.prefix_hit_tokens) == (1, 0)
 
+
+def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
     manager = cache()
     service = decode_service(manager)
     for p in range(2):

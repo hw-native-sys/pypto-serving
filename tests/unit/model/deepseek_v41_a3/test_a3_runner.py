@@ -538,7 +538,7 @@ def test_decode_index_views_keep_slot_storage(pages, widths):
         assert view.shape == (2, 4, width) and view.is_contiguous() and view.data_ptr() == base.data_ptr()
 
 
-def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
+def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch, caplog):
     import inspect
     from pypto_serving.model.deepseek_v41_a3.cache_pools import DECODE_CACHE_NAMES
     from pypto_serving.model.deepseek_v41_a3.lib_loader import load_w8a8_modules
@@ -555,6 +555,7 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
         decode_capacity=16,
     )
     assert not mods["config"].FUSED_MOE
+    assert "Ignoring PYPTO_V41_A3_FUSED_MOE=1" in caplog.text
     prefill_params = [
         name
         for name, param in inspect.signature(mods["prefill_fwd"].l3_prefill_fwd._func).parameters.items()

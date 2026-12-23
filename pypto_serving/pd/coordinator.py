@@ -334,6 +334,8 @@ class PDCoordinator:
                 try:
                     return await self._attempt(request, path, owner, payload, session_id, waiter, deadline)
                 except _PrefillAtCapacity:
+                    if loop.time() >= deadline:
+                        raise _reservation_timeout() from None
                     if waiter is None:
                         waiter = ReservationWaiter(model=model or None)
                     queue.put(waiter)
