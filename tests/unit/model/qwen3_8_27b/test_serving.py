@@ -159,18 +159,11 @@ def test_qwen38_groups_reject_invalid_context(invalid):
 
 
 def test_rule_names_and_task_signatures_match_pypto_lib():
-    kernel_dir = executor_module._find_pypto_lib_qwen38_dir()
-    root = kernel_dir.parents[1]
-
-    sys.path.insert(0, str(root))
-    try:
-        from models.qwen3_8_27b.contract import layer_weight_specs
-
-        for layer in range(64):
-            expected = {spec.name for spec in layer_weight_specs(layer) if not spec.is_zero_offset}
-            assert set(qwen38_layer_weight_names(layer)) == expected
-    finally:
-        sys.path.pop(0)
+    kernel_dir = executor_module.find_kernel_dir()
+    layer_weight_specs = executor_module.load_module("contract").layer_weight_specs
+    for layer in range(64):
+        expected = {spec.name for spec in layer_weight_specs(layer) if not spec.is_zero_offset}
+        assert set(qwen38_layer_weight_names(layer)) == expected
 
     sources = (
         ("prefill_text_fwd.py", "qwen3_prefill_text_fwd", "l3_prefill_fwd", _PREFILL_ORDER),
@@ -206,13 +199,13 @@ def test_serving_contract_loads_config_from_selected_checkout(tmp_path, monkeypa
 
     for page_size in (128, 256):
         root = tmp_path / str(page_size)
-        kernel_dir = root / "models" / "qwen3_8_27b"
+        kernel_dir = root / "models" / "qwen3_8_27b_w8a8"
         kernel_dir.mkdir(parents=True)
         (kernel_dir / "config.py").write_text(f"KV_PAGE_SIZE = {page_size}\n")
         (kernel_dir / "serving_contract.py").write_text(
             "from types import SimpleNamespace\n"
             "from .config import KV_PAGE_SIZE\n"
-            "QWEN3_8_27B_SERVING_CONTRACT = SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
+            "def make_serving_contract(config): return SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
         )
         contract = executor_module.load_qwen38_serving_contract(str(root))
         assert contract.kv_page_tokens == page_size
@@ -303,6 +296,7 @@ def test_init_kv_cache_passes_ring_heap_to_run_config(monkeypatch, override, exp
     from pypto import runtime as pypto_runtime
 
     runner = object.__new__(Qwen38ModelRunner)
+    runner._layout = Qwen38Layout(4096, 2, 2048, 64)
     runner.model_id = "qwen38"
     runner._cache = None
     runner._compiled = SimpleNamespace(prefill_ring_heap=(2**28, 2**32, 2**32, 2**32))
@@ -461,6 +455,7 @@ def test_full_weight_views_flatten_norms_and_keep_matrix_slabs():
     norm = SimpleNamespace(buffer=Buffer(), shape=(64, 3), dtype=torch.bfloat16)
     matrix = object()
     runner = object.__new__(Qwen38ModelRunner)
+    runner._layout = Qwen38Layout(4096, 2, 2048, 64)
     runner._compiled = SimpleNamespace(weights={
         "norm_in_w": torch.empty((64, 3), dtype=torch.bfloat16),
         "w_qkv": torch.empty((48 * 2, 3), dtype=torch.int8),
@@ -888,3 +883,58 @@ def test_type_local_stacks_and_decode_projection_fusion(workers, qwen38_tiny_ten
         by_layer = slabs[rule.name].reshape(64, -1)
         expected = torch.arange(1, 65, dtype=by_layer.dtype)[:, None].expand_as(by_layer)
         assert torch.equal(by_layer, expected), rule.name
+
+
+def test_hybrid_models_keep_independent_layouts(tmp_path, monkeypatch, qwen38_config):
+    from pypto_serving.model.qwen3_8_27b.kernel_api import QWEN3_5_0_8B, load_module
+
+    config = qwen38_config()
+    config["text_config"].update(
+        hidden_size=1024, intermediate_size=3584, num_hidden_layers=24,
+        num_attention_heads=8, num_key_value_heads=2, linear_num_value_heads=16,
+        tie_word_embeddings=True,
+    )
+    assert detect_model_family(config) == "qwen3_5_0_8b"
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    loader = model_loader.ModelLoader()
+    if QWEN3_5_0_8B is None:
+        with pytest.raises(ValueError, match="Qwen3.5-0.8B requires pypto-lib"):
+            loader.load("small", str(tmp_path))
+        return
+
+    text_weight_specs = load_module("contract").text_weight_specs
+    with pytest.raises(FileNotFoundError, match="model.safetensors.index.json"):
+        loader.load("small", str(tmp_path))
+
+    names = {spec.name for spec in text_weight_specs(QWEN3_5_0_8B)
+             if not spec.is_zero_offset and spec.role != "weight_scale" and spec.name != "lm_head.weight"}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(names, "weights.safetensors")})
+    )
+    tokenizer = SimpleNamespace(bos_token_id=None, eos_token_id=None, pad_token_id=None)
+    monkeypatch.setattr(model_loader, "load_tokenizer", lambda *_args, **_kwargs: tokenizer)
+    loaded = loader.load("small", str(tmp_path))
+    assert loaded.config.hidden_size == 1024
+    assert loaded.runtime_model.extra["family"] == "qwen3_5_0_8b"
+    from safetensors.torch import save_file
+
+    (tmp_path / "model.safetensors.index.json").unlink()
+    save_file({name: torch.empty(0) for name in names}, tmp_path / "model.safetensors")
+    single = loader.load("small", str(tmp_path))
+    assert single.runtime_model.extra["weight_map"] == dict.fromkeys(names, "model.safetensors")
+    assert loaded.runtime_model.embed_tokens.numel() == 0
+    assert detect_model_family(qwen38_config()) == "qwen3_8_27b"
+
+    large = Qwen38Layout(4096, 2, 2048, 64)
+    small = Qwen38Layout(4096, 2, 2048, 64, config=QWEN3_5_0_8B)
+    kv, state = build_qwen38_cache_group_specs(4096, small.config)
+    assert len(kv.layer_indices) == 6
+    assert len(state.layer_indices) == 18
+    assert kv.spec.page_size_bytes == 6 * 2 * 128 * 512 * 2
+    assert state.spec.page_size_bytes == 18 * (3 * 6144 * 2 + 16 * 128 * 128 * 4)
+    assert small.state_row(1, 0) == 18
+    assert small.kv_pool_shape == (6 * small.kv_layer_stride, 512)
+    assert small.conv_pool_shape[1:] == (3, 6144)
+    assert small.recurrent_pool_shape[1:] == (16, 128, 128)
+    assert large.state_row(1, 0) == 48
+    assert large.kv_pool_shape == (16 * large.kv_layer_stride, 1024)

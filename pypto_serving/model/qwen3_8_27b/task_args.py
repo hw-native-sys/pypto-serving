@@ -17,7 +17,7 @@ import torch
 
 from pypto_serving.model.common.runner.buffer_set import Placement, Slot
 from pypto_serving.model.common.runner.task_args import TaskArgs
-from pypto_serving.model.qwen3_8_27b.npu_runner import Qwen38Layout, QWEN38_VOCAB_SIZE
+from pypto_serving.model.qwen3_8_27b.npu_runner import Qwen38Layout
 
 
 # The runner aligns these serving argument names with the compiled HOST signature.
@@ -74,12 +74,12 @@ def prefill_task_args(layout: Qwen38Layout, source: ArgSource, rows: int = 1) ->
         "row_base": (torch.int32, (tokens,)),
         "row_owner": (torch.int32, (tokens,)),
         "row_ends": (torch.int32, (rows,)),
-        "state_rows": (torch.int32, (48 * rows,)),
+        "state_rows": (torch.int32, (layout.config.num_linear_layers * rows,)),
         "page_bases": (torch.int32, (rows,)),
         "visible_pages": (torch.int32, (rows,)),
         "block_table": (torch.int32, (rows, layout.max_blocks_per_seq)),
         "logit_ids": (torch.int32, (logit_rows,)),
-        "logits": (torch.float32, (logit_rows, QWEN38_VOCAB_SIZE)),
+        "logits": (torch.float32, (logit_rows, layout.config.vocab_size)),
     }
     return _task_args(_PREFILL_ORDER, slots, source)
 
@@ -90,8 +90,8 @@ def decode_task_args(layout: Qwen38Layout, source: ArgSource) -> TaskArgs:
     slots = {
         "rope_cos": (torch.float32, (batch, 64)),
         "rope_sin": (torch.float32, (batch, 64)),
-        "state_rows": (torch.int32, (48 * batch,)),
-        "block_tables": (torch.int32, (16 * batch, layout.max_blocks_per_seq)),
+        "state_rows": (torch.int32, (layout.config.num_linear_layers * batch,)),
+        "block_tables": (torch.int32, (layout.config.num_full_attention_layers * batch, layout.max_blocks_per_seq)),
         "seq_lens": (torch.int32, (batch,)),
     }
     return _task_args(_DECODE_ORDER, slots, source)
@@ -104,5 +104,5 @@ def embedding_task_args(layout: Qwen38Layout, source: ArgSource) -> TaskArgs:
 
 def final_head_task_args(layout: Qwen38Layout, source: ArgSource) -> TaskArgs:
     return _task_args(_FINAL_HEAD_ORDER,
-                      {"logits": (torch.float32, (layout.decode_batch_pad, QWEN38_VOCAB_SIZE))},
+                      {"logits": (torch.float32, (layout.decode_batch_pad, layout.config.vocab_size))},
                       source)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from math import prod
 from typing import Any
 
@@ -34,29 +35,17 @@ from pypto_serving.model.common.runner.buffer_set import StaticDeviceTensor, res
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.common.runner.task_args import TaskArgs
-from pypto_serving.model.qwen3_8_27b.cache import (
-    QWEN38_ATTENTION_LAYERS,
-    QWEN38_GDN_LAYERS,
-    QWEN38_KV_PAGE_TOKENS,
-    QWEN38_NUM_LAYERS,
-)
+from pypto_serving.model.qwen3_8_27b.cache import build_qwen38_cache_group_specs
+from pypto_serving.model.qwen3_8_27b.kernel_api import QWEN3_8_27B, Qwen38Config, config as kernel_config
 from pypto_serving.model.qwen3_8_27b.weight_spec import (
     QWEN38_COMMON_RULES,
     QWEN38_GDN_RULES,
 )
 
-# task_args reads Qwen38Layout and QWEN38_VOCAB_SIZE from this module, so the dispatch
-# builders below are imported inside the methods that call them, as the other families do.
-QWEN38_HIDDEN_SIZE = 5120
-QWEN38_VOCAB_SIZE = 248320
-QWEN38_KV_WIDTH = 4 * 256
-QWEN38_CONV_WIDTH = 10240
-QWEN38_GDN_HEADS = 48
-QWEN38_GDN_HEAD_DIM = 128
-QWEN38_CONV_STATE_LEN = 3
-QWEN38_DECODE_TILE = 16
-QWEN38_DECODE_MAX_BATCH = 128
-QWEN38_PREFILL_ALIGNMENT = 256
+QWEN38_KV_WIDTH = QWEN3_8_27B.attention_kv_width
+QWEN38_DECODE_TILE = kernel_config.DECODE_BATCH_TILE
+QWEN38_DECODE_MAX_BATCH = kernel_config.MAX_DECODE_BATCH
+QWEN38_PREFILL_ALIGNMENT = kernel_config.PREFILL_REQUEST_ALIGN
 
 
 def resident_view(tensor: DeviceTensor, offset: int, shape: tuple[int, ...]) -> Any:
@@ -96,6 +85,16 @@ class Qwen38Layout:
     max_batch_size: int
     prefill_tokens: int
     num_kv_pages: int
+    config: Qwen38Config = QWEN3_8_27B
+    packed_prefill: bool = True
+
+    @cached_property
+    def gdn_layers(self) -> tuple[int, ...]:
+        return self.config.layers_of_type(kernel_config.LINEAR_ATTENTION)
+
+    @cached_property
+    def attention_layers(self) -> tuple[int, ...]:
+        return self.config.layers_of_type(kernel_config.FULL_ATTENTION)
 
     def __post_init__(self) -> None:
         if not 0 < self.max_batch_size <= QWEN38_DECODE_MAX_BATCH:
@@ -109,7 +108,7 @@ class Qwen38Layout:
 
     @property
     def max_blocks_per_seq(self) -> int:
-        return (self.max_seq_len + QWEN38_KV_PAGE_TOKENS - 1) // QWEN38_KV_PAGE_TOKENS
+        return (self.max_seq_len + kernel_config.KV_PAGE_SIZE - 1) // kernel_config.KV_PAGE_SIZE
 
     @property
     def capacity_slots(self) -> int:
@@ -122,6 +121,8 @@ class Qwen38Layout:
 
     @property
     def max_prefill_kernel_rows(self) -> int:
+        if not self.packed_prefill:
+            return 0
         # A partial launch can carry one additional scratch owner.
         return min(self.max_prefill_rows + 1, self.prefill_tokens // QWEN38_PREFILL_ALIGNMENT)
 
@@ -132,31 +133,32 @@ class Qwen38Layout:
     @property
     def kv_layer_stride(self) -> int:
         # Prefill and decode run serially and share scratch pages beyond the live pool.
-        scratch_pages = max(self.decode_batch_pad, self.prefill_tokens // QWEN38_KV_PAGE_TOKENS)
-        return (self.num_kv_pages + scratch_pages) * QWEN38_KV_PAGE_TOKENS
+        scratch_pages = max(self.decode_batch_pad, self.prefill_tokens // kernel_config.KV_PAGE_SIZE)
+        return (self.num_kv_pages + scratch_pages) * kernel_config.KV_PAGE_SIZE
 
     @property
     def kv_pool_shape(self) -> tuple[int, int]:
-        return (len(QWEN38_ATTENTION_LAYERS) * self.kv_layer_stride, QWEN38_KV_WIDTH)
+        return (len(self.attention_layers) * self.kv_layer_stride, self.config.attention_kv_width)
 
     @property
     def conv_pool_shape(self) -> tuple[int, int, int]:
-        return ((self.capacity_slots + 1) * len(QWEN38_GDN_LAYERS) + self.decode_batch_pad,
-                QWEN38_CONV_STATE_LEN, QWEN38_CONV_WIDTH)
+        return ((self.capacity_slots + 1) * len(self.gdn_layers) + self.decode_batch_pad,
+                self.config.linear_conv_kernel_dim - 1, self.config.qkv_width)
 
     @property
     def recurrent_pool_shape(self) -> tuple[int, int, int, int]:
-        return ((self.capacity_slots + 1) * len(QWEN38_GDN_LAYERS) + self.decode_batch_pad,
-                QWEN38_GDN_HEADS, QWEN38_GDN_HEAD_DIM, QWEN38_GDN_HEAD_DIM)
+        return ((self.capacity_slots + 1) * len(self.gdn_layers) + self.decode_batch_pad,
+                self.config.linear_num_value_heads, self.config.linear_value_head_dim,
+                self.config.linear_key_head_dim)
 
     @property
     def prefill_scratch_state_base(self) -> int:
-        return self.capacity_slots * len(QWEN38_GDN_LAYERS)
+        return self.capacity_slots * len(self.gdn_layers)
 
     def decode_scratch_state_row(self, batch_row: int) -> int:
         if not 0 <= batch_row < self.decode_batch_pad:
             raise IndexError(f"decode row {batch_row} outside [0, {self.decode_batch_pad})")
-        return self.prefill_scratch_state_base + len(QWEN38_GDN_LAYERS) + batch_row
+        return self.prefill_scratch_state_base + len(self.gdn_layers) + batch_row
 
     def decode_scratch_kv_page(self, batch_row: int) -> int:
         if not 0 <= batch_row < self.decode_batch_pad:
@@ -168,15 +170,15 @@ class Qwen38Layout:
         if not 0 <= block_id < self.capacity_slots:
             raise IndexError(f"state block {block_id} outside [0, {self.capacity_slots})")
         try:
-            local = QWEN38_GDN_LAYERS.index(global_layer)
+            local = self.gdn_layers.index(global_layer)
         except ValueError as exc:
             raise ValueError(f"layer {global_layer} is not a GDN layer") from exc
-        return block_id * len(QWEN38_GDN_LAYERS) + local
+        return block_id * len(self.gdn_layers) + local
 
     def attention_layer_base(self, global_layer: int) -> int:
         """Return the first K/V row for an attention layer's physical page pool."""
         try:
-            local = QWEN38_ATTENTION_LAYERS.index(global_layer)
+            local = self.attention_layers.index(global_layer)
         except ValueError as exc:
             raise ValueError(f"layer {global_layer} is not a full-attention layer") from exc
         return local * self.kv_layer_stride
@@ -197,25 +199,22 @@ class Qwen38CompiledKernels:
     prefill_ring_heap: tuple[int, ...] = ()
 
 
-def layout_from_runtime(runtime: RuntimeConfig, *, num_kv_pages: int) -> Qwen38Layout:
+def layout_from_runtime(
+    runtime: RuntimeConfig, *, num_kv_pages: int, config: Qwen38Config = QWEN3_8_27B,
+    packed_prefill: bool = True,
+) -> Qwen38Layout:
     """Freeze dispatch shapes after the device has reported cache capacity."""
-    if len(runtime.kv_cache_groups) != 2:
-        raise ValueError("Qwen3.8 runtime requires the two declared cache groups")
-    kv, state = runtime.kv_cache_groups
-    if kv.name != "attn_kv" or state.name != "gdn_state":
-        raise ValueError("Qwen3.8 cache groups must be attn_kv, gdn_state in that order")
-    if kv.max_blocks_per_seq != (runtime.max_seq_len + 127) // 128 or state.max_blocks_per_seq != 1:
-        raise ValueError("Qwen3.8 cache group extents disagree with max_seq_len")
+    if runtime.kv_cache_groups != build_qwen38_cache_group_specs(runtime.max_seq_len, config):
+        raise ValueError(f"{config.name} runtime must carry its two declared cache groups")
     return Qwen38Layout(
         max_seq_len=runtime.max_seq_len,
         max_batch_size=runtime.max_batch_size,
         prefill_tokens=min(runtime.max_prefill_tokens_per_request or runtime.max_num_batched_tokens,
                            runtime.max_seq_len),
         num_kv_pages=num_kv_pages,
+        config=config,
+        packed_prefill=packed_prefill,
     )
-
-
-assert len(QWEN38_GDN_LAYERS) + len(QWEN38_ATTENTION_LAYERS) == QWEN38_NUM_LAYERS
 
 
 # The runner below consumes the geometry above: Qwen38CompiledKernels is what the executor
@@ -223,10 +222,8 @@ assert len(QWEN38_GDN_LAYERS) + len(QWEN38_ATTENTION_LAYERS) == QWEN38_NUM_LAYER
 
 
 logger = logging.getLogger(__name__)
-_GDN_COUNT = len(QWEN38_GDN_LAYERS)
 _COMMON_NAMES = frozenset(rule.name for rule in QWEN38_COMMON_RULES)
 _GDN_NAMES = frozenset(rule.name for rule in QWEN38_GDN_RULES)
-_TABLE_NAMES = frozenset(("tril", "mask_strict", "neg_eye_block", "mask_bias", "tail_mask"))
 
 
 @dataclass
@@ -281,15 +278,17 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         self._run_config: Any | None = None
         self._static_host = {**compiled.weights, **compiled.globals, **_static_tables()}
         self._static_host["zero_prefill_residual"] = torch.zeros(
-            self._layout.prefill_tokens, QWEN38_HIDDEN_SIZE, dtype=torch.float32
+            self._layout.prefill_tokens, self._layout.config.hidden_size, dtype=torch.float32
         )
         self._static_host["zero_decode_residual"] = torch.zeros(
-            self._layout.decode_batch_pad, QWEN38_HIDDEN_SIZE, dtype=torch.float32
+            self._layout.decode_batch_pad, self._layout.config.hidden_size, dtype=torch.float32
         )
-        zero_rows = max(_GDN_COUNT, self._layout.decode_batch_pad)
-        self._zero_conv_rows = torch.zeros(zero_rows, 3, 10240, dtype=torch.bfloat16).share_memory_()
+        zero_rows = max(self._layout.config.num_linear_layers, self._layout.decode_batch_pad)
+        self._zero_conv_rows = torch.zeros(
+            zero_rows, *self._layout.conv_pool_shape[1:], dtype=torch.bfloat16
+        ).share_memory_()
         self._zero_state_rows = torch.zeros(
-            zero_rows, 48, 128, 128, dtype=torch.float32
+            zero_rows, *self._layout.recurrent_pool_shape[1:], dtype=torch.float32
         ).share_memory_()
         for name, tensor in self._static_host.items():
             if not tensor.is_contiguous():
@@ -363,16 +362,16 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         t = self._layout.prefill_tokens
         b = self._layout.decode_batch_pad
         return {
-            "prefill_residual": ((t, QWEN38_HIDDEN_SIZE), torch.float32),
-            "prefill_delta": ((t, QWEN38_HIDDEN_SIZE), torch.bfloat16),
-            "decode_delta_a": ((b, QWEN38_HIDDEN_SIZE), torch.bfloat16),
-            "decode_delta_b": ((b, QWEN38_HIDDEN_SIZE), torch.bfloat16),
-            "decode_residual_b": ((b, QWEN38_HIDDEN_SIZE), torch.float32),
+            "prefill_residual": ((t, self._layout.config.hidden_size), torch.float32),
+            "prefill_delta": ((t, self._layout.config.hidden_size), torch.bfloat16),
+            "decode_delta_a": ((b, self._layout.config.hidden_size), torch.bfloat16),
+            "decode_delta_b": ((b, self._layout.config.hidden_size), torch.bfloat16),
+            "decode_residual_b": ((b, self._layout.config.hidden_size), torch.float32),
         }
 
     def init_kv_cache(self, model_id: str, config: ModelConfig, runtime: RuntimeConfig) -> int:
         """Allocate fixed-shape K/V and GDN pools after resident weights and rings."""
-        if model_id != self.model_id or config.num_hidden_layers != 64:
+        if model_id != self.model_id or config.num_hidden_layers != self._layout.config.num_hidden_layers:
             raise ValueError("Qwen3.8 runner received another model")
         if self._cache is not None:
             return self._layout.num_kv_pages
@@ -433,9 +432,9 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                     worker.free_tensor(tensor)
                 raise
             self._cache = _HybridCache(*allocated)
-            self._zero_state_range(layout.prefill_scratch_state_base, _GDN_COUNT)
+            self._zero_state_range(layout.prefill_scratch_state_base, layout.config.num_linear_layers)
             self._zero_state_range(layout.decode_scratch_state_row(0), layout.decode_batch_pad)
-            logger.info("Qwen3.8 cache: %d attention pages, %d sequence slots",
+            logger.info("%s cache: %d attention pages, %d sequence slots", layout.config.name,
                         layout.num_kv_pages, layout.capacity_slots)
             return layout.num_kv_pages
         except Exception:
@@ -463,7 +462,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         return self._cache
 
     def preflight(self, record: ModelRecord) -> None:
-        """Make the ready event mean both prefill and decode have dispatched."""
+        """Dispatch the configured kernels before reporting readiness."""
         try:
             self.warmup(record.runtime_model)
         except Exception:
@@ -471,13 +470,14 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             raise
 
     def warmup(self, model: RuntimeModel) -> None:
-        """Exercise a full prefill chunk and all decode stages on scratch rows."""
+        """Warm up packed prefill when available and always exercise decode."""
         layout = self._layout
-        self._zero_state_range(layout.prefill_scratch_state_base, _GDN_COUNT)
-        tokens = torch.zeros(layout.prefill_tokens, dtype=torch.int32)
-        pages = list(range(layout.num_kv_pages,
-                           layout.num_kv_pages + layout.prefill_tokens // QWEN38_KV_PAGE_TOKENS))
-        self._run_prefill_chunk(model, [tokens], [0], [pages], [layout.prefill_scratch_state_base])
+        if self._prefill_tasks:
+            self._zero_state_range(layout.prefill_scratch_state_base, layout.config.num_linear_layers)
+            tokens = torch.zeros(layout.prefill_tokens, dtype=torch.int32)
+            pages = list(range(layout.num_kv_pages,
+                               layout.num_kv_pages + layout.prefill_tokens // kernel_config.KV_PAGE_SIZE))
+            self._run_prefill_chunk(model, [tokens], [0], [pages], [layout.prefill_scratch_state_base])
         self._zero_state_range(layout.decode_scratch_state_row(0), layout.decode_batch_pad)
         self._run_decode_tokens(model, torch.zeros(1, dtype=torch.int32), [1],
                                 [[layout.decode_scratch_kv_page(0)]], [0], scratch=True)
@@ -485,8 +485,9 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
     def _full_weight(self, name: str) -> Any:
         slab = self._compiled.weights[name]
         handle = self._device[name]
-        count = (64 if name in _COMMON_NAMES else
-                 _GDN_COUNT if name in _GDN_NAMES else len(QWEN38_ATTENTION_LAYERS))
+        config = self._layout.config
+        count = (config.num_hidden_layers if name in _COMMON_NAMES else
+                 config.num_linear_layers if name in _GDN_NAMES else config.num_full_attention_layers)
         if slab.shape[0] == count:
             return resident_view(handle, 0, (slab.numel(),))
         return handle
@@ -513,12 +514,12 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 or any(start < 0 or start % QWEN38_PREFILL_ALIGNMENT for start in starts)):
             raise ValueError("Qwen3.8 text prefill requires aligned spans matching a compiled shape")
         if padding:
-            self._zero_state_range(layout.prefill_scratch_state_base, _GDN_COUNT)
+            self._zero_state_range(layout.prefill_scratch_state_base, layout.config.num_linear_layers)
             tokens = [*tokens, tokens[0].new_zeros(padding)]
             lengths.append(padding)
             starts = [*starts, 0]
             scratch_pages = range(layout.num_kv_pages,
-                                  layout.num_kv_pages + padding // QWEN38_KV_PAGE_TOKENS)
+                                  layout.num_kv_pages + padding // kernel_config.KV_PAGE_SIZE)
             page_ids = [*page_ids, list(scratch_pages)]
             state_bases = [*state_bases, layout.prefill_scratch_state_base]
         cache = self._require_cache()
@@ -543,7 +544,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             base = end
         # Kernel ABI is layer-major, while the physical state pool is owner-major.
         buffers["state_rows"].copy_((
-            torch.arange(_GDN_COUNT, dtype=torch.int32)[:, None]
+            torch.arange(layout.config.num_linear_layers, dtype=torch.int32)[:, None]
             + torch.tensor(state_bases, dtype=torch.int32)[None, :]
         ).reshape(-1))
         buffers["logit_ids"].fill_(layout.prefill_tokens - 1)
@@ -627,16 +628,16 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         attn["rope_cos"].copy_(cos)
         attn["rope_sin"].copy_(sin)
 
-        state_rows = attn["state_rows"].view(_GDN_COUNT, pad)
-        for local, layer in enumerate(QWEN38_GDN_LAYERS):
+        state_rows = attn["state_rows"].view(layout.config.num_linear_layers, pad)
+        for local, layer in enumerate(layout.gdn_layers):
             for row in range(pad):
                 state_rows[local, row] = (
                     layout.decode_scratch_state_row(row)
                     if scratch or row >= batch_size
                     else layout.state_row(state_blocks[row], layer)
                 )
-        tables = attn["block_tables"].view(len(QWEN38_ATTENTION_LAYERS), pad, -1)
-        for local, layer in enumerate(QWEN38_ATTENTION_LAYERS):
+        tables = attn["block_tables"].view(len(layout.attention_layers), pad, -1)
+        for local, layer in enumerate(layout.attention_layers):
             torch.add(request_pages, layout.attention_layer_base(layer) // 128, out=tables[local])
 
         if not self._decode_weight_views:
@@ -669,7 +670,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             "valid_rows": batch_size,
         }
         self._run_task(self._compiled.final_head, head)
-        return head.tensors["logits"][:batch_size, :QWEN38_VOCAB_SIZE].clone()
+        return head.tensors["logits"][:batch_size, :layout.config.vocab_size].clone()
 
     def run_prefill(self, model: RuntimeModel, batch: PrefillBatch) -> PrefillResult:
         """Prefill aligned spans and handle remaining tokens with decode."""
@@ -715,9 +716,10 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                     raise ValueError("Qwen3.8 prefill writes overlap another request's attention pages")
                 page_owners[page] = writable
 
+        gdn_count = self._layout.config.num_linear_layers
         for row, start in enumerate(starts):
             if start == 0:
-                self._zero_state_range(state_blocks[row] * _GDN_COUNT, _GDN_COUNT)
+                self._zero_state_range(state_blocks[row] * gdn_count, gdn_count)
 
         consumed = [0] * count
         logits: list[torch.Tensor | None] = [None] * count
@@ -725,7 +727,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         while any(consumed[row] < lengths[row] for row in range(count)):
             packed_rows: list[int] = []
             packed_lengths: list[int] = []
-            budget = self._layout.prefill_tokens
+            budget = self._layout.prefill_tokens if self._layout.packed_prefill else 0
             for row in range(count):
                 position = starts[row] + consumed[row]
                 remaining = lengths[row] - consumed[row]
@@ -745,7 +747,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 packed_logits = self._run_prefill_chunk(
                     model, spans, [starts[row] + consumed[row] for row in packed_rows],
                     [page_ids[row] for row in packed_rows],
-                    [state_blocks[row] * _GDN_COUNT for row in packed_rows],
+                    [state_blocks[row] * gdn_count for row in packed_rows],
                 )
                 for index, (row, length) in enumerate(zip(packed_rows, packed_lengths, strict=True)):
                     logits[row] = packed_logits[index]
@@ -783,7 +785,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                              logits=torch.stack([value for value in logits if value is not None]))
 
     def run_decode(self, model: RuntimeModel, batch: DecodeBatch) -> DecodeResult:
-        """Embed one token per request, run 64 layers, and score the last stream."""
+        """Embed one token per request, run all layers, and score the last stream."""
         count = len(batch.request_ids)
         if not 0 < count <= self._layout.max_batch_size or len(batch.block_ids_by_group) != count:
             raise ValueError("Qwen3.8 decode needs a nonempty batch with grouped cache IDs")

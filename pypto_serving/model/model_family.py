@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 
-ModelFamily = Literal["deepseek_v41", "deepseek_v4", "glm53", "qwen3_8_27b", "qwen"]
+ModelFamily = Literal["deepseek_v41", "deepseek_v4", "glm53", "qwen3_5_0_8b", "qwen3_8_27b", "qwen"]
 
 
 def read_model_config(model_dir: str | Path) -> dict[str, object]:
@@ -93,6 +93,11 @@ def detect_model_family(config_data: dict[str, object]) -> ModelFamily:
         return "glm53"
     if is_deepseek_v4_config(config_data):
         return "deepseek_v4"
+    # Both hybrid checkpoints can advertise Qwen3_5ForConditionalGeneration.
+    text = qwen38_text_config(config_data)
+    if (config_data.get("model_type") == "qwen3_5"
+            and text.get("hidden_size") == 1024 and text.get("num_hidden_layers") == 24):
+        return "qwen3_5_0_8b"
     if is_qwen38_config(config_data):
         return "qwen3_8_27b"
     return "qwen"
