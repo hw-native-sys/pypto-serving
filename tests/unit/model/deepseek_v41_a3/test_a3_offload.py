@@ -11,6 +11,7 @@
 import asyncio
 from collections import Counter
 from concurrent.futures import wait
+from dataclasses import replace
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace as NS
@@ -30,10 +31,11 @@ from pypto_serving.pd.planner import plan_chunk
 from pypto_serving.pd.protocol import Binding, Completion, Continuation, Node, RequestCancelled, Topology
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import Service
+from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.serving.memory.tiering.backend import SimplerBackend
 from pypto_serving.serving.memory.tiering.cache import TieredCache
-from pypto_serving.serving.sched.scheduler import SchedulerConfig
+from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
 from tests.unit.model.deepseek_v41_a3.test_a3_runner import _options
 from tests.unit.pd.test_load_balancing import owner
 from tests.unit.pd.test_prefill_scheduler import add
@@ -149,6 +151,47 @@ def test_restore_to_joint_hit_then_replay_one_private_window(hole, expected):
     assert step.num_computed_tokens == expected - 128
     assert step.num_new_tokens == len(tokens) - expected + 128
     assert not tier.pending and not tier.loads
+
+
+@pytest.mark.parametrize("tp,k", [(1, 5), (2, 0), (4, 5)])
+def test_ordinary_restore_replays_then_decodes_on_the_same_pages(tp, k):
+    options = _options(tp=tp, dp=16 // tp, enable_prefix_caching=True)
+    model = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=k)))
+    core = ReplicaEngineCore(EngineConfig(
+        executor_cls=model.executor_cls, executor_kwargs=model.executor_kwargs, runtime_config=model.runtime,
+        async_scheduling=model.supports_async_scheduling, max_num_running_reqs=model.runtime.max_batch_size,
+    ), tokenizer=None)
+    cache, sched = core.kv_cache_manager, core.scheduler
+    assert type(sched) is Scheduler
+    cache.init_groups(model.runtime.kv_cache_groups, max_batch_size=model.runtime.max_batch_size)
+    cache.tiering = tier = TieredCache(cache, Backend(), 200000)
+    for name, hit in (("cold", 0), ("restored", 1024)):
+        req = Request(name, list(range(1153)), max_new_tokens=2)
+        sched.add_request(req)
+        if hit:
+            assert not sched.schedule().scheduled_requests and name in tier.pending
+            tier.progress()
+        output = sched.schedule()
+        step, = output.scheduled_requests
+        assert step.is_prefill and req.prefix_cache_hit_tokens == hit
+        assert step.num_computed_tokens == max(0, hit - 128)
+        assert step.num_computed_tokens + step.num_new_tokens == 1153
+        sched.advance_after_schedule(output)
+        sched.update_from_output(output, {name: [42]})
+        decode = sched.schedule()
+        follow, = decode.scheduled_requests
+        assert not follow.is_prefill and follow.cache_partition == step.cache_partition
+        for group in ("c1a", "c2a"):
+            ids = step.block_ids_by_group[group]
+            assert follow.block_ids_by_group[group][:len(ids)] == ids
+        sched.advance_after_schedule(decode)
+        sched.update_from_output(decode, {name: [43]})
+        tier.progress()
+        tier.progress()
+        assert not sched.requests and not tier.pending and not tier.loads
+        assert all(not b.ref_cnt for p in cache._group_pools.values() for b in p.blocks)
+        evict(cache)
+    assert tier.tier.counters["loads"] == 12
 
 
 def test_backlog_includes_shared_readers_without_double_charging(monkeypatch):

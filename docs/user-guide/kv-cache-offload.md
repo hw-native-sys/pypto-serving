@@ -41,6 +41,13 @@ before owners start and removed after they retire; disabled offload does not bui
 
 ## V4.1 Flash on A3
 
+For ordinary serving, use the two options above on the single model
+process and omit `--pd-role`. Prefill and Decode share the same local
+cache. The standard scheduler waits for the restored prefix, replays the
+window, then continues Decode on the same pages. No Router or PD transfer
+service is required. The placement rules below apply only to dedicated
+PD nodes.
+
 Only complete history pages enter the pool. A reusable 256-token prefix
 needs two C1A pages and one C2A page, including both KV and Indexer K
 with their scales. The full DDR budget is available for these pages.
