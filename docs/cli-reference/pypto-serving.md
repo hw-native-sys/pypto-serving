@@ -107,7 +107,7 @@ Server defaults and offline generate mode use `--generate-config`. HTTP request 
 | --- | --- |
 | `max_tokens` / `max_new_tokens` | Maximum generated tokens (default: `256`; DeepSeek V4.1 `/v1/chat/completions` defaults to `--max-model-len` when omitted from both `--generate-config` and the request, while `/v1/completions` keeps `256`). |
 | `min_tokens` | Minimum generated tokens before EOS can be sampled on supported model paths. |
-| `temperature` | Sampling temperature (default: `1.0` for DeepSeek V4.1 on Ascend A5; `0.0` otherwise). |
+| `temperature` | Sampling temperature (default: `1.0` for DeepSeek V4.1; `0.0` otherwise). |
 | `top_p` | Nucleus sampling cutoff (default: `1.0`). |
 | `top_k` | Top-k sampling cutoff (not supported for DeepSeek V4.1). |
 | `stop` | Stop strings. |

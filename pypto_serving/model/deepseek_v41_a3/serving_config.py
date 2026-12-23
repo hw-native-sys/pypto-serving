@@ -116,6 +116,9 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             prefix_cacheable=True,
         ),
     )
+    # A3 C2A pages cover 256 source tokens. Replay a full aligned page before
+    # the hit to rebuild rolling state without restoring the entire prefix.
+    replay_prefix = bool(options.enable_prefix_caching or spec_tokens)
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1 device-Engram fused DSpark.
     fused_dspark_async = (
@@ -137,10 +140,11 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             kv_cache_groups=groups,
             num_speculative_tokens=spec_tokens,
             prefill_chunk_alignment=256 if options.enable_prefix_caching else 1,
-            speculative_prefix_cache_replay_tokens=256 if spec_tokens else 0,
-            prefix_cache_replay_before_hit=bool(spec_tokens),
+            speculative_prefix_cache_replay_tokens=256 if replay_prefix else 0,
+            prefix_cache_replay_before_hit=replay_prefix,
         ),
         executor_kwargs={
+            "num_speculative_tokens": spec_tokens,
             "prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role in (None, "prefill")),
             "engram_storage": options.engram_storage,
             "tp_size": options.tp_size,
