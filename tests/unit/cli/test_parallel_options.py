@@ -254,7 +254,7 @@ def test_default_generate_config_for_engine_aligns_v41_with_official_defaults():
 
     cases = (
         ("deepseek_v41", "a5", 1.0, True),
-        ("deepseek_v41", "a3", 0.0, True),
+        ("deepseek_v41", "a3", 1.0, True),
         ("deepseek_v4", "a2a3", 0.0, False),
         ("qwen", "a2a3", 0.0, False),
     )

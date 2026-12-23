@@ -96,7 +96,7 @@ def select_model(
                 default_token_budget=4096,
                 default_max_requests=16,
                 default_prefill_chunk_threshold=None,
-                default_temperature=0.0,
+                default_temperature=1.0,
                 default_chat_max_new_tokens_to_max_len=True,
             )
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens

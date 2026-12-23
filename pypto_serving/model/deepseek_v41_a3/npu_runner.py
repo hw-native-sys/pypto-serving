@@ -28,6 +28,7 @@ from pypto_serving.config.types import (
     RuntimeConfig,
     StaleDecodeMetadata,
 )
+from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
 from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
@@ -388,6 +389,71 @@ def _bind_program_args(callable_spec, bindings: dict[str, object]) -> tuple[obje
     return tuple(bindings[name] for name in param_names)
 
 
+def _reset_sampling_buffers(bufs: dict[str, torch.Tensor]) -> None:
+    """Reset per-slot device sampling inputs to fast greedy defaults."""
+    if "sampling_temperatures" in bufs:
+        bufs["sampling_temperatures"].zero_()
+    if "sampling_top_ks" in bufs:
+        bufs["sampling_top_ks"].fill_(-1)
+    if "sampling_top_ps" in bufs:
+        bufs["sampling_top_ps"].fill_(1.0)
+    if "sampling_seeds" in bufs:
+        bufs["sampling_seeds"].zero_()
+    if "sampling_positions" in bufs:
+        bufs["sampling_positions"].zero_()
+
+
+def _stage_sampling_row(
+    bufs: dict[str, torch.Tensor],
+    rank: int,
+    slot_idx: int,
+    *,
+    request_id: str,
+    params,
+    position: int,
+    vocab_size: int,
+) -> None:
+    """Populate one row of device sampling tensors from SamplingParams."""
+    if "sampling_temperatures" not in bufs:
+        return
+    if "sampling_positions" in bufs:
+        bufs["sampling_positions"][rank, slot_idx] = int(position)
+    if params is None or float(getattr(params, "temperature", 0.0) or 0.0) < SAMPLING_EPS:
+        bufs["sampling_temperatures"][rank, slot_idx] = 0.0
+        if "sampling_top_ks" in bufs:
+            bufs["sampling_top_ks"][rank, slot_idx] = -1
+        if "sampling_top_ps" in bufs:
+            bufs["sampling_top_ps"][rank, slot_idx] = 1.0
+        if "sampling_seeds" in bufs:
+            bufs["sampling_seeds"][rank, slot_idx] = 0
+        return
+    bufs["sampling_temperatures"][rank, slot_idx] = float(params.temperature)
+    if "sampling_top_ks" in bufs:
+        raw_k = getattr(params, "top_k", None)
+        top_k = int(raw_k) if raw_k is not None else -1
+        bufs["sampling_top_ks"][rank, slot_idx] = min(top_k, vocab_size) if top_k > 0 else -1
+    if "sampling_top_ps" in bufs:
+        bufs["sampling_top_ps"][rank, slot_idx] = float(getattr(params, "top_p", 1.0) or 1.0)
+    if "sampling_seeds" in bufs:
+        bufs["sampling_seeds"][rank, slot_idx] = _encode_sampling_seed(
+            request_id, getattr(params, "seed", None)
+        )
+
+
+def _sampling_params_by_request(batch) -> dict[str, object]:
+    """Normalize dict- or sequence-form batch.sampling_params to {request_id: params}."""
+    raw = getattr(batch, "sampling_params", None)
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    return {
+        rid: sp
+        for rid, sp in zip(batch.request_ids, raw, strict=False)
+        if sp is not None
+    }
+
+
 def _extract_outputs(
     logits_buf: torch.Tensor,
     sampled_buf: torch.Tensor,
@@ -667,6 +733,8 @@ class A3ModelRunner:
             self._draft_embedding_arg: object = None
             self._decode_x_hc_device_slots: list[object] = []
             self._decode_pre_mix_device_slots: list[object] = []
+            self._prefill_device_logits: object = None
+            self._decode_device_logits_slots: list[object] = []
             self._state_tokens_shards: list = []
             self._state_meta_shards: list = []
             self._fused_device_args: dict[str, object] = {}
@@ -674,7 +742,9 @@ class A3ModelRunner:
 
             # Pre-bind per-slot L3 argument tuples.
             self._prefill_bound_args: list[tuple[object, ...]] = []
+            self._prefill_device_logits_bound_args: list[tuple[object, ...]] = []
             self._decode_bound_args: list[tuple[object, ...]] = []
+            self._decode_device_logits_bound_args: list[tuple[object, ...]] = []
             self._input_pack_bound_args: list[tuple[object, ...]] = []
             self._fused_dspark_bound_args: list[tuple[object, ...]] = []
             self._engram_device_bound_args: dict[str, list[tuple[object, ...]]] = {
@@ -684,6 +754,11 @@ class A3ModelRunner:
                 for slot in range(len(self._prefill_host_slots)):
                     bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
                     self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
+                    if self._prefill_device_logits is not None:
+                        dev_bindings = dict(bindings, logits=self._prefill_device_logits)
+                        self._prefill_device_logits_bound_args.append(
+                            _bind_program_args(self.programs["prefill"], dev_bindings)
+                        )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["prefill"].append(
                             self._build_engram_device_args("prefill", self._prefill_host_slots[slot])
@@ -708,6 +783,11 @@ class A3ModelRunner:
                             )
                         )
                     self._decode_bound_args.append(_bind_program_args(self.programs["decode"], bindings))
+                    if slot < len(self._decode_device_logits_slots):
+                        dev_bindings = dict(bindings, logits=self._decode_device_logits_slots[slot])
+                        self._decode_device_logits_bound_args.append(
+                            _bind_program_args(self.programs["decode"], dev_bindings)
+                        )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["decode"].append(
                             self._build_engram_device_args("decode", self._decode_host_slots[slot], slot)
@@ -1045,6 +1125,25 @@ class A3ModelRunner:
                 ]
                 self._prefill_scratch_args[name] = StackedDeviceTensor(
                     shards, (self.ep_size, *shape), worker_ids
+                )
+            prefill_logits_shards = [
+                self.worker.alloc_tensor((MAX_LOGIT_ROWS, self.vocab_size), torch.float32, worker_id=rank)
+                for rank in range(self.ep_size)
+            ]
+            self._prefill_device_logits = StackedDeviceTensor(
+                prefill_logits_shards, (self.ep_size, MAX_LOGIT_ROWS, self.vocab_size), worker_ids
+            )
+
+        if "decode" in self.phases:
+            for _slot in range(PIPELINE_SLOTS):
+                decode_logits_shards = [
+                    self.worker.alloc_tensor((MAX_LOGIT_ROWS, self.vocab_size), torch.float32, worker_id=rank)
+                    for rank in range(self.ep_size)
+                ]
+                self._decode_device_logits_slots.append(
+                    StackedDeviceTensor(
+                        decode_logits_shards, (self.ep_size, MAX_LOGIT_ROWS, self.vocab_size), worker_ids
+                    )
                 )
 
         if self.dspark is not None:
@@ -1956,6 +2055,29 @@ class A3ModelRunner:
                             dst = self._prefill_engram_device_shards[rank]
                             self.worker.copy_to(dst.data_ptr, lookup.data_ptr(), lookup.nbytes, worker_id=rank)
 
+            _reset_sampling_buffers(bufs)
+            allow_device_sampled = bool(batch.allow_device_greedy_sampling)
+            if allow_device_sampled:
+                params_by_rid = _sampling_params_by_request(batch)
+                if params_by_rid:
+                    for dp, group in prepared.dp_groups.items():
+                        owner = dp * self.tp_size
+                        logit_idx = 0
+                        for rid, _row_idx, start, prompt_len, chunk, _tables, is_terminal in group:
+                            if not is_terminal:
+                                continue
+                            pos = max(0, int(prompt_len) - 1) if prompt_len > 0 else max(0, start + len(chunk) - 1)
+                            _stage_sampling_row(
+                                bufs,
+                                owner,
+                                logit_idx,
+                                request_id=rid,
+                                params=params_by_rid.get(rid),
+                                position=pos,
+                                vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                            )
+                            logit_idx += 1
+
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
             timing = getattr(self, "_timing", None)
@@ -1963,7 +2085,11 @@ class A3ModelRunner:
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 producer_handle = self._run_device_engram("prefill", prepared.buffer_slot)
-                args = self._prefill_bound_args[prepared.buffer_slot]
+                dev_args = getattr(self, "_prefill_device_logits_bound_args", None)
+                if allow_device_sampled and dev_args and prepared.buffer_slot < len(dev_args):
+                    args = dev_args[prepared.buffer_slot]
+                else:
+                    args = self._prefill_bound_args[prepared.buffer_slot]
                 try:
                     handle = self.worker.submit(self.programs["prefill"].compiled, *args, config=self.run_config)
                 except BaseException:
@@ -2133,16 +2259,12 @@ class A3ModelRunner:
     # --- Decode 2-slot async pipeline ---
 
     @staticmethod
-    def _is_greedy_sampling_param(sp) -> bool:
+    def _supports_device_dspark_sampling_param(sp) -> bool:
         if sp is None:
             return True
-        if float(getattr(sp, "temperature", 0.0)) > 0.0:
-            return False
-        if float(getattr(sp, "top_p", 1.0)) < 1.0:
-            return False
-        if int(getattr(sp, "top_k", 0) or 0) > 0:
-            return False
         if float(getattr(sp, "repetition_penalty", 1.0)) != 1.0:
+            return False
+        if bool(getattr(sp, "forbidden_token_ids", ())):
             return False
         return True
 
@@ -2161,7 +2283,7 @@ class A3ModelRunner:
             not bool(batch.allow_device_greedy_sampling)
             or bool(batch.stop_token_masks)
             or bool(batch.constraint_states)
-            or any(not self._is_greedy_sampling_param(sp) for sp in batch.sampling_params)
+            or any(not self._supports_device_dspark_sampling_param(sp) for sp in batch.sampling_params)
         ):
             return PreparedFallbackSpeculativeSlot(
                 buffer_slot=buffer_slot,
@@ -2403,12 +2525,12 @@ class A3ModelRunner:
                 not bool(batch.allow_device_greedy_sampling)
                 or bool(batch.stop_token_masks)
                 or bool(batch.constraint_states)
-                or any(not self._is_greedy_sampling_param(sp) for sp in batch.sampling_params)
+                or any(not self._supports_device_dspark_sampling_param(sp) for sp in batch.sampling_params)
             )
         ):
             raise StaleDecodeMetadata(
                 f"Fused DSpark decode slot {prepared.buffer_slot} cannot serve late-bound "
-                "constrained, stop-masked, or non-greedy batch; re-prepare via fallback path."
+                "constrained, stop-masked, or host-only sampling batch; re-prepare via fallback path."
             )
         with profile_span("a3.dispatch_fused_dspark", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
@@ -2495,6 +2617,20 @@ class A3ModelRunner:
                     in_graph_seeded.append((state, int(anchor_tok), tuple(int(t) for t in engram_tail[:3])))
                 else:
                     self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
+
+            _reset_sampling_buffers(bufs)
+            params_by_rid = _sampling_params_by_request(batch)
+            if params_by_rid:
+                for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
+                    _stage_sampling_row(
+                        bufs,
+                        dp,
+                        req_idx,
+                        request_id=rid,
+                        params=params_by_rid.get(rid),
+                        position=0,
+                        vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                    )
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
@@ -2677,6 +2813,22 @@ class A3ModelRunner:
                     engram_previous_counts[peer_slice].copy_(engram_active_counts[peer_slice])
                     engram_active_counts[peer_slice] = 0
 
+            _reset_sampling_buffers(bufs)
+            allow_device_sampled = bool(batch.allow_device_greedy_sampling)
+            if allow_device_sampled:
+                params_by_rid = _sampling_params_by_request(batch)
+                if params_by_rid:
+                    for rid, _dp, pos, owner, slot_idx in prepared.rows:
+                        _stage_sampling_row(
+                            bufs,
+                            owner,
+                            slot_idx,
+                            request_id=rid,
+                            params=params_by_rid.get(rid),
+                            position=pos,
+                            vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                        )
+
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
             timing = getattr(self, "_timing", None)
@@ -2692,7 +2844,11 @@ class A3ModelRunner:
                             self.programs["input_pack"].compiled, *embed_args, config=self.run_config
                         )
                     producer_handle = self._run_device_engram("decode", prepared.buffer_slot)
-                    args = self._decode_bound_args[prepared.buffer_slot]
+                    dev_args = getattr(self, "_decode_device_logits_bound_args", None)
+                    if allow_device_sampled and dev_args and prepared.buffer_slot < len(dev_args):
+                        args = dev_args[prepared.buffer_slot]
+                    else:
+                        args = self._decode_bound_args[prepared.buffer_slot]
                     handle = self.worker.submit(self.programs["decode"].compiled, *args, config=self.run_config)
                 except BaseException:
                     try:
@@ -3251,6 +3407,7 @@ class A3ModelRunner:
                         else:
                             bufs["logit_row_indices"][rank].fill_(-1)
 
+                _reset_sampling_buffers(bufs)
                 embed_handle = None
                 producer_handle = None
                 try:
