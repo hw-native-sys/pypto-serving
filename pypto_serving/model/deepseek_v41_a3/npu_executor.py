@@ -178,7 +178,8 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self._runners[model_id] = runner
         if self._extension_factory is not None:
             runner.extension = self._extension_factory(runner=runner)
-            runner.extension.cache_prefix = self.requires_prefill_prefix_tokens
+            # Bounded replay reconstructs rolling state from the scheduled page.
+            runner.extension.cache_prefix = self.requires_prefill_prefix_tokens and not runtime.prefix_cache_replay_before_hit
             runner.extension.worker_ready()
         return self.cache_group_sizes(model_id)["window"]
 

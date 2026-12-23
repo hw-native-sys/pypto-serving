@@ -295,24 +295,30 @@ def _window_slots_and_indices(
     return slots, indices.masked_fill(~valid, -1).to(torch.int32)
 
 
-def _prefill_window_indices(positions, query_ends, window_tables):
+def _prefill_window_indices(positions, query_ends, window_tables, *, origins=None):
     """Map each contiguous prompt segment once, then slide a causal view over its physical slots."""
     slots = torch.empty(len(positions), dtype=torch.int64)
     reads = torch.empty((len(positions), BLOCK_SIZE), dtype=torch.int32)
     begin = 0
-    for end, ring in zip(query_ends, window_tables, strict=True):
+    if origins is None:
+        origins = [0] * len(query_ends)
+    for end, ring, origin in zip(query_ends, window_tables, origins, strict=True):
         if end == begin:
             continue
         if not ring:
             raise ValueError("A3 window block table must not be empty")
         start, count = positions[begin], end - begin
-        absolute = torch.arange(max(0, start - BLOCK_SIZE + 1), start + count)
+        if start < origin:
+            raise ValueError("A3 prefill row precedes the replay window")
+        absolute = torch.arange(max(origin, start - BLOCK_SIZE + 1), start + count)
         blocks = torch.tensor(ring, dtype=torch.int64)[(absolute // BLOCK_SIZE) % len(ring)]
         if (blocks < 0).any():
             raise ValueError("A3 window block has no physical allocation")
         stream = blocks * BLOCK_SIZE + absolute % BLOCK_SIZE
         slots[begin:end].copy_(stream[-count:])
         # Rows before the first full window have valid columns on the left.
+        # Clip reads at the absolute replay origin even on a continuation chunk.
+        start -= origin
         short = min(count, max(0, BLOCK_SIZE - 1 - start))
         if short:
             width = start + short
@@ -1738,7 +1744,14 @@ class A3ModelRunner:
             prefix_restores: list[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]]] = []
             tap_plans: list[tuple[str, int, int, tuple[int, ...]]] = []
             aligned_replay = getattr(getattr(self, "extension", None), "aligned_replay", False)
-            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if aligned_replay else ()
+            runtime = getattr(self, "runtime_config", None)
+            bounded = getattr(runtime, "bounded_decoder_replay", False)
+            replay_prefix = getattr(runtime, "prefix_cache_replay_before_hit", False)
+            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != C2A_BLOCK_TOKENS:
+                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={C2A_BLOCK_TOKENS} for replay")
+            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if aligned_replay or replay_prefix else ()
+            if prefix_hits and len(prefix_hits) != len(batch.request_ids):
+                raise ValueError("A3 prefix_cache_hit_tokens must have one entry per request")
 
             for row_idx, (rid, chunk, start, prompt_len, tables, dp) in enumerate(
                 zip(
@@ -1756,9 +1769,18 @@ class A3ModelRunner:
                     dp = state.dp if state is not None else (row_idx % self.dp_size)
                 is_terminal = start + len(chunk) >= prompt_len
                 prefix = batch.prefix_token_ids.get(rid)
-                existing = self._requests.get(rid)
-                if prefix and (existing is None or existing.committed == 0):
-                    prefix_restores.append((rid, dp, prompt_len, tuple(prefix), tables))
+                if prefix:
+                    if replay_prefix:
+                        # The worker also sends history at the hit boundary. The
+                        # previous chunk may still be in flight during prepare.
+                        if not prefix_hits or len(prefix) != start:
+                            raise ValueError("A3 bounded prefix replay requires matching prefix history")
+                        restore = start == prefix_hits[row_idx] - C2A_BLOCK_TOKENS
+                    else:
+                        existing = self._requests.get(rid)
+                        restore = existing is None or existing.committed == 0
+                    if restore:
+                        prefix_restores.append((rid, dp, prompt_len, tuple(prefix), tables))
                 dp_groups[dp].append((rid, row_idx, start, prompt_len, chunk, tables, is_terminal))
                 if is_terminal:
                     slot_idx = logit_counts[dp]
@@ -1776,6 +1798,10 @@ class A3ModelRunner:
                 peers = range(owner, owner + self.tp_size)
                 if not group:
                     for rank in peers:
+                        # Clear the last live rows before losing this slot's counts.
+                        for stage, previous in enumerate(bufs["counts"][rank].tolist()):
+                            if previous:
+                                bufs["window_indices"][rank, stage, :previous].fill_(-1)
                         bufs["counts"][rank].zero_()
                         bufs["logit_rows"][rank].fill_(-1)
                         bufs["tap_row_indices"][rank].fill_(-1)
@@ -1799,11 +1825,17 @@ class A3ModelRunner:
                 c1a_bt = torch.full((self.request_slots, self.c1a_table_pages), -1, dtype=torch.int32)
 
                 shared_history = []
+                encoder_origins = []
+                decoder_origins = []
+                decoder_ends = []
+                replay_rows = []
                 for local_req, (rid, row_idx, start, prompt_len, chunk, tables, is_terminal) in enumerate(group):
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
-                    if prefix_hits and prefix_hits[row_idx] > start:
-                        cached = min(chunk_len, prefix_hits[row_idx] - start)
+                    hit = prefix_hits[row_idx] if prefix_hits else 0
+                    encoder_origins.append(max(0, hit - C2A_BLOCK_TOKENS) if replay_prefix else 0)
+                    if hit > start:
+                        cached = min(chunk_len, hit - start)
                         shared_history.append(slice(req_row_start, req_row_start + cached))
                     all_tokens.extend(chunk)
                     positions.extend(range(start, start + chunk_len))
@@ -1816,14 +1848,20 @@ class A3ModelRunner:
                     c1a_tables.append(c1a_t)
                     c2a_bt[local_req, : len(c2a_t)] = torch.tensor(c2a_t, dtype=torch.int32)
                     c1a_bt[local_req, : len(c1a_t)] = torch.tensor(c1a_t, dtype=torch.int32)
+                    # Publish every encoder row. Only pack the overlap with the
+                    # final SWA window into the decoder's independent row space.
+                    origin = max(0, prompt_len - BLOCK_SIZE) if bounded else encoder_origins[-1]
+                    decoder_origins.append(origin)
+                    skip = min(chunk_len, max(0, origin - start))
+                    replay_rows.extend(range(req_row_start + skip, len(all_tokens)))
+                    decoder_ends.append(len(replay_rows))
                     if is_terminal:
-                        logit_rows[logit_idx] = len(all_tokens) - 1
+                        logit_rows[logit_idx] = len(replay_rows) - 1
                         logit_idx += 1
-                    # A short terminal chunk still needs the previous chunk's part of the final window.
-                    needs_taps = not aligned_replay or start + chunk_len > prompt_len - DSPARK_CONTEXT_ROWS
-                    if getattr(self, "has_draft_cache", False) and chunk_len > 0 and needs_taps:
-                        tail_len = min(chunk_len, DSPARK_CONTEXT_ROWS)
-                        tail_row_start = req_row_start + (chunk_len - tail_len)
+                    needs_taps = start + chunk_len > prompt_len - DSPARK_CONTEXT_ROWS
+                    tail_len = min(chunk_len - skip, DSPARK_CONTEXT_ROWS)
+                    if getattr(self, "has_draft_cache", False) and tail_len and needs_taps:
+                        tail_row_start = len(replay_rows) - tail_len
                         tap_offset = local_req * DSPARK_CONTEXT_ROWS
                         tap_rows[tap_offset : tap_offset + tail_len] = torch.arange(
                             tail_row_start, tail_row_start + tail_len, dtype=torch.int32
@@ -1840,10 +1878,9 @@ class A3ModelRunner:
                 token_tensor = torch.tensor(all_tokens, dtype=torch.int64)
                 use_device_embed = bool(getattr(self, "device_embedding", False))
                 emb = None if use_device_embed else self.weights.lookup_rows(token_tensor)
-                if aligned_replay:
-                    w_slots, w_indices = _prefill_window_indices(positions, query_ends, window_tables)
-                else:
-                    w_slots, w_indices = _window_slots_and_indices(positions, owners, window_tables)
+                w_slots, w_indices = _prefill_window_indices(
+                    positions, query_ends, window_tables, origins=encoder_origins
+                )
                 c2a_slots = _compressed_slots(
                     positions, owners, c2a_tables, ratio=2, publish_only_complete=True
                 )
@@ -1862,6 +1899,21 @@ class A3ModelRunner:
                 )
                 order = torch.arange(count, dtype=torch.int32)
 
+                decoder_count = len(replay_rows)
+                selection = torch.tensor(replay_rows, dtype=torch.int32)
+                encoder = (pos_tensor, w_slots, w_indices, owner_tensor, q_starts)
+                decoder = encoder
+                if bounded:
+                    dec_positions = [positions[i] for i in replay_rows]
+                    dec_slots, dec_indices = _prefill_window_indices(
+                        dec_positions, decoder_ends, window_tables, origins=decoder_origins
+                    )
+                    dec_starts = torch.tensor(
+                        [0, *decoder_ends, *([decoder_count] * (self.request_slots - len(group)))],
+                        dtype=torch.int32,
+                    )
+                    decoder = (pos_tensor[selection], dec_slots, dec_indices, owner_tensor[selection], dec_starts)
+
                 for rank in peers:
                     if use_device_embed:
                         bufs["embedding_ids"][rank, :count].copy_(token_tensor)
@@ -1874,23 +1926,25 @@ class A3ModelRunner:
                     if count < self.prefill_capacity:
                         bufs["embedding_ids"][rank, count:].zero_()
                     bufs["identity_rows"][rank, :count].copy_(order)
-                    bufs["replay_rows"][rank, :count].copy_(order)
-                    if count < self.prefill_capacity:
-                        bufs["identity_rows"][rank, count:].fill_(-1)
-                        bufs["replay_rows"][rank, count:].fill_(-1)
-                    bufs["counts"][rank, 0] = count
-                    bufs["counts"][rank, 1] = count
-                    for stage in (0, 1):
-                        bufs["position_ids"][rank, stage, :count].copy_(pos_tensor)
-                        bufs["window_slots"][rank, stage, :count].copy_(w_slots)
-                        bufs["window_indices"][rank, stage, :count].copy_(w_indices)
-                        bufs["token_to_req_indices"][rank, stage, :count].copy_(owner_tensor)
-                        if count < self.prefill_capacity:
-                            bufs["position_ids"][rank, stage, count:].fill_(-1)
-                            bufs["window_slots"][rank, stage, count:].fill_(-1)
-                            bufs["window_indices"][rank, stage, count:].fill_(-1)
-                            bufs["token_to_req_indices"][rank, stage, count:].fill_(-1)
-                        bufs["query_start_loc"][rank, stage].copy_(q_starts)
+                    bufs["identity_rows"][rank, count:].fill_(-1)
+                    bufs["replay_rows"][rank, :decoder_count].copy_(selection)
+                    bufs["replay_rows"][rank, decoder_count:].fill_(-1)
+                    previous_counts = bufs["counts"][rank].tolist()
+                    for stage, (pos, slots, indices, reqs, starts) in enumerate((encoder, decoder)):
+                        size = pos.numel()
+                        window = bufs["window_indices"][rank, stage]
+                        window[:size].copy_(indices)
+                        if size < previous_counts[stage]:
+                            window[size:previous_counts[stage]].fill_(-1)
+                        bufs["counts"][rank, stage] = size
+                        for key, values in (
+                            ("position_ids", pos), ("window_slots", slots),
+                            ("token_to_req_indices", reqs),
+                        ):
+                            target = bufs[key][rank, stage]
+                            target[:size].copy_(values)
+                            target[size:].fill_(-1)
+                        bufs["query_start_loc"][rank, stage].copy_(starts)
                     bufs["c2a_compressed_slots"][rank, :count].copy_(c2a_slots)
                     bufs["c1a_compressed_slots"][rank, :count].copy_(c1a_slots)
                     if count < self.prefill_capacity:
@@ -1957,14 +2011,15 @@ class A3ModelRunner:
                 if state.committed >= len(prefix_tokens):
                     continue
                 restored_tokens = 0
-                # K5 caps the hit at least 256 tokens before the prompt ends and
-                # starts replay another 256 tokens before the hit. A nonzero start
-                # thus leaves >=512 tokens to rebuild compressor state and the draft tail.
-                can_restore = (
+                if getattr(getattr(self, "runtime_config", None), "prefix_cache_replay_before_hit", False):
+                    # The scheduler starts at hit - 256. The scheduled rows rebuild
+                    # private SWA and compressor state, so only seed Engram here.
+                    self._commit_engram_history(prefix_tokens, 0, rid)
+                    restored_tokens = len(prefix_tokens)
+                elif self.extension is not None and (
                     not getattr(self.extension, "aligned_replay", False)
                     or prompt_len - len(prefix_tokens) >= 2 * self.prefix_alignment
-                )
-                if self.extension is not None and can_restore:
+                ):
                     restored_tokens = int(
                         self.extension.restore_prefix_partial(rid, dp, state.state_slot, prefix_tokens, tables)
                     )
