@@ -781,7 +781,8 @@ class Service:
                     if chunk is None:
                         raise RequestCancelled("request cancelled")
                     if p_hit is None:
-                        p_hit = chunk.start
+                        # The compute cursor may precede the complete shared prefix by a replay window.
+                        p_hit = chunk.start if chunk.prefix_hit is None else chunk.prefix_hit
                         entry.p_hit = p_hit
                     if inflight is not None:
                         await inflight

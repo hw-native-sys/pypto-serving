@@ -378,10 +378,11 @@ returns its slot when it ends. Decode retains its own slot through generation,
 and the nodes still require native completion before releasing memory.
 Omit this setting to use only the existing per-node `pd.capacity` limit.
 
-For V4.1 A3, `pd.prefill_swa_2d` batches the layers of a sliding-window
-snapshot into strided copies. `pd.decode_prefix_balance` lets Decode trade
-at most one chunk of prefix reuse for a less loaded partition at admission.
-Both options default to `false`.
+For V4.1 A3, Prefill replays a bounded suffix of a prefix hit to rebuild
+private sliding-window state. Only the compressed history and index pages
+are shared between requests. The Decode placement option
+`pd.decode_prefix_balance` lets Decode trade at most one chunk of prefix
+reuse for a less loaded partition at admission. It defaults to `false`.
 
 To use the V4.1 A3 W8A8 fused target MoE, set
 `PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)

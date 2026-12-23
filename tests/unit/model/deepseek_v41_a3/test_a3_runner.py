@@ -94,9 +94,8 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
     engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
     settings = select_adapter(cfg.executor_cls).prefill_options
     with caplog.at_level("INFO"):
-        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True),
-                                    dict(aligned_replay=True))
-    assert "binding_limit=16 prefer_hbm=True aligned_replay=True" in caplog.text
+        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True), {})
+    assert "binding_limit=16 prefer_hbm=True short_turns=True" in caplog.text
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].max_blocks_per_seq == 5
     layout = A3CacheLayout.from_groups(groups, request_slots=8, compact_history=True)
@@ -829,10 +828,9 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     runner.run_config = None
     runner.programs = {"decode": SimpleNamespace(compiled="decode_prog"), "prefill": SimpleNamespace(compiled="prefill_prog")}
     runner._decode_host_slots = [runner._alloc_decode_host_slot()]
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_replay_slot = 2
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     runner._decode_bound_args = [(0,)]
-    runner._prefill_bound_args = [(0,), (1,), (2,)]
+    runner._prefill_bound_args = [(0,), (1,)]
     runner._decode_target_hidden_shards = ["dec_tap"] * 16
     runner._prefill_target_hidden_shards = ["pre_tap"] * 16
     runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
@@ -914,8 +912,7 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     published_ctx.clear()
     runner.c1a_table_pages = 80
     runner.c2a_table_pages = 40
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_replay_slot = 2
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     long_tables = {
         "window": tuple(range(66)),
         "c2a": tuple(range(40)),
@@ -957,28 +954,31 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     # Only the second chunk intersects the final draft context.
     assert published_ctx == [(1, 0, 0, list(range(8872, 9000)), 128)]
 
-    # 3) Verify standalone prefix hit replay (>8192 prefix = 8448 tokens) reconstructs draft_cache & commits suffix.
+    # A long prefix needs one scheduled replay plus the actual suffix.
     published_ctx.clear()
+    runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
+    hit = 8448
+    start = hit - runner.runtime_config.speculative_prefix_cache_replay_tokens
     suffix_batch = PrefillBatch(
         request_ids=["prefix_req"],
-        token_ids=torch.ones(100, dtype=torch.int64),
+        token_ids=torch.ones(9000 - start, dtype=torch.int64),
         input_embeddings=None,
-        seq_lens=[8548],
-        chunk_starts=[8448],
-        chunk_lens=[100],
+        seq_lens=[9000],
+        chunk_starts=[start],
+        chunk_lens=[9000 - start],
         chunk_offsets=[0],
-        prompt_lens=[8548],
+        prompt_lens=[9000],
         block_ids=[],
         block_ids_by_group=[long_tables],
         cache_partitions=[2],
-        prefix_token_ids={"prefix_req": [5] * 8448},
+        prefix_token_ids={"prefix_req": (5,) * start},
+        prefix_cache_hit_tokens=[hit],
         allow_device_greedy_sampling=True,
     )
     r_pref = runner.run_prefill_in_slot(suffix_batch, buffer_slot=0)
     assert r_pref.sampled_token_ids.tolist() == [0]
-    assert runner._requests["prefix_req"].committed == 8548
-    # The final context spans the last replayed prefix chunk and the suffix.
-    assert [entry[3] for entry in published_ctx] == [list(range(8320, 8448)), list(range(8448, 8548))]
+    assert runner._requests["prefix_req"].committed == 9000
+    assert [entry[3] for entry in published_ctx] == [list(range(8872, 9000))]
 
 
 def test_decode_dispatch_batches_embedding_and_engram_across_dp_partitions():
@@ -1062,8 +1062,7 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
     from unittest.mock import Mock
     from pypto_serving.model.deepseek_v41_a3.npu_runner import (
         A3ModelRunner,
-        PREFILL_HOST_SLOTS,
-        PREFILL_REPLAY_SLOT,
+        PIPELINE_SLOTS,
     )
 
     runner = object.__new__(A3ModelRunner)
@@ -1088,9 +1087,8 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
     runner.extension = None
     runner.run_config = None
     runner.programs = {"prefill": SimpleNamespace(compiled="prefill_prog")}
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(PREFILL_HOST_SLOTS)]
-    runner._prefill_replay_slot = PREFILL_REPLAY_SLOT
-    runner._prefill_bound_args = [(slot,) for slot in range(PREFILL_HOST_SLOTS)]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(PIPELINE_SLOTS)]
+    runner._prefill_bound_args = [(slot,) for slot in range(PIPELINE_SLOTS)]
     runner._prefill_target_hidden_shards = ["pre_tap"] * 4
     runner.weights = SimpleNamespace(
         lookup_rows=lambda ids: ids.to(torch.bfloat16).unsqueeze(-1).expand(-1, 5120).contiguous()
@@ -1200,7 +1198,6 @@ def test_a3_prefix_hit_seeds_engram_and_preserves_shared_pages():
     assert runner.runtime_config.speculative_prefix_cache_replay_tokens == 256
     runner.engram.commit_tokens = Mock()
     runner.worker = Mock()
-    runner._replay_prefix_chunks = Mock(side_effect=AssertionError("unbounded replay"))
     batch = _replay_batch([(256, 512, 768)])
     batch.prefix_cache_hit_tokens = [512]
     batch.prefix_token_ids = {"r0": tuple(range(256))}
@@ -1234,7 +1231,6 @@ def test_a3_prefix_hit_continuation_prepared_before_reclaim():
     pending = runner.dispatch_prepared_prefill(first, runner.prepare_prefill(first, buffer_slot=0))
     assert runner.request_state("r0").committed == 0
     plan = runner.prepare_prefill(second, buffer_slot=1)
-    assert not plan.prefix_restores
     runner.reclaim_prepared_prefill(pending)
     runner.reclaim_prepared_prefill(runner.dispatch_prepared_prefill(second, plan))
     runner.engram.commit_tokens.assert_not_called()
@@ -1269,7 +1265,7 @@ def test_pd_prefill_projects_all_and_only_chunks_intersecting_draft_tail(tail):
     from pypto_serving.config.types import PrefillBatch
 
     runner = _make_lightweight_prefill_runner()
-    runner.extension = SimpleNamespace(aligned_replay=True)
+    runner.extension = SimpleNamespace()
     length = 512 + tail
     tables = dict(window=(2, 0, 1), c1a=tuple(range(6)), c2a=(1, 2, 3))
     projected = set()
@@ -1335,9 +1331,6 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     runner.worker = SimpleNamespace(submit=fake_submit)
     runner.dspark = SimpleNamespace(publish_context_wave=delayed_publish_wave)
     runner.extension = SimpleNamespace(
-        restore_prefix=lambda *a, **kw: False,
-        restore_prefix_partial=lambda *a, **kw: 0,
-        save_prefix_checkpoint=lambda *a, **kw: None,
         publish=lambda batch: events.append(f"ext_publish_{batch.chunk_starts[0]}"),
     )
 
@@ -1445,111 +1438,6 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     assert not t_err.is_alive()
 
 
-def test_prefix_replay_uses_dedicated_slot_without_clobbering_prepared_peer_slot():
-    from types import SimpleNamespace
-    import pytest
-    from pypto_serving.config.types import PrefillBatch
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import PREFILL_REPLAY_SLOT
-
-    runner = _make_lightweight_prefill_runner(has_draft_cache=True, prefill_capacity=128)
-    submitted_slots: list[int] = []
-    published_ctx: list[tuple[int, int, int, list[int], int]] = []
-
-    class ImmediateHandle:
-        def result(self):
-            return None
-
-    def fake_submit(prog, slot_id, *, config):
-        submitted_slots.append(slot_id)
-        return ImmediateHandle()
-
-    def fake_publish_wave(wave_map, shards, window_rows=128):
-        for dp, (slot, offset, positions) in wave_map.items():
-            published_ctx.append((dp, slot, offset, list(positions), window_rows))
-
-    runner.worker = SimpleNamespace(submit=fake_submit)
-    runner.dspark = SimpleNamespace(publish_context_wave=fake_publish_wave)
-    runner.extension = SimpleNamespace(
-        restore_prefix=lambda *a, **kw: False,
-        restore_prefix_partial=lambda *a, **kw: 0,
-        save_prefix_checkpoint=lambda *a, **kw: None,
-        publish=lambda batch: None,
-    )
-
-    tables_a = {"window": (0, 1, 2, 3), "c2a": (0, 1), "c1a": (0, 1, 2, 3)}
-    tables_b = {"window": (4, 5, 6, 7), "c2a": (4, 5), "c1a": (8, 9, 10, 11)}
-    batch_a = PrefillBatch(
-        request_ids=["req_a"],
-        token_ids=torch.full((16,), 11, dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[144],
-        chunk_starts=[128],
-        chunk_lens=[16],
-        chunk_offsets=[0],
-        prompt_lens=[144],
-        block_ids=[],
-        block_ids_by_group=[tables_a],
-        cache_partitions=[0],
-        prefix_token_ids={"req_a": [7] * 128},
-        allow_device_greedy_sampling=True,
-    )
-    batch_b = PrefillBatch(
-        request_ids=["req_b"],
-        token_ids=torch.arange(20, 44, dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[24],
-        chunk_starts=[0],
-        chunk_lens=[24],
-        chunk_offsets=[0],
-        prompt_lens=[24],
-        block_ids=[],
-        block_ids_by_group=[tables_b],
-        cache_partitions=[0],
-        allow_device_greedy_sampling=True,
-    )
-
-    # Simulate 2-slot async pipeline: prepare batch_a into slot 0 and batch_b into peer slot 1
-    # BEFORE batch_a is dispatched and triggers prefix replay.
-    prep_a = runner.prepare_prefill(batch_a, buffer_slot=0)
-    prep_b = runner.prepare_prefill(batch_b, buffer_slot=1)
-
-    tracked_keys = (
-        "embedding",
-        "position_ids",
-        "window_slots",
-        "window_indices",
-        "c2a_compressed_slots",
-        "c1a_compressed_slots",
-        "c2a_index_block_table",
-        "c1a_index_block_table",
-        "counts",
-    )
-    slot1_snapshot = {k: runner._prefill_host_slots[1][k].clone() for k in tracked_keys}
-
-    pending_a = runner.dispatch_prepared_prefill(batch_a, prep_a)
-    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0]
-
-    # Peer slot 1 prepared for batch_b must remain completely untouched after replay.
-    for key in tracked_keys:
-        assert torch.equal(runner._prefill_host_slots[1][key], slot1_snapshot[key]), (
-            f"Replay clobbered prepared peer slot 1 tensor {key!r}"
-        )
-
-    res_a = runner.reclaim_prepared_prefill(pending_a)
-    assert res_a.sampled_token_ids.tolist() == [0]
-    assert runner._requests["req_a"].committed == 144
-
-    pending_b = runner.dispatch_prepared_prefill(batch_b, prep_b)
-    res_b = runner.reclaim_prepared_prefill(pending_b)
-    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0, 1]
-    assert res_b.sampled_token_ids.tolist() == [0]
-    assert runner._requests["req_b"].committed == 24
-
-    # Guard against accidentally targeting either ping-pong slot for replay.
-    with pytest.raises(ValueError, match="dedicated host slot"):
-        runner._replay_prefix_chunks("req_a", 0, (7,) * 16, tables_a, replay_slot=1)
-
-
 def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engram_counts():
     from types import SimpleNamespace
     from pypto_serving.config.types import PrefillBatch
@@ -1562,8 +1450,8 @@ def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engr
     # alternating host slots sharing one device engram_lookup buffer.
     runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
     runner.device_engram_forward = True
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._engram_device_bound_args = {"prefill": [(0,), (1,), (2,)], "decode": []}
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
+    runner._engram_device_bound_args = {"prefill": [(0,), (1,)], "decode": []}
     runner.programs["engram_device"] = SimpleNamespace(compiled="engram_prog")
 
     class ImmediateHandle:
@@ -1678,7 +1566,7 @@ def test_prefill_device_embedding_writes_raw_token_ids_and_skips_host_slab():
 
     runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
     runner.device_embedding = True
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     assert "embedding" not in runner._prefill_host_slots[0]
 
     def fail_lookup(_ids):
@@ -2149,153 +2037,6 @@ def test_resident_weights_upload_all_broadcasts_shared_once():
     assert read_counts["head.weight"] == 1
     assert sorted(w for w, ptr in copied if ptr < 200) == list(range(16))
     assert sorted(w for w, ptr in copied if ptr >= 200) == list(range(16))
-
-
-@pytest.mark.parametrize("aligned_replay,remaining", [(False, 4), (True, 512), (True, 4)])
-def test_prefix_partial_checkpoint_fallback_and_incremental_replay(aligned_replay, remaining):
-    import threading
-    from collections import OrderedDict
-    from types import SimpleNamespace
-    from pypto_serving.config.types import PrefillBatch
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
-    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
-
-    # 1. Verify A3Extension.restore_prefix_partial falls back to nearest earlier checkpoint
-    # and _publish_checkpoints_batch skips intermediate chunks far from prompt end.
-    saved_images: list[tuple[int, int, int, bool]] = []
-    committed_engram: list[tuple[tuple[int, ...], int, str]] = []
-
-    ext = A3Extension.__new__(A3Extension)
-    ext.ranks = 16
-    ext.tp = 4
-    ext.cache_prefix = True
-    ext.checkpoints = OrderedDict()
-    ext._checkpoint_pool = None
-    ext.runner = SimpleNamespace(
-        prefix_alignment=256,
-        prefill_capacity=8192,
-        request_slots=16,
-        _commit_engram_history=lambda toks, start, rid: committed_engram.append((tuple(toks), start, rid)),
-    )
-
-    def fake_ckpt_images(dp_rank, state_slot, window_block, images=None):
-        saved_images.append((dp_rank, state_slot, window_block, images is None))
-        return {"dp": dp_rank, "window_block": window_block} if images is None else images
-
-    ext._checkpoint_images = fake_ckpt_images
-    tables = {
-        "window": tuple(range(16)),
-        "c2a": tuple(range(64)),
-        "c1a": tuple(range(128)),
-    }
-
-    # Multi-chunk prompt of length 17000: chunk1 (0->8192) is >= 8192 away from end -> skipped;
-    # chunk2 (8192->16384) is 616 < 8192 away from end -> saved!
-    ext._publish_checkpoints_batch([(0, 0, tables, 0, 8192, 17000)])
-    assert len(ext.checkpoints) == 0
-    ext._publish_checkpoints_batch([(0, 0, tables, 8192, 16384, 17000)])
-    assert (0, tables["c1a"][16384 // 128 - 1]) in ext.checkpoints
-    assert ext._checkpoint_limit() >= 512
-
-    # Next turn hits p_hit = 16896 (divisible by 256, not 8192): restores 16384, NOT 0!
-    restored = ext.restore_prefix_partial("req_turn2", 0, 1, tuple(range(16896)), tables)
-    assert restored == 16384
-    assert len(committed_engram) == 1
-    assert len(committed_engram[0][0]) == 16384
-    assert committed_engram[0][2] == "req_turn2"
-
-    # 2. Verify runner.dispatch_prepared_prefill only replays [restored .. p_hit) and saves p_hit checkpoint.
-    runner = A3ModelRunner.__new__(A3ModelRunner)
-    runner.dp_size = 1
-    runner.tp_size = 1
-    runner.ep_size = 1
-    runner.request_slots = 4
-    runner.prefill_capacity = 1024
-    runner.prefix_alignment = 256
-    runner.vocab_size = 64
-    runner.c2a_table_pages = 16
-    runner.c1a_table_pages = 32
-    runner.device_embedding = True
-    runner.device_engram_forward = False
-    runner.has_draft_cache = False
-    runner._requests = {}
-    runner._free_slots = {0: [0, 1, 2, 3]}
-    runner._in_flight_prefill = None
-    runner._in_flight_decode = {}
-    runner._lock = threading.RLock()
-    runner._device_io_lock = threading.RLock()
-    runner._prefill_replay_slot = 2
-    runner.run_config = None
-    runner.programs = {"prefill": SimpleNamespace(compiled=object())}
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_bound_args = [() for _ in range(3)]
-    runner.engram = SimpleNamespace(
-        hash_batch=lambda toks, starts, rids, commit=True: torch.zeros((2, sum(len(t) for t in toks), 16), dtype=torch.int64),
-        prepare_wave=lambda hashes, cap: {"engram_inverse": torch.zeros((cap,), dtype=torch.int32)},
-    )
-
-    replayed_ranges: list[tuple[int, int]] = []
-    saved_ckpts: list[tuple[int, int, int]] = []
-
-    class FakeHandle:
-        def result(self):
-            return None
-
-    def fake_submit(_compiled, *_args, **_kwargs):
-        return FakeHandle()
-
-    orig_prepare = runner.prepare_prefill
-
-    def spy_prepare(batch, *, buffer_slot):
-        prepared = orig_prepare(batch, buffer_slot=buffer_slot)
-        if buffer_slot == 2:
-            replayed_ranges.append((batch.chunk_starts[0], batch.seq_lens[0]))
-            if aligned_replay:
-                bufs = runner._prefill_host_slots[buffer_slot]
-                for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
-                    assert bufs[key].eq(-1).all()
-                assert bufs["window_slots"][0, 0, 0] >= 0
-        return prepared
-
-    runner.prepare_prefill = spy_prepare
-    runner.worker = SimpleNamespace(submit=fake_submit)
-    runner.extension = SimpleNamespace(
-        aligned_replay=aligned_replay,
-        restore_prefix_partial=lambda rid, dp, slot, toks, tbl: 1024,
-        save_prefix_checkpoint=lambda dp, slot, tbl, end, tail=None: saved_ckpts.append((dp, slot, end)),
-        publish=lambda batch: None,
-    )
-
-    small_tables = {"window": tuple(range(8)), "c2a": tuple(range(16)), "c1a": tuple(range(32))}
-    prefix = tuple(range(1536))  # p_hit=1536, nearest cached checkpoint=1024 -> replay only 1024..1536!
-    batch = PrefillBatch(
-        request_ids=["req_t2"],
-        token_ids=torch.tensor([5, 6, 7, 8], dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[1540],
-        chunk_starts=[1536],
-        chunk_lens=[4],
-        chunk_offsets=[0],
-        prompt_lens=[1536 + remaining],
-        prefix_cache_hit_tokens=[1792 if remaining >= 512 else 1536],
-        block_ids=[],
-        block_ids_by_group=[small_tables],
-        cache_partitions=[0],
-        prefix_token_ids={"req_t2": list(prefix)},
-    )
-    prepared = runner.prepare_prefill(batch, buffer_slot=0)
-    pending = runner.dispatch_prepared_prefill(batch, prepared)
-    expected = [(1024, 1536)]
-    if aligned_replay and remaining < 512:
-        expected.insert(0, (0, 1024))
-    assert replayed_ranges == expected
-    outer = runner._prefill_host_slots[0]
-    shared = aligned_replay and remaining >= 512
-    assert outer["c1a_compressed_slots"][0, 1].item() == (-1 if shared else 1537)
-    assert outer["c2a_compressed_slots"][0, 1].item() == (-1 if shared else 768)
-    assert saved_ckpts == [(0, 0, 1536)]
-    assert runner._requests["req_t2"].committed == 1536
-    assert pending.buffer_slot == 0
 
 
 def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
@@ -2780,7 +2521,7 @@ def _make_stub_a3_runner(**overrides):
     import threading
     from types import SimpleNamespace
 
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY, PREFILL_REPLAY_SLOT
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY
 
     runner = object.__new__(A3ModelRunner)
     defaults = {
@@ -2811,7 +2552,6 @@ def _make_stub_a3_runner(**overrides):
         "packed_routed_weights": False,
         "_decode_device_embed": False,
         "context_capacity": 2048,
-        "prefix_alignment": 256,
         "checkpoint": None,
         "attention_format": None,
         "groups": {},
@@ -2835,7 +2575,6 @@ def _make_stub_a3_runner(**overrides):
         "_decode_tap_slots": 2,
         "_prefill_engram_last_counts": torch.zeros((1,), dtype=torch.int32),
         "_prefill_host_slots": [],
-        "_prefill_replay_slot": PREFILL_REPLAY_SLOT,
         "_decode_host_slots": [],
         "_fused_dspark_host_slots": [],
         "dspark": SimpleNamespace(),

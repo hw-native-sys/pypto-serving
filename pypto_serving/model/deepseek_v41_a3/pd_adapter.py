@@ -10,31 +10,20 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from itertools import count
 import logging
 import threading
-
-import torch
 
 from pypto_serving.pd.adapter import MooncakeAdapter
 from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
-from pypto_serving.pd.transfer import TransferError
 from pypto_serving.pd.worker import WorkerRuntime
 
-from .cache_pools import BLOCK_SIZE, PREFILL_TAIL_PAGES
-from .device_views import await_all_results
+from .cache_pools import BLOCK_SIZE
 from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
 
-_MIN_PREFIX_CHECKPOINTS = 512
-_ALIGNED_PREFIX_CHECKPOINTS = 1280
-_CHECKPOINT_INTERVAL = 32 * 1024
-_PREFIX_CHECKPOINTS_PER_SLOT = 8
 _C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 
 
@@ -93,12 +82,12 @@ class DeepSeekV41A3(MooncakeAdapter):
         ):
             scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
         logging.getLogger(__name__).info(
-            "[a3-prefill] binding_limit=%d prefer_hbm=%s aligned_replay=True short_turns=%s",
+            "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s",
             scheduling.get("binding_limit", engine_config.max_num_running_reqs),
             scheduling.get("prefer_hbm", False),
             scheduling.get("short_turns", False),
         )
-        return scheduling, dict(aligned_replay=True)
+        return scheduling, {}
 
     @staticmethod
     def decode_score(cache, requests, config):
@@ -196,31 +185,13 @@ class DeepSeekV41A3(MooncakeAdapter):
 class A3Extension:
     """Expose native exportable A3 cache pools directly to Mooncake RDMA with zero bounce copies."""
 
-    ranks = 16
-    tp = 4
-    aligned_replay = False
-    _checkpoint_pool: ThreadPoolExecutor | None = None
-
-    def __init__(self, *, runner, settings, progress_channel=None, aligned_replay=False):
+    def __init__(self, *, runner, settings, progress_channel=None):
         self.runner = runner
         self.ranks = runner.ep_size
         self.tp = runner.tp_size
-        self.aligned_replay = (
-            aligned_replay and runner.capture_prefill_tail and runner.prefix_alignment == _C2A_BLOCK_TOKENS
-        )
-        self.cache_prefix = False
-        self.checkpoints: OrderedDict = OrderedDict()
-        self._window_snapshots = None
-        self._image_ids = count()
-        self._image_counts = {}
         self._state_lock = threading.Lock()
         self.ready_states: dict[str, int] = {}
         self.pending: dict[str, tuple[int, ...]] = {}
-        self._checkpoint_pool: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=self.ranks, thread_name_prefix="a3-ckpt")
-            if self.ranks > 1
-            else None
-        )
         self.transfer = WorkerRuntime(settings, self, progress_channel)
 
     def worker(self):
@@ -236,269 +207,16 @@ class A3Extension:
     def regions(self):
         return self.runner.cache_pools.pd_regions
 
-    def _checkpoint_images(self, dp_rank: int, state_slot: int, window_block: int, images=None):
-        saving = images is None
-        if saving:
-            images = {}
-        self._copy_checkpoints([(dp_rank, state_slot, window_block, images)], saving=saving)
-        return images
-
-    def _copy_checkpoints(self, items, *, saving: bool) -> None:
-        """Use the same layout in both directions, serial within a rank and parallel across ranks."""
-        # Pick once. A later registration must never reinterpret a legacy image.
-        if getattr(self, "_window_snapshots", None) is None:
-            transfer = getattr(self, "transfer", None)
-            self._window_snapshots = (
-                self.aligned_replay and transfer is not None and transfer.registry is not None
-                and transfer.settings.provider == "mooncake" and transfer.settings.prefill_swa_2d
-            )
-        if self._window_snapshots:
-            self._copy_windows(items, saving)
-            return
-        pools = self.runner.cache_pools
-        specs = pools.layout.prefill_specs()
-        jobs = {}
-        for dp, state_slot, window_block, images in items:
-            entries = [("window_cache", window_block), ("window_scales", window_block)]
-            if not self.aligned_replay:
-                entries.append(("state_cache", state_slot))
-                if getattr(self.runner, "has_draft_cache", False):
-                    entries.append(("draft_cache", state_slot))
-            for name, block in entries:
-                layers, blocks = specs[name][0][:2]
-                size = pools.reset_templates[name].nbytes
-                for rank in range(dp * self.tp, (dp + 1) * self.tp):
-                    if saving:
-                        images[rank, name] = torch.empty((layers, size), dtype=torch.uint8)
-                    jobs.setdefault(rank, []).append((name, block, blocks, size, images[rank, name]))
-
-        def copy_rank(rank: int) -> None:
-            worker = self.worker()
-            for name, block, blocks, size, image in jobs[rank]:
-                ptr = pools.prefill_shards[name][rank].data_ptr
-                for layer in range(image.shape[0]):
-                    offset = (layer * blocks + block) * size
-                    if saving:
-                        worker.copy_from(image[layer].data_ptr(), ptr, size, worker_id=rank, src_offset=offset)
-                    else:
-                        worker.copy_to(ptr, image[layer].data_ptr(), size, worker_id=rank, dst_offset=offset)
-
-        self._run_checkpoint_jobs(jobs, copy_rank)
-
-    def _copy_windows(self, items, saving):
-        """One command per rank. Keep the existing LRU as the only image directory."""
-        transfer = self.transfer
-        transfer._check_accepting()
-        pools = self.runner.cache_pools
-        layout = (len(pools.layout.window_layers), pools.layout.window_pages,
-                  pools.reset_templates["window_cache"].nbytes, pools.reset_templates["window_scales"].nbytes)
-        jobs = {}
-        live = {}
-        if saving:
-            for (dp, _), image in self.checkpoints.items():
-                live.setdefault(dp, []).append(image["id"])
-            # Also reclaim evictions in groups not publishing in this round.
-            for dp, old in self._image_counts.items():
-                if old > len(live.get(dp, ())):
-                    jobs[dp] = []
-        for dp, _, block, image in items:
-            if saving:
-                image["id"] = next(self._image_ids)
-            jobs.setdefault(dp, []).append((image["id"], block))
-
-        def copy_rank(rank):
-            dp = rank // self.tp
-            transfer.owners[rank].call("window_snapshot", layout=layout, items=jobs[dp],
-                                       live=live.get(dp, ()) if saving else None)
-
-        ranks = [rank for dp in jobs for rank in range(dp * self.tp, (dp + 1) * self.tp)]
-        try:
-            self._run_checkpoint_jobs(ranks, copy_rank)
-        except BaseException as exc:
-            if any(transfer.owners[rank].uncertain for rank in ranks):
-                transfer.uncertain = True
-                transfer.gate.leave(exc)
-            raise
-        if saving:
-            for dp, batch in jobs.items():
-                self._image_counts[dp] = len(live.get(dp, ())) + len(batch)
-
-    def _run_checkpoint_jobs(self, jobs, copy_rank):
-        control = getattr(self.runner, "device_control", None)
-        with control() if callable(control) else nullcontext():
-            if self._checkpoint_pool is not None and len(jobs) > 1:
-                futures = []
-                try:
-                    for rank in jobs:
-                        futures.append(self._checkpoint_pool.submit(copy_rank, rank))
-                finally:
-                    await_all_results(futures)
-            else:
-                for rank in jobs:
-                    copy_rank(rank)
-
-    def _checkpoint_limit(self) -> int:
-        # Hold enough rolling checkpoints for high-concurrency multi-turn sessions
-        return max(
-            _ALIGNED_PREFIX_CHECKPOINTS if self.aligned_replay else _MIN_PREFIX_CHECKPOINTS,
-            self.runner.request_slots * (self.ranks // self.tp) * _PREFIX_CHECKPOINTS_PER_SLOT,
-        )
-
-    def _restore_window(self, request_id, table, page):
-        if getattr(self.runner, "shared_window", False):
-            state = self.runner.request_state(request_id)
-            if page < (state.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES:
-                state.window_tail = self.runner.cache_layout.window_usable_blocks + 2 * state.state_slot
-                return state.window_tail
-        return table[page % len(table)]
-
-    def restore_prefix_partial(
-        self, request_id: str, dp_rank: int, state_slot: int, tokens, tables
-    ) -> int:
-        """Restore the nearest cached rolling checkpoint at or before ``len(tokens)``.
-
-        Returns the number of restored prefix tokens (a multiple of ``prefix_alignment``),
-        or ``0`` when no earlier checkpoint exists in the LRU cache. Callers only need
-        to replay the tail ``tokens[restored:]`` instead of the entire prefix.
-        """
-        boundary = len(tokens)
-        alignment = self.runner.prefix_alignment
-        if not boundary or boundary % alignment:
-            raise ValueError(f"A3 prefix must end at a multiple of {alignment} tokens")
-        c1a_table = tables["c1a"]
-        window_table = tables["window"]
-        for pos in range(boundary, alignment - 1, -alignment):
-            page = pos // 128 - 1
-            if page >= len(c1a_table):
-                continue
-            key = (dp_rank, c1a_table[page])
-            images = self.checkpoints.get(key)
-            if images is None:
-                continue
-            self.checkpoints.move_to_end(key)
-            window_block = self._restore_window(request_id, window_table, page)
-            self._checkpoint_images(dp_rank, state_slot, window_block, images)
-            self.runner._commit_engram_history(tokens[:pos], 0, request_id)
-            return pos
-        return 0
-
-    def restore_prefix(self, request_id: str, dp_rank: int, state_slot: int, tokens, tables) -> bool:
-        """Restore rolling window & C2A state from exact-boundary checkpoint if cached."""
-        boundary = len(tokens)
-        alignment = self.runner.prefix_alignment
-        if not boundary or boundary % alignment:
-            raise ValueError(f"A3 prefix must end at a multiple of {alignment} tokens")
-        key = dp_rank, tables["c1a"][boundary // BLOCK_SIZE - 1]
-        images = self.checkpoints.get(key)
-        if images is None:
-            return False
-        self.checkpoints.move_to_end(key)
-        window_table = tables["window"]
-        window_block = self._restore_window(request_id, window_table, boundary // BLOCK_SIZE - 1)
-        self._checkpoint_images(dp_rank, state_slot, window_block, images)
-        self.runner._commit_engram_history(tokens, 0, request_id)
-        return True
-
-    def save_prefix_checkpoint(self, dp_rank: int, state_slot: int, tables, end: int, tail=None) -> None:
-        """Save one aligned rolling checkpoint (e.g. at the end of an incremental prefix replay)."""
-        if not self.cache_prefix:
-            return
-        alignment = self.runner.prefix_alignment
-        if end <= 0 or end % alignment != 0:
-            return
-        page = end // 128 - 1
-        key = (dp_rank, tables["c1a"][page])
-        window_table = tables["window"]
-        window_block = window_table[page % len(window_table)] if tail is None else tail
-        self.checkpoints.pop(key, None)
-        self._save_checkpoints({key: (dp_rank, state_slot, window_block, {})})
-
-    def _publish_checkpoints_batch(
-        self, items: list[tuple[int, int, dict[str, tuple[int, ...]], int, int, int]]
-    ) -> None:
-        """Invalidate reused history pages before publishing any new, fully copied images."""
-        alignment = self.runner.prefix_alignment
-        for dp, _, tables, start, end, _ in items:
-            for page in range(start // BLOCK_SIZE, (end + BLOCK_SIZE - 1) // BLOCK_SIZE):
-                self.checkpoints.pop((dp, tables["c1a"][page]), None)
-
-        pending = {}
-        for dp, slot, tables, start, end, length in items:
-            points = []
-            # Only the live chunk boundary still owns its SWA page. Never round
-            # back into scratch or split a chunk just to hit a 32K multiple.
-            crossed = self.aligned_replay and start // _CHECKPOINT_INTERVAL < end // _CHECKPOINT_INTERVAL
-            if end > 0 and end % alignment == 0 and (crossed or length - end < self.runner.prefill_capacity):
-                points.append(end)
-            if self.aligned_replay and end == length:
-                # The next turn replays one alignment before its hit. Only SWA survives
-                # at this earlier point: never snapshot the terminal state/draft as its own.
-                tail = (length // alignment - 1) * alignment
-                if tail > 0:
-                    points.append(tail)
-            ring = tables["window"]
-            for pos in points:
-                page = pos // BLOCK_SIZE - 1
-                if (end + BLOCK_SIZE - 1) // BLOCK_SIZE - page > len(ring):
-                    continue  # The private ring no longer holds this absolute SWA page.
-                key = dp, tables["c1a"][page]
-                if key not in self.checkpoints and ring[page % len(ring)] >= 0:
-                    pending[key] = (dp, slot, ring[page % len(ring)], {})
-
-        if pending:
-            self._save_checkpoints(pending)
-
-    def _save_checkpoints(self, pending):
-        try:
-            if len(pending) == 1:
-                key, (dp, slot, block, _) = next(iter(pending.items()))
-                self.checkpoints[key] = self._checkpoint_images(dp, slot, block)
-            else:
-                self._copy_checkpoints(pending.values(), saving=True)
-                for key, (_, _, _, images) in pending.items():
-                    self.checkpoints[key] = images
-        except TransferError as exc:
-            # A failed save is a future cache miss. A failed restore must still abort the request.
-            if not self._window_snapshots or exc.uncertain or self.transfer.uncertain:
-                raise
-            logging.getLogger(__name__).warning("Skipping incomplete SWA checkpoints: %s", exc)
-            return
-        limit = self._checkpoint_limit()
-        while len(self.checkpoints) > limit:
-            self.checkpoints.popitem(last=False)
-
     def publish(self, batch) -> None:
-        """Record completed prefill chunks; native KV pages are already in place for zero-copy RDMA."""
-        checkpoint_items: list[tuple[int, int, dict[str, tuple[int, ...]], int, int, int]] = []
-        ready_updates: list[tuple[str, int]] = []
-        prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if self.aligned_replay else ()
-        requests = zip(
-            batch.request_ids,
-            batch.chunk_starts,
-            batch.seq_lens,
-            batch.prompt_lens,
-            batch.block_ids_by_group,
-            strict=True,
-        )
-        for i, (rid, start, end, length, tables) in enumerate(requests):
-            state = self.runner.request_state(rid)
-            if self.cache_prefix:
-                # Match prepare_prefill's write mask. Replayed history still owns its checkpoint.
-                write_start = max(start, prefix_hits[i]) if prefix_hits else start
-                if getattr(state, "window_tail", None) is not None:
-                    # Only the checkpoint sees this live boundary. Keep the original PD snapshot immutable.
-                    ring = list(tables["window"])
-                    ring[(end // BLOCK_SIZE - 1) % len(ring)] = state.window_tail
-                    tables = {**tables, "window": ring}
-                checkpoint_items.append((state.dp, state.state_slot, tables, write_start, end, length))
-            if end == length:
-                ready_updates.append((rid, state.state_slot))
-        if checkpoint_items:
-            self._publish_checkpoints_batch(checkpoint_items)
-        if ready_updates:
+        """Expose only completed requests' state and draft slots for handoff."""
+        ready = {
+            rid: self.runner.request_state(rid).state_slot
+            for rid, end, length in zip(batch.request_ids, batch.seq_lens, batch.prompt_lens, strict=True)
+            if end == length
+        }
+        if ready:
             with self._state_lock:
-                for rid, slot in ready_updates:
-                    self.ready_states[rid] = slot
+                self.ready_states.update(ready)
 
     def source_state(self, rid: str) -> dict[str, int]:
         with self._state_lock:

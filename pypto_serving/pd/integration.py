@@ -51,6 +51,7 @@ class Chunk:
     blocks: dict[str, tuple[int, ...]]
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
+    prefix_hit: int | None = None
 
 
 class PrefillCore(ReplicaEngineCore):
@@ -280,7 +281,7 @@ class Application:
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
                                   config.provider, config.capacity, len(config.prefill) + len(config.decode),
-                                  config.handoff_timeout, role=role, prefill_swa_2d=config.prefill_swa_2d)
+                                  config.handoff_timeout, role=role)
         engine_config = replace(engine_config,
             runtime_config=replace(engine_config.runtime_config, num_speculative_tokens=tokens),
             executor_kwargs={**engine_config.executor_kwargs, **deployment_kwargs,
@@ -338,7 +339,7 @@ class Application:
                         raise RuntimeError("Prefill has no cache partition")
                     result = Chunk(rid, entry.produced_chunks, scheduled.num_computed_tokens,
                         end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                        scheduled.cache_partition)
+                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens)
                     self.service.pins.retain(result, snapshot=scheduled.group_block_snapshot)
                     scheduled.group_block_snapshot = None
                     results.append((entry, result))

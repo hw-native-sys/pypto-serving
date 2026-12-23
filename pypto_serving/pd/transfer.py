@@ -26,7 +26,6 @@ import msgspec
 from pypto_serving.serving.utils.native_buffers import DeviceContext
 from pypto_serving.tools.observe import span
 from pypto_serving.tools.profile import configure_profiler, get_profiler
-from .checkpoint import WindowSnapshots
 from .config import PROVIDERS
 from .protocol import Copy, MAX_FRAME, decode
 
@@ -354,13 +353,8 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
         os.environ["MC_TRANSFER_TIMEOUT"] = "30"
         provider = factory(provider_name, hostname)
 
-        snapshots = None
-
         def disconnect():
-            nonlocal provider, snapshots
-            if snapshots is not None:
-                snapshots.close()
-                snapshots = None
+            nonlocal provider
             if provider is not None:
                 provider.release()
                 provider = None
@@ -409,15 +403,6 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                                                         mapping.base + byte_offset, extent)
                 elif op == "install":
                     provider.install(tuple(decode(r, Region) for r in request["regions"]))
-                elif op == "window_snapshot":
-                    try:
-                        if snapshots is None:
-                            snapshots = WindowSnapshots(context, provider.local, request["layout"])
-                        snapshots.copy(request["layout"], request["items"], request["live"])
-                    except RuntimeError as exc:
-                        # A local allocation error or a drained copy cannot leave DMA in flight.
-                        pending = snapshots is not None and snapshots.pending
-                        raise TransferError(str(exc), uncertain=pending) from exc
                 elif op == "write":
                     with span(logger, "pd.owner.decode", log=False, thread_cpu=True,
                               **request["observation"]):

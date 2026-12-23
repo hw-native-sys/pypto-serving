@@ -65,7 +65,6 @@ class Config:
     run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
     log_enabled: bool = True
     log_root: str = "serving_log/pd_disag"
-    prefill_swa_2d: bool = False
     decode_prefix_balance: bool = False
     prefill_inflight_limit: int | None = None
 
@@ -76,8 +75,8 @@ class Config:
         return self.capacity * (d * (p + d + 3) + p) + p + d
 
     def __post_init__(self):
-        if type(self.prefill_swa_2d) is not bool or type(self.decode_prefix_balance) is not bool:
-            raise ValueError("PD snapshot and placement options must be boolean")
+        if type(self.decode_prefix_balance) is not bool:
+            raise ValueError("decode_prefix_balance must be boolean")
         if self.provider not in PROVIDERS:
             raise ValueError(f"unsupported PD provider: {self.provider}")
         if self.policy != "round_robin":
@@ -118,7 +117,7 @@ class Config:
         if not isinstance(runtime, dict) or set(runtime) - {
                 "provider", "policy", "capacity", "handoff_timeout", "request_timeout", "run_id",
                 "prefill_waiting_window", "prefill_inflight_limit", "reservation_retry_position",
-                "prefill_swa_2d", "decode_prefix_balance"}:
+                "decode_prefix_balance"}:
             raise ValueError("invalid PD options")
         if not isinstance(logs, dict):
             raise ValueError("invalid observability options")

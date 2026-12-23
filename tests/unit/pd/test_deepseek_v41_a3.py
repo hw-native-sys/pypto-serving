@@ -9,7 +9,6 @@
 """A3 target-only handoff at compressed-page, zero-copy RDMA, and async boundaries."""
 
 import ctypes
-from collections import OrderedDict
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -130,8 +129,7 @@ def test_a3_partial_handoff(length, dp):
         total_c2a_bytes += sum(c.length for c in slices if c.component == "c2a_payload")
         assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
-            if length == 256:
-                assert plan.valid_from == {"window": 0}
+            assert plan.valid_from == {"window": max(0, length - 128) // 128 * 128}
             copy = next(c for c in slices if c.component == "c1a_payload")
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(
@@ -292,99 +290,17 @@ def test_partial_reset_writes_native_c2a_256_and_c1a_128_pages():
         assert torch.equal(c1a_stage[rank], exp_c1a)
 
 
-def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
+def test_only_completed_prefills_publish_live_state_and_draft_slots():
     ext = object.__new__(A3Extension)
-    ext.tp = ext.ranks = 1
-    ext.checkpoints = OrderedDict()
     ext._state_lock = threading.Lock()
-    native = {
-        "window_cache": torch.zeros((2, 6, 2), dtype=torch.uint8),
-        "window_scales": torch.zeros((2, 6, 2), dtype=torch.uint8),
-        "state_cache": torch.zeros((2, 2, 2), dtype=torch.uint8),
-    }
-
-    def read(dst, src, size, *, worker_id, src_offset):
-        ctypes.memmove(dst, src + src_offset, size)
-
-    def write(dst, src, size, *, worker_id, dst_offset):
-        ctypes.memmove(dst + dst_offset, src, size)
-
-    layout = SimpleNamespace(
-        prefill_specs=lambda: {k: (tuple(v.shape), v.dtype) for k, v in native.items()}
-    )
-    pools = SimpleNamespace(
-        layout=layout,
-        prefill_shards={k: [SimpleNamespace(data_ptr=v.data_ptr())] for k, v in native.items()},
-        reset_templates={k: torch.zeros((2,), dtype=torch.uint8) for k in native},
-    )
-    engram = Mock()
-    ext.runner = SimpleNamespace(
-        worker=SimpleNamespace(copy_from=read, copy_to=write),
-        cache_pools=pools,
-        engram=engram,
-        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
-        prefix_alignment=256,
-        request_slots=1,
-    )
-    tables = {"window": [4, 1], "c1a": [4, 1]}
-    for name, tensor in native.items():
-        tensor[:, 1] = torch.tensor([[1, 2], [3, 4]], dtype=torch.uint8)
-
-    ext.runner.prefill_capacity = 8192
-    ext._publish_checkpoints_batch([(0, 1, tables, 128, 256, 256)])
-    tokens = tuple(range(256))
-    assert ext.restore_prefix("req-2", 0, 0, tokens, tables) is True
-    for name, tensor in native.items():
-        target_block = 0 if name == "state_cache" else 1
-        assert tensor[:, target_block].tolist() == [[1, 2], [3, 4]]
-    ext.runner.engram.hash_ids.assert_called_once_with(tokens, request_id="req-2")
-
-    # Reassigning a physical page invalidates its checkpoint -> restore returns False for replay.
-    ext._publish_checkpoints_batch([(0, 1, {"window": [1], "c1a": [1]}, 0, 1, 1)])
-    assert ext.restore_prefix("req-3", 0, 0, tokens, tables) is False
-
-
-@pytest.mark.parametrize("aligned", [False, True])
-def test_checkpoint_invalidation_follows_prefill_write_mask(aligned):
-    ext = A3Extension.__new__(A3Extension)
-    ext.aligned_replay = aligned
-    ext.cache_prefix = True
-    ext.runner = SimpleNamespace(
-        prefix_alignment=256, prefill_capacity=8192, request_slots=2,
-        request_state=lambda rid: SimpleNamespace(dp=0, state_slot=0),
-    )
-    ext.checkpoints = OrderedDict.fromkeys([(0, 1), (0, 3), (0, 5)], object())
-    # [256, 512) is read-only on aligned replay. [512, 768) is always overwritten.
-    ext.publish(SimpleNamespace(
-        request_ids=["branch"], chunk_starts=[256], seq_lens=[768], prompt_lens=[10240],
-        prefix_cache_hit_tokens=[512], block_ids_by_group=[{"c1a": range(6), "window": range(6)}],
-    ))
-    assert list(ext.checkpoints) == ([(0, 1), (0, 3)] if aligned else [(0, 1)])
-
-
-@pytest.mark.parametrize("end", [32768, 33024])
-def test_sparse_checkpoint_uses_live_swa_at_first_aligned_end_across_32k(end):
-    ext = A3Extension.__new__(A3Extension)
-    ext.cache_prefix = ext.aligned_replay = True
-    ext.checkpoints = OrderedDict.fromkeys((1, i) for i in range(1280))
-    state = SimpleNamespace(dp=0, state_slot=2, prompt_len=65536, window_tail=77)
-    ext.runner = SimpleNamespace(
-        prefix_alignment=256, prefill_capacity=8192, request_slots=8,
-        request_state=lambda rid: state, _commit_engram_history=Mock(),
-        shared_window=True, cache_layout=SimpleNamespace(window_usable_blocks=40),
-    )
-    tables = {"c1a": range(512), "window": (1, 2, 3, 4, 5)}
-    ext._checkpoint_images = Mock(return_value={"swa": 77})
-    for start, stop in [(0, 256), (end - 8192, end), (end, end + 256)]:
-        ext.publish(SimpleNamespace(
-            request_ids=["a"], chunk_starts=[start], seq_lens=[stop],
-            prompt_lens=[state.prompt_len], block_ids_by_group=[tables],
-        ))
-    ext._checkpoint_images.assert_called_once_with(0, 2, 77)
-    assert len(ext.checkpoints) == 1280 and (1, 0) not in ext.checkpoints
-    assert next(reversed(ext.checkpoints)) == (0, end // 128 - 1)
-    assert ext.restore_prefix_partial("b", 0, 2, range(40960), tables) == end
-    ext._checkpoint_images.assert_called_with(0, 2, 44, {"swa": 77})
+    ext.ready_states, ext.pending = {}, {}
+    ext.runner = SimpleNamespace(has_draft_cache=True, request_state=Mock(return_value=SimpleNamespace(state_slot=2)))
+    ext.publish(SimpleNamespace(request_ids=["mid", "last"], seq_lens=[256, 384], prompt_lens=[8192, 384]))
+    ext.runner.request_state.assert_called_once_with("last")
+    assert ext.ready_states == {"last": 2}
+    assert ext.source_state("last") == {"state": 2, "draft_kv": 2}
+    ext.release_request("last")
+    assert not ext.ready_states
 
 
 def test_async_decode_two_slot_ping_pong_and_release_drain():
@@ -548,114 +464,3 @@ def test_a3_dspark_12_component_pd_contract_and_draft_kv_handoff():
     assert draft_copies[0].length == DSPARK_DRAFT_KV_ROWS * 1024
     assert draft_copies[0].source_offset == 3 * DSPARK_DRAFT_KV_ROWS * 1024
     assert draft_copies[0].destination_offset == 7 * DSPARK_DRAFT_KV_ROWS * 1024
-
-
-def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
-    from pypto_serving.pd.transfer import TransferError
-
-    ext = object.__new__(A3Extension)
-    ext.tp = 2
-    ext.ranks = 16
-    ext.cache_prefix = True
-    ext.checkpoints = OrderedDict()
-    ext._state_lock = threading.Lock()
-    ext.ready_states = {"req": 1}
-    ext.pending = {}
-
-    copied = []
-
-    class FakeWorker:
-        def copy_from(self, dst_ptr, src_ptr, nbytes, *, worker_id, src_offset=0):
-            copied.append(("from", worker_id, src_ptr, src_offset, nbytes))
-
-        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
-            copied.append(("to", worker_id, dst_ptr, dst_offset, nbytes))
-
-    fake_worker = FakeWorker()
-    ext.worker = lambda: fake_worker
-    specs = {
-        "window_cache": ((2, 4, 128, 1, 512), torch.uint8),
-        "window_scales": ((2, 4, 128, 1, 16), torch.bfloat16),
-        "state_cache": ((3, 4, 8, 1024), torch.float32),
-        "draft_cache": ((1, 4, 1152, 512), torch.bfloat16),
-    }
-    templates = {k: torch.zeros(shape[2:], dtype=dtype) for k, (shape, dtype) in specs.items()}
-    shards = {
-        k: [SimpleNamespace(data_ptr=1000 * (idx + 1) + r) for r in range(16)]
-        for idx, k in enumerate(specs)
-    }
-    engram = SimpleNamespace(hash_ids=Mock())
-    ext.runner = SimpleNamespace(
-        has_draft_cache=True,
-        prefix_alignment=256,
-        request_slots=4,
-        engram=engram,
-        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
-        cache_pools=SimpleNamespace(
-            layout=SimpleNamespace(prefill_specs=lambda: specs),
-            reset_templates=templates,
-            prefill_shards=shards,
-        ),
-    )
-
-    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
-    tables = {"window": (0, 1, 2), "c2a": (0,), "c1a": (0, 1)}
-    ext.runner.prefill_capacity = 8192
-    ext._publish_checkpoints_batch([(1, 2, tables, 0, 256, 256)])
-    saved_keys = set(ext.checkpoints[(1, 1)].keys())
-    assert (2, "draft_cache") in saved_keys and (3, "draft_cache") in saved_keys
-
-    copied.clear()
-    assert ext.restore_prefix("req2", dp_rank=1, state_slot=3, tokens=tuple(range(256)), tables=tables) is True
-    assert any(op == "to" and nbytes == templates["draft_cache"].nbytes for op, _w, _p, _o, nbytes in copied)
-
-    # An aligned P restart needs just the SWA page at each boundary, not the terminal state.
-    ext.aligned_replay = True
-    tables = {"window": (0, 1, 2, 3), "c1a": (0, 1, 2, 3)}
-    ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-    expected = {(rank, part) for rank in (2, 3) for part in ("window_cache", "window_scales")}
-    assert list(ext.checkpoints) == [(1, 3), (1, 1)]
-    assert all(set(images) == expected for images in ext.checkpoints.values())
-    assert ext.restore_prefix_partial("next", 1, 3, range(256), tables) == 256
-    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
-    ext.checkpoints.clear()
-    fake_worker.copy_from = Mock(side_effect=RuntimeError("copy failed"))
-    with pytest.raises(RuntimeError, match="copy failed"):
-        ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-    assert not ext.checkpoints
-
-    ext._window_snapshots = True
-    ext.transfer = Mock(uncertain=False)
-    ext._copy_checkpoints = Mock(side_effect=TransferError("no pinned memory"))
-    ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-    assert not ext.checkpoints
-    ext._copy_checkpoints.side_effect = TransferError("sync failed", uncertain=True)
-    with pytest.raises(TransferError):
-        ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-
-
-def test_rank_window_snapshot_strides_and_unknown_completion():
-    from pypto_serving.pd.checkpoint import WindowSnapshots
-    from pypto_serving.serving.utils.native_buffers import DeviceContext
-
-    acl = Mock()
-    acl.aclrtCreateStream.return_value = acl.aclrtSynchronizeStream.return_value = 0
-    acl.aclrtMemcpy2dAsync.return_value = 0
-    regions = {name: SimpleNamespace(handle={"address": addr}, extent=12 * width)
-               for name, addr, width in (("window_payload", 1000, 8), ("window_scale", 2000, 2))}
-    layout = (4, 3, 8, 2)
-    store = WindowSnapshots(SimpleNamespace(acl=acl, check=DeviceContext.check), regions, layout)
-    store.images[0] = 3000
-    store.copy(layout, [(1, 2)], [])
-    store.copy(layout, [(1, 0)], None)
-    assert [c.args[:-1] for c in acl.aclrtMemcpy2dAsync.call_args_list] == [
-        (3000, 8, 1016, 24, 8, 4, 2), (3032, 2, 2004, 6, 2, 4, 2),
-        (1000, 24, 3000, 8, 8, 4, 1), (2000, 6, 3032, 2, 2, 4, 1),
-    ]
-    acl.aclrtMemcpy2dAsync.side_effect = [0, 1]
-    acl.aclrtSynchronizeStream.return_value = 1
-    with pytest.raises(RuntimeError):
-        store.copy(layout, [(1, 0)], None)
-    with pytest.raises(RuntimeError, match="unknown copy"):
-        store.close()
-    acl.aclrtFreeHost.assert_not_called()

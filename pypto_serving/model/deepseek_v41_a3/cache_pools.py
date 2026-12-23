@@ -25,7 +25,7 @@ from .weights import V41_A3_DEFAULTS, V41A3ModelDims
 STATE_CAPACITY = 8
 STATE_WIDTH = 1024
 BLOCK_SIZE = 128
-# The final aligned checkpoint and the Decode tail must remain in the scheduler ring.
+# The private ring holds the terminal window while earlier rows use shared scratch.
 PREFILL_TAIL_PAGES = 5
 DRAFT_LAYERS = 3
 DRAFT_CACHE_ROWS = 3 * BLOCK_SIZE
