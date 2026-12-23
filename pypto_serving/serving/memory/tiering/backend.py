@@ -157,6 +157,9 @@ class SimplerBackend:
             ranges = self.extents.reserve(object(), 2, size)
             self.restore_windows = tuple(RestoreWindow(*region) for region in ranges)
         self.queue = SimpleQueue()
+        # Advisory only. One copy per page, including batches awaiting the last TP reader.
+        self.pending_bytes = Counter()
+        self._last_batch = {}
         self.completed = {operation: SimpleQueue() for operation in ("store", "load")}
         self.notify = None
         self.records = {}
@@ -172,6 +175,23 @@ class SimplerBackend:
 
     def set_notify(self, notify):
         self.notify = notify
+
+    def load_backlog(self, partition, fresh):
+        """Estimate the queue ahead of a TP restore without waiting for the progress thread."""
+        direction, active, start = self._last_batch.get(partition, (None, 0, 0))
+        reads = self.pending_bytes[partition, "load"]
+        writes = self.pending_bytes[partition, "store"]
+        if direction == "load":
+            reads = max(0, reads - active)
+        else:
+            writes = max(0, writes - active)
+        reads += fresh
+        # At most one STORE precedes each queued LOAD batch. The active
+        # transfer is accounted for separately, including its elapsed time.
+        batches = (reads + self.batch_bytes["load"] - 1) // self.batch_bytes["load"]
+        before = max(0, batches - int(direction != "load"))
+        elapsed_ms = (time.monotonic_ns() - start) / 1e6 if active else 0
+        return reads, min(writes, before * self.batch_bytes["store"]), direction, active, elapsed_ms
 
     def pop_completed(self, operation):
         """Yield STORE handles or LOAD (handle, destination partition) pairs."""
@@ -234,6 +254,8 @@ class SimplerBackend:
                 for job in jobs:
                     job.enqueued = enqueued
                     job.storage.active += 1
+                    if self.fanout > 1:
+                        self.pending_bytes[job.ranks[0] // self.tp, operation] += job.storage.size
                 self.queue.put_nowait(jobs)
                 self.wake.set()
             return tuple(job.future for job in jobs)
@@ -318,6 +340,10 @@ class SimplerBackend:
             return
         finally:
             # One notification per batch, after every TP owner has returned.
+            if self.fanout > 1:
+                with self.lock:
+                    key = ranks[0] // self.tp, jobs[0].operation
+                    self.pending_bytes[key] -= sum(j.storage.size for j in jobs)
             if jobs[0].operation == "load":
                 destination = jobs[0].ranks[0] // self.tp
                 completed = tuple((job.handle, destination) for job in jobs if not job.work)
@@ -361,7 +387,6 @@ class SimplerBackend:
 
     def _run(self):
         pending = [dict(store=deque(), load=deque()) for _ in range(len(self.owners) // self.tp)]
-        previous_direction = {}
         next_writer = [0] * len(pending)
         active = {}
         with ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="cache-owner-rpc") as executor:
@@ -371,6 +396,7 @@ class SimplerBackend:
                     if all(call.done() for _, _, calls, _, _ in batches for call in calls):
                         for batch in batches:
                             self._finish(*batch)
+                        self._last_batch[partition] = (self._last_batch[partition][0], 0, 0)
                         del active[partition]
                 while True:
                     try:
@@ -382,8 +408,9 @@ class SimplerBackend:
                 for partition, waiting in enumerate(pending):
                     if partition in active or not any(waiting.values()):
                         continue
+                    previous = self._last_batch.get(partition, (None, 0, 0))[0]
                     direction = ("load" if waiting["load"] and
-                                 (previous_direction.get(partition) != "load" or not waiting["store"])
+                                 (previous != "load" or not waiting["store"])
                                  else "store")
                     queue = waiting[direction]
                     jobs, payload_bytes, descriptors = [], 0, 0
@@ -397,6 +424,8 @@ class SimplerBackend:
                         if not job.future.set_running_or_notify_cancel():
                             with self.lock:
                                 job.storage.active -= 1
+                                if self.fanout > 1:
+                                    self.pending_bytes[partition, direction] -= size
                                 if job.operation == "store":
                                     self.extents.release(job.handle)
                                     del self.records[job.handle]
@@ -417,7 +446,7 @@ class SimplerBackend:
                         next_writer[partition] = (first + len(jobs)) % self.tp
                     else:
                         active[partition] = [self._dispatch(executor, jobs, ranks, direction)]
-                    previous_direction[partition] = direction
+                    self._last_batch[partition] = (direction, payload_bytes, active[partition][0][3])
                 if self.closing and not active and self.queue.empty() and all(not any(q.values()) for q in pending):
                     try:
                         if self.work_unknown or any(

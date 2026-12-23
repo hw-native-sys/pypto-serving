@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """A3 shared history, bounded replay, and completion boundaries."""
 
+from collections import Counter
 from concurrent.futures import wait
 from queue import Queue
 from threading import Event
@@ -18,6 +19,7 @@ import pytest
 
 from pypto_serving.model.deepseek_v41_a3.cache_offload import A3CacheOffload, history_regions
 from pypto_serving.model.deepseek_v41_a3.cache_pools import A3CacheLayout
+from pypto_serving.model.deepseek_v41_a3.pd_adapter import _history_score
 from pypto_serving.model.deepseek_v41_a3.serving_config import configure
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -25,10 +27,21 @@ from pypto_serving.serving.memory.tiering.backend import SimplerBackend
 from pypto_serving.serving.memory.tiering.cache import TieredCache
 from pypto_serving.serving.sched.scheduler import SchedulerConfig
 from tests.unit.model.deepseek_v41_a3.test_a3_runner import _options
+from tests.unit.pd.test_load_balancing import owner
 from tests.unit.pd.test_prefill_scheduler import add
 from tests.unit.pd.test_service import warm
 from tests.unit.serving.memory.test_cache_offload import Backend, evict
 from tests.unit.serving.memory.test_offload_backend import Owner
+
+
+class ReplayBackend(Backend):
+    load_backlog = SimplerBackend.load_backlog
+
+    def __init__(self):
+        super().__init__()
+        self.pending_bytes = Counter()
+        self._last_batch = {}
+        self.batch_bytes = dict.fromkeys(("store", "load"), 256 << 20)
 
 
 def groups(role="prefill"):
@@ -63,6 +76,7 @@ def test_one_extent_per_page_sixteen_lane_model_and_last_reader():
         assert [len(o.calls[0][1][1]) for o in owners[4:8]] == [2] * 4
         loads = backend.load([(h, ("c2a", 2, 10 + h)) for h, _ in copies])
         assert entered.wait(3)
+        assert backend.pending_bytes[2, "load"] == 8 * 148992
         assert not any(f.done() for f in loads)
         with pytest.raises(RuntimeError, match="native users"):
             backend.release(1)
@@ -127,3 +141,46 @@ def test_restore_to_joint_hit_then_replay_one_private_window(hole, expected):
     assert step.num_computed_tokens == expected - 128
     assert step.num_new_tokens == len(tokens) - expected + 128
     assert not tier.pending and not tier.loads
+
+
+def test_backlog_includes_shared_readers_without_double_charging(monkeypatch):
+    backend = ReplayBackend()
+    monkeypatch.setattr("time.monotonic_ns", lambda: 1_300_000_000)
+    backend._last_batch[1] = ("load", 256 << 20, 1_000_000_000)
+    backend.pending_bytes[1, "load"] = 256 << 20
+    backend.pending_bytes[1, "store"] = 512 << 20
+    assert backend.load_backlog(1, 0) == (0, 0, "load", 256 << 20, 300)
+    assert backend.load_backlog(1, 256 << 20)[:2] == (256 << 20, 256 << 20)
+    assert _history_score(backend, 1, 2, 1, 1024, True, 0)[0] == 3
+    assert _history_score(backend, 1, 0, 1, 1024, True, 0)[0] == 2
+
+
+@pytest.mark.parametrize("work,queued,expected", [
+    ([1], {}, 0),  # Same finish time: keep the local hit.
+    ([3, 1, 2, 2], {}, 1),  # Copy behind one busy round, rather than wait for three.
+    ([2], {(1, "load"): 2 << 30}, 2),
+    ([2], {(dp, "load"): 2 << 30 for dp in (1, 2, 3)}, 0),
+])
+def test_prefill_compares_load_and_busy_time_for_the_same_prefix(work, queued, expected):
+    cache = KvCacheManager(enable_prefix_cache=True)
+    cache.init_groups(groups(), max_batch_size=16)
+    backend = ReplayBackend()
+    backend.pending_bytes.update(queued)
+    cache.tiering = tier = TieredCache(cache, backend, 200000)
+    tokens = list(range(1280))
+    warm(cache, tokens, 1024)
+    tier.progress()
+    tier.progress()
+    sched = PrefillScheduler(kv_cache_manager=cache, tiered_score=_history_score, config=SchedulerConfig(
+        max_num_running_reqs=16, max_num_scheduled_tokens=4096, max_num_scheduled_tokens_per_partition=1024,
+        max_prefill_tokens_per_request=1024, speculative_prefix_cache_replay_tokens=128,
+        prefix_cache_replay_before_hit=True, prefill_chunk_alignment=256))
+    for dp, rounds in enumerate(work):
+        owner(sched, f"busy-{dp}", (rounds + 1) * 1024, 1024, dp, scheduling_held=True)
+    req = add(sched, "resume", tokens)
+    assert not sched.schedule().scheduled_requests
+    assert (req.cache_partition, req.prefix_cache_hit_tokens, req.num_computed_tokens) == (expected, 1024, 896)
+    assert set(tier.pending) == ({"resume"} if expected else set())
+    tier.progress()
+    sched.abort_request("resume")
+    assert not tier.loads and not tier.pending and "resume" not in cache._group_request_partitions

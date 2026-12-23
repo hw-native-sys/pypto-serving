@@ -83,7 +83,7 @@ def _options(
     )
 
 
-def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
+def test_pd_prefill_options_require_aligned_k5(caplog):
     from dataclasses import replace
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
@@ -107,8 +107,14 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
         layout.fit_history(0, floor)
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
+    ddr = configure(replace(options, runtime=replace(cfg.runtime, kv_offload_bytes=1 << 30)))
+    assert ddr.runtime.kv_cache_groups == cfg.runtime.kv_cache_groups
+    enabled = replace(engine, runtime_config=ddr.runtime)
+    policy, worker = settings(enabled)
+    assert "binding_limit" not in policy and policy["short_turns"] and callable(policy["tiered_score"])
+    assert not worker
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
-                replace(engine, runtime_config=replace(cfg.runtime, kv_offload_bytes=1024)),
+                replace(enabled, enable_dplb=True),
                 replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
                 replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
         assert settings(opt) == ({}, {})

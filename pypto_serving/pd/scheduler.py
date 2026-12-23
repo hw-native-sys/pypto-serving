@@ -26,7 +26,7 @@ class _Assignment(Enum):
 
 class PrefillScheduler(Scheduler):
     def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False,
-                 short_turns=False):
+                 short_turns=False, tiered_score=None):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
         # Limit early placement, not the physical slots or the ready/continuation queues.
         if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
@@ -34,6 +34,7 @@ class PrefillScheduler(Scheduler):
         self._binding_limit = min(config.max_num_running_reqs, binding_limit or config.max_num_running_reqs)
         self._prefer_hbm = prefer_hbm
         self._short_turns = short_turns
+        self._tiered_score = tiered_score
         self._progress = {}  # request -> (chunks since last yield, turns yielded)
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
@@ -409,6 +410,13 @@ class PrefillScheduler(Scheduler):
             else:
                 candidate = self._candidate(request, match, token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
+            if self._tiered_score and boundaries is not None and match[1] and (
+                    candidate is None or (finish_only and candidate[2])):
+                # A shorter resident prefix can fit when a restore cannot.
+                local = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=boundary, partition=partition)
+                if local[1]:
+                    candidate = self._candidate(request, local, token_budget, full, headroom[partition],
+                                                occupied=bool(work[partition]), resident=True)
             if candidate is None:
                 candidate = self._candidate(request, ({}, 0, partition), token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
@@ -421,7 +429,9 @@ class PrefillScheduler(Scheduler):
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
                 continue
             chunks = self._prefill_rounds(start, suffix, candidate[1])
-            if self._prefer_hbm:
+            if self._tiered_score and tiering is not None:
+                score = self._tiered_score(tiering.backend, partition, work[partition], chunks, hit, needs_load, size)
+            elif self._prefer_hbm:
                 # Prefer an idle DP over a fully replayed hit or one block saved on a
                 # full-size prompt with no fewer chunks. Keep affinity when all DPs are busy.
                 weak_hit = not start or (
@@ -430,19 +440,17 @@ class PrefillScheduler(Scheduler):
                     and chunks == self._prefill_rounds(0, request.num_prefill_tokens)
                 )
                 score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
-                if best_score is None or score < best_score:
-                    best, best_score = candidate, score
-                continue
-            # LOAD can run while earlier chunks execute. At this scale one
-            # compute round is about 700 ms and copy throughput is 6.6 GB/s.
-            copy = (max(1, size / 4.62e9) + tiering.restore_queue_rounds(partition)) if needs_load else 0
-            score = (max(work[partition], copy) + chunks, -hit, size, offset)
-            if not runnable and not needs_load:
-                if not cache.enable_dplb and (deferred_score is None or score < deferred_score):
-                    deferred, deferred_score = candidate, score
-                elif partition in wait_for_prefix and hit and suffix <= self._chunk:
-                    warm_wait = True
-                continue
+            else:
+                # LOAD can run while earlier chunks execute. At this scale one
+                # compute round is about 700 ms and copy throughput is 6.6 GB/s.
+                copy = (max(1, size / 4.62e9) + tiering.restore_queue_rounds(partition)) if needs_load else 0
+                score = (max(work[partition], copy) + chunks, -hit, size, offset)
+                if not runnable and not needs_load:
+                    if not cache.enable_dplb and (deferred_score is None or score < deferred_score):
+                        deferred, deferred_score = candidate, score
+                    elif partition in wait_for_prefix and hit and suffix <= self._chunk:
+                        warm_wait = True
+                    continue
             if best_score is None or score < best_score:
                 best, best_score = candidate, score
         if warm_wait:

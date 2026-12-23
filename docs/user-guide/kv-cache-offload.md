@@ -55,6 +55,14 @@ With 4 KiB system pages an 8192-token prefix occupies 7.875 MiB and a full
 TP4 restore copies 30.3125 MiB. TP2 uses separate copies per lane.
 Pending transfers keep their pages pinned until completion is confirmed.
 
+For dedicated A3 K5 Prefill with DP4, 32 slots, an 8192-token budget
+per group and per request, prefix caching enabled and DPLB disabled,
+DDR allows binding up to the physical limit of 32 requests. The scheduler
+overlaps predicted LOAD time with queued compute and adds the remaining
+Prefill rounds. Ties favor longer hits and less data movement. Estimates
+only guide placement. A real LOAD still needs every completion receipt.
+With DDR disabled the early binding limit remains 16.
+
 ## Local SSD tier for A5 V4.1
 
 V4.1 Flash serving on A5 with TP1 can extend its prefix cache to local SSD in

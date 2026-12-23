@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+from math import ceil
 import threading
 
 from pypto_serving.pd.adapter import MooncakeAdapter
@@ -52,6 +53,18 @@ DSPARK_COMPONENTS = (
 DSPARK_DRAFT_KV_ROWS = 3 * 384
 
 
+def _history_score(backend, dp, work, chunks, hit, needs_load, size):
+    # Unique TP4 bytes through the last reader, including time queued behind STORE.
+    ready = 0
+    if needs_load:
+        reads, writes, direction, active, elapsed = backend.load_backlog(dp, size)
+        read_rate, write_rate = 640_000, 850_000  # bytes/ms
+        remaining = max(0, active / (read_rate if direction == "load" else write_rate) - elapsed)
+        # The measured A3 median step is 840 ms. Even a shared LOAD needs a publication boundary.
+        ready = max(1, ceil((remaining + reads / read_rate + writes / write_rate) / 840))
+    return max(work, ready) + chunks, -hit, needs_load, size, work
+
+
 class DeepSeekV41A3(MooncakeAdapter):
     partial_pages = True
     needs_prompt_history = True
@@ -60,7 +73,7 @@ class DeepSeekV41A3(MooncakeAdapter):
         runtime = engine_config.runtime_config
         options = engine_config.executor_kwargs
         if (
-            not engine_config.enable_prefix_cache or engine_config.resolve_dplb() or runtime.kv_offload_bytes
+            not engine_config.enable_prefix_cache or engine_config.resolve_dplb()
             or runtime.num_speculative_tokens != DSPARK_SPEC_TOKENS or not runtime.prefix_cache_replay_before_hit
             or runtime.prefill_chunk_alignment != C2A_BLOCK_TOKENS
             or runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS
@@ -72,12 +85,16 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
-            scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
+            if runtime.kv_offload_bytes:
+                # Shared history allows binding up to the physical slot limit.
+                scheduling = dict(short_turns=True, tiered_score=_history_score)
+            else:
+                scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
         logging.getLogger(__name__).info(
-            "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s",
+            "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s tiered=%s",
             scheduling.get("binding_limit", engine_config.max_num_running_reqs),
             scheduling.get("prefer_hbm", False),
-            scheduling.get("short_turns", False),
+            scheduling.get("short_turns", False), "tiered_score" in scheduling,
         )
         return scheduling, {}
 
