@@ -1283,9 +1283,12 @@ class V41ModelRunner:
             plans = self._rank_plans()[:self.plan.placement.tp_size]
             return lookup_token_embeddings([plan.weights for plan in plans], token_ids)
 
-    def _check_state(self, state):
-        if not isinstance(state, LayerState) or state.residual is None or state.pre_mix is None:
-            raise ValueError("composite must return both residual and delayed pre_mix")
+    def _check_state(self, state, *, require_pre_mix=True):
+        if not isinstance(state, LayerState) or state.residual is None or (require_pre_mix and state.pre_mix is None):
+            raise ValueError(
+                "composite must return both residual and delayed pre_mix"
+                if require_pre_mix else "prefill composite must return residual hidden_states"
+            )
         if state.layout != self.bindings.output_layout:
             raise ValueError("composite output token layout differs from the next layer input")
         return state
@@ -1310,7 +1313,7 @@ class V41ModelRunner:
                 state = self.bindings.prefill_backbone(step, self.resources)
             else:
                 state = self.bindings.decode_backbone(inputs, step, self.resources)
-            return self._check_state(state)
+            return self._check_state(state, require_pre_mix=(step.phase != "prefill"))
 
     def _execute_step(self, step, embeddings):
         state = self._run_layers(step, embeddings)

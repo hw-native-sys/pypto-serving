@@ -127,9 +127,9 @@ def make_segment_worker(
     )
 
     class SegmentWorker(DistributedWorker):
-        def _register_and_start_worker(self, loaded, config):
+        def _register_and_start_worker(self, loaded, config, *extra_args, **extra_kwargs):
             if not disable_pgo_compiled:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             w = self._w
             try:
@@ -144,7 +144,7 @@ def make_segment_worker(
                 and cfg.get("platform") in ("a5", "a5sim")
                 and cfg.get("runtime") == "host_build_graph"
             ):
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             disabled_ccs = {
                 id(cc): name
@@ -154,7 +154,7 @@ def make_segment_worker(
                 if isinstance(cc, ChipCallable)
             }
             if not disabled_ccs:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             orig_register = w.register
 
@@ -169,7 +169,7 @@ def make_segment_worker(
 
             w.register = _register_with_pgo_policy
             try:
-                super()._register_and_start_worker(loaded, config)
+                super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
             finally:
                 w.register = orig_register
 
@@ -582,14 +582,12 @@ class PrefillForwardSegment:
         self.failed = False
         self._owned = []
         try:
-            self.residual = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4,
+            self.hidden_states = alloc_device_buffer(
+                worker, (topology.world, topology.local_capacity,
                          final.host.head_weight.shape[1]), torch.bfloat16, stacked=True)
-            self._owned.append(self.residual)
-            self.pre_mix = alloc_device_buffer(
-                worker, (topology.world, topology.local_capacity, 4),
-                torch.float32, stacked=True)
-            self._owned.append(self.pre_mix)
+            self._owned.append(self.hidden_states)
+            self.residual = self.hidden_states
+            self.pre_mix = None
             meta_args = dict(metadata.full_arguments())
             if self._rope is not None:
                 meta_args["freqs_cos"] = self._rope.freqs_cos
@@ -616,7 +614,7 @@ class PrefillForwardSegment:
                 },
                 **cache.prefill_full_views(),
                 final_norm_weight=final.norm_weight, lm_head_weight=final.head_weight,
-                x_hc_out=self.residual, pre_mix_out=self.pre_mix,
+                hidden_states=self.hidden_states,
                 logits=final.host.logits, sampled_ids=final.host.sampled_ids,
             )
             if ("dspark_target_hidden" in self.param_names
@@ -1024,6 +1022,15 @@ class ResidentDSparkBuffers:
             self.close()
             raise
 
+    def bind_engram_tables(self, host):
+        """Upload rank-indexed Engram lookup tables once for DSpark decode."""
+        world = self.host.state.tokens.shape[0]
+        tables = {}
+        for field in ("token_map", "multipliers", "primes", "offsets"):
+            table = getattr(host, field).contiguous()
+            tables[f"engram_{field}"] = self._alloc(table.unsqueeze(0).expand(world, *table.shape))
+        return tables
+
     def _alloc(self, host):
         value = alloc_device_buffer(self.worker, tuple(host.shape), host.dtype, stacked=True)
         self._owned.append(value)
@@ -1194,6 +1201,7 @@ class V41ResidentResources:
         except Exception:  # noqa: BLE001
             pass
         self.run_config = run_config
+        self._topology = topology
         self.host_resources = (decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
@@ -1204,6 +1212,7 @@ class V41ResidentResources:
         self.dspark_embedding = None
         self.dspark_cache = None
         self.dspark_buffers = None
+        self.dspark_engram_tables = None
         self.rope = None
         self.ledger = None
         self._dspark_decode_arg_cache = {}
@@ -1319,6 +1328,8 @@ class V41ResidentResources:
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
                 )
+                if engram_host is not None:
+                    self.dspark_engram_tables = self.dspark_buffers.bind_engram_tables(engram_host)
             elif (prefill_program is not None and model_dir is not None
                     and prefill_param_names is not None
                     and "embedding_weight" in prefill_param_names):
@@ -1390,12 +1401,11 @@ class V41ResidentResources:
         target["c2a_index_block_table"] = tables["target_c2a"]
         target["c1a_index_block_table"] = tables["target_c1a"]
         if self.engram_host is not None:
-            target.update(
-                engram_token_map=self.engram_host.token_map,
-                engram_multipliers=self.engram_host.multipliers,
-                engram_primes=self.engram_host.primes,
-                engram_offsets=self.engram_host.offsets,
-            )
+            if self.dspark_engram_tables is None:
+                raise MissingCompositeInterface(
+                    "V4.1 DSpark Engram lookup tables were not initialized"
+                )
+            target.update(self.dspark_engram_tables)
         return target
 
     def _resolve_dspark_state(self, request_id):
@@ -2648,6 +2658,7 @@ class V41ResidentResources:
         cache = getattr(self, "_dspark_table_stage_cache", None)
         if cache is not None:
             cache.clear()
+        self.dspark_engram_tables = None
         try:
             if self._prefill_fwd is not None:
                 self._prefill_fwd.close()
