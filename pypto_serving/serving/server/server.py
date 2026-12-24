@@ -28,6 +28,12 @@ from pypto_serving.model.deepseek_v41.encoding import (
     resolve_chat_kwargs as resolve_v41_chat_kwargs,
 )
 from pypto_serving.model.model_family import read_model_config
+from pypto_serving.serving.agent_scheduling.agent_identity import (
+    AGENT_SESSION_ID_PATTERN,
+    AgentIdentity,
+    MetadataError,
+    parse_agent_identity,
+)
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import (
@@ -51,10 +57,10 @@ logger = logging.getLogger(__name__)
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 try:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException, Request
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse, Response, StreamingResponse
-    from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+    from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer, model_validator
 except ImportError as e:
     raise ImportError(
         "Serving requires fastapi and pydantic. Install with: pip install fastapi uvicorn sse-starlette pydantic"
@@ -344,6 +350,34 @@ class ChatDelta(ChatMessage):
     tool_calls: list[DeltaToolCall] | None = None
 
 
+class AgentSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=AGENT_SESSION_ID_PATTERN,
+        strict=True,
+    )
+
+
+class AgentHint(AgentSession):
+    # Text-action agents must explicitly confirm task completion. Structured
+    # Chat agents can opt into upstream stop/tool-call response semantics.
+    lifecycle_mode: Literal["explicit", "chat"] = "explicit"
+    parent_session_id: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=AGENT_SESSION_ID_PATTERN, strict=True,
+    )
+    blocks_parent: bool | None = None
+    expected_resume: bool | None = Field(default=None, deprecated=True, description="Ignored by scheduling.")
+
+
+class AgentLifecycleRequest(AgentSession):
+    request_id: str = Field(min_length=1, max_length=128, strict=True)
+    lifecycle: Literal["unknown", "continue", "terminal"]
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -381,6 +415,7 @@ class ChatCompletionRequest(BaseModel):
     def _reject_bool_numbers(cls, values: Any) -> Any:
         return _reject_bool_numeric_inputs(values)
 
+
     @model_validator(mode="after")
     def _validate_selected_token_limit(self) -> ChatCompletionRequest:
         field = "max_completion_tokens" if self.max_completion_tokens is not None else "max_tokens"
@@ -407,6 +442,13 @@ class ChatCompletionRequest(BaseModel):
         if self.response_format is not None:
             _validate_response_format(self.response_format)
         return self
+
+
+class AgentChatCompletionRequest(ChatCompletionRequest):
+    # Keep extension fields opaque at the transport layer so disabled Agent
+    # scheduling preserves the baseline Chat API validation behavior.
+    agent_hint: Any | None = None
+    vllm_xargs: Any | None = None
 
 
 class CompletionChoice(BaseModel):
@@ -484,12 +526,16 @@ class ServingServer:
             errors = exc.errors()
             if errors:
                 first = errors[0]
-                loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+                loc_parts = tuple(first.get("loc", ()))
+                loc = ".".join(str(part) for part in loc_parts if part != "body")
                 msg = first.get("msg", "invalid request")
                 message = f"{loc}: {msg}" if loc else msg
             else:
                 message = str(exc)
-            return self._error_response(message, status_code=400)
+            agent_error = request.url.path == "/v1/agent/lifecycle" or any(
+                part in {"agent_hint", "vllm_xargs"} for error in errors for part in error.get("loc", ())
+            )
+            return self._error_response(message, status_code=422 if agent_error else 400)
 
     @staticmethod
     def _error_response(
@@ -508,7 +554,13 @@ class ServingServer:
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
-        self.app.add_api_route("/v1/chat/completions", self._chat_completions, methods=["POST"], response_model=None)
+        # Keep the extension-aware request model on the route in both modes.
+        # Agent scheduling is evaluated per request, so disabled mode can still
+        # accept and ignore opaque client extensions.
+        self.app.add_api_route(
+            "/v1/chat/completions", self._agent_chat_completions, methods=["POST"], response_model=None,
+        )
+        self.app.add_api_route("/v1/agent/lifecycle", self._agent_lifecycle, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
             self.app.add_api_route("/metrics/json", self._metrics_json, methods=["GET"])
@@ -517,12 +569,7 @@ class ServingServer:
             self.app.add_api_route("/stop_profile", self._stop_profile, methods=["POST"])
 
     async def _health(self) -> JSONResponse:
-        """Report serving readiness, not just route liveness.
-
-        A router in front of several replicas needs to stop routing to a replica
-        whose worker died or whose engine loop stopped scheduling; both look
-        identical to a healthy idle server from the outside.
-        """
+        """Report serving readiness, not just route liveness."""
         if not self.engine.is_ready():
             return JSONResponse({"status": "not_ready"}, status_code=503)
         return JSONResponse({"status": "ok"})
@@ -642,7 +689,46 @@ class ServingServer:
             caps_fn().validate(config)
         return config
 
-    def prepare_completion(self, request):
+    async def _disconnect_aware_outputs(self, outputs, http_request: Request | None):
+        """Close the engine generator when a non-streaming client disconnects."""
+        async def watch_disconnect():
+            # FastAPI has already read the body. Observe the ASGI disconnect
+            # directly so cancellation of the watcher cannot be swallowed.
+            while True:
+                if (await http_request.receive())["type"] == "http.disconnect":
+                    return
+
+        watcher = asyncio.create_task(watch_disconnect()) if http_request is not None else None
+        try:
+            async with contextlib.aclosing(outputs):
+                while True:
+                    if watcher is None:
+                        try:
+                            output = await anext(outputs)
+                        except StopAsyncIteration:
+                            break
+                    else:
+                        pending = asyncio.create_task(anext(outputs))
+                        try:
+                            done, _ = await asyncio.wait((pending, watcher), return_when=asyncio.FIRST_COMPLETED)
+                            if watcher in done:
+                                watcher.result()
+                                raise HTTPException(status_code=499, detail="Client disconnected")
+                            try:
+                                output = pending.result()
+                            except StopAsyncIteration:
+                                break
+                        finally:
+                            if not pending.done():
+                                pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+                    yield output
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+    def prepare_completion(self, request: CompletionRequest) -> tuple[str, GenerateConfig]:
         config = self._resolve_generate_config(request)
         if request.ignore_eos is None:
             config = dataclasses.replace(config, ignore_eos=True)
@@ -654,12 +740,22 @@ class ServingServer:
         # benchmark clients work by default, while honoring explicit include_usage.
         return True if request.stream_options is None else request.stream_options.include_usage
 
-    async def _completions(self, request: CompletionRequest) -> StreamingResponse | JSONResponse:
+    async def _completions(
+        self, request: CompletionRequest, http_request: Request = None,
+    ) -> StreamingResponse | JSONResponse:
         request_id = f"cmpl-{uuid.uuid4().hex[:8]}"
         _, config = self.prepare_completion(request)
-        return await self.completion_response(request_id, request, config)
+        return await self.completion_response(request_id, request, config, http_request=http_request)
 
-    async def completion_response(self, request_id, request, config):
+    async def completion_response(
+        self, request_id, request, config, *, http_request: Request | None = None,
+    ) -> StreamingResponse | JSONResponse:
+        agent_identity = self._agent_identity(request, http_request)
+        agent_kwargs = (
+            {"agent_session_id": agent_identity.program_id, "agent_identity": agent_identity}
+            if agent_identity is not None else {}
+        )
+
         with profile_span(
             "http.completions",
             cat="request",
@@ -673,6 +769,7 @@ class ServingServer:
                         config,
                         request.model or self.model_id,
                         include_usage=self._stream_include_usage(request),
+                        agent_identity=agent_identity,
                     ),
                     media_type="text/event-stream",
                 )
@@ -680,7 +777,10 @@ class ServingServer:
             full_text = ""
             finish_reason = ""
             usage = None
-            async for output in self.engine.add_request(request_id, request.prompt, config):
+            outputs = self._disconnect_aware_outputs(
+                self.engine.add_request(request_id, request.prompt, config, **agent_kwargs), http_request,
+            )
+            async for output in outputs:
                 if output.text:
                     full_text = output.text
                 if output.finished:
@@ -759,7 +859,7 @@ class ServingServer:
             total += cls._estimate_payload_chars(request.response_format, limit - total)
         return total
 
-    async def prepare_chat(self, request):
+    async def prepare_chat(self, request: ChatCompletionRequest):
         output_parser_spec = self._output_parser_spec(request)
         constraint_spec = self._constraint_spec(request, output_parser_spec)
         if constraint_spec is not None:
@@ -784,15 +884,31 @@ class ServingServer:
                 response_format=request.response_format,
             )
         config = self._resolve_generate_config(request)
-
         return prompt, config, output_parser_spec, constraint_spec
 
-    async def _chat_completions(self, request: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
-        request_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
-        prompt, config, output_parser_spec, constraint_spec = await self.prepare_chat(request)
-        return await self.chat_response(request_id, request, prompt, config, output_parser_spec, constraint_spec)
+    async def _agent_chat_completions(
+        self, request: AgentChatCompletionRequest, http_request: Request = None,
+    ) -> StreamingResponse | JSONResponse:
+        return await self._chat_completions(request, http_request)
 
-    async def chat_response(self, request_id, request, prompt, config, output_parser_spec, constraint_spec):
+    async def _chat_completions(
+        self, request: ChatCompletionRequest, http_request: Request = None,
+    ) -> StreamingResponse | JSONResponse:
+        request_id = f"chatcmpl-{uuid.uuid4().hex}"
+        prompt, config, output_parser_spec, constraint_spec = await self.prepare_chat(request)
+        return await self.chat_response(
+            request_id, request, prompt, config, output_parser_spec, constraint_spec, http_request=http_request,
+        )
+
+    async def chat_response(
+        self, request_id, request, prompt, config, output_parser_spec, constraint_spec,
+        *, http_request: Request | None = None,
+    ) -> StreamingResponse | JSONResponse:
+        agent_identity = self._agent_identity(request, http_request)
+        agent_session_id = agent_identity.program_id if agent_identity is not None else None
+        hint = self._validated_agent_hint(request)
+        lifecycle_mode = hint.lifecycle_mode if hint is not None else "explicit"
+
         with profile_span(
             "http.chat_completions",
             cat="request",
@@ -809,6 +925,9 @@ class ServingServer:
                         constraint_spec=constraint_spec,
                         parallel_tool_calls=request.parallel_tool_calls,
                         include_usage=self._stream_include_usage(request),
+                        agent_session_id=agent_session_id,
+                        agent_identity=agent_identity,
+                        agent_lifecycle_mode=lifecycle_mode,
                     ),
                     media_type="text/event-stream",
                 )
@@ -818,19 +937,29 @@ class ServingServer:
             tool_calls = ()
             finish_reason = ""
             usage = None
-            async for output in self.engine.add_request(
-                request_id,
-                prompt,
-                config,
-                output_parser_spec=output_parser_spec,
-                **({"constraint_spec": constraint_spec} if constraint_spec else {}),
-            ):
+            kwargs = (
+                {"agent_session_id": agent_session_id, "agent_identity": agent_identity}
+                if agent_identity is not None else {}
+            )
+            outputs = self._disconnect_aware_outputs(
+                self.engine.add_request(
+                    request_id,
+                    prompt,
+                    config,
+                    output_parser_spec=output_parser_spec,
+                    **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                    **kwargs,
+                ),
+                http_request,
+            )
+            async for output in outputs:
                 if output.text:
                     full_text = output.text
                 if output.reasoning:
                     full_reasoning = output.reasoning
                 if output.finished:
                     finish_reason = self._chat_finish_reason(output)
+                    self._observe_chat_lifecycle(agent_session_id, request_id, lifecycle_mode, output)
                     tool_calls = output.tool_calls if request.parallel_tool_calls else output.tool_calls[:1]
                     usage = ResponseUsage(
                         prompt_tokens=output.prompt_tokens,
@@ -861,6 +990,53 @@ class ServingServer:
             )
             return JSONResponse(response.model_dump())
 
+    def _agent_scheduling_enabled(self) -> bool:
+        return getattr(getattr(self.engine, "config", None), "agent_scheduling_mode", None) == "enforce"
+
+    def _validated_agent_hint(self, request: CompletionRequest | ChatCompletionRequest) -> AgentHint | None:
+        if not self._agent_scheduling_enabled() or not isinstance(request, AgentChatCompletionRequest):
+            return None
+        raw_hint = request.agent_hint
+        if raw_hint is None:
+            return None
+        try:
+            return AgentHint.model_validate(raw_hint)
+        except (ValidationError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _agent_identity(
+        self, request: CompletionRequest | ChatCompletionRequest, http_request: Request | None,
+    ) -> AgentIdentity | None:
+        if not self._agent_scheduling_enabled():
+            return None
+        headers = getattr(http_request, "headers", {})
+        chat_request = request if isinstance(request, AgentChatCompletionRequest) else None
+        agent_hint = self._validated_agent_hint(request)
+        raw_xargs = chat_request.vllm_xargs if chat_request is not None else None
+        has_canonical_context = (
+            isinstance(raw_xargs, dict) and bool(raw_xargs.get("agentic_context"))
+        )
+        if (
+            not has_canonical_context
+            and agent_hint is None
+            and headers.get("x-deepseek-harness-session-id")
+            and headers.get("x-deepseek-harness-compact") == "1"
+        ):
+            return None
+        hint = None
+        if agent_hint is not None:
+            hint = agent_hint.model_dump(exclude_none=True, exclude={"lifecycle_mode", "expected_resume"})
+        try:
+            identity = parse_agent_identity(
+                vllm_xargs=raw_xargs,
+                agent_hint=hint, headers=headers,
+            )
+            if identity is not None:
+                AgentSession(session_id=identity.program_id)
+            return identity
+        except (MetadataError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     async def _stream_completion(
         self,
         request_id: str,
@@ -869,11 +1045,28 @@ class ServingServer:
         model: str,
         *,
         include_usage: bool = True,
+        agent_identity: AgentIdentity | None = None,
+    ):
+        chunks = self._stream_completion_chunks(
+            request_id, prompt, config, model,
+            include_usage=include_usage, agent_identity=agent_identity,
+        )
+        async with contextlib.aclosing(chunks):
+            async for chunk in self._stream_sse_with_error_handling(chunks):
+                yield chunk
+
+    async def _stream_completion_chunks(
+        self, request_id: str, prompt: str, config: GenerateConfig, model: str,
+        *, include_usage: bool = True, agent_identity: AgentIdentity | None = None,
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
-            async for output in self.engine.add_request(request_id, prompt, config):
+            agent_kwargs = (
+                {"agent_session_id": agent_identity.program_id, "agent_identity": agent_identity}
+                if agent_identity is not None else {}
+            )
+            async for output in self.engine.add_request(request_id, prompt, config, **agent_kwargs):
                 delta = output.text[len(prev_text):] if output.text else ""
                 prev_text = output.text or prev_text
                 finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
@@ -915,6 +1108,15 @@ class ServingServer:
                     yield "data: [DONE]\n\n"
                     break
 
+    async def _stream_sse_with_error_handling(self, chunks):
+        try:
+            async for chunk in chunks:
+                yield chunk
+        except ValueError as exc:
+            error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
+            yield f"data: {json.dumps(error)}\n\n"
+            yield "data: [DONE]\n\n"
+
     async def _stream_chat_completion(
         self,
         request_id: str,
@@ -926,23 +1128,22 @@ class ServingServer:
         constraint_spec: ConstraintSpec | None = None,
         parallel_tool_calls: bool = True,
         include_usage: bool = True,
+        agent_session_id: str | None = None,
+        agent_identity: AgentIdentity | None = None,
+        agent_lifecycle_mode: str = "explicit",
     ):
-        # Once SSE headers have been sent, request-local parser failures must be
-        # reported in the stream. Cancellation still propagates to engine cleanup.
         chunks = self._stream_chat_chunks(
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
             parallel_tool_calls=parallel_tool_calls,
             include_usage=include_usage,
+            agent_session_id=agent_session_id,
+            agent_identity=agent_identity,
+            agent_lifecycle_mode=agent_lifecycle_mode,
         )
-        try:
-            async with contextlib.aclosing(chunks):
-                async for chunk in chunks:
-                    yield chunk
-        except ValueError as exc:
-            error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
-            yield f"data: {json.dumps(error)}\n\n"
-            yield "data: [DONE]\n\n"
+        async with contextlib.aclosing(chunks):
+            async for chunk in self._stream_sse_with_error_handling(chunks):
+                yield chunk
 
     async def _stream_chat_chunks(
         self,
@@ -955,16 +1156,24 @@ class ServingServer:
         constraint_spec: ConstraintSpec | None,
         parallel_tool_calls: bool,
         include_usage: bool = True,
+        agent_session_id: str | None = None,
+        agent_identity: AgentIdentity | None = None,
+        agent_lifecycle_mode: str = "explicit",
     ):
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             prev_reasoning = ""
+            kwargs = (
+                {"agent_session_id": agent_session_id, "agent_identity": agent_identity}
+                if agent_identity is not None else {}
+            )
             outputs = self.engine.add_request(
                 request_id,
                 prompt,
                 config,
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                **kwargs,
             )
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
@@ -977,6 +1186,8 @@ class ServingServer:
                         reasoning_delta = output.reasoning[len(prev_reasoning):] if output.reasoning else ""
                         prev_reasoning = output.reasoning or prev_reasoning
                     finish_reason = self._chat_finish_reason(output) if output.finished else None
+                    if output.finished:
+                        self._observe_chat_lifecycle(agent_session_id, request_id, agent_lifecycle_mode, output)
                     tool_deltas = [
                         self._tool_delta(item) for item in output.tool_call_deltas
                         if parallel_tool_calls or item.index == 0
@@ -1023,6 +1234,24 @@ class ServingServer:
                         )
                         yield "data: [DONE]\n\n"
                         break
+
+    async def _agent_lifecycle(self, request: AgentLifecycleRequest) -> dict:
+        return {"released": self._notify_agent_lifecycle(request.session_id, request.request_id, request.lifecycle)}
+
+    def _notify_agent_lifecycle(self, session_id: str, request_id: str, lifecycle: str) -> bool:
+        notify = getattr(self.engine, "observe_agent_lifecycle", None)
+        return notify(session_id, request_id, lifecycle) if notify is not None else False
+
+    def _observe_chat_lifecycle(
+        self, session_id: str | None, request_id: str, mode: str, output: TokenOutput,
+    ) -> None:
+        if session_id is None or not output.finished:
+            return
+        reason = self._chat_finish_reason(output)
+        if output.tool_calls or reason == "tool_calls":
+            self._notify_agent_lifecycle(session_id, request_id, "continue")
+        elif mode == "chat" and reason == "stop":
+            self._notify_agent_lifecycle(session_id, request_id, "terminal")
 
     @staticmethod
     def _tool_delta(delta: ToolCallDelta) -> DeltaToolCall:

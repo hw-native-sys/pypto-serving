@@ -29,12 +29,16 @@ import msgspec
 from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, ReplicaEngineCore
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
-from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
+from pypto_serving.serving.server.server import (
+    AgentChatCompletionRequest,
+    CompletionRequest,
+    ServingServer,
+)
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+from .protocol import (AgentContext, AgentEvent, CLOSING_HEADER, Binding, CapacityExhausted,
+                       Continuation, Node, NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
@@ -111,7 +115,7 @@ class Server(ServingServer):
         if self._tokenizer_pool is not None:
             await asyncio.to_thread(self._tokenizer_pool.shutdown, cancel_futures=True)
 
-    async def _prefill(self, entry, public, kind, peer):
+    async def _prefill(self, entry, public, kind, peer, http_request):
         if kind == "chat":
             prompt, config, parser, constraint = await self.prepare_chat(public)
         else:
@@ -130,8 +134,19 @@ class Server(ServingServer):
         remaining = max_seq_len - len(tokens)
         if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
             config = replace(config, max_new_tokens=remaining)
+        identity = self._agent_identity(public, http_request)
+        hint = self._validated_agent_hint(public)
+        agent = (AgentContext(
+            program_id=identity.program_id,
+            task_id=identity.task_id,
+            parent_program_id=identity.parent_program_id,
+            blocks_parent=identity.blocks_parent,
+            parent_is_inferred=identity.parent_is_inferred,
+            task_id_is_inferred=identity.task_id_is_inferred,
+            lifecycle_mode=hint.lifecycle_mode if hint is not None else "explicit",
+        ) if identity is not None else None)
         continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
-                                    constraint.to_wire() if constraint else None)
+                                    constraint.to_wire() if constraint else None, agent)
         await self.service.prefill(entry, continuation, peer)
 
     def _register_exception_handlers(self):
@@ -166,6 +181,15 @@ class Server(ServingServer):
         self.app.add_api_route("/internal/pd/descriptor", self.descriptor, methods=["GET"])
         self.app.add_api_route("/internal/pd/abort", self.abort, methods=["POST"])
         self.app.add_api_route("/internal/pd/requests/{request_id}", self.status, methods=["GET"])
+        self.app.add_api_route("/internal/pd/agent-event", self.agent_event, methods=["POST"])
+
+    async def agent_event(self, request: HTTPRequest):
+        event = decode(await request.json(), AgentEvent)
+        event.binding.check(self.service.node, "prefill")
+        if self.service.role != "prefill":
+            raise ValueError("Agent events must target a Prefill node")
+        released = self.service.apply_agent_event(event)
+        return JSONResponse(dict(accepted=True, released=released))
 
     async def status(self, request_id: str):
         return JSONResponse(self.service.status(request_id))
@@ -203,11 +227,12 @@ class Server(ServingServer):
         binding, peer = decode(context["binding"], Binding), decode(context["peer"], Node)
         if not peer.compatible(self.service.node) or getattr(binding, peer.role) != peer.key:
             raise ValueError("HTTP peer differs from route binding")
-        public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
+        request_model = CompletionRequest if kind == "completion" else AgentChatCompletionRequest
+        public = request_model.model_validate(raw)
         entry = self.service.register_http(binding, raw)
         if self.service.role == "prefill":
             try:
-                entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
+                entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer, request))
                 def completed(task):
                     entry.transferred.set()
                     if not task.cancelled():
@@ -396,6 +421,17 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
+    if engine_config.agent_scheduling_mode == "enforce":
+        if len(config.prefill) != 1 or len(config.decode) != 1:
+            raise ValueError(
+                "Agent Session Scheduling with PD currently requires exactly one Prefill and one Decode node"
+            )
+        max_wait = engine_config.agent_scheduling_config.force_resume_timeout_max_seconds
+        if max_wait > config.handoff_timeout:
+            raise ValueError(
+                "Agent Session Scheduling force_resume_timeout_max_seconds "
+                f"({max_wait:g}s) must not exceed PD handoff_timeout ({config.handoff_timeout:g}s)"
+            )
     if config.provider == "mooncake":
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
         if not hasattr(os, "pidfd_open"):

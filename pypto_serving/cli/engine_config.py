@@ -27,15 +27,21 @@ if TYPE_CHECKING:
 
 
 def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
+    from pypto_serving.serving.agent_scheduling.admission import AgentSchedulingOptions
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
     if args.backend != "npu":
         raise ValueError(f"Only NPU backend is supported, got: {args.backend}")
+    agent_mode = args.agent_scheduling_mode
+    agent_config = AgentSchedulingOptions.from_mapping(args.agent_scheduling_config)
+    if args.agent_scheduling_config and agent_mode != "enforce":
+        raise ValueError("--agent-scheduling-config requires --agent-scheduling-mode enforce")
     model_path = Path(args.model)
     model_dir = model_path.resolve()
     checkpoint = read_model_config(model_dir)
+    family = detect_model_family(checkpoint)
     selected = select_model(
-        detect_model_family(checkpoint),
+        family,
         getattr(args, "speculative_config", None),
         getattr(args, "num_speculative_tokens", None),
         platform=args.platform,
@@ -70,6 +76,31 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     requested_runtime = getattr(args, "chip_runtime", None)
     if requested_runtime is not None and model.runtime.chip_runtime != requested_runtime:
         raise ValueError(f"{model.executor_cls} requires chip runtime {model.runtime.chip_runtime!r}")
+    prefix_cache = options.enable_prefix_caching and model.supports_prefix_cache
+    if agent_mode == "enforce":
+        tokens = model.runtime.num_speculative_tokens
+        supported = model.parallel.num_replicas == 1 and (
+            family == "qwen"
+            or (model.executor_cls == "PyptoDeepSeekV4Executor" and tokens == 1 and prefix_cache)
+            or (model.executor_cls == "PyptoDeepSeekV4DSparkExecutor" and tokens in (0, 7) and prefix_cache)
+            or (
+                model.executor_cls == "PyptoDeepSeekV41Executor"
+                and tokens in (0, 3)
+                and prefix_cache
+            )
+            or (
+                model.executor_cls == "PyptoDeepSeekV41A3Executor"
+                and tokens in (0, 5)
+                and prefix_cache
+            )
+        )
+        if not supported:
+            raise ValueError(
+                "Agent Session Scheduling requires single-replica Qwen, standard DeepSeek V4 "
+                "with MTP K=1 and prefix caching enabled, or DSpark K=0/K=7 "
+                "with prefix caching enabled, or DeepSeek V4.1 K=0/K=3 (standard) "
+                "or K=0/K=5 (A3) with prefix caching enabled"
+            )
     first_group = model.parallel.replica_device_groups[0]
     return EngineConfig(
         model_id=args.served_model_name or model_path.name or model_dir.name,
@@ -89,10 +120,12 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         default_chat_max_new_tokens=(
             model.runtime.max_seq_len if selected.default_chat_max_new_tokens_to_max_len else None
         ),
-        enable_prefix_cache=options.enable_prefix_caching and model.supports_prefix_cache,
+        enable_prefix_cache=prefix_cache,
         enable_dplb=args.enable_dplb,
         enable_chunk_prefill=options.enable_chunked_prefill,
         async_scheduling=args.async_scheduling if model.supports_async_scheduling else False,
+        agent_scheduling_mode=agent_mode,
+        agent_scheduling_config=agent_config,
     )
 
 

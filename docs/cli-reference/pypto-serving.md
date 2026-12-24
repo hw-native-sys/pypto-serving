@@ -123,7 +123,9 @@ The HTTP completion path always ignores EOS. Chat requests can set `max_completi
 | `--enable-dplb` / `--no-enable-dplb` | disabled | Balance grouped DP admission by request count and logical KV length. In PD mode, Prefill can wait briefly for a reusable prefix and Decode weighs runnable and arriving requests. |
 | `--enable-prefix-caching` / `--no-enable-prefix-caching` | enabled | Enable or disable prefix caching for supported paths. |
 | `--enable-chunked-prefill` / `--no-enable-chunked-prefill` | enabled | Enable or disable chunked prefill. |
-| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; currently supported by DeepSeek V4. |
+| `--agent-scheduling-mode disabled\|enforce` | `disabled` | Enable Agent Session Scheduling for a supported single-replica model with prefix caching. |
+| `--agent-scheduling-config JSON` | `{}` | Optional Agent Session Scheduling policy bounds. Requires `--agent-scheduling-mode enforce`. |
+| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; supported by DeepSeek V4 and V4.1. |
 | `--num-speculative-tokens K` | unset | Deprecated alias for the DeepSeek V4 MTP draft-token count. |
 
 ### Feature Flag Semantics
@@ -132,7 +134,9 @@ Chunked prefill breaks long prompts into scheduler-visible chunks when a prompt 
 
 Prefix caching reuses KV cache state for repeated prompt prefixes when the model executor supports it. The flag is enabled by default, but model-specific decoding modes may disable caching or require an explicit choice; consult the model guide.
 
-`--speculative-config` selects a model-supported decoding method and its parameters. Currently only DeepSeek V4 accepts this option; see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+Agent Session Scheduling supports Qwen, standard DeepSeek V4 MTP K=1, DeepSeek V4 DSpark K=0/K=7, and DeepSeek V4.1 K=0/K=3 on the standard executor or K=0/K=5 on the A3 executor. See [Agent Session Scheduling](../user-guide/online-serving.md#agent-session-scheduling) for session identity and lifecycle reporting.
+
+`--speculative-config` selects a model-supported decoding method and its parameters. DeepSeek V4 and V4.1 accept this option. See the [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
 
 ## Profiling Arguments
 

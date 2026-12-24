@@ -66,6 +66,29 @@ def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract(dspark_args):
     config = cli.build_serving_engine_config(dspark_args("--long-prefill-token-threshold", "128"))
     assert config.runtime_config.max_prefill_tokens_per_request == 128
 
+def test_agent_scheduling_config_is_explicit_and_reaches_engine(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    options = '{"resume_capacity_ratio":0.85,"resume_wait_relax_seconds":8,' \
+              '"resume_wait_growth_reserve_fraction":0.06,"resume_wait_extra_headroom_tokens":512,' \
+              '"force_resume_timeout_min_seconds":1,' \
+              '"force_resume_timeout_max_seconds":3}'
+    args = _parse_cli_args([
+        "--model", str(model_dir), "--agent-scheduling-mode", "enforce", "--agent-scheduling-config", options,
+    ])
+    config = cli.build_serving_engine_config(args)
+    assert config.agent_scheduling_config.resume_capacity_ratio == 0.85
+    assert config.agent_scheduling_config.resume_wait_relax_seconds == 8
+    assert config.agent_scheduling_config.resume_wait_growth_reserve_fraction == 0.06
+    assert config.agent_scheduling_config.resume_wait_extra_headroom_tokens == 512
+    assert config.agent_scheduling_config.force_resume_timeout_max_seconds == 3
+    args.agent_scheduling_mode = "disabled"
+    with pytest.raises(ValueError, match="requires --agent-scheduling-mode enforce"):
+        cli.build_serving_engine_config(args)
+    args.agent_scheduling_config = []
+    with pytest.raises(ValueError, match="JSON object"):
+        cli.build_serving_engine_config(args)
+
 
 @pytest.mark.parametrize(("flags", "runtime", "heap", "window"), [
     ([], "tensormap_and_ringbuffer", None, None),
@@ -117,7 +140,8 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     monkeypatch.setattr(npu_runner, "load_composite_bindings", load)
 
     args = _parse_cli_args(["--model", str(alias), "--platform", "a5", "--devices", "4,5,6,7",
-                            "--dp", "4", "--ep", "4", "--async-scheduling", *flags])
+                            "--dp", "4", "--ep", "4", "--async-scheduling",
+                            "--agent-scheduling-mode", "enforce", *flags])
     config = cli.build_serving_engine_config(args)
     load.assert_called_once_with(str(model), 1024, dp_size=4, lm_head_tp=head_tp, request_slots=16)
     assert config.model_id == alias.name and config.model_dir == str(model)
@@ -132,6 +156,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
     assert config.long_prefill_token_threshold == budget
     assert config.async_scheduling is (tokens == 3)
+    assert config.agent_scheduling_mode == "enforce"
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(
@@ -175,6 +200,67 @@ def test_build_serving_engine_config_uses_parallel_config_for_devices(tmp_path):
     assert config.parallel_config.data_parallel_size == 2
     assert config.parallel_config.tensor_parallel_size == 2
     assert config.parallel_config.replica_device_groups == ((0, 1), (2, 3))
+
+
+def test_agent_scheduling_mode_is_explicit_and_single_replica_only(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    assert cli.build_serving_engine_config(
+        _parse_cli_args(["--model", str(model_dir)])
+    ).agent_scheduling_mode == "disabled"
+    assert cli.build_serving_engine_config(
+        _parse_cli_args(["--model", str(model_dir), "--agent-scheduling-mode", "enforce"])
+    ).agent_scheduling_mode == "enforce"
+    with pytest.raises(ValueError, match="single-replica Qwen"):
+        cli.build_serving_engine_config(_parse_cli_args([
+            "--model", str(model_dir), "--agent-scheduling-mode", "enforce",
+            "--devices", "0,1", "--dp", "2",
+        ]))
+
+
+def test_agent_scheduling_cli_accepts_only_standard_deepseek_k1(tmp_path):
+    model_dir = tmp_path / "deepseek"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        '{"model_type":"deepseek_v4","quantization_config":{"quant_method":"compressed-tensors"}}'
+    )
+    common = [
+        "--model", str(model_dir), "--devices", "0,1,2,3,4,5,6,7",
+        "--dp", "8", "--ep", "8", "--agent-scheduling-mode", "enforce",
+    ]
+    k1 = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":1}']
+    config = cli.build_serving_engine_config(_parse_cli_args(common + k1))
+    assert config.executor_cls == "PyptoDeepSeekV4Executor"
+    assert config.agent_scheduling_mode == "enforce"
+    for flags in ([], [*k1, "--no-enable-prefix-caching"]):
+        with pytest.raises(ValueError, match="MTP K=1 and prefix caching"):
+            cli.build_serving_engine_config(_parse_cli_args(common + flags))
+
+
+@pytest.mark.parametrize("num_speculative_tokens", [0, 7])
+def test_agent_scheduling_cli_accepts_dspark_k0_and_k7(dspark_args, num_speculative_tokens):
+    args = dspark_args("--agent-scheduling-mode", "enforce", tokens=num_speculative_tokens)
+    config = cli.build_serving_engine_config(args)
+    assert config.executor_cls == "PyptoDeepSeekV4DSparkExecutor"
+    assert config.agent_scheduling_mode == "enforce"
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("mode", ["disabled", "enforce"])
+def test_pd_dspark_accepts_agent_scheduling_enforce(tmp_path, dspark_args, role, mode):
+    args = dspark_args(
+        "--max-num-seqs", "4", "--pd-role", role, "--pd-config", str(tmp_path / "pd.json"),
+        "--agent-scheduling-mode", mode, tokens=7,
+    )
+    config = cli.build_serving_engine_config(args)
+    assert config.executor_cls == "PyptoDeepSeekV4DSparkExecutor"
+    assert config.agent_scheduling_mode == mode
+
+
+def test_agent_scheduling_cli_rejects_dspark_without_prefix_cache(dspark_args):
+    args = dspark_args("--no-enable-prefix-caching", "--agent-scheduling-mode", "enforce", tokens=7)
+    with pytest.raises(ValueError, match="prefix caching enabled"):
+        cli.build_serving_engine_config(args)
 
 
 def test_build_serving_engine_config_rejects_invalid_parallel_topology(tmp_path):

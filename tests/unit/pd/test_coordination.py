@@ -32,7 +32,7 @@ def config(p=1, d=1):
         observability={"enabled": False}, health_interval_seconds=60)
 
 
-def request(payload, disconnect=None):
+def request(payload, disconnect=None, headers=None):
     body = json.dumps(payload).encode()
     async def receive():
         nonlocal body
@@ -41,8 +41,9 @@ def request(payload, disconnect=None):
             return message
         await (disconnect if disconnect is not None else asyncio.Event()).wait()
         return {"type": "http.disconnect"}
+    request_headers = [(b"x-session-id", b"conversation")] if headers is None else headers
     return Request({"type": "http", "method": "POST", "path": "/v1/completions",
-                    "headers": [(b"x-session-id", b"conversation")]}, receive)
+                    "headers": request_headers}, receive)
 
 
 class Peers:
@@ -228,8 +229,25 @@ def test_json_and_sse_generation(stream):
                 assert body.endswith("data: [DONE]\n\n")
             else:
                 assert json.loads(response.body)["choices"][0]["text"] == "answer"
+            assert all(peer_request.headers["x-session-id"] == "conversation"
+                       for peer_request in peers.requests)
             assert_idle(router)
             assert not any(path.endswith("abort") for _, path in peers.calls)
+    asyncio.run(run())
+
+
+def test_pd_router_does_not_forward_generated_affinity_as_agent_session():
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(request({}, headers=[]), "/v1/completions")
+            assert response.status_code == 200
+            assert response.headers["x-session-id"]
+            assert peers.requests
+            assert all("x-session-id" not in peer_request.headers for peer_request in peers.requests)
+
     asyncio.run(run())
 
 
