@@ -67,10 +67,12 @@ async def _drive_http(
     prompts: list[str],
     concurrency: int,
     max_tokens: int,
+    dp_size: int,
 ) -> dict[str, object]:
     sem = asyncio.Semaphore(concurrency)
     ttfts: list[float] = []
-    itls: list[float] = []
+    chunk_gaps: list[float] = []
+    tok_interactivities: list[float] = []
     e2es: list[float] = []
     total_out = 0
     total_in = 0
@@ -88,8 +90,11 @@ async def _drive_http(
         }
         async with sem:
             t0 = time.perf_counter()
-            t_prev = None
+            t_first: float | None = None
+            t_prev: float | None = None
             out_chunks = 0
+            req_out = 0
+            req_in = 0
             try:
                 async with client.stream("POST", f"{url}/v1/completions", json=payload) as resp:
                     if resp.status_code != 200:
@@ -103,22 +108,31 @@ async def _drive_http(
                         if body == "[DONE]":
                             break
                         data = json.loads(body)
+                        if data.get("error"):
+                            errors.append(f"req{idx}: stream error {data['error']}")
+                            return
                         now = time.perf_counter()
                         choices = data.get("choices") or []
                         if choices and choices[0].get("text"):
                             if t_prev is None:
+                                t_first = now
                                 ttfts.append((now - t0) * 1000.0)
                             else:
-                                itls.append((now - t_prev) * 1000.0)
+                                chunk_gaps.append((now - t_prev) * 1000.0)
                             t_prev = now
                             out_chunks += 1
                         usage = data.get("usage")
                         if usage:
-                            total_in += int(usage.get("prompt_tokens", 0))
-                            total_out += int(usage.get("completion_tokens", 0))
-                e2es.append((time.perf_counter() - t0) * 1000.0)
-                if total_out == 0 and out_chunks > 0:
-                    total_out += out_chunks
+                            req_in = int(usage.get("prompt_tokens", 0))
+                            req_out = int(usage.get("completion_tokens", 0))
+                t_end = time.perf_counter()
+                e2es.append((t_end - t0) * 1000.0)
+                if req_out == 0 and out_chunks > 0:
+                    req_out = out_chunks
+                total_in += req_in
+                total_out += req_out
+                if t_first is not None and t_prev is not None and t_prev > t_first and req_out > 1:
+                    tok_interactivities.append((req_out - 1) / (t_prev - t_first))
             except Exception as exc:
                 errors.append(f"req{idx}: {exc}")
 
@@ -127,7 +141,6 @@ async def _drive_http(
     async with httpx.AsyncClient(timeout=600.0, limits=limits, trust_env=False) as client:
         await asyncio.gather(*(_one(client, i, p) for i, p in enumerate(prompts)))
     wall_s = time.perf_counter() - t_wall0
-    itl_p90 = _pct(itls, 0.90)
     return {
         "requests": len(prompts),
         "concurrency": concurrency,
@@ -136,12 +149,13 @@ async def _drive_http(
         "prompt_tokens": total_in,
         "completion_tokens": total_out,
         "output_tok_s": round(total_out / wall_s, 1) if wall_s > 0 else 0.0,
-        "output_tok_s_per_chip": round((total_out / wall_s) / 8.0, 2) if wall_s > 0 else 0.0,
+        "output_tok_s_per_chip": round((total_out / wall_s) / float(dp_size), 2) if wall_s > 0 else 0.0,
         "ttft_p50_ms": round(_pct(ttfts, 0.50), 2),
         "ttft_p90_ms": round(_pct(ttfts, 0.90), 2),
-        "itl_p50_ms": round(_pct(itls, 0.50), 2),
-        "itl_p90_ms": round(itl_p90, 2),
-        "interactivity_p90": round(1000.0 / itl_p90, 2) if itl_p90 > 0 else 0.0,
+        "chunk_gap_p50_ms": round(_pct(chunk_gaps, 0.50), 2),
+        "chunk_gap_p90_ms": round(_pct(chunk_gaps, 0.90), 2),
+        "interactivity_p50": round(_pct(tok_interactivities, 0.50), 2),
+        "interactivity_p90": round(_pct(tok_interactivities, 0.10), 2),
         "e2e_p50_ms": round(_pct(e2es, 0.50), 2),
         "e2e_p90_ms": round(_pct(e2es, 0.90), 2),
     }
@@ -154,6 +168,7 @@ def _run_case(
     out_dir: Path,
     extra_env: dict[str, str],
     time_scale: float,
+    dp_size: int,
     num_requests: int,
     concurrency: int,
     prompt_tokens: int,
@@ -172,14 +187,15 @@ def _run_case(
     env["PYPTO_V41_MOCK_STATS_OUT"] = str(stats_path)
     env.update(extra_env)
 
+    devices = ",".join(str(i) for i in range(dp_size))
     cmd = [
         sys.executable, "-m", "pypto_serving.cli",
         "--model", model_dir,
         "--served-model-name", "dsv41",
         "--platform", "a5",
         "--backend", "npu",
-        "--devices", "0,1,2,3,4,5,6,7",
-        "--tp", "1", "--dp", "8", "--ep", "8",
+        "--devices", devices,
+        "--tp", "1", "--dp", str(dp_size), "--ep", str(dp_size),
         "--block-size", "128",
         "--max-model-len", "131072",
         "--max-num-seqs", "16",
@@ -219,14 +235,14 @@ def _run_case(
 
         # Short warmup so initial JIT/Python/HTTP pools are hot
         warm_prompts = _make_prompts(8, min(512, prompt_tokens))
-        asyncio.run(_drive_http(f"http://127.0.0.1:{port}", "dsv41", warm_prompts, 8, 8))
+        asyncio.run(_drive_http(f"http://127.0.0.1:{port}", "dsv41", warm_prompts, 8, 8, dp_size))
 
         if profile:
             _local_request(f"http://127.0.0.1:{port}/start_profile", method="POST", timeout=30.0)
         prompts = _make_prompts(num_requests, prompt_tokens)
         try:
             metrics = asyncio.run(
-                _drive_http(f"http://127.0.0.1:{port}", "dsv41", prompts, concurrency, max_tokens)
+                _drive_http(f"http://127.0.0.1:{port}", "dsv41", prompts, concurrency, max_tokens, dp_size)
             )
         finally:
             if profile:
@@ -259,7 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-NPU V4.1 TimedMock A/B simulator")
     parser.add_argument("--model", required=True, help="Path to V4.1 model directory (reads config+tokenizer only)")
     parser.add_argument("--out-dir", default="", help="Output directory (defaults to a temp dir)")
-    parser.add_argument("--time-scale", type=float, default=0.25, help="Device sleep scale (e.g. 0.25 = 4x faster)")
+    parser.add_argument("--time-scale", type=float, default=1.0, help="Device sleep scale (1.0 = real-time)")
+    parser.add_argument("--dp", type=int, choices=(4, 8), default=8, help="Simulated DP/EP size (4 or 8)")
     parser.add_argument("--requests", type=int, default=32)
     parser.add_argument("--concurrency", type=int, default=32)
     parser.add_argument("--prompt-tokens", type=int, default=4096)
@@ -267,25 +284,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", action="store_true", help="Emit Perfetto trace.json per case")
     parser.add_argument(
         "--suite",
-        choices=("single", "ab_async_prefill", "ab_decode_bucket"),
-        default="ab_async_prefill",
+        choices=("single", "ab_decode_bucket", "ab_lm_head_tp"),
+        default="single",
     )
     args = parser.parse_args(argv)
+
+    if args.time_scale != 1.0:
+        print(
+            f"[warn] time_scale={args.time_scale} != 1.0: real CPU host work does not scale with "
+            "time_scale; use --time-scale 1.0 for host-vs-device overlap or gap analysis.",
+            flush=True,
+        )
 
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="v41_mock_sim_"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.suite == "single":
         cases = [("default", {})]
-    elif args.suite == "ab_async_prefill":
-        cases = [
-            ("sync_terminal_prefill", {"PYPTO_V41_ASYNC_TERMINAL_PREFILL": "0"}),
-            ("async_terminal_prefill", {"PYPTO_V41_ASYNC_TERMINAL_PREFILL": "1"}),
-        ]
-    else:
+    elif args.suite == "ab_decode_bucket":
         cases = [
             ("decode_bkt_0", {"PYPTO_V41_DECODE_BUCKETING": "0"}),
             ("decode_bkt_all", {"PYPTO_V41_DECODE_BUCKETING": "all"}),
+        ]
+    else:
+        cases = [
+            ("lm_head_tp_dp", {"PYPTO_DSV41_LM_HEAD_TP": str(args.dp)}),
+            ("lm_head_tp_1", {"PYPTO_DSV41_LM_HEAD_TP": "1"}),
         ]
 
     results = []
@@ -296,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=out_dir,
             extra_env=env,
             time_scale=args.time_scale,
+            dp_size=args.dp,
             num_requests=args.requests,
             concurrency=args.concurrency,
             prompt_tokens=args.prompt_tokens,
@@ -305,22 +330,15 @@ def main(argv: list[str] | None = None) -> int:
         results.append(res)
         m = res["metrics"]
         s = res["mock_stats"]
-        # Rescale throughput back to 1.0x real-time equivalent when time_scale < 1.0
-        scale = args.time_scale if args.time_scale > 0 else 1.0
-        eq_tok_s_chip = round(float(m["output_tok_s_per_chip"]) * scale, 2)
-        itl_p50_1x = m["itl_p50_ms"] / scale
-        itl_p90_1x = m["itl_p90_ms"] / scale
-        int_p50_1x = round(1000.0 / itl_p50_1x, 1) if itl_p50_1x > 0 else 0.0
-        int_p90_1x = round(1000.0 / itl_p90_1x, 1) if itl_p90_1x > 0 else 0.0
         print(
-            f"[{label:24s}] boot={res['boot_s']:4.1f}s err={m['errors']} "
-            f"wall={m['wall_s']:5.2f}s (1x-eq={m['wall_s']/scale:5.2f}s) "
-            f"1x-eq={eq_tok_s_chip:6.2f} tok/s/chip | "
-            f"TTFT p50/p90={m['ttft_p50_ms']/scale:6.1f}/{m['ttft_p90_ms']/scale:6.1f}ms | "
-            f"Int p50/p90={int_p50_1x:5.1f}/{int_p90_1x:5.1f} tok/s | "
+            f"[{label:20s}] boot={res['boot_s']:4.1f}s err={m['errors']} "
+            f"wall={m['wall_s']:5.2f}s {m['output_tok_s_per_chip']:6.2f} tok/s/chip | "
+            f"TTFT p50/p90={m['ttft_p50_ms']:6.1f}/{m['ttft_p90_ms']:6.1f}ms | "
+            f"Int p50/p90={m['interactivity_p50']:5.1f}/{m['interactivity_p90']:5.1f} tok/s | "
+            f"chunk_gap p50/p90={m['chunk_gap_p50_ms']:5.2f}/{m['chunk_gap_p90_ms']:5.2f}ms | "
             f"NPU_util={s.get('sim_npu_util_pct', 0):5.1f}% "
-            f"pf_gap_p50={s.get('prefill_gap_p50_ms', 0)/scale:5.2f}ms "
-            f"dc_gap_p50={s.get('decode_gap_p50_ms', 0)/scale:4.2f}ms"
+            f"pf_gap_p50={s.get('prefill_gap_p50_ms', 0):5.2f}ms "
+            f"dc_gap_p50={s.get('decode_gap_p50_ms', 0):4.2f}ms"
         )
     print(f"Outputs written to: {out_dir}")
     return 0

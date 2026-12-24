@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from pypto_serving.config.types import (
@@ -93,8 +94,6 @@ def test_timed_mock_executor_async_prefill_and_dspark_decode_lifecycle(monkeypat
         assert sizes["window"] == 12
         assert sizes["c2a"] == sizes["c1a"] == 4 * 64
         assert executor.supports_async_prefill_reclaim is True
-        assert executor.supports_async_terminal_prefill is True
-        assert executor.supports_deferred_prefill_finalize is True
         assert executor.supports_async_decode_reclaim is True
 
         blocks = {"window": (0,), "c2a": (0,), "c1a": (0,)}
@@ -297,33 +296,171 @@ def test_timed_mock_pd_extension_contract_and_import_flow(monkeypatch):
         dc_ex.close()
 
 
-def test_mock_sim_hbm_sizing_and_k5_config(monkeypatch):
+def test_mock_config_rejects_unknown_keys(tmp_path, monkeypatch):
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text('{"decode_base_ms": 8.0, "typo_key": 123}', encoding="utf-8")
+    monkeypatch.setenv("PYPTO_V41_MOCK_CONFIG", str(bad_cfg))
+    with pytest.raises(ValueError, match="Unknown V41MockTimingConfig key"):
+        V41MockTimingConfig.from_env()
+
+
+def test_k5_requires_matching_accept_probs(tmp_path, monkeypatch):
     from dataclasses import replace
 
     from pypto_serving.model.deepseek_v41.serving_config import resolve_draft_tokens
 
     monkeypatch.setenv("PYPTO_V41_MOCK_SIM", "1")
     monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
-    monkeypatch.setenv("PYPTO_V41_KV_HBM_SIZING", "1")
     assert resolve_draft_tokens({"method": "dspark", "num_speculative_tokens": 5}, None) == 5
 
-    base = _make_runtime(dp=8, max_requests=16)
-    runtime = replace(
-        base,
-        max_seq_len=1048576,
-        num_speculative_tokens=5,
-        ring_heap=[16 << 30, 0, 0, 0],
-        kv_cache_groups=tuple(
-            replace(g, max_blocks_per_seq=3 if g.sliding_window is not None else 8192)
-            for g in base.kv_cache_groups
-        ),
-    )
-    model_cfg = SimpleNamespace(model_id="dsv41", vocab_size=4096, max_position_embeddings=1048576, hidden_size=64)
-    ex = DeepSeekV41TimedMockExecutor(device_ids=tuple(range(8)), lm_head_tp_size=1)
+    runtime = replace(_make_runtime(dp=4, max_requests=4), num_speculative_tokens=5)
+    model_cfg = SimpleNamespace(model_id="dsv41", vocab_size=4096, max_position_embeddings=4096, hidden_size=64)
+
+    # Default K=3 dspark_accept_probs (len 4) must fail fast when K=5 is configured.
+    ex_bad = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3), lm_head_tp_size=1)
     try:
-        ex.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
-        sizes = ex.cache_group_sizes("dsv41")
-        assert sizes["window"] == 48
-        assert sizes["c2a"] == sizes["c1a"] == 190976
+        with pytest.raises(ValueError, match="dspark_accept_probs must have length 6"):
+            ex_bad.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
+    finally:
+        ex_bad.close()
+
+    # Matching length-6 distribution succeeds.
+    k5_cfg = tmp_path / "k5.json"
+    k5_cfg.write_text('{"dspark_accept_probs": [0.05, 0.15, 0.20, 0.25, 0.20, 0.15]}', encoding="utf-8")
+    monkeypatch.setenv("PYPTO_V41_MOCK_CONFIG", str(k5_cfg))
+    ex_ok = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3), lm_head_tp_size=1)
+    try:
+        ex_ok.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
+        sizes = ex_ok.cache_group_sizes("dsv41")
+        assert sizes["window"] == 12
+        assert sizes["c2a"] == sizes["c1a"] == 256
+    finally:
+        ex_ok.close()
+
+
+def test_k0_host_sampling_prefill_and_decode_lifecycle(monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = replace(_make_runtime(dp=4, max_requests=4), num_speculative_tokens=0)
+    model_cfg = SimpleNamespace(model_id="k0", vocab_size=512, max_position_embeddings=4096, hidden_size=64)
+    record = SimpleNamespace(config=model_cfg, runtime=runtime)
+    model = SimpleNamespace(config=model_cfg, runtime=runtime)
+
+    ex = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3))
+    try:
+        ex.register_model("k0", record)
+        blocks = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+        # Terminal prefill with empty sampling_params (host sampling path, e.g. min_tokens mask).
+        pf_batch = PrefillBatch(
+            request_ids=["r0"],
+            token_ids=torch.arange(1, 9, dtype=torch.long),
+            input_embeddings=None,
+            seq_lens=[8],
+            chunk_offsets=[0],
+            chunk_starts=[0],
+            chunk_lens=[8],
+            prompt_lens=[8],
+            block_ids=[[0]],
+            block_ids_by_group=[blocks],
+            read_block_ids_by_group=[{}],
+            cache_partitions=[0],
+            sampling_params={},
+        )
+        pf_res = ex.run_prefill(model, pf_batch)
+        assert pf_res.sampled_token_ids is None
+        assert pf_res.logits is not None and tuple(pf_res.logits.shape) == (1, 512)
+        first_tok = int(torch.argmax(pf_res.logits[0]).item())
+        ex.finalize_prefill(model, ["r0"], [first_tok])
+
+        # K0 decode must succeed without anchor_token and return CPU logits when host-sampled.
+        dc_batch = DecodeBatch(
+            request_ids=["r0"],
+            token_ids=torch.tensor([[first_tok]], dtype=torch.long),
+            hidden_states=None,
+            seq_lens=torch.tensor([9], dtype=torch.int32),
+            block_ids=[[0]],
+            block_ids_by_group=[blocks],
+            cache_partitions=[0],
+            allow_device_greedy_sampling=False,
+        )
+        dc_res = ex.run_decode(model, dc_batch)
+        assert dc_res.sampled_token_ids is None
+        assert dc_res.logits is not None and tuple(dc_res.logits.shape) == (1, 512)
+
+        # Device greedy sampling path for K0 returns sampled_token_ids.
+        dc_batch_dev = DecodeBatch(
+            request_ids=["r0"],
+            token_ids=torch.tensor([[int(torch.argmax(dc_res.logits[0]).item())]], dtype=torch.long),
+            hidden_states=None,
+            seq_lens=torch.tensor([10], dtype=torch.int32),
+            block_ids=[[0]],
+            block_ids_by_group=[blocks],
+            cache_partitions=[0],
+            allow_device_greedy_sampling=True,
+        )
+        dc_res_dev = ex.run_decode(model, dc_batch_dev)
+        assert dc_res_dev.sampled_token_ids is not None and len(dc_res_dev.sampled_token_ids) == 1
     finally:
         ex.close()
+
+
+def test_dispatch_failure_rolls_back_in_flight_counters(monkeypatch):
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=4)
+    model_cfg = SimpleNamespace(model_id="err", vocab_size=512, max_position_embeddings=4096, hidden_size=64)
+    record = SimpleNamespace(config=model_cfg, runtime=runtime)
+    model = SimpleNamespace(config=model_cfg, runtime=runtime)
+
+    ex = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3))
+    try:
+        ex.register_model("err", record)
+        runner = ex.runners["err"]
+        blocks = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+        batch = PrefillBatch(
+            request_ids=["r0"],
+            token_ids=torch.arange(1, 9, dtype=torch.long),
+            input_embeddings=None,
+            seq_lens=[8],
+            chunk_offsets=[0],
+            chunk_starts=[0],
+            chunk_lens=[8],
+            prompt_lens=[8],
+            block_ids=[[0]],
+            block_ids_by_group=[blocks],
+            read_block_ids_by_group=[{}],
+            cache_partitions=[0],
+        )
+        prepared = ex.prepare_prefill(model, batch, buffer_slot=0)
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("injected submit failure")
+
+        monkeypatch.setattr(runner._device_queue, "submit", _boom)
+        with pytest.raises(RuntimeError, match="injected submit failure"):
+            ex.dispatch_prepared_prefill(model, batch, prepared)
+        assert runner._in_flight_prefills == 0
+        assert not runner._in_flight_prefill_slots
+    finally:
+        ex.close()
+
+
+def test_pd_extension_matches_drain_and_async_release_semantics(monkeypatch):
+    from pypto_serving.model.deepseek_v41.pd import V41Adapter
+    from pypto_serving.pd.worker import WorkerSettings
+
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=4)
+    model_cfg = SimpleNamespace(model_id="dsv41", vocab_size=4096, max_position_embeddings=4096, hidden_size=64)
+    dc_settings = WorkerSettings("boot-d", "127.0.0.1", "fabric_v2", 64, 4, role="decode")
+    dc_ex = DeepSeekV41TimedMockExecutor(
+        device_ids=(0, 1, 2, 3),
+        runner_extension_factory=lambda runner: V41Adapter.worker_factory(settings=dc_settings, runner=runner),
+    )
+    try:
+        dc_ex.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
+        (dc_ext,) = dc_ex.runtime_extensions()
+        assert dc_ext.reserve_state_requires_drain is True
+        assert dc_ex.supports_async_finished_release is False
+    finally:
+        dc_ex.close()

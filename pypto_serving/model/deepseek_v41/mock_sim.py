@@ -16,6 +16,7 @@ pipeline, RequestLedger, and Perfetto profiling intact. Activate via
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -36,10 +37,12 @@ from pypto_serving.config.types import (
     PrefillBatch,
     PrefillResult,
     RuntimeModel,
+    SamplingParams,
 )
 from pypto_serving.model.common.executor.executor import ModelExecutor
 from pypto_serving.tools.profile import profile_span
 
+from .dspark_resources import DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_DRAFT_WINDOW
 from .npu_runner import (
     MAX_PREFILL_TOKENS_PER_DP,
     V41PendingDecode,
@@ -56,26 +59,19 @@ from .topology import SegmentTopology, _resolve_lm_head_tp
 
 _LOG = logging.getLogger(__name__)
 
-_PREFILL_BUCKETS = (128, 256, 512, 1024, 2048, 4096)
+# Bounded telemetry retention to avoid unbounded memory growth during long runs.
+_MAX_GAP_SAMPLES = 10_000
+_MAX_CALENDAR_KEYS = 4_096
 
-
-def _prefill_shape_bucketing_enabled() -> bool:
-    raw = os.environ.get("PYPTO_V41_PREFILL_SHAPE_BUCKETING", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
-def _v41_calendar_pgo_mode(phase: str) -> str:
-    phase_env = (
-        "PYPTO_V41_PREFILL_CALENDAR_PGO_MODE"
-        if phase == "prefill"
-        else "PYPTO_V41_DECODE_CALENDAR_PGO_MODE"
-    )
-    raw = os.environ.get(phase_env) or os.environ.get("PYPTO_V41_CALENDAR_PGO_MODE") or "disabled"
-    return raw.strip().lower()
-
-
-def _is_calendar_pgo_active(mode: str) -> bool:
-    return mode not in ("disabled", "off", "none", "0", "false")
+# V4.1 cache buffer element widths matching cache_pools.py / pd.py.
+_WINDOW_CACHE_BYTES = 528
+_COMPRESSED_CACHE_BYTES = 288
+_INDEX_DIM = 128
+_INDEX_CACHE_GROUP = 32
+_STATE_CAPACITY = 8
+_STATE_WIDTH = 1024
+_DSPARK_DRAFT_LAYERS = 3
+_DSPARK_DRAFT_WINDOW_ROWS = 192
 
 
 def _env_float(name: str, default: float) -> float:
@@ -92,36 +88,20 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "off", "no")
+def _sleep_seconds(seconds: float) -> None:
+    """Sleep without busy-spinning to avoid CPU/GIL contention under high concurrency."""
+    if seconds > 0.0:
+        time.sleep(seconds)
 
 
-def _high_res_sleep(seconds: float) -> None:
-    """Sleep with sub-millisecond accuracy for short simulated device steps."""
-    if seconds <= 0.0:
-        return
-    deadline = time.perf_counter() + seconds
-    coarse = seconds - 0.0015
-    if coarse > 0.0:
-        time.sleep(coarse)
-    while True:
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0.0:
-            return
-        if remaining > 0.0004:
-            time.sleep(remaining * 0.5)
-
-
-def _bucket_prefill_tokens(tokens: int) -> int:
-    if tokens <= 0:
-        return 0
-    for bkt in _PREFILL_BUCKETS:
-        if tokens <= bkt:
-            return bkt
-    return tokens
+def _record_bounded_key(seen: dict[object, None], key: object) -> bool:
+    """Insert ``key`` into a bounded FIFO cache; return True on miss."""
+    if key in seen:
+        return False
+    if len(seen) >= _MAX_CALENDAR_KEYS:
+        seen.pop(next(iter(seen)))
+    seen[key] = None
+    return True
 
 
 @dataclass
@@ -152,7 +132,7 @@ class V41MockTimingConfig:
     transfer_bw_gbps: float = 4.0
     # Speculative acceptance probabilities for accepting 1..K+1 tokens (default K=3, mean ~2.95)
     dspark_accept_probs: tuple[float, ...] = (0.10, 0.20, 0.35, 0.35)
-    # Simulated KV cache capacities (-1 = derive from V4.1 HBM budget / request_slots)
+    # Simulated KV cache capacities (-1 = default slot-based sizing matching cache_pools.py)
     window_pages: int = -1
     c2a_pages: int = -1
     c1a_pages: int = -1
@@ -169,11 +149,13 @@ class V41MockTimingConfig:
             loaded = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
                 raise ValueError("PYPTO_V41_MOCK_CONFIG must point to a JSON object")
+            unknown = sorted(set(loaded) - set(cls.__dataclass_fields__))
+            if unknown:
+                raise ValueError(f"Unknown V41MockTimingConfig key(s) in {cfg_path}: {', '.join(unknown)}")
             data.update(loaded)
         cfg = cls(**{
-            k: tuple(v) if k == "dspark_accept_probs" else v
+            k: tuple(float(x) for x in v) if k == "dspark_accept_probs" else v
             for k, v in data.items()
-            if k in cls.__dataclass_fields__
         })
         cfg.time_scale = max(0.0, _env_float("PYPTO_V41_MOCK_TIME_SCALE", cfg.time_scale))
         cfg.prefill_base_ms = _env_float("PYPTO_V41_MOCK_PREFILL_BASE_MS", cfg.prefill_base_ms)
@@ -236,13 +218,15 @@ class _MockDeviceQueue:
         self._closed = False
         self._first_start_ns: int | None = None
         self._last_end_ns: int | None = None
-        self._stats = {
+        self._stats: dict[str, object] = {
             "prefill_steps": 0,
             "decode_steps": 0,
             "prefill_device_ms": 0.0,
             "decode_device_ms": 0.0,
-            "prefill_exposed_gaps_ms": [],
-            "decode_exposed_gaps_ms": [],
+            "prefill_exposed_gap_sum_ms": 0.0,
+            "decode_exposed_gap_sum_ms": 0.0,
+            "prefill_exposed_gaps_ms": deque(maxlen=_MAX_GAP_SAMPLES),
+            "decode_exposed_gaps_ms": deque(maxlen=_MAX_GAP_SAMPLES),
             "prefill_calendar_misses": 0,
             "decode_calendar_misses": 0,
             "decode_non_uniform_steps": 0,
@@ -293,7 +277,7 @@ class _MockDeviceQueue:
                     gap_sec = (task.gap_ms * scale) / 1000.0
                     elapsed_sec = (time.monotonic_ns() - prev_end_ns) / 1e9
                     if elapsed_sec < gap_sec:
-                        _high_res_sleep(gap_sec - elapsed_sec)
+                        _sleep_seconds(gap_sec - elapsed_sec)
                 start_ns = time.monotonic_ns()
                 task.start_ns = start_ns
                 if prev_end_ns is not None:
@@ -301,12 +285,16 @@ class _MockDeviceQueue:
                     # Ignore long idle pauses between separate benchmark phases
                     idle_cutoff_ms = max(150.0, 400.0 * max(scale, 0.1))
                     if exposed_ms <= idle_cutoff_ms:
-                        key = "prefill_exposed_gaps_ms" if task.kind == "prefill" else "decode_exposed_gaps_ms"
+                        if task.kind == "prefill":
+                            key, sum_key = "prefill_exposed_gaps_ms", "prefill_exposed_gap_sum_ms"
+                        else:
+                            key, sum_key = "decode_exposed_gaps_ms", "decode_exposed_gap_sum_ms"
                         with self._lock:
                             self._stats[key].append(exposed_ms)
+                            self._stats[sum_key] = float(self._stats[sum_key]) + exposed_ms
                 span_name = "mock.device.prefill" if task.kind == "prefill" else "mock.device.decode"
                 with profile_span(span_name, cat="device", args=task.meta):
-                    _high_res_sleep((task.duration_ms * scale) / 1000.0)
+                    _sleep_seconds((task.duration_ms * scale) / 1000.0)
                 end_ns = time.monotonic_ns()
                 task.end_ns = end_ns
                 prev_end_ns = end_ns
@@ -345,7 +333,11 @@ class _MockDeviceQueue:
 
             pf_gaps = list(self._stats["prefill_exposed_gaps_ms"])
             dc_gaps = list(self._stats["decode_exposed_gaps_ms"])
-            active_span = total_busy + sum(pf_gaps) + sum(dc_gaps)
+            active_span = (
+                total_busy
+                + float(self._stats["prefill_exposed_gap_sum_ms"])
+                + float(self._stats["decode_exposed_gap_sum_ms"])
+            )
             return {
                 "time_scale": self._timing.time_scale,
                 "prefill_steps": int(self._stats["prefill_steps"]),
@@ -403,6 +395,14 @@ class V41TimedMockRunner:
         self.request_slots = request_slots
         self.vocab_size = vocab_size
         self.timing = timing
+        if runtime.num_speculative_tokens > 0:
+            expected_len = runtime.num_speculative_tokens + 1
+            probs = timing.dspark_accept_probs
+            if len(probs) != expected_len or any(p < 0.0 for p in probs) or sum(probs) <= 0.0:
+                raise ValueError(
+                    f"dspark_accept_probs must have length {expected_len} (for K={runtime.num_speculative_tokens}) "
+                    f"with nonnegative entries summing to > 0, got length {len(probs)}"
+                )
         self.bindings = type("_MockBindings", (), {
             "cache_groups": cache_groups,
             "segment_topology": SegmentTopology.for_decode(
@@ -423,8 +423,8 @@ class V41TimedMockRunner:
         self._in_flight_decodes = 0
         self._in_flight_decode_slots: set[int] = set()
         self._committed_upper_bounds: dict[str, int] = {}
-        self._seen_prefill_keys: set[object] = set()
-        self._seen_decode_keys: set[object] = set()
+        self._seen_prefill_keys: dict[object, None] = {}
+        self._seen_decode_keys: dict[object, None] = {}
         self._device_queue = _MockDeviceQueue(timing)
         self.failed = False
         self.closed = False
@@ -439,35 +439,10 @@ class V41TimedMockRunner:
             (g.max_blocks_per_seq for g in cache_groups if g.sliding_window is None),
             default=max(1, (self.runtime.max_seq_len + 127) // 128),
         )
-        max_compressed_blocks = ((1 << 32) - 1) // (64 * 288) - 1
-        legacy_slots = min(self.request_slots, max(1, max_compressed_blocks // history_max_seq_blocks))
-        legacy_history = legacy_slots * history_max_seq_blocks
-        hbm_sizing = os.environ.get("PYPTO_V41_KV_HBM_SIZING", "0").strip().lower() in ("1", "true", "yes", "on")
-        if hbm_sizing:
-            raw_gb = os.environ.get("PYPTO_V41_KV_CACHE_HBM_BUDGET_GB", "").strip()
-            if raw_gb:
-                kv_budget = max(0, int(float(raw_gb) * (1 << 30)))
-            else:
-                ring_heap_bytes = (
-                    sum(max(0, int(size)) for size in self.runtime.ring_heap)
-                    if getattr(self.runtime, "ring_heap", None)
-                    else 0
-                )
-                util = max(0.1, min(0.98, float(getattr(self.runtime, "npu_memory_utilization", 0.90))))
-                kv_budget = max(0, int((96 << 30) * util) - (50 << 30) - ring_heap_bytes)
-            fixed_overhead = (
-                40 * (window_pages + 1) * 128 * 528
-                + 3 * (self.request_slots + 1) * 8 * 1024 * 4
-            )
-            bytes_per_block = (3 + 2 * 1) * 64 * (288 + 64 + 4)
-            usable = max(0, kv_budget - fixed_overhead)
-            capped = min(usable // bytes_per_block - 1, max_compressed_blocks)
-            if capped >= 128:
-                capped = (capped // 128) * 128
-            min_blocks = min(max_compressed_blocks, max(legacy_history, history_max_seq_blocks))
-            default_history = max(min_blocks, capped)
-        else:
-            default_history = legacy_history
+        # Match cache_pools.py slot-based history sizing bounded by Simpler's uint32 stride ceiling.
+        max_compressed_blocks = ((1 << 32) - 1) // (64 * _COMPRESSED_CACHE_BYTES) - 1
+        effective_slots = min(self.request_slots, max(1, max_compressed_blocks // history_max_seq_blocks))
+        default_history = effective_slots * history_max_seq_blocks
         sizes: dict[str, int] = {}
         for group in cache_groups:
             if group.sliding_window is not None:
@@ -493,16 +468,6 @@ class V41TimedMockRunner:
     @property
     def supports_async_prefill_reclaim(self) -> bool:
         return not self.closed and not self.failed
-
-    @property
-    def supports_async_terminal_prefill(self) -> bool:
-        if not self.supports_async_prefill_reclaim:
-            return False
-        return _env_bool("PYPTO_V41_ASYNC_TERMINAL_PREFILL", True)
-
-    @property
-    def supports_deferred_prefill_finalize(self) -> bool:
-        return True
 
     @property
     def supports_async_decode_prepare(self) -> bool:
@@ -553,14 +518,22 @@ class V41TimedMockRunner:
         digest = hashlib.blake2b(
             f"{request_id}:{position}".encode("utf-8"), digest_size=4,
         ).digest()
-        u = int.from_bytes(digest, "little") / float(1 << 32)
         probs = self.timing.dspark_accept_probs
+        total = sum(probs)
+        u = (int.from_bytes(digest, "little") / float(1 << 32)) * total
         acc = 0.0
         for idx, p in enumerate(probs):
             acc += p
             if u < acc:
                 return min(idx + 1, max_width)
         return min(len(probs), max_width)
+
+    def _mock_logits_for_requests(self, requests) -> torch.Tensor:
+        logits = torch.full((len(requests), self.vocab_size), -10.0, dtype=torch.float32)
+        for row, req in enumerate(requests):
+            tok = self._deterministic_token(req.request_id, req.end)
+            logits[row, tok] = 10.0
+        return logits
 
     def _estimate_prefill_ms(self, step: ForwardStep) -> tuple[float, dict[str, object]]:
         tokens_by_rank = [0] * self.dp_size
@@ -570,35 +543,17 @@ class V41TimedMockRunner:
             tokens_by_rank[req.partition] += n
             avg_ctx = req.start + 0.5 * n
             quad_by_rank[req.partition] += (n * avg_ctx) / 1e6
-        bucketing = _prefill_shape_bucketing_enabled()
-        eff_tokens = [
-            _bucket_prefill_tokens(t) if bucketing else t
-            for t in tokens_by_rank
-        ]
-        max_tok = max(eff_tokens) if eff_tokens else 0
+        max_tok = max(tokens_by_rank) if tokens_by_rank else 0
         max_quad = max(quad_by_rank) if quad_by_rank else 0.0
-        pgo_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("prefill"))
-        cal_miss = False
-        if pgo_active:
-            cal_key = tuple(eff_tokens)
-            with self._lock:
-                if cal_key not in self._seen_prefill_keys:
-                    self._seen_prefill_keys.add(cal_key)
-                    cal_miss = True
-            if cal_miss:
-                self._device_queue.record_stat("prefill_calendar_misses", 1)
         device_ms = (
             self.timing.prefill_base_ms
             + self.timing.prefill_per_token_ms * max_tok
             + self.timing.prefill_attn_quad_ms_per_m * max_quad
-            + (self.timing.prefill_calendar_miss_ms if cal_miss else 0.0)
         )
         meta = {
             "num_reqs": len(step.requests),
             "max_rank_tokens": max_tok,
-            "raw_max_tokens": max(tokens_by_rank) if tokens_by_rank else 0,
-            "terminal": bool(step.sampling_params),
-            "calendar_miss": cal_miss,
+            "terminal": any(step.terminal_prefill),
             "est_ms": round(device_ms, 2),
         }
         return device_ms, meta
@@ -609,9 +564,7 @@ class V41TimedMockRunner:
         for req in step.requests:
             reqs_by_rank[req.partition] += 1
             ctx_sum_by_rank[req.partition] += req.start
-        pgo_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("decode"))
-        default_bkt = "all" if pgo_active else "0"
-        bkt_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", default_bkt)
+        bkt_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", "all")
         raw_max = max(reqs_by_rank) if reqs_by_rank else 0
         if raw_max > 0 and bkt_mode != "0":
             bkt = _bucket_dspark_decode_requests(raw_max, self.request_slots)
@@ -625,23 +578,18 @@ class V41TimedMockRunner:
         if not is_uniform:
             self._device_queue.record_stat("decode_non_uniform_steps", 1)
         cal_miss = False
-        if pgo_active:
-            with self._lock:
-                if self.lm_head_tp == 1:
-                    for rank, cnt in enumerate(eff_reqs):
-                        key = (rank, cnt)
-                        if key not in self._seen_decode_keys:
-                            self._seen_decode_keys.add(key)
-                            cal_miss = True
-                else:
-                    group_max = max(eff_reqs) if eff_reqs else 0
-                    for rank, cnt in enumerate(eff_reqs):
-                        key = (rank, cnt, group_max)
-                        if key not in self._seen_decode_keys:
-                            self._seen_decode_keys.add(key)
-                            cal_miss = True
-            if cal_miss:
-                self._device_queue.record_stat("decode_calendar_misses", 1)
+        with self._lock:
+            if self.lm_head_tp == 1:
+                for rank, cnt in enumerate(eff_reqs):
+                    if _record_bounded_key(self._seen_decode_keys, (rank, cnt)):
+                        cal_miss = True
+            else:
+                group_max = max(eff_reqs) if eff_reqs else 0
+                for rank, cnt in enumerate(eff_reqs):
+                    if _record_bounded_key(self._seen_decode_keys, (rank, cnt, group_max)):
+                        cal_miss = True
+        if cal_miss:
+            self._device_queue.record_stat("decode_calendar_misses", 1)
         max_reqs = max(eff_reqs) if eff_reqs else 0
         avg_ctx_k = (
             max(
@@ -696,7 +644,7 @@ class V41TimedMockRunner:
                     predicted_slots[key] = (slot, shared)
             # Simulate Host metadata + Engram staging outside self._lock (just like real runner)
             prep_scale = min(1.0, max(0.15, total_tokens / float(self.dp_size * 4096)))
-            _high_res_sleep((self.timing.prefill_host_prepare_ms * prep_scale * self.timing.time_scale) / 1000.0)
+            _sleep_seconds((self.timing.prefill_host_prepare_ms * prep_scale * self.timing.time_scale) / 1000.0)
             return V41PreparedPrefill(
                 buffer_slot=buffer_slot,
                 requests=tuple(requests),
@@ -742,10 +690,18 @@ class V41TimedMockRunner:
                 self._in_flight_prefill_slots.add(prepared.buffer_slot)
                 self._in_flight_prefills += 1
                 self._device_queue.record_max("max_in_flight_prefills", self._in_flight_prefills)
-            # Simulate Host bind outside self._lock
-            _high_res_sleep((self.timing.prefill_host_bind_ms * self.timing.time_scale) / 1000.0)
-            device_ms, meta = self._estimate_prefill_ms(step)
-            handle = self._device_queue.submit("prefill", device_ms, meta=meta)
+            try:
+                # Simulate Host bind outside self._lock
+                _sleep_seconds((self.timing.prefill_host_bind_ms * self.timing.time_scale) / 1000.0)
+                device_ms, meta = self._estimate_prefill_ms(step)
+                handle = self._device_queue.submit("prefill", device_ms, meta=meta)
+            except BaseException:
+                with self._prefill_cond:
+                    self.ledger.poisoned = True
+                    self._in_flight_prefill_slots.discard(prepared.buffer_slot)
+                    self._in_flight_prefills -= 1
+                    self._prefill_cond.notify_all()
+                raise
             allow_follow = self._prefill_pipeline_depth() >= 2
             return V41PendingPrefill(
                 prepared=prepared,
@@ -762,13 +718,25 @@ class V41TimedMockRunner:
             with self._prefill_cond:
                 try:
                     self.ledger.commit(pending.step)
-                    if pending.step.sampling_params:
+                    terminal_flags = pending.step.terminal_prefill
+                    if not any(terminal_flags):
+                        return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+                    sampling = pending.step.sampling_params
+                    all_device_sampled = bool(sampling) and all(
+                        req.request_id in sampling
+                        for req, is_term in zip(pending.step.requests, terminal_flags, strict=True)
+                        if is_term
+                    )
+                    if all_device_sampled:
                         sampled = torch.tensor(
                             [self._deterministic_token(req.request_id, req.end) for req in pending.step.requests],
                             dtype=torch.int32,
                         )
                         return PrefillResult(last_hidden=None, logits=None, sampled_token_ids=sampled)
-                    return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+                    return PrefillResult(
+                        last_hidden=None,
+                        logits=self._mock_logits_for_requests(pending.step.requests),
+                    )
                 finally:
                     self._in_flight_prefill_slots.discard(pending.prepared.buffer_slot)
                     self._in_flight_prefills -= 1
@@ -810,12 +778,14 @@ class V41TimedMockRunner:
             raw_requests = decode_requests(
                 batch, model.config, self.runtime, self.bindings.cache_groups, validate_pages=False,
             )
+            spec_k = self.runtime.num_speculative_tokens
+            needs_anchor = spec_k > 0
             with self._prefill_cond:
                 while self._in_flight_prefills > 0:
                     needs_prefill = any(
                         (owner := self.ledger.owners.get(key)) is None
                         or owner.length < owner.prompt_length
-                        or owner.anchor_token is None
+                        or (needs_anchor and owner.anchor_token is None)
                         for key, _, _, _, _ in raw_requests
                     )
                     if not needs_prefill:
@@ -830,7 +800,9 @@ class V41TimedMockRunner:
                 max_seq_len = self.ledger.max_seq_len
                 for key, _, start, _, _ in raw_requests:
                     owner = self.ledger.owners.get(key)
-                    if owner is None or owner.length < owner.prompt_length or owner.anchor_token is None:
+                    if owner is None or owner.length < owner.prompt_length or (
+                        needs_anchor and owner.anchor_token is None
+                    ):
                         raise ValueError(f"decode requires finalized prefill for {key!r}")
                     previous_pages.append(owner.pages)
                     max_adv = self.ledger._in_flight_max_advance(key)
@@ -838,8 +810,7 @@ class V41TimedMockRunner:
                     if upper > owner.length:
                         predecessor_upper_bounds[key] = upper
                     min_anchor = owner.length + self.ledger._in_flight_min_advance(key)
-                    spec_k = self.runtime.num_speculative_tokens
-                    count = spec_k if min_anchor + spec_k < max_seq_len else 0
+                    count = spec_k if (spec_k > 0 and min_anchor + spec_k < max_seq_len) else 0
                     planned_drafts[key] = (0,) * count
                     ends.append(min(max_seq_len, start + 1 + count))
             validated_pages = validate_page_tables(
@@ -854,7 +825,7 @@ class V41TimedMockRunner:
                 (key, partition, start, token, pages)
                 for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages, strict=True)
             )
-            _high_res_sleep((self.timing.decode_host_prepare_ms * self.timing.time_scale) / 1000.0)
+            _sleep_seconds((self.timing.decode_host_prepare_ms * self.timing.time_scale) / 1000.0)
             return V41PreparedDecode(
                 buffer_slot=buffer_slot,
                 request_ids=tuple(batch.request_ids),
@@ -870,9 +841,13 @@ class V41TimedMockRunner:
     def _resolve_decode_plan_locked(self, prepared: V41PreparedDecode):
         rebased_requests = []
         rebased_drafts: dict[str, tuple[int, ...]] = {}
+        spec_k = self.runtime.num_speculative_tokens
+        needs_anchor = spec_k > 0
         for key, partition, start, token, pages in prepared.requests:
             owner = self.ledger.owners.get(key)
-            if owner is None or owner.length < owner.prompt_length or owner.anchor_token is None:
+            if owner is None or owner.length < owner.prompt_length or (
+                needs_anchor and owner.anchor_token is None
+            ):
                 raise ValueError(f"decode requires finalized prefill for {key!r}")
             max_adv = self.ledger._in_flight_max_advance(key)
             min_adv = self.ledger._in_flight_min_advance(key)
@@ -886,10 +861,9 @@ class V41TimedMockRunner:
             else:
                 eff_start = owner.length + max_adv
             min_anchor = owner.length + min_adv
-            spec_k = self.runtime.num_speculative_tokens
             count = (
                 spec_k
-                if min_anchor + spec_k < self.ledger.max_seq_len
+                if spec_k > 0 and min_anchor + spec_k < self.ledger.max_seq_len
                 else 0
             )
             rebased_requests.append((key, partition, eff_start, token, pages))
@@ -909,11 +883,19 @@ class V41TimedMockRunner:
                 self._in_flight_decode_slots.add(prepared.buffer_slot)
                 self._in_flight_decodes += 1
                 self._device_queue.record_max("max_in_flight_decodes", self._in_flight_decodes)
-            _high_res_sleep((self.timing.decode_host_bind_ms * self.timing.time_scale) / 1000.0)
-            device_ms, meta = self._estimate_decode_ms(step)
-            handle = self._device_queue.submit(
-                "decode", device_ms, gap_ms=self.timing.decode_inter_step_gap_ms, meta=meta,
-            )
+            try:
+                _sleep_seconds((self.timing.decode_host_bind_ms * self.timing.time_scale) / 1000.0)
+                device_ms, meta = self._estimate_decode_ms(step)
+                handle = self._device_queue.submit(
+                    "decode", device_ms, gap_ms=self.timing.decode_inter_step_gap_ms, meta=meta,
+                )
+            except BaseException:
+                with self._decode_cond:
+                    self.ledger.poisoned = True
+                    self._in_flight_decode_slots.discard(prepared.buffer_slot)
+                    self._in_flight_decodes -= 1
+                    self._decode_cond.notify_all()
+                raise
             return V41PendingDecode(
                 prepared=prepared,
                 step=step,
@@ -960,7 +942,54 @@ class V41TimedMockRunner:
         return self.run_prepared_decode(model, batch, prepared)
 
     def run_decode(self, model, batch: DecodeBatch) -> DecodeResult:
-        return self.run_dspark_decode_batch(model, batch)
+        if self.runtime.num_speculative_tokens > 0:
+            return self.run_dspark_decode_batch(model, batch)
+        # K0 (non-speculative) synchronous decode matching V41ModelRunner.run_decode.
+        self._wait_for_in_flight_prefills()
+        self._wait_for_in_flight_decodes()
+        with self._decode_cond:
+            requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
+            sampling: dict[str, SamplingParams] = {}
+            if (
+                batch.allow_device_greedy_sampling
+                and not batch.stop_token_masks
+                and not batch.constraint_states
+            ):
+                params = batch.sampling_params or (SamplingParams(temperature=0.0, top_p=1.0),) * len(requests)
+                sampling = dict(zip(batch.request_ids, params, strict=True))
+            step = self.ledger.begin_decode(requests, sampling_params=sampling)
+            self._in_flight_decodes += 1
+            self._device_queue.record_max("max_in_flight_decodes", self._in_flight_decodes)
+        try:
+            _sleep_seconds(
+                ((self.timing.decode_host_prepare_ms + self.timing.decode_host_bind_ms) * self.timing.time_scale)
+                / 1000.0
+            )
+            device_ms, meta = self._estimate_decode_ms(step)
+            handle = self._device_queue.submit(
+                "decode", device_ms, gap_ms=self.timing.decode_inter_step_gap_ms, meta=meta,
+            )
+            handle.result()
+            with self._decode_cond:
+                self.ledger.commit(step)
+                if sampling:
+                    sampled = torch.tensor(
+                        [self._deterministic_token(req.request_id, req.end) for req in step.requests],
+                        dtype=torch.int32,
+                    )
+                    return DecodeResult(hidden_states=None, logits=None, sampled_token_ids=sampled)
+                return DecodeResult(
+                    hidden_states=None,
+                    logits=self._mock_logits_for_requests(step.requests),
+                )
+        except BaseException:
+            with self._decode_cond:
+                self.ledger.poisoned = True
+            raise
+        finally:
+            with self._decode_cond:
+                self._in_flight_decodes -= 1
+                self._decode_cond.notify_all()
 
     def release_finished_requests(self, request_ids: Sequence[str]) -> None:
         with self._lock:
@@ -1026,7 +1055,7 @@ class _MockA5Owner:
                     cat="pd",
                     args={"rank": self.rank, "bytes": total_bytes, "ranges": len(copies)},
                 ):
-                    _high_res_sleep((est_ms * self._timing.time_scale) / 1000.0)
+                    _sleep_seconds((est_ms * self._timing.time_scale) / 1000.0)
             actual_ms = (time.perf_counter() - t0) * 1000.0
             return {
                 "native_ms": round(actual_ms, 3),
@@ -1055,7 +1084,8 @@ class V41MockPDExtension:
         self.ranks = runner.dp_size
         self.tp = 1
         self.use_dspark = runner.runtime.num_speculative_tokens > 0
-        self.reserve_state_requires_drain = False
+        # Match real V41Extension: DSpark requires worker drain before reserve_state.
+        self.reserve_state_requires_drain = self.use_dspark
         self.transfer = WorkerRuntime(settings, self, progress_channel)
         self.transfer.owners = tuple(
             _MockA5Owner(settings, rank, timing=runner.timing)
@@ -1077,8 +1107,7 @@ class V41MockPDExtension:
     def geometry(self):
         if self._geometry is None:
             from pypto_serving.pd.planner import Geometry
-            from .dspark_resources import DSPARK_DRAFT_WINDOW
-            from .pd import STATE
+            from .pd import HISTORY_FIELDS, STATE
 
             groups = {g.name: g for g in self.runner.bindings.cache_groups}
             pools = self.runner.pool_sizes
@@ -1089,25 +1118,40 @@ class V41MockPDExtension:
             c1a = groups.get("c1a") or next(
                 (g for g in self.runner.bindings.cache_groups if g.name not in (win.name, c2a.name)), c2a,
             )
+            field_specs = {
+                "kv": (_COMPRESSED_CACHE_BYTES, str(torch.uint8)),
+                "index": (_INDEX_DIM // 2, str(torch.uint8)),
+                "scale": (_INDEX_DIM // _INDEX_CACHE_GROUP, str(torch.float8_e8m0fnu)),
+            }
             items = [
                 Geometry(
-                    "window", tuple(win.layer_indices), pools[win.name],
-                    win.spec.storage_block_size, 512, "bfloat16",
+                    "window", tuple(win.layer_indices), pools[win.name] + 1,
+                    win.spec.storage_block_size, _WINDOW_CACHE_BYTES, str(torch.uint8),
                 ),
             ]
             for short, grp in (("c2a", c2a), ("c1a", c1a)):
                 layers = tuple(grp.layer_indices)
-                blocks = pools[grp.name]
+                blocks = pools[grp.name] + 1
                 rows = grp.spec.storage_block_size
-                items.append(Geometry(f"{short}_kv", layers, blocks, rows, 256, "bfloat16"))
-                items.append(Geometry(f"{short}_index", layers, blocks, rows, 32, "int8"))
-                items.append(Geometry(f"{short}_scale", layers, blocks, rows, 4, "float32"))
+                for field_name in HISTORY_FIELDS:
+                    width, dtype_str = field_specs[field_name]
+                    items.append(Geometry(f"{short}_{field_name}", layers, blocks, rows, width, dtype_str))
             items.append(
-                Geometry(STATE, tuple(c2a.layer_indices), self.runner.request_slots + 1, 1, 32768, "bfloat16"),
+                Geometry(
+                    STATE, tuple(c2a.layer_indices), self.runner.request_slots + 1,
+                    _STATE_CAPACITY, _STATE_WIDTH * 4, str(torch.float32),
+                ),
             )
             if self.use_dspark:
                 items.append(
-                    Geometry(DSPARK_DRAFT_WINDOW, (0,), self.runner.request_slots + 1, 256, 256, "bfloat16"),
+                    Geometry(
+                        DSPARK_DRAFT_WINDOW,
+                        tuple(range(_DSPARK_DRAFT_LAYERS)),
+                        (self.runner.request_slots + 1) * DSPARK_DRAFT_PAGES_PER_SLOT,
+                        _DSPARK_DRAFT_WINDOW_ROWS,
+                        _WINDOW_CACHE_BYTES,
+                        str(torch.uint8),
+                    ),
                 )
             self._geometry = tuple(items)
         return self._geometry
@@ -1143,9 +1187,6 @@ class V41MockPDExtension:
             for request in request_ids:
                 self._source_slots.pop(request, None)
 
-    def is_host_only_command(self, operation: str) -> bool:
-        return operation in ("reserve_state", "commit_state")
-
     def handle(self, operation: str, value):
         from .pd import STATE
 
@@ -1154,12 +1195,13 @@ class V41MockPDExtension:
             request = value["request"]
             partition = value["partition"]
             prompt_len = value["prompt_len"]
+            # Drain any in-flight work before calling ledger.reserve_import, which requires no pending step.
+            runner._wait_for_in_flight_prefills()
+            runner._wait_for_in_flight_decodes()
             with runner._decode_cond:
+                while runner._in_flight_prefills > 0 or runner._in_flight_decodes > 0:
+                    runner._decode_cond.wait()
                 owner = runner.ledger.reserve_import(request, partition, prompt_len)
-                if owner is None and runner._in_flight_decodes > 0:
-                    while runner._in_flight_decodes > 0:
-                        runner._decode_cond.wait()
-                    owner = runner.ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
                 return {STATE: owner.slot}
@@ -1167,6 +1209,8 @@ class V41MockPDExtension:
             request, tokens = value["request"], value["tokens"]
             if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                 raise ValueError("imported V4.1 pages must match all cache groups")
+            runner._wait_for_in_flight_prefills()
+            runner._wait_for_in_flight_decodes()
             with runner._lock:
                 runner.ledger.commit_import(
                     request,
@@ -1306,14 +1350,6 @@ class DeepSeekV41TimedMockExecutor(ModelExecutor):
         return bool(self.runners) and all(r.supports_async_prefill_reclaim for r in self.runners.values())
 
     @property
-    def supports_async_terminal_prefill(self) -> bool:
-        return bool(self.runners) and all(r.supports_async_terminal_prefill for r in self.runners.values())
-
-    @property
-    def supports_deferred_prefill_finalize(self) -> bool:
-        return bool(self.runners) and all(r.supports_deferred_prefill_finalize for r in self.runners.values())
-
-    @property
     def supports_async_decode_prepare(self) -> bool:
         return bool(self.runners) and all(r.supports_async_decode_prepare for r in self.runners.values())
 
@@ -1323,7 +1359,7 @@ class DeepSeekV41TimedMockExecutor(ModelExecutor):
 
     @property
     def supports_async_finished_release(self) -> bool:
-        return self.supports_async_decode_reclaim
+        return self.supports_async_decode_reclaim and not self._pd_extensions
 
     def can_defer_finished_release(self, finished_request_ids, batch: DecodeBatch) -> bool:
         return all(r.can_defer_finished_release(finished_request_ids, batch) for r in self.runners.values())

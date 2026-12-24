@@ -69,6 +69,7 @@ def _smoke_chat(router_url: str, model_name: str) -> tuple[float, int, str]:
     )
     t0 = time.perf_counter()
     chunks = 0
+    saw_done = False
     text_parts: list[str] = []
     with _LOCAL_HTTP.open(req, timeout=60.0) as resp:
         if resp.status != 200:
@@ -79,8 +80,11 @@ def _smoke_chat(router_url: str, model_name: str) -> tuple[float, int, str]:
                 continue
             body = line[5:].strip()
             if body == "[DONE]":
+                saw_done = True
                 break
             data = json.loads(body)
+            if data.get("error"):
+                raise RuntimeError(f"1P1D smoke stream error: {data['error']}")
             choices = data.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
@@ -88,7 +92,10 @@ def _smoke_chat(router_url: str, model_name: str) -> tuple[float, int, str]:
                 if txt:
                     text_parts.append(txt)
                     chunks += 1
-    return (time.perf_counter() - t0) * 1000.0, chunks, "".join(text_parts)
+    full_text = "".join(text_parts)
+    if not saw_done or chunks == 0 or not full_text:
+        raise RuntimeError(f"1P1D smoke incomplete stream (done={saw_done}, chunks={chunks})")
+    return (time.perf_counter() - t0) * 1000.0, chunks, full_text
 
 
 def _wait_ready(name: str, proc: subprocess.Popen, url: str, log_path: Path, timeout_s: float = 120.0) -> None:
@@ -118,7 +125,7 @@ def _stop_proc(proc: subprocess.Popen | None, timeout_s: float = 15.0) -> None:
         proc.wait()
 
 
-def _parse_aiperf_json(path: Path) -> dict[str, object]:
+def _parse_aiperf_json(path: Path, *, total_chips: int) -> dict[str, object]:
     d = json.loads(path.read_text(encoding="utf-8"))
 
     def g(key: str, stat: str = "p50") -> float:
@@ -135,7 +142,7 @@ def _parse_aiperf_json(path: Path) -> dict[str, object]:
         "errors": int(g("error_request_count", "avg")),
         "duration_s": round(g("benchmark_duration", "avg"), 1),
         "out_tok_s": round(out_tps, 1),
-        "out_tok_s_per_chip": round(out_tps / 16.0, 2),
+        "out_tok_s_per_chip": round(out_tps / float(total_chips), 2),
         "ttft_p50_ms": round(g("time_to_first_token", "p50"), 1),
         "ttft_p90_ms": round(g("time_to_first_token", "p90"), 1),
         "itl_p50_ms": round(itl_p50, 2),
@@ -147,50 +154,13 @@ def _parse_aiperf_json(path: Path) -> dict[str, object]:
     }
 
 
-def _mode_env(mode: str) -> dict[str, str]:
-    if mode == "legacy":
-        return {
-            "PYPTO_V41_MOCK_LEGACY_ROUTER": "1",
-            "PYPTO_V41_ASYNC_TERMINAL_PREFILL": "0",
-            "PYPTO_DSV41_LM_HEAD_TP": "8",
-            "PYPTO_V41_PREFILL_CALENDAR_PGO_MODE": "static",
-            "PYPTO_V41_DECODE_CALENDAR_PGO_MODE": "static",
-            "PYPTO_V41_PREFILL_SHAPE_BUCKETING": "1",
-            "PYPTO_V41_DECODE_BUCKETING": "all",
-            "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT": "8",
-            "PYPTO_V41_KV_HBM_SIZING": "0",
-        }
-    if mode == "current":
-        return {
-            "PYPTO_V41_MOCK_LEGACY_ROUTER": "0",
-            "PYPTO_V41_ASYNC_TERMINAL_PREFILL": "1",
-            "PYPTO_DSV41_LM_HEAD_TP": "1",
-            "PYPTO_V41_PREFILL_CALENDAR_PGO_MODE": "static",
-            "PYPTO_V41_DECODE_CALENDAR_PGO_MODE": "static",
-            "PYPTO_V41_PREFILL_SHAPE_BUCKETING": "1",
-            "PYPTO_V41_DECODE_BUCKETING": "all",
-            "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT": "8",
-            "PYPTO_V41_KV_HBM_SIZING": "0",
-        }
-    return {
-        "PYPTO_V41_MOCK_LEGACY_ROUTER": "0",
-        "PYPTO_V41_ASYNC_TERMINAL_PREFILL": "1",
-        "PYPTO_DSV41_LM_HEAD_TP": "1",
-        "PYPTO_V41_PREFILL_CALENDAR_PGO_MODE": "static",
-        "PYPTO_V41_DECODE_CALENDAR_PGO_MODE": "static",
-        "PYPTO_V41_PREFILL_SHAPE_BUCKETING": "1",
-        "PYPTO_V41_DECODE_BUCKETING": "all",
-        "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT": "8",
-        "PYPTO_V41_KV_HBM_SIZING": "1",
-    }
-
-
 def _run_cluster(
     *,
-    mode: str,
+    label: str,
     model_dir: str,
     out_dir: Path,
     time_scale: float,
+    dp_size: int,
     max_num_seqs_prefill: int,
     max_num_seqs_decode: int,
     concurrencies: list[int],
@@ -200,10 +170,13 @@ def _run_cluster(
     smoke_only: bool,
     decode_concurrency: int | None,
     spec_k: int = 3,
+    mock_config: str = "",
+    trust_remote_code: bool = False,
 ) -> dict[str, object]:
-    mode_dir = out_dir / mode
+    mode_dir = out_dir / label
     mode_dir.mkdir(parents=True, exist_ok=True)
     router_port, pf_port, pf_ctrl, dc_port, dc_ctrl = _free_ports(5)
+    total_chips = 2 * dp_size
 
     pd_opts: dict[str, object] = {
         "provider": "fabric_v2",
@@ -248,29 +221,34 @@ def _run_cluster(
     }
     base_env["PYPTO_V41_MOCK_SIM"] = "1"
     base_env["PYPTO_V41_MOCK_TIME_SCALE"] = str(time_scale)
-    base_env.update(_mode_env(mode))
+    if mock_config:
+        base_env["PYPTO_V41_MOCK_CONFIG"] = mock_config
 
+    devices = ",".join(str(i) for i in range(dp_size))
     common_cli = [
         sys.executable, "-m", "pypto_serving.cli",
         "--model", model_dir,
         "--served-model-name", "dsv41",
         "--platform", "a5",
         "--backend", "npu",
-        "--devices", "0,1,2,3,4,5,6,7",
-        "--tp", "1", "--dp", "8", "--ep", "8",
+        "--devices", devices,
+        "--tp", "1", "--dp", str(dp_size), "--ep", str(dp_size),
         "--block-size", "128",
         "--max-model-len", "1048576",
         "--enable-chunked-prefill",
         "--max-num-batched-tokens", "4096",
         "--long-prefill-token-threshold", "4096",
-        "--speculative-config", json.dumps({"method": "dspark", "num_speculative_tokens": spec_k}),
         "--enable-prefix-caching",
-        "--async-scheduling",
         "--bounded-decoder-replay",
         "--generate-config", '{"temperature":0}',
         "--pd-config", str(pd_cfg_path),
         "--host", "127.0.0.1",
     ]
+    if spec_k > 0:
+        common_cli.extend([
+            "--speculative-config", json.dumps({"method": "dspark", "num_speculative_tokens": spec_k}),
+            "--async-scheduling",
+        ])
 
     dc_env = dict(base_env)
     dc_stats = mode_dir / "decode_mock_stats.json"
@@ -279,20 +257,13 @@ def _run_cluster(
     pf_env = dict(base_env)
     pf_stats = mode_dir / "prefill_mock_stats.json"
     pf_env["PYPTO_V41_MOCK_STATS_OUT"] = str(pf_stats)
-    if mode in ("legacy", "current"):
-        dc_env["PYPTO_V41_MOCK_WINDOW_PAGES"] = "96"
-        dc_env["PYPTO_V41_MOCK_C2A_PAGES"] = "229376"
-        dc_env["PYPTO_V41_MOCK_C1A_PAGES"] = "229376"
-        pf_env["PYPTO_V41_MOCK_WINDOW_PAGES"] = "48"
-        pf_env["PYPTO_V41_MOCK_C2A_PAGES"] = "131072"
-        pf_env["PYPTO_V41_MOCK_C1A_PAGES"] = "131072"
 
     dc_log = mode_dir / "decode.log"
     pf_log = mode_dir / "prefill.log"
     rt_log = mode_dir / "router.log"
 
     dc_proc = pf_proc = rt_proc = None
-    results: dict[str, object] = {"mode": mode, "time_scale": time_scale, "runs": {}}
+    results: dict[str, object] = {"label": label, "time_scale": time_scale, "total_chips": total_chips, "runs": {}}
     try:
         t0 = time.perf_counter()
         with open(dc_log, "w", encoding="utf-8") as f:
@@ -323,7 +294,7 @@ def _run_cluster(
         smoke_ms, smoke_chunks, _ = _smoke_chat(f"http://127.0.0.1:{router_port}", "dsv41")
         results["smoke"] = {"e2e_ms": round(smoke_ms, 1), "chunks": smoke_chunks}
         print(
-            f"[{mode:8s}] 1P1D cluster ready in {boot_s:.1f}s | smoke ok ({smoke_chunks} chunks, {smoke_ms:.1f}ms)",
+            f"[{label:8s}] 1P1D cluster ready in {boot_s:.1f}s | smoke ok ({smoke_chunks} chunks, {smoke_ms:.1f}ms)",
             flush=True,
         )
 
@@ -337,7 +308,6 @@ def _run_cluster(
                     "--url", f"http://127.0.0.1:{router_port}",
                     "--model", "dsv41",
                     "--tokenizer", model_dir,
-                    "--tokenizer-trust-remote-code",
                     "--endpoint-type", "chat",
                     "--hf-weka-dataset", dataset_dir,
                     "--unsafe-override",
@@ -351,22 +321,24 @@ def _run_cluster(
                     "--artifact-dir", str(run_dir),
                     "--ui", "simple",
                 ]
+                if trust_remote_code:
+                    cmd.append("--tokenizer-trust-remote-code")
                 ai_env = {
                     k: v for k, v in os.environ.items()
                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "pythonpath")
                 }
                 ai_log = run_dir / "aiperf.log"
-                print(f"[{mode:8s}] Running AgentX c{conc} ({duration_s}s)...", flush=True)
+                print(f"[{label:8s}] Running AgentX c{conc} ({duration_s}s)...", flush=True)
                 with open(ai_log, "w", encoding="utf-8") as f:
                     proc = subprocess.run(cmd, env=ai_env, stdout=f, stderr=subprocess.STDOUT, check=False)
                 export_json = run_dir / "profile_export_aiperf.json"
                 if proc.returncode != 0 or not export_json.exists():
                     tail = ai_log.read_text(encoding="utf-8", errors="ignore")[-2000:]
                     raise RuntimeError(f"aiperf c{conc} failed (rc={proc.returncode}):\n{tail}")
-                m = _parse_aiperf_json(export_json)
+                m = _parse_aiperf_json(export_json, total_chips=total_chips)
                 results["runs"][f"c{conc}"] = m
                 print(
-                    f"[{mode:8s} c{conc:3d}] req={m['requests']:4d} err={m['errors']:2d} | "
+                    f"[{label:8s} c{conc:3d}] req={m['requests']:4d} err={m['errors']:2d} | "
                     f"tok/s={m['out_tok_s']:6.1f} ({m['out_tok_s_per_chip']:6.2f}/chip) | "
                     f"TTFT p50/p90={m['ttft_p50_ms']:7.1f}/{m['ttft_p90_ms']:7.1f}ms | "
                     f"Int p50/p90={m['interactivity_p50']:5.1f}/{m['interactivity_p90']:5.1f} tok/s | "
@@ -388,34 +360,54 @@ def _run_cluster(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Zero-NPU 1P1D AgentX simulator & A/B runner")
+    parser = argparse.ArgumentParser(description="Zero-NPU 1P1D AgentX simulator & what-if runner")
     parser.add_argument("--model", required=True, help="V4.1 model directory (reads config+tokenizer only)")
     parser.add_argument("--out-dir", default="", help="Output directory")
-    parser.add_argument("--mode", choices=("opt", "current", "legacy", "ab"), default="ab")
+    parser.add_argument("--label", default="default", help="Run label")
+    parser.add_argument("--mock-config", default="", help="Optional PYPTO_V41_MOCK_CONFIG JSON path")
+    parser.add_argument(
+        "--compare-mock-config", default="",
+        help="Optional second PYPTO_V41_MOCK_CONFIG JSON path for what-if A/B comparison",
+    )
+    parser.add_argument("--dp", type=int, choices=(4, 8), default=8, help="Simulated DP/EP size per node (4 or 8)")
     parser.add_argument("--time-scale", type=float, default=1.0, help="Device sleep scale (1.0 = real-time)")
-    parser.add_argument("--concurrencies", default="64,128,256,512")
+    parser.add_argument("--concurrencies", default="64,128,256")
     parser.add_argument("--duration", type=int, default=180, help="Seconds per AgentX concurrency run")
     parser.add_argument("--max-num-seqs-prefill", type=int, default=16)
     parser.add_argument("--max-num-seqs-decode", type=int, default=16)
     parser.add_argument("--decode-concurrency", type=int, default=None)
-    parser.add_argument("--spec-k", type=int, default=3)
-    parser.add_argument("--aiperf-bin", default="")
-    parser.add_argument("--dataset-dir", default="")
+    parser.add_argument("--spec-k", type=int, choices=(0, 3, 5, 7), default=3)
+    parser.add_argument("--aiperf-bin", default="", help="Path to aiperf binary (required unless --smoke-only)")
+    parser.add_argument("--dataset-dir", default="", help="Path to AgentX dataset (required unless --smoke-only)")
+    parser.add_argument(
+        "--trust-remote-code", action="store_true",
+        help="Forward --tokenizer-trust-remote-code to aiperf",
+    )
     parser.add_argument("--smoke-only", action="store_true")
     args = parser.parse_args(argv)
+
+    if not args.smoke_only:
+        if not args.aiperf_bin or not Path(args.aiperf_bin).is_file():
+            parser.error("--aiperf-bin must point to an existing aiperf executable when --smoke-only is not set")
+        if not args.dataset_dir or not Path(args.dataset_dir).exists():
+            parser.error("--dataset-dir must point to an existing dataset path when --smoke-only is not set")
 
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="v41_mock_1p1d_"))
     out_dir.mkdir(parents=True, exist_ok=True)
     concs = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
-    modes = ("legacy", "current") if args.mode == "ab" else (args.mode,)
+
+    runs = [(args.label, args.mock_config)]
+    if args.compare_mock_config:
+        runs.append((f"{args.label}_compare", args.compare_mock_config))
 
     summary = {}
-    for mode in modes:
-        summary[mode] = _run_cluster(
-            mode=mode,
+    for run_label, cfg_path in runs:
+        summary[run_label] = _run_cluster(
+            label=run_label,
             model_dir=args.model,
             out_dir=out_dir,
             time_scale=args.time_scale,
+            dp_size=args.dp,
             max_num_seqs_prefill=args.max_num_seqs_prefill,
             max_num_seqs_decode=args.max_num_seqs_decode,
             concurrencies=concs,
@@ -425,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
             smoke_only=args.smoke_only,
             decode_concurrency=args.decode_concurrency,
             spec_k=args.spec_k,
+            mock_config=cfg_path,
+            trust_remote_code=args.trust_remote_code,
         )
     (out_dir / "all_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"All outputs written to: {out_dir}")

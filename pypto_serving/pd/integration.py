@@ -390,13 +390,13 @@ class Application:
 def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     import uvicorn
     from pypto_serving.tools.profile import configure_profiler
-    from pypto_serving.serving.utils.env import configure_runtime_logging
+    from pypto_serving.serving.utils.env import configure_runtime_logging, v41_mock_sim_enabled
     from .transfer import provider_class
     from pypto_serving.model.tokenizer import load_tokenizer
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if os.environ.get("PYPTO_V41_MOCK_SIM", "").strip().lower() not in ("1", "true", "yes", "on"):
+    if not v41_mock_sim_enabled():
         if config.provider in ("mooncake", "hccs"):
             from pypto_serving.serving.utils.native_buffers import check_buffer_exports
             if not hasattr(os, "pidfd_open"):
