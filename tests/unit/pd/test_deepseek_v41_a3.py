@@ -68,6 +68,16 @@ def test_a3_pd_deployment(tokens):
         adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "decode")
 
 
+def test_a3_pd_cache_model_ready_requires_offload():
+    ext = object.__new__(A3Extension)
+    ext.runner = SimpleNamespace(cache_offload=None)
+    with pytest.raises(RuntimeError, match="cache offload is not configured"):
+        ext.model_ready()
+    ext.runner.cache_offload = Mock()
+    ext.model_ready()
+    ext.runner.cache_offload.model_ready.assert_called_once_with()
+
+
 def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     p_topo = Topology.for_tp(16, 4)

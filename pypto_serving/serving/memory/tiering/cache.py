@@ -250,7 +250,7 @@ class TieredCache:
         return self.archive.lookup(key) if page is None and self.archive is not None else page
 
     def _restore_score(self, selected, tables, pressure, shared_cost=None, *, boundary=0,
-                       token_count=None, capacity_checked=False, ranks=None):
+                       token_count=None, capacity_checked=False, ranks=None, placement=False):
         resident_free = Counter()
         if shared_cost is None:
             total = 0
@@ -274,6 +274,8 @@ class TieredCache:
         elif not capacity_checked and any(self.cache._group_pools[name].num_free_blocks_in(selected) <
                  count + resident_free[name] + 1 for name, count in fresh_pages.items()):
             return None
+        if placement:
+            return total, fresh_bytes
         if ranks is not None:
             return total, fresh_bytes, ranks[selected]
         return (
@@ -320,16 +322,14 @@ class TieredCache:
 
         def score(selected, tables, boundary):
             nonlocal shared_cost
-            if selected not in ddr_only or selected in loading:
-                return self._restore_score(selected, tables, pressure, boundary=boundary,
-                                           token_count=token_count, capacity_checked=capacity_checked, ranks=ranks)
-            if shared_cost is None:
+            shared = selected in ddr_only and selected not in loading
+            if shared and shared_cost is None:
                 shared_cost = (sum(page.size for pages in tables.values() for page in pages if page is not None),
                                {name: sum(page is not None for page in pages)
                                 for name, pages in tables.items() if any(page is not None for page in pages)})
-            return self._restore_score(selected, tables, pressure, shared_cost,
-                                       boundary=boundary, token_count=token_count,
-                                       capacity_checked=capacity_checked, ranks=ranks)
+            return self._restore_score(selected, tables, pressure, shared_cost if shared else None,
+                                       boundary=boundary, token_count=token_count, ranks=ranks,
+                                       capacity_checked=capacity_checked, placement=placement_score is not None)
 
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,

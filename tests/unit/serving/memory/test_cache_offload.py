@@ -395,6 +395,36 @@ def a3_history(tp, role=None):
     return cache, runtime, tokens
 
 
+def test_decode_equal_load_prefers_resident_then_shared_over_fresh_restore():
+    from pypto_serving.pd.load_balancing import decode_prefix_score
+    from tests.unit.pd.test_service import warm as warm_history
+
+    cache, _, tokens = a3_history(1, "decode")
+    tier = cache.tiering
+    hashes = cache.compute_group_block_hashes(tokens)
+    warm_history(cache, tokens, 512, partition=2)
+    cache._next_group_partition = 0
+    score = decode_prefix_score(cache, {}, 8192)  # Freeze equal load for the placement checks.
+    assert score(2, 512) < score(0, 512, 6) < score(0, 0)
+    tier.backend.hold = True
+    assert tier.prepare("peer", hashes, len(tokens), maximum=512, partition=1) == (False, None)
+
+    def choose(owners, policy=score):
+        _, hit, selected = tier.match_prefix(hashes, 512, partitions=owners, token_count=len(tokens),
+                                             placement_score=policy)
+        assert hit == 512
+        return selected
+
+    assert choose((0, 1), lambda partition, hit: partition) == 0
+    assert choose((0, 1)) == 1
+    assert choose((0, 1, 2)) == 2
+    tier.cancel("peer")
+    for future in tier.backend.waiting:
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    assert not tier.loads and not tier.pending
+
+
 @pytest.mark.parametrize("tp", [1, 2, 4])
 def test_a3_ordinary_restore_replays_one_private_window(tp):
     cache, runtime, tokens = a3_history(tp)

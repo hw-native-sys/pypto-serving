@@ -106,7 +106,7 @@ def endpoints(context, ranks):
 @dataclass
 class Storage:
     group: str
-    size: int
+    size: int  # Payload bytes per rank, excluding extent padding.
     extents: tuple
     active: int = 0
     complete: bool = False
@@ -181,7 +181,9 @@ class SimplerBackend:
         self.notify = notify
 
     def load_backlog(self, partition, fresh):
-        """Estimate the queue ahead of a TP restore without waiting for the progress thread."""
+        """Estimate queued bytes for replicated TP history without waiting for the progress thread."""
+        if self.fanout == 1:
+            raise ValueError("LOAD backlog is tracked only for replicated TP history")
         direction, active, start = self._last_batch.get(partition, (None, 0, 0))
         reads = self.pending_bytes[partition, "load"]
         writes = self.pending_bytes[partition, "store"]
@@ -210,7 +212,7 @@ class SimplerBackend:
         return self.copies * self._sizes[source[0]]
 
     def footprint(self, source):
-        size = self.size(source) // self.copies
+        size = self._sizes[source[0]]
         return self.copies * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
 
     def _route(self, source):
@@ -233,7 +235,7 @@ class SimplerBackend:
 
     def reserve(self, handle, source):
         self._route(source)
-        size = self.size(source) // self.copies
+        size = self._sizes[source[0]]
         if size > min(self.batch_bytes.values()) or len(self.geometry["groups"][source[0]]) > BATCH_SPANS:
             raise ValueError("cache page exceeds native batch capacity")
         with self.lock:
@@ -258,16 +260,20 @@ class SimplerBackend:
                         or (operation == "store" and (storage.complete or storage.active))):
                     raise ValueError("cache storage layout or generation mismatch")
                 jobs.append(Job(Future(), ranks, operation, handle, source[2], storage, 0, request))
-            if jobs:
-                enqueued = time.monotonic_ns()
-                for job in jobs:
-                    job.enqueued = enqueued
-                    job.storage.active += 1
-                    if self.fanout > 1:
-                        self.pending_bytes[job.ranks[0] // self.tp, operation] += job.storage.size
-                self.queue.put_nowait(jobs)
-                self.wake.set()
-            return tuple(job.future for job in jobs)
+            return self._enqueue(jobs)
+
+    def _enqueue(self, jobs):
+        """Account for validated page and restore-window jobs under the submission lock."""
+        if jobs:
+            enqueued = time.monotonic_ns()
+            for job in jobs:
+                job.enqueued = enqueued
+                job.storage.active += 1
+                if self.fanout > 1:
+                    self.pending_bytes[job.ranks[0] // self.tp, job.operation] += job.storage.size
+            self.queue.put_nowait(jobs)
+            self.wake.set()
+        return tuple(job.future for job in jobs)
 
     def store(self, handle, source):
         return self._submit("store", ((handle, source),))[0]
@@ -290,19 +296,17 @@ class SimplerBackend:
                 raise RuntimeError("cache work ranges are closing or quarantined")
             if window not in self.restore_windows:
                 raise ValueError("unknown DDR restore window")
-            jobs, offset, queued = [], window.offset, time.monotonic_ns()
+            jobs, offset = [], window.offset
             for handle, destination, request in copies:
                 ranks = self._route(destination)
-                size = self.size(destination)
+                size = self._sizes[destination[0]]
                 length = self.footprint(destination)
                 if offset + length > window.offset + window.size:
                     raise ValueError("restore exceeds the DDR work window")
-                storage = Storage(destination[0], size, ((offset, length),), active=1, complete=True)
-                jobs.append(Job(Future(), ranks, "load", handle, destination[2], storage, queued, request, work=True))
+                storage = Storage(destination[0], size, ((offset, length),), complete=True)
+                jobs.append(Job(Future(), ranks, "load", handle, destination[2], storage, 0, request, work=True))
                 offset += length
-            self.queue.put_nowait(jobs)
-            self.wake.set()
-        return tuple(job.future for job in jobs)
+            return self._enqueue(jobs)
 
     def release(self, handle):
         future = Future()

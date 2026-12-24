@@ -394,7 +394,8 @@ immediately starts loading missing prefix pages. Prefill can write the
 disjoint suffix and final private state while the LOAD runs. Decode waits
 for both completions before it adopts the request. With
 `pd.decode_prefix_balance`, equal prefix and load scores favor the group
-that needs fewer bytes restored from DDR.
+that needs fewer bytes restored from DDR. For equal restore sizes, Decode
+prefers the group that can reuse more in-flight LOAD bytes.
 
 To use the V4.1 A3 W8A8 fused target MoE, set
 `PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)

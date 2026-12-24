@@ -47,6 +47,9 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated
     backend = SimplerBackend(owners, dict(tp=tp, groups=groups, replicated=replicated), tp*4*PAGESIZE)
     copies = 1 if replicated else tp
     try:
+        if not replicated:
+            with pytest.raises(ValueError, match="replicated TP"):
+                backend.load_backlog(0, 0)
         assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
         assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == copies
         future = backend.store(1, ('idx', 0, 0))
@@ -76,6 +79,29 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated
         assert backend.records and not any(op == 'stop' for o in owners for op, _ in o.calls)
     else:
         assert all(o.calls[-1][0] == 'stop' for o in owners)
+
+
+def test_replicated_tp4_stripes_whole_store_pages_across_batches():
+    owners = [Owner() for _ in range(4)]
+    geometry = dict(tp=4, replicated=True, groups={"kv": (("k", 2, 8, 64, 0),)})
+    backend = SimplerBackend(owners, geometry, 8 * PAGESIZE)
+    pages = [(i, ("kv", 0, i)) for i in range(7)]
+    try:
+        for handle, page in pages:
+            assert backend.reserve(handle, page)
+        # Submit complete batches so the progress thread cannot split the test input.
+        for batch in (pages[:5], pages[5:]):
+            for future in backend._submit("store", batch):
+                assert future.result(2)["bytes"] == 128
+    finally:
+        backend.close()
+    for rank, owner in enumerate(owners):
+        writes = [row for op, payload in owner.calls if op == "copy_batch" for row in payload[1]]
+        assert [(h, offset, fields[0][1]) for h, offset, _, fields in writes] == [
+            (i, i * PAGESIZE, i * 64) for i in range(rank, 7, 4)
+        ]
+    assert sorted(backend.pop_completed("store")) == list(range(7))
+    assert backend.pending_bytes[0, "store"] == 0
 
 
 @pytest.mark.parametrize("ranks", [4, 8])

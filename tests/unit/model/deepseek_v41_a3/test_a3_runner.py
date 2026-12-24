@@ -120,6 +120,7 @@ def test_pd_prefill_options_require_aligned_k5(caplog):
     assert not worker
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
                 replace(enabled, enable_dplb=True),
+                replace(enabled, executor_kwargs=dict(cfg.executor_kwargs, tp_size=2)),
                 replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
                 replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
         assert settings(opt) == ({}, {})

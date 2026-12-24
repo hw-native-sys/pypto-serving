@@ -1034,11 +1034,18 @@ class KvCacheManager:
         ``candidate_filter`` can reject a match using additional admission
         budgets. Without an allocation target, retries pass full-history
         cursors separately from the rolling tables.
+
+        ``placement_score(partition, hit)`` ranks even cold candidates.
+        In this mode ``score`` returns None for an infeasible candidate, ()
+        for a capacity-only check or (total_bytes, fresh_bytes) with tiering.
+        A policy can opt into ``with_restore(partition, hit, total_bytes,
+        fresh_bytes)``. Its zero-copy rank must be an optimistic bound.
         """
         if not self.enable_prefix_cache or not self._group_pools:
             return {}, 0, None
         if placement_score is not None and score is None:
             raise ValueError("placement scoring requires a prompt capacity check")
+        restore_rank = getattr(placement_score, "with_restore", None)
         if lookup is None:
             lookup = lambda pool, owner, value: pool.hash_to_block.get((owner, value))
         selected_names = (
@@ -1244,10 +1251,8 @@ class KvCacheManager:
                 cost = score(candidate_partition, candidate_blocks, candidate)
                 if cost is None:
                     continue
-                if cost and cost[0]:
-                    # The zero-copy rank above is an optimistic bound. Reuse the
-                    # tier's byte count instead of scanning the prefix again.
-                    rank = placement_score(candidate_partition, candidate, cost[0])
+                if cost and cost[0] and restore_rank is not None:
+                    rank = restore_rank(candidate_partition, candidate, *cost)
                     if best_partition is not None and rank >= best_score:
                         continue
             else:

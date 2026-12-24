@@ -86,10 +86,10 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
-            if runtime.kv_offload_bytes:
+            if runtime.kv_offload_bytes and options.get("tp_size") == 4:
                 # Shared history allows binding up to the physical slot limit.
                 scheduling = dict(short_turns=True, tiered_score=_history_score)
-            else:
+            elif not runtime.kv_offload_bytes:
                 scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
         logging.getLogger(__name__).info(
             "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s tiered=%s",
@@ -212,6 +212,8 @@ class A3Extension:
         self.worker()._w._ensure_comm_base()
 
     def model_ready(self):
+        if self.runner.cache_offload is None:
+            raise RuntimeError("V4.1 A3 PD cache offload is not configured")
         self.runner.cache_offload.model_ready()
 
     def geometry(self):
