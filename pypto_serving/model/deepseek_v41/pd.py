@@ -21,7 +21,7 @@ from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import HISTORY_BACKINGS, packed_source_span
 from .dspark_resources import DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_DRAFT_WINDOW
-from .dspark_runtime import DSPARK_SPECULATIVE_TOKENS
+from .dspark_runtime import SUPPORTED_DRAFT_WIDTHS
 
 
 STATE = "compressor"
@@ -96,8 +96,8 @@ class V41Adapter(ModelAdapter):
         if engine.platform != "a5" or len(engine.worker_device_ids()) not in (4, 8):
             raise ValueError("V4.1 PD requires four or eight A5 devices per node")
         runtime = engine.runtime_config
-        if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
-            raise ValueError("V4.1 PD requires K0 or DSpark K3")
+        if runtime.num_speculative_tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
+            raise ValueError("V4.1 PD requires K0 or DSpark K3/K5")
         if runtime.kv_offload_bytes and not engine.enable_prefix_cache:
             raise ValueError("DDR offload requires prefix caching")
         if config.provider != "fabric_v2":
@@ -127,7 +127,7 @@ class V41Extension:
     def __init__(self, *, settings, runner, progress_channel=None):
         self.runner = runner
         self.ranks, self.tp = runner.plan.placement.dp_size, 1
-        self.use_dspark = runner.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+        self.use_dspark = runner.runtime.num_speculative_tokens in SUPPORTED_DRAFT_WIDTHS
         self.reserve_state_requires_drain = self.use_dspark
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
@@ -208,13 +208,13 @@ class V41Extension:
             ledger = runner._request_ledger()
             if operation == "reserve_state":
                 if self.use_dspark:
-                    # The K3 control barrier has drained Decode, just like a local Prefill boundary.
+                    # The DSpark control barrier has drained Decode, just like a local Prefill boundary.
                     runner._flush_deferred_resets_locked()
                 request = value["request"]
                 owner = ledger.reserve_import(request, value["partition"], value["prompt_len"])
                 if owner is None:
                     return {"capacity_exhausted": True}
-                # K0 receives a complete compressor slot before Decode. Only K3 needs a draft reset.
+                # K0 receives a complete compressor slot before Decode. Only DSpark needs a draft reset.
                 if self.use_dspark:
                     try:
                         runner._reset_request(request, owner)

@@ -47,7 +47,9 @@ from pypto_serving.serving.memory.tiering.cache import TieredCache
     (4, 0, False, 0, 0, "fabric_v2", None),
     (4, 3, False, 0, 0, "fabric_v2", None),
     (8, 3, False, 0, 0, "fabric_v2", None),
-    (4, 5, False, 0, 0, "fabric_v2", "K3"),
+    (4, 5, False, 0, 0, "fabric_v2", None),
+    (8, 5, False, 0, 0, "fabric_v2", None),
+    (4, 4, False, 0, 0, "fabric_v2", "K3"),
     (4, 3, True, 0, 0, "fabric_v2", None),
     (4, 3, True, 4096, 0, "fabric_v2", None),
     (4, 0, True, 4096, 8192, "fabric_v2", None),
@@ -385,8 +387,9 @@ def test_v41_exported_draft_resets_at_nonzero_prefill_replay(monkeypatch):
     resources.dspark_cache.clear_slot.assert_called_once_with(0, 2, resources._draft_slot_reset)
 
 
-@pytest.fixture(params=[0, 3], ids=["K0", "K3"])
-def decoder(request):
+@pytest.fixture(params=[0, 3, 5], ids=["K0", "K3", "K5"])
+def decoder(request, monkeypatch):
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(request.param or 3))
     k = request.param
     plan = SimpleNamespace(placement=SimpleNamespace(dp_size=4, ep_size=4), layers=())
     bindings = Mock(cache_groups=geometry(2)[0])

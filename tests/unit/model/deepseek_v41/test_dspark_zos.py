@@ -80,7 +80,9 @@ def _make_cache_groups(dp_size: int = 4, max_seq_len: int = 512, request_slots: 
     )
 
 
-def test_dspark_host_state_engram_history_init_and_reset():
+@pytest.mark.parametrize("k", [3, 5])
+def test_dspark_host_state_engram_history_init_and_reset(monkeypatch, k):
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(k))
     assert _STATE_HEADER_WIDTH == _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH == 9
     layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64)
     resources = allocate_dspark_host_resources(layout)
@@ -299,7 +301,7 @@ class _FakeAsyncWorker:
         handle.result()
 
 
-def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512):
+def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512, *, k: int = 3):
     groups = _make_cache_groups(dp_size=dp_size, max_seq_len=max_seq_len, request_slots=4)
     layout = DSparkResourceLayout(dp_size=dp_size, max_seq_len=max_seq_len, vocab_size=128)
     host_resources = allocate_dspark_host_resources(layout, pipeline_slots=2)
@@ -349,7 +351,7 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512)
 
     runtime = RuntimeConfig(
         page_size=128, max_seq_len=max_seq_len, max_batch_size=dp_size * 4,
-        chip_runtime="host_build_graph", num_speculative_tokens=3,
+        chip_runtime="host_build_graph", num_speculative_tokens=k,
         kv_cache_groups=groups,
     )
     bindings = SimpleNamespace(
@@ -563,10 +565,12 @@ class _StubV41ZosExecutor:
         self.released.append(tuple(request_ids))
 
 
-def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown():
+@pytest.mark.parametrize("k", [3, 5])
+def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown(monkeypatch, k):
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(k))
     runtime = RuntimeConfig(
         page_size=128, max_seq_len=512, max_batch_size=4,
-        chip_runtime="host_build_graph", num_speculative_tokens=3,
+        chip_runtime="host_build_graph", num_speculative_tokens=k,
         kv_cache_groups=_make_cache_groups(dp_size=1, max_seq_len=512, request_slots=4),
     )
     model_cfg = ModelConfig(
@@ -665,9 +669,9 @@ def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown():
     assert not loop_thread.is_alive()
 
 
-def _make_zos_runner(*, max_seq_len: int = 512, prompt_len: int = 4):
+def _make_zos_runner(*, max_seq_len: int = 512, prompt_len: int = 4, k: int = 3):
     _executor, runner, _res, worker, model = _make_fake_v41_runner_and_executor(
-        dp_size=4, max_seq_len=max_seq_len,
+        dp_size=4, max_seq_len=max_seq_len, k=k,
     )
     num_pages = (prompt_len + 127) // 128
     pages = {
@@ -2044,3 +2048,42 @@ def test_v41_engram_stage_ids_rolls_back_history_on_mid_batch_error():
     assert torch.equal(engram_host.history["r0"], hist_r0_before)
     assert engram_host.raw_history["r0"] == raw_r0_before
     assert engram_host.raw_history["r1"] == [4, 5, 6]
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    with draft_profile(k):
+        rows = k + 1
+        layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=128)
+        assert layout.state_shapes["mtp_token_ids_pool"] == (4, 65 * k)
+        assert layout.state_shapes["state_tokens"] == (4, 16, rows)
+        assert layout.decode_shapes["accepted_ids"] == (4, 16, rows)
+        assert layout.decode_shapes["draft_ids"] == (4, 16, k)
+        assert layout.decode_shapes["position_ids"] == (4, 16 * rows)
+        assert SegmentTopology.for_decode(dp=4).local_capacity == 16 * rows
+        runner, model, worker = _make_zos_runner(k=k)
+        pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+        for slot, count in enumerate((2, rows)):
+            start = runner.ledger.owners["a"].length
+            batch = _make_decode_batch("a", seq_len=start + 1, pages=pages)
+            tokens = list(range(10, 10 + count))
+            worker.next_outputs.append((0, 0, rows, tokens, tokens[-1]))
+            prepared = runner.prepare_decode(model, batch, buffer_slot=slot)
+            assert len(prepared.planned_drafts["a"]) == k
+            pending = runner.dispatch_prepared_decode(model, batch, prepared)
+            worker.events[slot].set()
+            result = runner.reclaim_prepared_decode(pending)
+            assert result.accepted_token_ids == [tokens]
+            assert runner.ledger.owners["a"].length == start + count
+
+
+def test_dspark_rejects_mismatched_worker_profile(monkeypatch):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import select_draft_width
+
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", "3")
+    with pytest.raises(ValueError, match="disagrees"):
+        select_draft_width(5)

@@ -17,12 +17,49 @@ the contract without allocating an NPU worker.
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
 
+# Compatibility defaults for callers that do not select a graph profile.
 DSPARK_SPECULATIVE_TOKENS = 3
 DSPARK_ROWS_PER_REQUEST = DSPARK_SPECULATIVE_TOKENS + 1
+
+SUPPORTED_DRAFT_WIDTHS = (3, 5)
+_WIDTH_ENV = "PYPTO_V41_DSPARK_K"
+
+
+def draft_width() -> int:
+    """Read the worker's import-time graph profile, including in spawned workers."""
+    value = os.environ.get(_WIDTH_ENV, str(DSPARK_SPECULATIVE_TOKENS))
+    if value not in ("3", "5"):
+        raise ValueError(f"{_WIDTH_ENV} must be 3 or 5")
+    return int(value)
+
+
+def select_draft_width(tokens: int) -> None:
+    """Select one ABI before importing the lib model or constructing resource layouts."""
+    if type(tokens) is not int or tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
+        raise ValueError("V4.1 requires target-only decoding or DSpark K=3 or K=5")
+    tokens = tokens or DSPARK_SPECULATIVE_TOKENS
+    if _WIDTH_ENV in os.environ and draft_width() != tokens:
+        raise ValueError(f"{_WIDTH_ENV} disagrees with num_speculative_tokens={tokens}. Use a fresh worker.")
+    os.environ[_WIDTH_ENV] = str(tokens)
+
+
+@contextmanager
+def draft_profile(tokens: int):
+    """Limit parent-process configuration to the binding or compilation call."""
+    previous = os.environ.get(_WIDTH_ENV)
+    select_draft_width(tokens)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_WIDTH_ENV, None)
+
 
 DECODE_STAGE_ORDER = ("decode",)
 

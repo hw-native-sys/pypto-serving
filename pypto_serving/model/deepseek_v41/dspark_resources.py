@@ -17,7 +17,7 @@ verified payload builder for the selected lib revision.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import torch
@@ -27,6 +27,7 @@ from .dspark_runtime import (
     DSPARK_SPECULATIVE_TOKENS,
     DSparkDecodeDispatch,
     DSparkLoweredInputs,
+    draft_width,
 )
 from .topology import SAMPLING_EPS
 
@@ -51,7 +52,6 @@ DSPARK_COMPACT_POOL_SLOTS = 65
 DSPARK_COMPACT_POOL_ROWS = DSPARK_COMPACT_POOL_SLOTS * DSPARK_SPECULATIVE_TOKENS
 _REJECTION_STATE_META_WIDTH = 16
 
-_STATE_TOKEN_WIDTH = DSPARK_ROWS_PER_REQUEST
 _STATE_VALID = 0
 _STATE_GENERATION = 1
 _STATE_ANCHOR = 2
@@ -124,6 +124,7 @@ class DSparkResourceLayout:
     main_hidden_size: int = DSPARK_MAIN_HIDDEN_SIZE
     vocab_size: int = 0
     engram_history: int = DSPARK_ENGRAM_HISTORY
+    draft_tokens: int = field(default_factory=draft_width, init=False)
 
     def __post_init__(self) -> None:
         if self.dp_size not in (4, 8):
@@ -141,15 +142,16 @@ class DSparkResourceLayout:
 
     @property
     def state_shapes(self) -> Mapping[str, tuple[int, ...]]:
+        pool_rows = DSPARK_COMPACT_POOL_SLOTS * self.draft_tokens
         return {
             "slot_ids": (self.dp_size, DSPARK_MAX_BATCH_PER_DP),
             "generations": (self.dp_size, DSPARK_MAX_BATCH_PER_DP),
-            "state_tokens": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, _STATE_TOKEN_WIDTH),
+            "state_tokens": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.draft_tokens + 1),
             "state_meta": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.state_meta_width),
-            "mtp_token_ids_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS),
-            "mtp_confidence_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS),
-            "mtp_logprobs_index_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS, DSPARK_COMPACT_TOPK),
-            "mtp_logprobs_pool": (self.dp_size, DSPARK_COMPACT_POOL_ROWS, DSPARK_COMPACT_TOPK),
+            "mtp_token_ids_pool": (self.dp_size, pool_rows),
+            "mtp_confidence_pool": (self.dp_size, pool_rows),
+            "mtp_logprobs_index_pool": (self.dp_size, pool_rows, DSPARK_COMPACT_TOPK),
+            "mtp_logprobs_pool": (self.dp_size, pool_rows, DSPARK_COMPACT_TOPK),
         }
 
     @property
@@ -172,17 +174,18 @@ class DSparkResourceLayout:
 
     @property
     def decode_shapes(self) -> Mapping[str, tuple[int, ...]]:
-        world, batch, rows = self.dp_size, DSPARK_MAX_BATCH_PER_DP, DSPARK_ROWS_PER_REQUEST
+        world, batch, rows = self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.draft_tokens + 1
+        target_rows = batch * rows
         return {
             "active_widths": (world, batch),
-            "x_hc": (world, DSPARK_PADDED_ROWS, DSPARK_HC_MULT, self.hidden_size),
-            "pre_mix": (world, DSPARK_PADDED_ROWS, DSPARK_HC_MULT),
-            "position_ids": (world, DSPARK_PADDED_ROWS),
-            "request_ids": (world, DSPARK_PADDED_ROWS),
-            "window_slots": (world, DSPARK_PADDED_ROWS),
-            "window_indices": (world, DSPARK_PADDED_ROWS, DSPARK_WINDOW),
-            "c2a_slots": (world, DSPARK_PADDED_ROWS),
-            "c1a_slots": (world, DSPARK_PADDED_ROWS),
+            "x_hc": (world, target_rows, DSPARK_HC_MULT, self.hidden_size),
+            "pre_mix": (world, target_rows, DSPARK_HC_MULT),
+            "position_ids": (world, target_rows),
+            "request_ids": (world, target_rows),
+            "window_slots": (world, target_rows),
+            "window_indices": (world, target_rows, DSPARK_WINDOW),
+            "c2a_slots": (world, target_rows),
+            "c1a_slots": (world, target_rows),
             "query_starts": (world, batch + 1),
             "engram_history": (world, batch, self.engram_history),
             "state_block_table": (world, batch, 1),
@@ -191,23 +194,23 @@ class DSparkResourceLayout:
             "sampling_temperatures": (world, batch),
             "sampling_top_ps": (world, batch),
             "sampling_seeds": (world, batch),
-            "sampling_positions": (world, DSPARK_TARGET_ROWS),
-            "target_hidden_padded": (world, DSPARK_PADDED_ROWS, self.main_hidden_size),
-            "target_sampled_ids": (world, DSPARK_TARGET_ROWS, DSPARK_SAMPLED_STRIDE),
+            "sampling_positions": (world, target_rows),
+            "target_hidden_padded": (world, target_rows, self.main_hidden_size),
+            "target_sampled_ids": (world, target_rows, DSPARK_SAMPLED_STRIDE),
             "accepted_ids": (world, batch, rows),
             "accepted_counts": (world, batch),
             "num_sampled": (world, batch),
             "last_sampled": (world, batch),
             "anchor_ids": (world, batch),
             "first_query_positions": (world, batch),
-            "context_slots": (world, DSPARK_DRAFT_LAYERS, DSPARK_TARGET_ROWS),
-            "context_rope_cos": (world, DSPARK_TARGET_ROWS, DSPARK_ROPE_HALF),
-            "context_rope_sin": (world, DSPARK_TARGET_ROWS, DSPARK_ROPE_HALF),
-            "query_rope_cos": (world, batch * DSPARK_SPECULATIVE_TOKENS, DSPARK_ROPE_HALF),
-            "query_rope_sin": (world, batch * DSPARK_SPECULATIVE_TOKENS, DSPARK_ROPE_HALF),
-            "draft_head_hidden": (world, batch, DSPARK_SPECULATIVE_TOKENS, self.hidden_size),
-            "draft_ids": (world, batch, DSPARK_SPECULATIVE_TOKENS),
-            "confidences": (world, batch, DSPARK_SPECULATIVE_TOKENS),
+            "context_slots": (world, DSPARK_DRAFT_LAYERS, target_rows),
+            "context_rope_cos": (world, target_rows, DSPARK_ROPE_HALF),
+            "context_rope_sin": (world, target_rows, DSPARK_ROPE_HALF),
+            "query_rope_cos": (world, batch * self.draft_tokens, DSPARK_ROPE_HALF),
+            "query_rope_sin": (world, batch * self.draft_tokens, DSPARK_ROPE_HALF),
+            "draft_head_hidden": (world, batch, self.draft_tokens, self.hidden_size),
+            "draft_ids": (world, batch, self.draft_tokens),
+            "confidences": (world, batch, self.draft_tokens),
             "committed": (world, batch),
         }
 

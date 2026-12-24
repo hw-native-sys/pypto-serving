@@ -75,11 +75,12 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
             return SimpleNamespace(name=name)
 
     seen_lm_head_tps = []
+    decode_rows = []
     monkeypatch.setattr(v41_precompile, "KernelCompiler", _FakeCompiler)
     monkeypatch.setattr(
         v41_precompile,
         "load_segment_modules",
-        lambda root, topo: seen_lm_head_tps.append(("decode", topo.lm_head_tp)),
+        lambda root, topo: decode_rows.append(topo.local_capacity) or seen_lm_head_tps.append(("decode", topo.lm_head_tp)),
     )
     monkeypatch.setattr(
         v41_precompile,
@@ -107,6 +108,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     )
 
     assert set(compiled) == {"decode", "prefill", "generation_head"}
+    assert decode_rows == [96]
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
         ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),

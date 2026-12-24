@@ -36,8 +36,7 @@ from .dspark_resources import (
 )
 from .dspark_runtime import (
     DECODE_STAGE_ORDER,
-    DSPARK_ROWS_PER_REQUEST,
-    DSPARK_SPECULATIVE_TOKENS,
+    draft_width,
     DSparkLoweredInputs,
     DSparkLoweringProvider,
 )
@@ -1645,6 +1644,8 @@ class V41ResidentResources:
         self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False,
         owner_states=None, max_seq_len: int | None = None,
     ):
+        draft_tokens = draft_width()
+        rows_per_request = draft_tokens + 1
         with profile_span('v41.V41ResidentResources._stage_dspark_decode', cat='v41.host', level='verbose'):
             request_ids = tuple(batch.request_ids)
             partitions = tuple(int(value) for value in batch.cache_partitions)
@@ -1718,13 +1719,13 @@ class V41ResidentResources:
                 if async_mode:
                     if not 0 <= pos < seq_limit:
                         raise ValueError("DSpark active target rows exceed the request position limit")
-                    sampling_width = DSPARK_ROWS_PER_REQUEST
+                    sampling_width = rows_per_request
                 else:
                     if pos != state_length:
                         raise ValueError("DSpark scheduler position disagrees with the committed anchor")
                     if state_anchor is not None and int(tokens[index]) != state_anchor:
                         raise ValueError("DSpark scheduler token disagrees with the committed anchor")
-                    width = 1 + (DSPARK_SPECULATIVE_TOKENS if state_length + DSPARK_SPECULATIVE_TOKENS < seq_limit else 0)
+                    width = 1 + (draft_tokens if state_length + draft_tokens < seq_limit else 0)
                     if not 0 <= pos < pos + width <= seq_limit:
                         raise ValueError("DSpark active target rows exceed the request position limit")
                     sampling_width = width
@@ -1737,13 +1738,13 @@ class V41ResidentResources:
                         np_top_ps[rank, row] = params.top_p
                         np_seeds[rank, row] = _encode_sampling_seed(request_id, params.seed)
                     if not device_state:
-                        start = row * DSPARK_ROWS_PER_REQUEST
+                        start = row * rows_per_request
                         workspace["sampling_positions"][rank, start:start + sampling_width] = torch.arange(
                             pos + 1, pos + 1 + sampling_width,
                             dtype=torch.int32,
                         )
                 np_state_bt[rank, row, 0] = slot
-                tok_count = (row + 1) * DSPARK_ROWS_PER_REQUEST
+                tok_count = (row + 1) * rows_per_request
                 np_attn_tok[rank] = tok_count
                 np_moe_tok[rank] = tok_count
                 if not device_state and self.engram_host is not None:
@@ -1760,7 +1761,7 @@ class V41ResidentResources:
             if rows_by_rank and bucket_mode != "0":
                 max_slots = int(slot_buffers.slot_ids.shape[1])
                 bucket_reqs = _bucket_dspark_decode_requests(max(rows_by_rank.values()), max_slots)
-                bucket_tokens = bucket_reqs * DSPARK_ROWS_PER_REQUEST
+                bucket_tokens = bucket_reqs * rows_per_request
                 if bucket_mode == "all":
                     np_attn_tok[:] = bucket_tokens
                     np_moe_tok[:] = bucket_tokens
@@ -2323,6 +2324,7 @@ class V41ResidentResources:
         validate_counts=None,
     ) -> DecodeResult:
         """Read compact Host outputs directly from ``buffer_slot`` and commit DSpark state."""
+        rows_per_request = draft_width() + 1
         with profile_span("v41.V41ResidentResources.consume_dspark_decode_outputs", cat="v41.host", level="verbose"):
             if not self.dspark_programs:
                 raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
@@ -2348,9 +2350,9 @@ class V41ResidentResources:
                 else:
                     count = int(self._dspark_output_row(
                         counts_tensor, rank=rank, row=row, kind="accepted_counts"))
-                if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
+                if not 1 <= count <= rows_per_request:
                     raise ValueError(
-                        f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        f"DSpark accepted count for {request_id!r} is outside [1, {rows_per_request}]"
                     )
                 if fast_outputs is not None:
                     width = int(self._dspark_fast_row(
@@ -2358,9 +2360,9 @@ class V41ResidentResources:
                 else:
                     width = int(self._dspark_output_row(
                         widths_tensor, rank=rank, row=row, kind="active_widths"))
-                if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                if not 1 <= width <= rows_per_request:
                     raise ValueError(
-                        f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        f"DSpark active width for {request_id!r} is outside [1, {rows_per_request}]"
                     )
                 if count > width:
                     raise ValueError(
@@ -2374,7 +2376,7 @@ class V41ResidentResources:
                     ids = self._dspark_output_row(
                         accepted_tensor, rank=rank, row=row, kind="accepted_ids")
                     self._validate_dspark_token_row(
-                        ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
+                        ids, kind="accepted_ids", minimum=rows_per_request)
                     token_ids = [int(token) for token in ids[:count].tolist()]
                 if any(token < 0 or token >= vocab_size for token in token_ids):
                     raise ValueError(
@@ -2511,7 +2513,7 @@ class V41ResidentResources:
             or widths_tensor.ndim != 2
             or sampled_tensor.ndim != 2
             or accepted_tensor.ndim != 3
-            or accepted_tensor.shape[2] < DSPARK_ROWS_PER_REQUEST
+            or accepted_tensor.shape[2] < draft_width() + 1
         ):
             return None
         return (
@@ -2583,6 +2585,7 @@ class V41ResidentResources:
         return tuple(ranks), rows
 
     def run_dspark_decode(self, request_ids, lowered):
+        rows_per_request = draft_width() + 1
         if not self.dspark_programs:
             raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
         if lowered is None:
@@ -2604,15 +2607,15 @@ class V41ResidentResources:
             for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
                 count = int(self._dspark_output_row(
                     counts_tensor, rank=rank, row=row, kind="accepted_counts"))
-                if not 1 <= count <= DSPARK_ROWS_PER_REQUEST:
+                if not 1 <= count <= rows_per_request:
                     raise ValueError(
-                        f"DSpark accepted count for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        f"DSpark accepted count for {request_id!r} is outside [1, {rows_per_request}]"
                     )
                 width = int(self._dspark_output_row(
                     widths_tensor, rank=rank, row=row, kind="active_widths"))
-                if not 1 <= width <= DSPARK_ROWS_PER_REQUEST:
+                if not 1 <= width <= rows_per_request:
                     raise ValueError(
-                        f"DSpark active width for {request_id!r} is outside [1, {DSPARK_ROWS_PER_REQUEST}]"
+                        f"DSpark active width for {request_id!r} is outside [1, {rows_per_request}]"
                     )
                 if count > width:
                     raise ValueError(
@@ -2621,7 +2624,7 @@ class V41ResidentResources:
                 ids = self._dspark_output_row(
                     accepted_tensor, rank=rank, row=row, kind="accepted_ids")
                 self._validate_dspark_token_row(
-                    ids, kind="accepted_ids", minimum=DSPARK_ROWS_PER_REQUEST)
+                    ids, kind="accepted_ids", minimum=rows_per_request)
                 token_ids = [int(token) for token in ids[:count].tolist()]
                 vocab_size = (
                     self.dspark_host_resources.layout.vocab_size

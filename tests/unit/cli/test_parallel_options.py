@@ -91,6 +91,7 @@ def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
 
 @pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
     ([], 0, 4096, 4),
+    (["--speculative-config", '{"method":"dspark","num_speculative_tokens":5}'], 5, 4096, 4),
     (["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}',
       "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 3, 512, 2),
 ])
@@ -131,7 +132,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.max_num_batched_tokens_per_partition == budget
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
     assert config.long_prefill_token_threshold == budget
-    assert config.async_scheduling is (tokens == 3)
+    assert config.async_scheduling is (tokens in (3, 5))
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(

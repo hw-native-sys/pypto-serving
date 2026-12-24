@@ -40,7 +40,7 @@ from .npu_runner import (
     load_composite_bindings,
 )
 from .task_args import build_cache_groups, validate_cache_groups
-from .dspark_runtime import DSparkLoweringProvider
+from .dspark_runtime import DSparkLoweringProvider, select_draft_width
 from .weight_loader import RankPlacement, V41ExecutionPlan, V41WeightLoader, plan_layers
 
 
@@ -193,6 +193,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
                          (record.runtime.max_batch_size + dp_size - 1) // dp_size)
         if request_slots * dp_size < record.runtime.max_batch_size:
             raise ValueError("V4.1 cache request slots cannot cover max_batch_size")
+        select_draft_width(getattr(record.runtime, "num_speculative_tokens", 0))
         bindings = self.bindings or load_composite_bindings(
             record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
             tokenizer=record.tokenizer, dp_size=dp_size,

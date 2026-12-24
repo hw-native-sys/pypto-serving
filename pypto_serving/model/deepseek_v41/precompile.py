@@ -29,6 +29,7 @@ import time
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
 from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
+from .dspark_runtime import draft_profile
 from .npu_runner import (
     MAX_PREFILL_TOKENS_PER_DP,
     MissingCompositeInterface,
@@ -107,6 +108,16 @@ def precompile_v41_programs(
     """Compile all V4.1 serving L3 programs on CPU into PyPTO's JIT cache."""
     if dp not in (4, 8):
         raise ValueError(f"V4.1 precompile requires dp in (4, 8), got {dp}")
+    with draft_profile(num_speculative_tokens):
+        return _precompile(
+            platform=platform, dp=dp, max_num_batched_tokens=max_num_batched_tokens,
+            num_speculative_tokens=num_speculative_tokens, chip_runtime=chip_runtime,
+            lm_head_tp=lm_head_tp, lib_root=lib_root, skip_if_uncacheable=skip_if_uncacheable,
+        )
+
+
+def _precompile(*, platform, dp, max_num_batched_tokens, num_speculative_tokens, chip_runtime,
+                lm_head_tp, lib_root, skip_if_uncacheable):
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
     decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)

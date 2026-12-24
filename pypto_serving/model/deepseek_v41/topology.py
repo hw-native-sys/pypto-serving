@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .dspark_runtime import draft_width
+
 
 
 
@@ -91,10 +93,10 @@ class SegmentTopology:
 
     @classmethod
     def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
-        """Match the current lib's 16-request, four-row decode extent."""
+        """Match the current lib's 16-request decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
-        decode_tokens = 16 * 4
+        decode_tokens = 16 * (draft_width() + 1)
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
         return cls(

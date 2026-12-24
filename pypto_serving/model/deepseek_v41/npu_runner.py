@@ -45,9 +45,7 @@ from .task_args import (
 from .dspark_resources import (
     DSPARK_ENGRAM_HISTORY,
 )
-from .dspark_runtime import (
-    DSPARK_SPECULATIVE_TOKENS,
-)
+from .dspark_runtime import draft_width
 from .weight_loader import (
     DecodeWeightBank,
     DecodeWeightLayout,
@@ -469,6 +467,9 @@ def load_segment_modules(lib_root, topology):
         config = existing or importlib.import_module("config")
         if Path(config.__file__).resolve() != expected:
             raise RuntimeError("import resolved to a different lib checkout")
+        if (config.DECODE_BATCH, config.DECODE_SEQ, config.DSPARK_SPEC_TOKENS) != (
+                16, draft_width() + 1, draft_width()):
+            raise MissingCompositeInterface("V4.1 lib batch or DSpark K disagrees with the worker profile")
         # Lib siblings import `config`; package imports must use that same
         # object. Prefill and Decode freeze their own, different MoE extents.
         sys.modules["config"] = sys.modules[package + ".config"] = config
@@ -657,12 +658,12 @@ class V41ModelRunner:
 
     @property
     def supports_device_decode_embedding(self) -> bool:
-        return self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+        return self.runtime.num_speculative_tokens == draft_width()
 
     @property
     def supports_async_decode_prepare(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+            self.runtime.num_speculative_tokens == draft_width()
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_prepare", False))
         )
@@ -670,7 +671,7 @@ class V41ModelRunner:
     @property
     def supports_async_decode_reclaim(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
+            self.runtime.num_speculative_tokens == draft_width()
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_reclaim", False))
         )
@@ -1471,9 +1472,9 @@ class V41ModelRunner:
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
         if self.runtime.num_speculative_tokens == 0:
             return
-        if self.runtime.num_speculative_tokens != DSPARK_SPECULATIVE_TOKENS:
+        if self.runtime.num_speculative_tokens != draft_width():
             raise ValueError(
-                f"V4.1 DSpark requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}"
+                f"V4.1 DSpark requires num_speculative_tokens={draft_width()}"
             )
         if len(request_ids) != len(sampled_token_ids):
             raise ValueError("DSpark prefill finalization request and token counts must match")
@@ -1531,8 +1532,8 @@ class V41ModelRunner:
                 raise ValueError("decode must continue at the committed position and DP partition")
             min_anchor = owner.length + min_advance
             count = (
-                DSPARK_SPECULATIVE_TOKENS
-                if min_anchor + DSPARK_SPECULATIVE_TOKENS < ledger.max_seq_len
+                self.runtime.num_speculative_tokens
+                if min_anchor + self.runtime.num_speculative_tokens < ledger.max_seq_len
                 else 0
             )
             drafts = (0,) * count
@@ -1594,9 +1595,9 @@ class V41ModelRunner:
     def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
         """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
         with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
-            if self.runtime.num_speculative_tokens != DSPARK_SPECULATIVE_TOKENS:
+            if self.runtime.num_speculative_tokens != draft_width():
                 raise ValueError(
-                    f"V4.1 prepared decode requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}"
+                    f"V4.1 prepared decode requires num_speculative_tokens={draft_width()}"
                 )
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
@@ -1635,8 +1636,8 @@ class V41ModelRunner:
                     if upper_bound > owner.length:
                         predecessor_upper_bounds[key] = upper_bound
                     min_anchor = owner.length + ledger._in_flight_min_advance(key)
-                    count = (DSPARK_SPECULATIVE_TOKENS
-                             if min_anchor + DSPARK_SPECULATIVE_TOKENS < max_seq_len else 0)
+                    count = (self.runtime.num_speculative_tokens
+                             if min_anchor + self.runtime.num_speculative_tokens < max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
                     ends.append(min(max_seq_len, start + 1 + count))
             validated_pages = validate_page_tables(
@@ -1850,8 +1851,8 @@ class V41ModelRunner:
             planned_drafts = {}
             for key, _, start, _, _ in requests:
                 self._dspark_decode_owner(ledger, key)
-                count = (DSPARK_SPECULATIVE_TOKENS
-                         if start + DSPARK_SPECULATIVE_TOKENS < ledger.max_seq_len else 0)
+                count = (self.runtime.num_speculative_tokens
+                         if start + self.runtime.num_speculative_tokens < ledger.max_seq_len else 0)
                 planned_drafts[key] = (0,) * count
             validate_page_tables(
                 batch.block_ids_by_group, batch.cache_partitions,
@@ -1963,7 +1964,7 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
             continue
         target = statement.targets[0]
         if not isinstance(target, ast.Name) or target.id not in (
-                "DECODE_BATCH", "DSPARK_SPEC_TOKENS", "DECODE_SEQ", *_CACHE_GEOMETRY,
+                "DECODE_BATCH", "DSPARK_SUPPORTED_K", "DSPARK_SPEC_TOKENS", "DECODE_SEQ", *_CACHE_GEOMETRY,
                 "LOGICAL_BLOCK_SIZE"):
             continue
         if target.id in values:
@@ -1978,6 +1979,11 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
         if isinstance(value, ast.Constant):
             cache_values["LOGICAL_BLOCK_SIZE"] = value.value
     validate_lib_cache_abi(SimpleNamespace(**cache_values))
+    if draft_width() == 5:
+        supported = values.get("DSPARK_SUPPORTED_K")
+        if not isinstance(supported, ast.Tuple) or not any(
+                isinstance(item, ast.Constant) and item.value == 5 for item in supported.elts):
+            raise MissingCompositeInterface("V4.1 K=5 requires a pypto-lib revision supporting DSPARK_SUPPORTED_K")
     batch = values.get("DECODE_BATCH")
     spec = values.get("DSPARK_SPEC_TOKENS")
     rows = values.get("DECODE_SEQ")
