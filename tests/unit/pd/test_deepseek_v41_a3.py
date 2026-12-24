@@ -55,10 +55,11 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
 
 
 @pytest.mark.parametrize("tokens", [0, 5])
-def test_a3_pd_deployment(tokens):
+@pytest.mark.parametrize("provider", ["mooncake", "hccs"])
+def test_a3_pd_deployment(tokens, provider):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     engine = SimpleNamespace(runtime_config=SimpleNamespace(num_speculative_tokens=tokens))
-    config = SimpleNamespace(provider="mooncake")
+    config = SimpleNamespace(provider=provider)
     assert adapter.needs_prompt_history and adapter.partial_pages and not adapter.commit_received_state
     for role, expected in (("prefill", 0), ("decode", tokens)):
         count, kwargs = adapter.deployment(engine, config, role)

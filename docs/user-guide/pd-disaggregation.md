@@ -32,12 +32,35 @@ must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
 
+## Native HCCS on A3
+
+Set `"provider": "hccs"` in the shared `pd` configuration on the Router, P and D.
+Both model nodes need Linux with `pidfd_open`, matching PyPTO and Simpler builds
+that export Fabric V2 buffers, and devices in one SuperPoD. IPC-only allocations
+and cross-pod imports are rejected. Mooncake remains the default.
+
+Set `PYPTO_PD_HCCS_TLS_DIR` on each model node to a private directory containing
+`ca.pem`, `cert.pem` and `key.pem`. Use a dedicated CA and a separate node
+certificate valid for TLS 1.3 client and server authentication, with the exact
+configured host in its DNS or IP SAN. Open both control ports in both
+directions. The Router needs no keys. Keep HTTP endpoints on a trusted network.
+
+Before the first handoff on a control session, P verifies every legal rank pair
+with a 64-byte write into dedicated scratch. P data processes import D allocations
+on demand and reuse the mappings across requests. Each sender waits for its own
+ACL stream before confirming a write. Local DDR copies hold separate leases.
+D may restore its prefix while P writes the remaining pages. Decode waits for both.
+
+Drain requests, then stop Router, P and D. D retains its exports until P confirms
+unmapping, even on a broken control connection. A timeout does not prove completion.
+Do not retry an uncertain write through another provider.
+
 ## DeepSeek V4.1 Flash on A3
 
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
-Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Both PD nodes
-use TP4, DP4 and EP16 on 16 devices. Configure Mooncake and RoCE on both hosts
-as described above, using a shared PD configuration with one Prefill replica and
+Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). The example uses
+TP4, DP4 and EP16 on 16 devices per node. For TP1 Decode use `--tp 1 --dp 16`
+on D. Configure Mooncake or native HCCS on both hosts, using a shared PD configuration with one Prefill replica and
 one Decode replica. On each host, set `PD_ROLE` to its configured role and
 `PD_PORT` to the matching port.
 
@@ -58,8 +81,8 @@ Start the Router with the same PD configuration.
 Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
 and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
 C1A at 256-token alignment. On the final chunk, P also hands off the rolling
-window, recurrent state (`STATE_CAPACITY=8`), and first token directly from
-`exportable=True` native caches over Mooncake RDMA. Greedy requests read device
+window, recurrent state (`STATE_CAPACITY=8`), and draft KV for K5. The first token travels
+with the handoff metadata. Both providers share the same native cache layout. Greedy requests read device
 `sampled_ids` directly; stochastic requests fall back to host logits. D rebuilds the request's Engram history and continues
 decoding with 2-slot ping-pong pipelining. Use `--no-async-scheduling` on both
 nodes for a synchronous run.
@@ -355,7 +378,7 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
 
-HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `hccs` for native A3 Fabric, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
 chunked Prefill, assignment uses cache capacity, prefix reuse, and committed

@@ -87,6 +87,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
+        if not self.owners and self.settings.provider == "hccs" and self.settings.role == "decode":
+            from .hccs import FabricReceiver
+            self.owners = tuple(FabricReceiver(self.settings.boot, i) for i in range(self.model.ranks))
         self.owners = self.owners or tuple(
             TransferWorker(self.settings.boot, i, self.settings.hostname, self.settings.provider)
             for i in range(self.model.ranks))
@@ -113,6 +116,9 @@ class WorkerRuntime:
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
                             for name, tensor in tensors.items())
+            if self.settings.provider == "hccs":
+                from .hccs import probe_regions
+                regions += probe_regions(self.model.worker(), self.owners, self.settings.peer_capacity)
             if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
                     owner.call("prepare")
@@ -120,7 +126,7 @@ class WorkerRuntime:
                             topology=Topology.for_tp(self.model.ranks, self.model.tp))
             self.registry_digest = digest(registry)
         except BaseException:
-            if self.settings.provider == "fabric_v2":
+            if self.settings.provider in ("fabric_v2", "hccs"):
                 self._rollback_fabric_registry()
             raise
         # Region geometry is fixed for this boot; request page IDs are not cached here.
@@ -163,6 +169,9 @@ class WorkerRuntime:
         if len(self.peers) >= self.settings.peer_capacity:
             raise ValueError("peer registry capacity exhausted")
         names = set(self.model.regions())
+        if self.settings.provider == "hccs":
+            from .hccs import PROBE
+            names.add(PROBE)
         if ({(r.rank, r.name) for r in regions} != {(i, n) for i in range(topology.ranks) for n in names}
                 or len(regions) != len(names) * topology.ranks):
             raise ValueError("peer registry has missing or duplicate rank/region")
@@ -171,6 +180,21 @@ class WorkerRuntime:
         self.peers[peer] = regions
         self.peer_fingerprints[peer] = fingerprint
         self.peer_regions[peer] = {(r.rank, r.name): r for r in regions}
+
+    def _detach(self, key):
+        _, boot, registry = key
+        with self.lock:
+            if self.uncertain:
+                raise TransferError("cannot confirm Fabric drain", uncertain=True)
+            if boot not in self.peers:
+                return
+            if self.peer_fingerprints[boot] != registry:
+                raise TransferError("Fabric registry mismatch")
+            if any(plan.binding.decode[1] == boot for plan, _ in self.jobs.values()):
+                raise ValueError("peer still has active writes")
+            for owner in self.owners:
+                owner.call("detach", peer=boot)
+            del self.peers[boot], self.peer_fingerprints[boot], self.peer_regions[boot]
 
     def _lower(self, plan):
         if (plan.binding.prefill[1] != self.settings.boot
@@ -302,6 +326,8 @@ class WorkerRuntime:
                         raise ValueError("native write must be confirmed before releasing its permit")
                     self.gate.release(key)
                 result = None
+            elif operation == "detach" and self.settings.provider == "hccs":
+                result = self._detach(value)
             elif operation == "submit":
                 with span(logger, "pd.worker.decode_plan", log=False, thread_cpu=True):
                     plan = decode(value, Plan)
@@ -458,9 +484,9 @@ class Progress:
     async def call(self, operation, payload):
         if self.closed or (not self.accepting and operation != "poll"):
             raise TransferError("transfer observer is closing", uncertain=False)
-        if operation != "poll" and self.calls >= self.capacity:
+        counted = operation not in ("poll", "release_write", "detach")
+        if counted and self.calls >= self.capacity:
             raise TransferError("transfer command capacity exceeded", uncertain=False)
-        counted = operation != "poll"
         self.calls += counted
         self.sequence += 1
         sequence = self.sequence

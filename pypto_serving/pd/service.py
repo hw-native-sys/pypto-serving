@@ -98,13 +98,17 @@ class Service:
         self.listener = None
         self.connections = set()
         self.preflight = None
+        self.fabric = None
+        if getattr(config, "provider", None) == "hccs":
+            from .hccs_control import FabricPeers
+            self.fabric = FabricPeers(self)
 
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
                   encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("submit", "source_state", "reserve_write", "release_write")
+            independent = operation in ("detach", "submit", "source_state", "reserve_write", "release_write")
             response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
@@ -128,7 +132,9 @@ class Service:
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
             self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
-            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
+        if self.role == "decode" or self.fabric:
+            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port,
+                                                       ssl=self.fabric.server if self.fabric else None)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
 
@@ -332,12 +338,21 @@ class Service:
         raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
     async def connect(self, node):
+        if self.fabric:
+            async with self.fabric.lock:
+                if self.closing:
+                    raise NodeUnavailable("Prefill is stopping")
+                return await self._connect(node)
+        return await self._connect(node)
+
+    async def _connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
 
         async def exchange():
             nonlocal writer
-            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port)
+            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port,
+                                                           ssl=self.fabric.client if self.fabric else None)
             await send(writer, dict(node=self.node, registry=self.registry))
             return reader, await receive(reader)
 
@@ -348,7 +363,10 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
-            await self.worker("install", hello["registry"])
+            if self.fabric:
+                await self.fabric.install(peer, hello["registry"], writer)
+            else:
+                await self.worker("install", hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
@@ -362,19 +380,32 @@ class Service:
         tasks = set()
         write_lock = asyncio.Lock()
         slots = asyncio.Semaphore(self.config.capacity * 2)
+        connected = False
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
-            self.config.endpoint("prefill", peer.node_id)
             if not peer.compatible(self.node):
-                raise ValueError("incompatible Prefill peer")
+                raise ValueError("incompatible PD peer")
+            if self.fabric:
+                self.fabric.authenticate(peer, writer)
+                if "detach" in hello:
+                    await self.fabric.detach(peer, hello["detach"])
+                    await send(writer, dict(detached=self.node.key))
+                    return
+            if self.role != "decode" or self.closing:
+                raise NodeUnavailable("Decode is not accepting handoffs")
+            self.config.endpoint("prefill", peer.node_id)
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
                 await self.worker("install", hello["registry"])
-            await send(writer, dict(node=self.node, registry=self.registry))
+            if self.fabric:
+                await self.fabric.lend(peer, reader, writer)
+            else:
+                await send(writer, dict(node=self.node, registry=self.registry))
+            connected = True
             async def dispatch(message):
                 try:
                     async with slots:
@@ -405,11 +436,13 @@ class Service:
             await asyncio.gather(*tasks, return_exceptions=True)
             # A connection close cannot prove that a remote native write stopped.
             for entry in tuple(self.requests.values()):
-                if 'peer' in locals() and entry.binding.prefill == peer.key and not entry.source_done.is_set():
+                if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
                     self.fail(entry, TransferError("peer control lost", uncertain=True))
             writer.close()
-            await writer.wait_closed()
-            self.connections.discard(writer)
+            try:
+                await writer.wait_closed()
+            finally:
+                self.connections.discard(writer)
 
     async def control(self, peer, geometry, operation, payload):
         binding = decode(payload["binding"], Binding)
@@ -1002,14 +1035,17 @@ class Service:
                                        self.config.handoff_timeout)
         if self.requests or self.pins.active or self.gated:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
+        if self.fabric:
+            await self.fabric.close()
         if self.role == "prefill":
-            await self.worker("release")
+            if not self.fabric:
+                await self.worker("release")
             # Session close tells D that every sender owner is unregistered.
             await self.peers.close()
         else:
-            if self.connections:
+            if self.connections and not self.fabric:
                 raise RuntimeError("stop Prefill senders before Decode receivers")
             await self.worker("release")
-            if self.listener is not None:
-                self.listener.close()
-                await self.listener.wait_closed()
+        if self.listener is not None:
+            self.listener.close()
+            await self.listener.wait_closed()

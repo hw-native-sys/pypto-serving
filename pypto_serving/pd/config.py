@@ -17,6 +17,7 @@ import uuid
 
 PROVIDERS = {
     "mooncake": ("pypto_serving.pd.transfer", "Mooncake"),
+    "hccs": ("pypto_serving.pd.hccs", "HCCS"),
     "fabric_v2": ("pypto_serving.pd.a5_fabric", "FabricOwner"),
 }
 DEFAULT_CAPACITY = 256

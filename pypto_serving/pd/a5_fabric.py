@@ -16,18 +16,8 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
+from .fabric import CopyRange, acl_function, check_acl, copy_ranges
 from .transfer import TransferError
-
-def acl_function(lib, name, *argtypes):
-    function = getattr(lib, name)
-    function.argtypes = argtypes
-    function.restype = ct.c_int
-    return function
-
-
-def check_acl(status, operation, *, uncertain=False):
-    if status:
-        raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
 
 
 def device_pid(acl):
@@ -39,10 +29,6 @@ def device_pid(acl):
 
 def _build_dir():
     return Path(os.environ["PYPTO_A5_PD_FABRIC_BUILD"]).resolve()
-
-
-class CopyRange(ct.Structure):
-    _fields_ = [("source", ct.c_size_t), ("destination", ct.c_size_t), ("length", ct.c_size_t)]
 
 
 class NativeFabric:
@@ -140,14 +126,6 @@ class FabricOwner:
             self.pids = allowed
 
 
-def _range(region, offset, length):
-    base = region.handle["offset"]
-    if (type(base) is not int or min(base, offset) < 0 or length <= 0
-            or offset + length > region.extent or (base | offset | length) % 32):
-        raise ValueError("Fabric copy outside aligned registered range")
-    return region.handle["fabric"], base + offset, length
-
-
 class FabricStore:
     def __init__(self, rank, device):
         self.rank, self.device = rank, device
@@ -187,19 +165,12 @@ class FabricStore:
         return address + offset
 
     def write(self, peer, copies):
-        segments = []
         targets = self.target_maps
         started = perf_counter()
         try:
-            for copy in copies:
-                if copy.source_rank != self.rank:
-                    raise ValueError("Fabric source rank differs from data process")
-                src = _range(self.regions[copy.component], copy.source_offset, copy.length)
-                dst = _range(self.remote[peer, copy.destination_rank, copy.component],
-                             copy.destination_offset, copy.length)
-                segments.append(CopyRange(self._address(self.local, *src), self._address(targets, *dst),
-                                          copy.length))
-            ranges = (CopyRange * len(segments))(*segments)
+            ranges = copy_ranges(self.rank, self.regions, self.remote, peer, copies,
+                                 lambda *args: self._address(self.local, *args),
+                                 lambda *args: self._address(targets, *args))
         except Exception:
             self.native.close(targets)
             raise
@@ -214,7 +185,7 @@ class FabricStore:
         completed = perf_counter()
         self.native.close(targets)
         return dict(native_ms=(completed - mapped) * 1000, map_ms=(mapped - started) * 1000,
-                    unmap_ms=(perf_counter() - completed) * 1000, ranges=len(segments),
+                    unmap_ms=(perf_counter() - completed) * 1000, ranges=len(ranges),
                     executor_pid=os.getpid(), executor_device=self.device)
 
     def release(self):
