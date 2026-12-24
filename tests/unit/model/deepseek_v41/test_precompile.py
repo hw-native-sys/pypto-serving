@@ -336,3 +336,50 @@ def test_load_prepacked_bank_rejects_legacy_v2_sidecar(tmp_path):
         layers=1, kv_sources=1, index_sources=1, c2a_sources=1, world=4, native_moe=True,
     )
     assert load_prepacked_bank(tmp_path, layout, (), path=sidecar) is None
+
+
+def test_allocate_rejects_bindings_for_another_width(monkeypatch, v41_lib):
+    from pypto_serving.model.deepseek_v41 import npu_runner
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile, draft_width
+
+    (v41_lib / "config.json").write_text("{}")
+    monkeypatch.setattr(npu_runner, "_lib_root", lambda: v41_lib)
+    monkeypatch.setattr(npu_runner, "plan_layers", lambda raw: ())
+    monkeypatch.setattr(npu_runner, "build_cache_groups", lambda *args, **kwargs: ())
+
+    bindings = npu_runner.make_production_bindings(v41_lib, 512, dp_size=4)
+    runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=512, kv_cache_groups=())
+    with pytest.raises(ValueError, match="decode capacity"):
+        bindings.allocate(None, range(4), runtime, None)
+    assert draft_width() == 3
+
+    # Direct runner users may leave the binding profile before allocation.
+    with draft_profile(5):
+        bindings = npu_runner.make_production_bindings(v41_lib, 512, dp_size=4)
+
+    def check_worker_profile(platform):
+        assert draft_width() == 5
+        raise RuntimeError("stop before device setup")
+
+    monkeypatch.setattr(npu_runner, "_check_runtime_binaries", check_worker_profile)
+    plan = SimpleNamespace(weights=SimpleNamespace(model_dir=v41_lib), layers=())
+    with pytest.raises(RuntimeError, match="stop before device setup"):
+        bindings.allocate(plan, range(4), runtime, SimpleNamespace(platform="a5"))
+    assert draft_width() == 3
+
+
+def test_load_rejects_inconsistent_lib_capacity(monkeypatch, v41_lib):
+    import sys
+
+    from pypto_serving.model.deepseek_v41 import npu_runner
+
+    config = SimpleNamespace(
+        __file__=v41_lib / "models/deepseek_v4_1_flash/config.py",
+        DECODE_BATCH=16, DECODE_SEQ=4, DSPARK_SPEC_TOKENS=3, DECODE_MAX_TOKENS=96,
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "config", config)
+    monkeypatch.setitem(sys.modules, "models.deepseek_v4_1_flash.config", config)
+    topology = npu_runner.SegmentTopology.for_decode(dp=4)
+    with pytest.raises(npu_runner.MissingCompositeInterface, match="DECODE_MAX_TOKENS"):
+        npu_runner.load_segment_modules(v41_lib, topology)

@@ -84,7 +84,9 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
     ext.transfer.worker_ready = Mock()
     ext.transfer.owners = (Mock(retained={}),)
     bindings = Mock(cache_groups=geometry(1)[0])
-    bindings.segment_topology.dp = 4
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    bindings.segment_topology = SegmentTopology(dp=4, local_capacity=64)
     executor = DeepSeekV41PyptoExecutor(device_ids=range(4), bindings=bindings, cache_offload_factory=offload,
                                         runner_extension_factory=Mock(return_value=ext))
     model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})

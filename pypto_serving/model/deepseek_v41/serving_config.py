@@ -81,6 +81,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
     if bindings.segment_topology is None:
         raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
+    bindings.segment_topology.validate_decode_width(runtime.num_speculative_tokens)
     groups = tuple(bindings.cache_groups)
     if not groups or any(not isinstance(group, KVCacheGroupSpec) for group in groups):
         raise MissingCompositeInterface("V4.1 bindings must provide concrete grouped cache specifications")

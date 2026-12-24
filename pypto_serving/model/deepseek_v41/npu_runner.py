@@ -45,7 +45,7 @@ from .task_args import (
 from .dspark_resources import (
     DSPARK_ENGRAM_HISTORY,
 )
-from .dspark_runtime import draft_width
+from .dspark_runtime import draft_profile, draft_width, resolve_draft_width
 from .weight_loader import (
     DecodeWeightBank,
     DecodeWeightLayout,
@@ -467,9 +467,14 @@ def load_segment_modules(lib_root, topology):
         config = existing or importlib.import_module("config")
         if Path(config.__file__).resolve() != expected:
             raise RuntimeError("import resolved to a different lib checkout")
-        if (config.DECODE_BATCH, config.DECODE_SEQ, config.DSPARK_SPEC_TOKENS) != (
-                16, draft_width() + 1, draft_width()):
+        width = draft_width()
+        if (config.DECODE_BATCH, config.DECODE_SEQ, config.DSPARK_SPEC_TOKENS) != (16, width + 1, width):
             raise MissingCompositeInterface("V4.1 lib batch or DSpark K disagrees with the worker profile")
+        if topology.capacity != config.DECODE_MAX_TOKENS:
+            raise MissingCompositeInterface(
+                f"V4.1 decode capacity {topology.capacity} disagrees with lib "
+                f"DECODE_MAX_TOKENS={config.DECODE_MAX_TOKENS}"
+            )
         # Lib siblings import `config`; package imports must use that same
         # object. Prefill and Decode freeze their own, different MoE extents.
         sys.modules["config"] = sys.modules[package + ".config"] = config
@@ -612,6 +617,7 @@ class V41ModelRunner:
         else:
             self.cache_groups = None
         self.runtime = runtime
+        self._draft_tokens = resolve_draft_width(runtime.num_speculative_tokens)
         self.build_options = build_options
         self.resources = None
         self.num_pages = None
@@ -644,6 +650,9 @@ class V41ModelRunner:
             self.resources = resources
             if resources is None or type(pages) is not int or pages <= 0:
                 raise ValueError("composite allocator must return resources and a positive page capacity")
+            host = getattr(resources, "dspark_host_resources", None)
+            if host is not None and host.layout.draft_tokens != self._draft_tokens:
+                raise ValueError("V4.1 DSpark host layout disagrees with the runner draft width")
             self.num_pages = pages
         except Exception:
             self.failed = True
@@ -658,12 +667,12 @@ class V41ModelRunner:
 
     @property
     def supports_device_decode_embedding(self) -> bool:
-        return self.runtime.num_speculative_tokens == draft_width()
+        return self.runtime.num_speculative_tokens == self._draft_tokens
 
     @property
     def supports_async_decode_prepare(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == draft_width()
+            self.runtime.num_speculative_tokens == self._draft_tokens
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_prepare", False))
         )
@@ -671,7 +680,7 @@ class V41ModelRunner:
     @property
     def supports_async_decode_reclaim(self) -> bool:
         return (
-            self.runtime.num_speculative_tokens == draft_width()
+            self.runtime.num_speculative_tokens == self._draft_tokens
             and self.resources is not None
             and bool(getattr(self.resources, "supports_async_dspark_reclaim", False))
         )
@@ -1472,9 +1481,9 @@ class V41ModelRunner:
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
         if self.runtime.num_speculative_tokens == 0:
             return
-        if self.runtime.num_speculative_tokens != draft_width():
+        if self.runtime.num_speculative_tokens != self._draft_tokens:
             raise ValueError(
-                f"V4.1 DSpark requires num_speculative_tokens={draft_width()}"
+                f"V4.1 DSpark requires num_speculative_tokens={self._draft_tokens}"
             )
         if len(request_ids) != len(sampled_token_ids):
             raise ValueError("DSpark prefill finalization request and token counts must match")
@@ -1595,9 +1604,9 @@ class V41ModelRunner:
     def prepare_decode(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedDecode:
         """Prepare one V4.1 DSpark decode step into a ping-pong Host buffer slot."""
         with profile_span("v41.V41ModelRunner.prepare_decode", cat="v41.host", level="verbose"):
-            if self.runtime.num_speculative_tokens != draft_width():
+            if self.runtime.num_speculative_tokens != self._draft_tokens:
                 raise ValueError(
-                    f"V4.1 prepared decode requires num_speculative_tokens={draft_width()}"
+                    f"V4.1 prepared decode requires num_speculative_tokens={self._draft_tokens}"
                 )
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
@@ -2146,6 +2155,11 @@ def make_production_bindings(
     topology = selected_decode_topology(root, dp_size=dp_size, lm_head_tp=lm_head_tp)
 
     def allocate(plan, device_ids, runtime, options):
+        with draft_profile(runtime.num_speculative_tokens):
+            topology.validate_decode_width(runtime.num_speculative_tokens)
+            return _allocate(plan, device_ids, runtime, options)
+
+    def _allocate(plan, device_ids, runtime, options):
         from pypto_serving.model.common.compiler.compiler import KernelCompiler
         from pypto_serving.model.common.executor.utils import build_pypto_run_config
 
@@ -2301,6 +2315,7 @@ def make_production_bindings(
                 dp_size=topology.dp, max_seq_len=max_seq_len,
                 vocab_size=plan.weights.config.vocab_size,
                 engram_history=engram_history,
+                draft_tokens=runtime.num_speculative_tokens,
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
             # uses the same contiguous [cos | sin] table as the target.

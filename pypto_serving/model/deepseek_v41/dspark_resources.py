@@ -25,6 +25,7 @@ import torch
 from .dspark_runtime import (
     DSPARK_ROWS_PER_REQUEST,
     DSPARK_SPECULATIVE_TOKENS,
+    SUPPORTED_DRAFT_WIDTHS,
     DSparkDecodeDispatch,
     DSparkLoweredInputs,
     draft_width,
@@ -33,8 +34,6 @@ from .topology import SAMPLING_EPS
 
 
 DSPARK_MAX_BATCH_PER_DP = 16
-DSPARK_PADDED_ROWS = 64
-DSPARK_TARGET_ROWS = DSPARK_MAX_BATCH_PER_DP * DSPARK_ROWS_PER_REQUEST
 DSPARK_MAIN_HIDDEN_SIZE = 15360
 DSPARK_HIDDEN_SIZE = 5120
 DSPARK_HC_MULT = 4
@@ -49,7 +48,12 @@ DSPARK_SAMPLED_STRIDE = 8
 DSPARK_ENGRAM_HISTORY = 3
 DSPARK_COMPACT_TOPK = 1024
 DSPARK_COMPACT_POOL_SLOTS = 65
+
+# Public K=3 compatibility defaults. Active graph dimensions live on DSparkResourceLayout.
+DSPARK_PADDED_ROWS = 64
+DSPARK_TARGET_ROWS = DSPARK_MAX_BATCH_PER_DP * DSPARK_ROWS_PER_REQUEST
 DSPARK_COMPACT_POOL_ROWS = DSPARK_COMPACT_POOL_SLOTS * DSPARK_SPECULATIVE_TOKENS
+
 _REJECTION_STATE_META_WIDTH = 16
 
 _STATE_VALID = 0
@@ -124,9 +128,11 @@ class DSparkResourceLayout:
     main_hidden_size: int = DSPARK_MAIN_HIDDEN_SIZE
     vocab_size: int = 0
     engram_history: int = DSPARK_ENGRAM_HISTORY
-    draft_tokens: int = field(default_factory=draft_width, init=False)
+    draft_tokens: int = field(default_factory=draft_width)
 
     def __post_init__(self) -> None:
+        if type(self.draft_tokens) is not int or self.draft_tokens not in SUPPORTED_DRAFT_WIDTHS:
+            raise ValueError("DSpark draft_tokens must be an integer from 1 to 7")
         if self.dp_size not in (4, 8):
             raise ValueError("V4.1 DSpark resources require DP/EP size 4 or 8")
         if type(self.max_seq_len) is not int or self.max_seq_len <= 0:

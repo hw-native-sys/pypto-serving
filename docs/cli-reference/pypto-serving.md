@@ -142,7 +142,9 @@ works with a legacy K=3 library. For other widths, set `PYPTO_LIB_ROOT` to
 a pypto-lib checkout that lists the selected K in `DSPARK_SUPPORTED_K`.
 
 Use the same K for CPU precompilation (`--num-speculative-tokens` on the
-V4.1 precompile command), prefill and decode. Each worker sets
+V4.1 precompile command), prefill and decode. Configure K on both PD
+workers. The cache handoff checks layout compatibility and cannot
+distinguish different nonzero K values. Each worker sets
 `PYPTO_V41_DSPARK_K` before importing the model. If supplied,
 `PYPTO_V41_DECODE_SEQ` must equal K + 1. Empty environment values are
 ignored. Conflicting settings raise an error. Restart workers and use

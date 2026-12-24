@@ -49,19 +49,27 @@ def draft_width() -> int:
     return _WIDTH_VALUES[width] if width else DSPARK_SPECULATIVE_TOKENS
 
 
-def select_draft_width(tokens: int) -> None:
-    """Select one ABI before importing the lib model or constructing resource layouts."""
+def resolve_draft_width(tokens: int) -> int:
+    """Target-only decoding uses the legacy graph shape with speculation disabled."""
     if type(tokens) is not int or tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
         raise ValueError("V4.1 requires target-only decoding or DSpark K from 1 to 7")
-    tokens = tokens or DSPARK_SPECULATIVE_TOKENS
-    if (os.environ.get(_WIDTH_ENV) or os.environ.get(_SEQ_ENV)) and draft_width() != tokens:
-        raise ValueError(f"DSpark environment disagrees with num_speculative_tokens={tokens}. Use a fresh worker.")
-    os.environ[_WIDTH_ENV] = str(tokens)
+    return tokens or DSPARK_SPECULATIVE_TOKENS
+
+
+def select_draft_width(tokens: int) -> None:
+    """Select one ABI before importing the lib model or constructing resource layouts."""
+    width = resolve_draft_width(tokens)
+    if (os.environ.get(_WIDTH_ENV) or os.environ.get(_SEQ_ENV)) and draft_width() != width:
+        raise ValueError(
+            f"DSpark environment disagrees with num_speculative_tokens={tokens} "
+            f"(requires K={width}). Use a fresh worker."
+        )
+    os.environ[_WIDTH_ENV] = str(width)
 
 
 @contextmanager
 def draft_profile(tokens: int):
-    """Limit parent-process configuration to the binding or compilation call."""
+    """Scope the import-time graph profile to setup, including failed registrations."""
     previous = os.environ.get(_WIDTH_ENV)
     select_draft_width(tokens)
     try:

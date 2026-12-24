@@ -40,7 +40,7 @@ from .npu_runner import (
     load_composite_bindings,
 )
 from .task_args import build_cache_groups, validate_cache_groups
-from .dspark_runtime import DSparkLoweringProvider, select_draft_width
+from .dspark_runtime import DSparkLoweringProvider, draft_profile
 from .weight_loader import RankPlacement, V41ExecutionPlan, V41WeightLoader, plan_layers
 
 
@@ -193,7 +193,11 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
                          (record.runtime.max_batch_size + dp_size - 1) // dp_size)
         if request_slots * dp_size < record.runtime.max_batch_size:
             raise ValueError("V4.1 cache request slots cannot cover max_batch_size")
-        select_draft_width(getattr(record.runtime, "num_speculative_tokens", 0))
+        tokens = getattr(record.runtime, "num_speculative_tokens", 0)
+        with draft_profile(tokens):
+            return self._register_model(model_id, record, dp_size, request_slots, tokens)
+
+    def _register_model(self, model_id, record, dp_size, request_slots, tokens):
         bindings = self.bindings or load_composite_bindings(
             record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
             tokenizer=record.tokenizer, dp_size=dp_size,
@@ -207,6 +211,9 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         rank_count = len(self.device_ids)
         if rank_count not in (4, 8):
             raise ValueError("V4.1 DSpark serving requires 4 or 8 devices")
+        if bindings.segment_topology is None:
+            raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
+        bindings.segment_topology.validate_decode_width(tokens)
         if bindings.segment_topology.dp != rank_count:
             raise ValueError(
                 "V4.1 DSpark topology mismatch: set PYPTO_DSV41_DP_SIZE "

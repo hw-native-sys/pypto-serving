@@ -358,27 +358,19 @@ def _make_fake_v41_runner_and_executor(dp_size: int = 4, max_seq_len: int = 512,
     )
     bindings = SimpleNamespace(
         cache_groups=groups,
+        require=lambda _placement: None,
         wait=lambda _r: None,
         close=lambda _r: None,
         reset_request=lambda r, k, _o: None,
     )
-    runner = object.__new__(V41ModelRunner)
-    runner.plan = SimpleNamespace(placement=SimpleNamespace(dp_size=dp_size, ep_size=dp_size, tp_size=1))
-    runner.bindings = bindings
-    runner.runtime = runtime
+    plan = SimpleNamespace(placement=SimpleNamespace(dp_size=dp_size, ep_size=dp_size, tp_size=1), layers=())
+    runner = V41ModelRunner(plan, bindings, device_ids=range(dp_size), runtime=runtime)
     runner.resources = res
     runner.num_pages = 16
-    runner.closed = False
-    runner.failed = False
     runner.ledger = RequestLedger(
         max_requests=4, max_seq_len=max_seq_len, partitions=dp_size, sliding_groups=("window",),
     )
     res.ledger = runner.ledger
-    runner._lock = threading.RLock()
-    runner._decode_cond = threading.Condition(runner._lock)
-    runner._in_flight_decodes = 0
-    runner._in_flight_decode_slots = set()
-    runner._plans = None
 
     executor = DeepSeekV41PyptoExecutor(device_ids=tuple(range(dp_size)))
     executor.runners["v41"] = runner
@@ -507,7 +499,8 @@ class _StubV41ZosExecutor:
     supports_async_decode_prepare = True
     supports_async_decode_reclaim = True
 
-    def __init__(self):
+    def __init__(self, k: int):
+        self.k = k
         self.lookup_calls = 0
         self.prepared_slots: list[int] = []
         self.dispatched: list[int] = []
@@ -556,7 +549,7 @@ class _StubV41ZosExecutor:
             hidden_states=None,
             logits=None,
             accepted_token_ids=[[2] if pending.step_id == 2 else [11, 12] for _ in pending.request_ids],
-            num_draft_tokens=[5 for _ in pending.request_ids],
+            num_draft_tokens=[self.k for _ in pending.request_ids],
         )
 
     def run_prepared_decode(self, model, batch, prepared) -> DecodeResult:
@@ -590,7 +583,7 @@ def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown(monkeypatch, k):
         lm_head=torch.empty((0, 16), dtype=torch.bfloat16),
         extra={"family": "deepseek_v41"},
     )
-    stub_exec = _StubV41ZosExecutor()
+    stub_exec = _StubV41ZosExecutor(k)
     gate1 = threading.Event()
     stub_exec.step_gate[1] = gate1
     stub_exec.fail_on_step = 3
@@ -627,7 +620,7 @@ def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown(monkeypatch, k):
     cmd2 = StepCommand(
         new_requests=[],
         prefill_requests=[],
-        decode_requests=[DecodeRequest("r1", last_token=-1, seq_len=10, block_ids=[0],
+        decode_requests=[DecodeRequest("r1", last_token=-1, seq_len=4 + k + 1, block_ids=[0],
                                        block_ids_by_group=pages, cache_partition=0)],
         finished_request_ids=[],
         step_id=2,
@@ -648,6 +641,7 @@ def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown(monkeypatch, k):
     r2 = decode_result(worker.output_queue.get(timeout=5.0))
     assert r1.error is None and r1.new_tokens == {"r1": [11, 12]}
     assert r2.error is None and r2.new_tokens == {"r1": [2]}  # EOS token
+    assert r1.num_draft_tokens == r2.num_draft_tokens == {"r1": k}
     assert stub_exec.lookup_calls == 0
 
     # Step 3: release finished "r1" (EOS/preemption) and decode "r2" which injects a device error.
@@ -2070,19 +2064,27 @@ def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
         assert layout.decode_shapes["position_ids"] == (4, 16 * rows)
         assert SegmentTopology.for_decode(dp=4).local_capacity == 16 * rows
         runner, model, worker = _make_zos_runner(k=k)
-        pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
-        for slot, count in enumerate((min(2, k), rows)):
-            start = runner.ledger.owners["a"].length
-            batch = _make_decode_batch("a", seq_len=start + 1, pages=pages)
-            tokens = list(range(10, 10 + count))
-            worker.next_outputs.append((0, 0, rows, tokens, tokens[-1]))
-            prepared = runner.prepare_decode(model, batch, buffer_slot=slot)
-            assert len(prepared.planned_drafts["a"]) == k
-            pending = runner.dispatch_prepared_decode(model, batch, prepared)
-            worker.events[slot].set()
-            result = runner.reclaim_prepared_decode(pending)
-            assert result.accepted_token_ids == [tokens]
-            assert runner.ledger.owners["a"].length == start + count
+
+    # The worker may no longer have the setup profile when decoding starts.
+    assert runner.supports_device_decode_embedding
+    assert runner.supports_async_decode_prepare
+    assert runner.supports_async_decode_reclaim
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+    for slot, count in enumerate((min(2, k), rows)):
+        start = runner.ledger.owners["a"].length
+        batch = _make_decode_batch("a", seq_len=start + 1, pages=pages)
+        tokens = list(range(10, 10 + count))
+        worker.next_outputs.append((0, 0, rows, tokens, tokens[-1]))
+        prepared = runner.prepare_decode(model, batch, buffer_slot=slot)
+        workspace = runner.resources.dspark_host_resources.decode_slot(slot).workspace
+        assert workspace["attention_num_tokens"][0].item() == rows
+        assert workspace["moe_num_tokens"][0].item() == rows
+        assert len(prepared.planned_drafts["a"]) == k
+        pending = runner.dispatch_prepared_decode(model, batch, prepared)
+        worker.events[slot].set()
+        result = runner.reclaim_prepared_decode(pending)
+        assert result.accepted_token_ids == [tokens]
+        assert runner.ledger.owners["a"].length == start + count
 
 
 @pytest.mark.parametrize("k", range(8))
@@ -2142,3 +2144,46 @@ def test_dspark_rejects_invalid_decode_seq(monkeypatch, value):
     monkeypatch.setenv("PYPTO_V41_DECODE_SEQ", value)
     with pytest.raises(ValueError, match="must be an integer from 2 to 8"):
         draft_width()
+
+
+@pytest.mark.parametrize("k", [0, 8, -1, True, 1.0, "5"])
+def test_dspark_layout_rejects_invalid_width(k):
+    with pytest.raises(ValueError, match="draft_tokens"):
+        DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=128, draft_tokens=k)
+
+
+def test_target_only_conflict_reports_requested_tokens(monkeypatch):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import select_draft_width
+
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", "5")
+    with pytest.raises(ValueError, match="num_speculative_tokens=0.*K=3"):
+        select_draft_width(0)
+
+
+def test_registration_rejects_stale_topology_without_leaking_width(monkeypatch):
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    groups = _make_cache_groups(dp_size=4, max_seq_len=512, request_slots=4)
+    bindings = SimpleNamespace(cache_groups=groups, segment_topology=SegmentTopology.for_decode(dp=4))
+    executor = DeepSeekV41PyptoExecutor(device_ids=range(4), bindings=bindings)
+    runtime = SimpleNamespace(kv_cache_groups=groups, max_batch_size=4, num_speculative_tokens=5)
+    with pytest.raises(ValueError, match="decode capacity"):
+        executor.register_model("m", SimpleNamespace(runtime=runtime))
+    assert "PYPTO_V41_DSPARK_K" not in os.environ
+
+
+def test_preflight_rejects_mismatched_host_layout():
+    layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=128, draft_tokens=3)
+    resources = SimpleNamespace(dspark_host_resources=SimpleNamespace(layout=layout))
+    closed = []
+    bindings = SimpleNamespace(require=lambda placement: None, allocate=lambda *args: (resources, 16),
+                               close=closed.append)
+    plan = SimpleNamespace(placement=SimpleNamespace(ep_size=4), layers=())
+    runtime = RuntimeConfig(chip_runtime="host_build_graph", num_speculative_tokens=5)
+    runner = V41ModelRunner(plan, bindings, device_ids=range(4), runtime=runtime)
+    with pytest.raises(ValueError, match="host layout"):
+        runner.preflight()
+    assert closed == [resources]

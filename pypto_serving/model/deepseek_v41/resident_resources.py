@@ -36,7 +36,6 @@ from .dspark_resources import (
 )
 from .dspark_runtime import (
     DECODE_STAGE_ORDER,
-    draft_width,
     DSparkLoweredInputs,
     DSparkLoweringProvider,
 )
@@ -1644,7 +1643,7 @@ class V41ResidentResources:
         self, resources, batch, *, buffer_slot: int = 0, async_mode: bool = False,
         owner_states=None, max_seq_len: int | None = None,
     ):
-        draft_tokens = draft_width()
+        draft_tokens = resources.layout.draft_tokens
         rows_per_request = draft_tokens + 1
         with profile_span('v41.V41ResidentResources._stage_dspark_decode', cat='v41.host', level='verbose'):
             request_ids = tuple(batch.request_ids)
@@ -2324,7 +2323,6 @@ class V41ResidentResources:
         validate_counts=None,
     ) -> DecodeResult:
         """Read compact Host outputs directly from ``buffer_slot`` and commit DSpark state."""
-        rows_per_request = draft_width() + 1
         with profile_span("v41.V41ResidentResources.consume_dspark_decode_outputs", cat="v41.host", level="verbose"):
             if not self.dspark_programs:
                 raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
@@ -2337,9 +2335,10 @@ class V41ResidentResources:
             widths_tensor = workspace["active_widths"]
             owners = self.ledger.owners
             max_seq_len = self.ledger.max_seq_len
+            rows_per_request = self.dspark_host_resources.layout.draft_tokens + 1
             vocab_size = self.dspark_host_resources.layout.vocab_size
             fast_outputs = self._dspark_fast_host_lists(
-                counts_tensor, widths_tensor, sampled_tensor, accepted_tensor
+                counts_tensor, widths_tensor, sampled_tensor, accepted_tensor, rows_per_request
             )
             accepted, counts, sampled, proposed_counts, raw_updates = [], [], [], [], []
             for request_id, rank, row in zip(request_ids, ranks, rows, strict=True):
@@ -2503,6 +2502,7 @@ class V41ResidentResources:
         widths_tensor,
         sampled_tensor,
         accepted_tensor,
+        rows_per_request,
     ):
         """Materialize standard CPU DSpark output tensors to nested lists in one shot."""
         tensors = (counts_tensor, widths_tensor, sampled_tensor, accepted_tensor)
@@ -2513,7 +2513,7 @@ class V41ResidentResources:
             or widths_tensor.ndim != 2
             or sampled_tensor.ndim != 2
             or accepted_tensor.ndim != 3
-            or accepted_tensor.shape[2] < draft_width() + 1
+            or accepted_tensor.shape[2] < rows_per_request
         ):
             return None
         return (
@@ -2585,7 +2585,10 @@ class V41ResidentResources:
         return tuple(ranks), rows
 
     def run_dspark_decode(self, request_ids, lowered):
-        rows_per_request = draft_width() + 1
+        rows_per_request = (
+            self.dspark_host_resources.layout.draft_tokens + 1
+            if self.dspark_host_resources is not None else self._topology.capacity // DSPARK_MAX_BATCH_PER_DP
+        )
         if not self.dspark_programs:
             raise MissingCompositeInterface("V4.1 DSpark programs were not registered")
         if lowered is None:

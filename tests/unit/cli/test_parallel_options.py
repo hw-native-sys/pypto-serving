@@ -116,7 +116,9 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     alias = tmp_path / "served-alias"
     alias.symlink_to(model, target_is_directory=True)
     group = KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16), 8, num_partitions=4)
-    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology.for_decode(dp=4))
+    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology(
+        dp=4, lm_head_tp=head_tp, local_capacity=16 * ((tokens or 3) + 1),
+    ))
     load = Mock(return_value=bindings)
     monkeypatch.setattr(npu_runner, "load_composite_bindings", load)
 
@@ -136,6 +138,10 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
     assert config.long_prefill_token_threshold == budget
     assert config.async_scheduling is (tokens > 0)
+    if tokens == 5:
+        bindings.segment_topology = npu_runner.SegmentTopology.for_decode(dp=4)
+        with pytest.raises(ValueError, match="decode capacity"):
+            cli.build_serving_engine_config(args)
 
 
 @pytest.mark.parametrize("k", [None, False, True, -1, 0, 8, 1.0, "3"])
