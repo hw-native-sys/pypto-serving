@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from dataclasses import dataclass
@@ -2079,6 +2080,26 @@ def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
             result = runner.reclaim_prepared_decode(pending)
             assert result.accepted_token_ids == [tokens]
             assert runner.ledger.owners["a"].length == start + count
+
+
+@pytest.mark.parametrize("k", [0, 3, 5])
+def test_dspark_empty_width_allows_worker_selection(monkeypatch, k):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile, draft_width
+
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", "")
+    assert draft_width() == 3
+    with draft_profile(k):
+        assert draft_width() == (k or 3)
+    assert os.environ["PYPTO_V41_DSPARK_K"] == ""
+
+
+@pytest.mark.parametrize("value", [" ", "4", "05"])
+def test_dspark_rejects_invalid_worker_profile(monkeypatch, value):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import select_draft_width
+
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", value)
+    with pytest.raises(ValueError, match="must be 3 or 5"):
+        select_draft_width(5)
 
 
 def test_dspark_rejects_mismatched_worker_profile(monkeypatch):

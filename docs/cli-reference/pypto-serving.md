@@ -141,8 +141,9 @@ K=5 requires a pypto-lib checkout that declares `DSPARK_SUPPORTED_K`.
 Set `PYPTO_LIB_ROOT` to that checkout if the bundled revision only supports K=3.
 Use the same K for CPU precompilation (`--num-speculative-tokens` on the
 V4.1 precompile command), prefill and decode. Each worker sets
-`PYPTO_V41_DSPARK_K` before importing the model. An explicit conflicting
-environment value is rejected. Restart workers to switch profiles.
+`PYPTO_V41_DSPARK_K` before importing the model. An empty environment
+value lets the worker select the configured width. A conflicting nonempty
+value raises an error. Restart workers to switch profiles.
 At 16 requests per rank, K=3 reserves 64 verification rows and K=5 reserves 96.
 
 

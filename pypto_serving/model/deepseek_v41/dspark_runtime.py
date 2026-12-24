@@ -33,7 +33,7 @@ _WIDTH_ENV = "PYPTO_V41_DSPARK_K"
 
 def draft_width() -> int:
     """Read the worker's import-time graph profile, including in spawned workers."""
-    value = os.environ.get(_WIDTH_ENV, str(DSPARK_SPECULATIVE_TOKENS))
+    value = os.environ.get(_WIDTH_ENV) or str(DSPARK_SPECULATIVE_TOKENS)
     if value not in ("3", "5"):
         raise ValueError(f"{_WIDTH_ENV} must be 3 or 5")
     return int(value)
@@ -44,7 +44,7 @@ def select_draft_width(tokens: int) -> None:
     if type(tokens) is not int or tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
         raise ValueError("V4.1 requires target-only decoding or DSpark K=3 or K=5")
     tokens = tokens or DSPARK_SPECULATIVE_TOKENS
-    if _WIDTH_ENV in os.environ and draft_width() != tokens:
+    if os.environ.get(_WIDTH_ENV) and draft_width() != tokens:
         raise ValueError(f"{_WIDTH_ENV} disagrees with num_speculative_tokens={tokens}. Use a fresh worker.")
     os.environ[_WIDTH_ENV] = str(tokens)
 
@@ -59,6 +59,8 @@ def draft_profile(tokens: int):
     finally:
         if previous is None:
             os.environ.pop(_WIDTH_ENV, None)
+        else:
+            os.environ[_WIDTH_ENV] = previous
 
 
 DECODE_STAGE_ORDER = ("decode",)
