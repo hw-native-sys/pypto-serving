@@ -47,14 +47,14 @@ def rank_mapping(source_topology, destination_topology, source_partition, destin
                  for rank in destination_topology.groups[destination_partition])
 
 
-def rolling_bounds(group, p_hit, end, alignment):
+def rolling_bounds(group, p_hit, end, alignment, *, accept_legacy_tail=False):
     """Keep the Decode tail and the latest queryable checkpoint, when resident."""
     page = group.spec.token_capacity
     boundary = max(0, end - 1) // alignment * alignment
     lower = max(p_hit - group.sliding_window, max(0, boundary - group.sliding_window))
     upper = max(0, end - group.sliding_window) // page * page
-    # A private ring only serves the active Decode tail. No checkpoint is published.
-    return (lower if group.prefix_cacheable else upper), upper
+    # Older A3 senders included earlier pages. Decode still verifies every declared byte.
+    return (lower if group.prefix_cacheable or accept_legacy_tail else upper), upper
 
 
 def valid_from(groups, components, p_hit, end, source, destination):

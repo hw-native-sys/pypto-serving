@@ -202,6 +202,20 @@ def test_retry_priority_advances_to_a_protected_head():
     asyncio.run(run())
 
 
+def test_full_prefill_window_only_blocks_retries_for_its_model():
+    async def run():
+        full = {"a"}
+        queue = ReservationQueue(4, 1, can_start=lambda model: model not in full)
+        head, other = ReservationWaiter(model="a"), ReservationWaiter(model="b")
+        queue.put(head, rejected=True)
+        queue.put(other)
+        assert queue.take(other) and head.queued
+        full.clear()
+        queue.wake_next()
+        assert queue.take(head)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_json_and_sse_generation(stream):
     async def run():

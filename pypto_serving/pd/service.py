@@ -588,7 +588,8 @@ class Service:
             raise ValueError("invalid rolling publication groups")
         for name, group in rolling.items():
             floor = plan.valid_from[name]
-            lower, upper = rolling_bounds(group, p_hit, plan.end, self.cache.group_prefix_cache_alignment)
+            lower, upper = rolling_bounds(group, p_hit, plan.end, self.cache.group_prefix_cache_alignment,
+                                          accept_legacy_tail=self.adapter.partial_pages)
             page = group.spec.token_capacity
             table = entry.reservation.block_ids_by_group[name]
             lower = max(lower, max(0, (plan.end + page - 1) // page - len(table)) * page)

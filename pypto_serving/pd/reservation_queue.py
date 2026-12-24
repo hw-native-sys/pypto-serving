@@ -106,14 +106,14 @@ class ReservationQueue:
         for waiter in self.pending:
             if waiter.generation == self.generation and waiter.retry_at > now:
                 retry_at = min(retry_at, waiter.retry_at)
+                if waiter.position == 1:
+                    break
             elif self.can_start is not None and (waiter.model in blocked or not self.can_start(waiter.model)):
-                # All waiters for a model see the same synchronous snapshot.
+                # A full Prefill window blocks only this model, even for a priority retry.
                 blocked.add(waiter.model)
             else:
                 self._next = waiter
                 waiter.ready.set()
                 return
-            if waiter.position == 1:
-                break
         if retry_at < float("inf"):
             self._timer = loop.call_at(retry_at, self.wake_next)
