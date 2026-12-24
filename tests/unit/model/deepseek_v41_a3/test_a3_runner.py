@@ -83,8 +83,9 @@ def _options(
     )
 
 
-def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
+def test_pd_prefill_options_require_aligned_k5(caplog):
     from dataclasses import replace
+    from pypto_serving.model.deepseek_v41_a3.cache_offload import history_regions
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
@@ -99,6 +100,10 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].max_blocks_per_seq == 5
     layout = A3CacheLayout.from_groups(groups, request_slots=8, compact_history=True)
+    regions = history_regions(layout)
+    assert {name: len(spans) for name, spans in regions.items()} == {"c2a": 4, "c1a": 4}
+    for c2a, c1a in zip(regions["c2a"], regions["c1a"], strict=True):
+        assert c1a == (c2a[0], 1, layout.c1a_pages, c2a[3], 3 * layout.history_pages * c2a[3])
     floor = groups["c2a"].max_blocks_per_seq
     fitted = layout.fit_history(layout.allocation_bytes() - 1, floor)
     assert fitted.c2a_usable_blocks == layout.c2a_usable_blocks - 1
@@ -107,8 +112,15 @@ def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
         layout.fit_history(0, floor)
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
+    ddr = configure(replace(options, runtime=replace(cfg.runtime, kv_offload_bytes=1 << 30)))
+    assert ddr.runtime.kv_cache_groups == cfg.runtime.kv_cache_groups
+    enabled = replace(engine, runtime_config=ddr.runtime)
+    policy, worker = settings(enabled)
+    assert "binding_limit" not in policy and policy["short_turns"] and callable(policy["tiered_score"])
+    assert not worker
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
-                replace(engine, runtime_config=replace(cfg.runtime, kv_offload_bytes=1024)),
+                replace(enabled, enable_dplb=True),
+                replace(enabled, executor_kwargs=dict(cfg.executor_kwargs, tp_size=2)),
                 replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
                 replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
         assert settings(opt) == ({}, {})
@@ -2663,6 +2675,7 @@ def _make_stub_a3_runner(**overrides):
         "_in_flight_decode": {},
         "_timing": None,
         "extension": None,
+        "cache_offload": None,
     }
     defaults.update(overrides)
     for key, val in defaults.items():

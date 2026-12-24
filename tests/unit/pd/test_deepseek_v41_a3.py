@@ -10,6 +10,7 @@
 
 import ctypes
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -65,6 +66,16 @@ def test_a3_pd_deployment(tokens):
         assert kwargs["capture_prefill_tail"] == (role == "prefill" and tokens > 0)
     with pytest.raises(ValueError, match="Mooncake"):
         adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "decode")
+
+
+def test_a3_pd_cache_model_ready_requires_offload():
+    ext = object.__new__(A3Extension)
+    ext.runner = SimpleNamespace(cache_offload=None)
+    with pytest.raises(RuntimeError, match="cache offload is not configured"):
+        ext.model_ready()
+    ext.runner.cache_offload = Mock()
+    ext.model_ready()
+    ext.runner.cache_offload.model_ready.assert_called_once_with()
 
 
 def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
@@ -130,6 +141,16 @@ def test_a3_partial_handoff(length, dp):
         assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
             assert plan.valid_from == {"window": max(0, length - 128) // 128 * 128}
+            if length == 256:
+                # Older Prefill sent both pages even though Decode needs only the second.
+                old_groups = (replace(groups[0], prefix_cacheable=True), *groups[1:])
+                old = plan_chunk(binding, chunk, placement, contract, old_groups, geometry, geometry,
+                                 0, mapping, entry.normalized_digest, {}, partial_pages=True)
+                assert old.valid_from == {"window": 0}
+                service.validate_plan(entry, old, geometry, 0, topology)
+                with pytest.raises(ValueError, match="cover"):
+                    service.validate_plan(entry, msgspec.structs.replace(plan, valid_from=old.valid_from),
+                                          geometry, 0, topology)
             copy = next(c for c in slices if c.component == "c1a_payload")
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(

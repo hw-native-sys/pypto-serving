@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Scheduler cache groups for Qwen3.8-27B's attention and Gated DeltaNet layers.
 
-The layer sets and widths match ``pypto-lib/models/qwen3_8_27b/config.py``.
+The layer sets and widths match ``pypto-lib/models/qwen3_8_27b_w8a8/config.py``.
 The kernels expose separate K/V and convolution/recurrent tensors; each pair
 uses the same physical block IDs within its group. One GDN block ID selects a
 48-row sequence range in both state tensors, while one attention block ID

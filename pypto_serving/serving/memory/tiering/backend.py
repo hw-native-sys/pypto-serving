@@ -106,7 +106,7 @@ def endpoints(context, ranks):
 @dataclass
 class Storage:
     group: str
-    size: int
+    size: int  # Payload bytes per rank, excluding extent padding.
     extents: tuple
     active: int = 0
     complete: bool = False
@@ -125,7 +125,7 @@ class Job:
     ranks: tuple
     operation: str
     handle: int
-    spans: tuple
+    page: int
     storage: Storage
     enqueued: int
     request: str | None
@@ -136,6 +136,13 @@ class SimplerBackend:
     def __init__(self, owners, geometry, capacity, *, trace=None, batch_bytes=None, restore_windows=False):
         self.owners, self.geometry = owners, geometry
         self.tp = geometry["tp"]
+        # Replicated pages have one DDR extent but still need every TP destination.
+        self.fanout = self.tp if geometry.get("replicated") else 1
+        self.copies = self.tp // self.fanout
+        self._routes = tuple(tuple(range(i, i + self.tp)) for i in range(0, len(owners) - self.tp + 1, self.tp))
+        self._sizes = {name: sum(layers * size for _, layers, _, size, _ in fields)
+                       for name, fields in geometry["groups"].items()}
+        self._limits = {name: min(field[2] for field in fields) for name, fields in geometry["groups"].items()}
         self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
         self.largest_page = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < self.largest_page:
@@ -154,6 +161,9 @@ class SimplerBackend:
             ranges = self.extents.reserve(object(), 2, size)
             self.restore_windows = tuple(RestoreWindow(*region) for region in ranges)
         self.queue = SimpleQueue()
+        # Advisory only. One copy per page, including batches awaiting the last TP reader.
+        self.pending_bytes = Counter()
+        self._last_batch = {}
         self.completed = {operation: SimpleQueue() for operation in ("store", "load")}
         self.notify = None
         self.records = {}
@@ -170,6 +180,25 @@ class SimplerBackend:
     def set_notify(self, notify):
         self.notify = notify
 
+    def load_backlog(self, partition, fresh):
+        """Estimate queued bytes for replicated TP history without waiting for the progress thread."""
+        if self.fanout == 1:
+            raise ValueError("LOAD backlog is tracked only for replicated TP history")
+        direction, active, start = self._last_batch.get(partition, (None, 0, 0))
+        reads = self.pending_bytes[partition, "load"]
+        writes = self.pending_bytes[partition, "store"]
+        if direction == "load":
+            reads = max(0, reads - active)
+        else:
+            writes = max(0, writes - active)
+        reads += fresh
+        # At most one STORE precedes each queued LOAD batch. The active
+        # transfer is accounted for separately, including its elapsed time.
+        batches = (reads + self.batch_bytes["load"] - 1) // self.batch_bytes["load"]
+        before = max(0, batches - int(direction != "load"))
+        elapsed_ms = (time.monotonic_ns() - start) / 1e6 if active else 0
+        return reads, min(writes, before * self.batch_bytes["store"]), direction, active, elapsed_ms
+
     def pop_completed(self, operation):
         """Yield STORE handles or LOAD (handle, destination partition) pairs."""
         queue = self.completed[operation]
@@ -180,34 +209,39 @@ class SimplerBackend:
                 return
 
     def size(self, source):
-        group, _, _ = source
-        return self.tp * sum(layers * page_bytes
-                             for _, layers, _, page_bytes, _ in self.geometry["groups"][group])
+        return self.copies * self._sizes[source[0]]
 
     def footprint(self, source):
-        size = self.size(source) // self.tp
-        return self.tp * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
+        size = self._sizes[source[0]]
+        return self.copies * ((size + PAGESIZE - 1) // PAGESIZE * PAGESIZE)
 
-    def plan(self, source):
+    def _route(self, source):
         group, partition, page = source
-        if not 0 <= partition < len(self.owners) // self.tp:
+        if not 0 <= partition < len(self._routes):
             raise ValueError("offload cache partition out of range")
+        if not 0 <= page < self._limits[group]:
+            raise ValueError("offload page outside physical region")
+        return self._routes[partition]
+
+    def _spans(self, group, page):
         spans, offset = [], 0
         for name, layers, blocks, page_bytes, base in self.geometry["groups"][group]:
-            if not 0 <= page < blocks:
-                raise ValueError("offload page outside physical region")
             spans.append((name, base + page * page_bytes, offset, page_bytes, layers, blocks * page_bytes))
             offset += layers * page_bytes
-        return tuple(range(partition * self.tp, (partition + 1) * self.tp)), tuple(spans), offset
+        return tuple(spans)
+
+    def plan(self, source):
+        return self._route(source), self._spans(source[0], source[2]), self._sizes[source[0]]
 
     def reserve(self, handle, source):
-        ranks, spans, size = self.plan(source)
-        if size > min(self.batch_bytes.values()) or len(spans) > BATCH_SPANS:
+        self._route(source)
+        size = self._sizes[source[0]]
+        if size > min(self.batch_bytes.values()) or len(self.geometry["groups"][source[0]]) > BATCH_SPANS:
             raise ValueError("cache page exceeds native batch capacity")
         with self.lock:
             if self.closing:
                 raise RuntimeError("cache backend is closing")
-            extents = self.extents.reserve(handle, len(ranks), size)
+            extents = self.extents.reserve(handle, self.copies, size)
             if extents is None:
                 return False
             self.records[handle] = Storage(source[0], size, extents)
@@ -219,21 +253,27 @@ class SimplerBackend:
                 raise RuntimeError("cache backend is closing")
             jobs = []
             for handle, source in copies:
-                ranks, spans, size = self.plan(source)
+                ranks = self._route(source)
                 storage = self.records[handle]
-                if (source[0] != storage.group or size != storage.size or storage.uncertain
+                if (source[0] != storage.group or self._sizes[source[0]] != storage.size or storage.uncertain
                         or (operation == "load" and not storage.complete)
                         or (operation == "store" and (storage.complete or storage.active))):
                     raise ValueError("cache storage layout or generation mismatch")
-                jobs.append(Job(Future(), ranks, operation, handle, spans, storage, 0, request))
-            if jobs:
-                enqueued = time.monotonic_ns()
-                for job in jobs:
-                    job.enqueued = enqueued
-                    job.storage.active += 1
-                self.queue.put_nowait(jobs)
-                self.wake.set()
-            return tuple(job.future for job in jobs)
+                jobs.append(Job(Future(), ranks, operation, handle, source[2], storage, 0, request))
+            return self._enqueue(jobs)
+
+    def _enqueue(self, jobs):
+        """Account for validated page and restore-window jobs under the submission lock."""
+        if jobs:
+            enqueued = time.monotonic_ns()
+            for job in jobs:
+                job.enqueued = enqueued
+                job.storage.active += 1
+                if self.fanout > 1:
+                    self.pending_bytes[job.ranks[0] // self.tp, job.operation] += job.storage.size
+            self.queue.put_nowait(jobs)
+            self.wake.set()
+        return tuple(job.future for job in jobs)
 
     def store(self, handle, source):
         return self._submit("store", ((handle, source),))[0]
@@ -256,18 +296,17 @@ class SimplerBackend:
                 raise RuntimeError("cache work ranges are closing or quarantined")
             if window not in self.restore_windows:
                 raise ValueError("unknown DDR restore window")
-            jobs, offset, queued = [], window.offset, time.monotonic_ns()
+            jobs, offset = [], window.offset
             for handle, destination, request in copies:
-                ranks, spans, size = self.plan(destination)
+                ranks = self._route(destination)
+                size = self._sizes[destination[0]]
                 length = self.footprint(destination)
                 if offset + length > window.offset + window.size:
                     raise ValueError("restore exceeds the DDR work window")
-                storage = Storage(destination[0], size, ((offset, length),), active=1, complete=True)
-                jobs.append(Job(Future(), ranks, "load", handle, spans, storage, queued, request, work=True))
+                storage = Storage(destination[0], size, ((offset, length),), complete=True)
+                jobs.append(Job(Future(), ranks, "load", handle, destination[2], storage, 0, request, work=True))
                 offset += length
-            self.queue.put_nowait(jobs)
-            self.wake.set()
-        return tuple(job.future for job in jobs)
+            return self._enqueue(jobs)
 
     def release(self, handle):
         future = Future()
@@ -280,7 +319,7 @@ class SimplerBackend:
         future.set_result(None)
         return future
 
-    def _finish(self, jobs, calls, dispatched, batch_id):
+    def _finish(self, jobs, ranks, calls, dispatched, batch_id):
         try:
             replies = [call.result() for call in calls]
             for reply in replies:
@@ -295,11 +334,11 @@ class SimplerBackend:
                 with self.lock:
                     job.storage.active -= 1
                     job.storage.complete = True
-                job.future.set_result(dict(bytes=self.tp * job.storage.size,
+                job.future.set_result(dict(bytes=len(ranks) * job.storage.size,
                                            stopped=True, native_completed=True))
             logger.debug("kv_offload_batch direction=%s pages=%d owners=%d bytes=%d rpc_ms=%.3f",
                          jobs[0].operation, len(jobs), len(replies),
-                         self.tp * sum(job.storage.size for job in jobs),
+                         len(ranks) * sum(job.storage.size for job in jobs),
                          (time.monotonic_ns() - dispatched) / 1e6)
         except BaseException as error:
             # An uncertain batch retains all ranges and the caller's HBM pins.
@@ -315,6 +354,10 @@ class SimplerBackend:
             return
         finally:
             # One notification per batch, after every TP owner has returned.
+            if self.fanout > 1:
+                with self.lock:
+                    key = ranks[0] // self.tp, jobs[0].operation
+                    self.pending_bytes[key] -= sum(j.storage.size for j in jobs)
             if jobs[0].operation == "load":
                 destination = jobs[0].ranks[0] // self.tp
                 completed = tuple((job.handle, destination) for job in jobs if not job.work)
@@ -336,7 +379,7 @@ class SimplerBackend:
                     queue_ns=sum(dispatched-job.enqueued for job in jobs),
                     queue_max_ns=max(dispatched-job.enqueued for job in jobs),
                     rpc_start_ns=dispatched, rpc_end_ns=ended)
-                for rank, reply in zip(jobs[0].ranks, replies):
+                for rank, reply in zip(ranks, replies):
                     self.trace.emit("batch", **common, partition=rank // self.tp, owner=rank,
                         prepare_start_ns=reply["prepare_start_ns"], prepare_end_ns=reply["prepare_end_ns"],
                         native_start_ns=reply["started_ns"], submitted_ns=reply["submitted_ns"],
@@ -345,16 +388,32 @@ class SimplerBackend:
                 self.trace.emit("diagnostic_failed", batch_id=batch_id, reason="batch_metadata")
                 logger.warning("DDR batch diagnostics unavailable; native result is unchanged", exc_info=True)
 
+    def _dispatch(self, executor, jobs, ranks, direction):
+        dispatched = time.monotonic_ns()
+        # Materialize field descriptors once, off the admission thread.
+        spans = [self._spans(job.storage.group, job.page) for job in jobs]
+        calls = []
+        for lane, rank in enumerate(ranks):
+            index = lane if self.copies > 1 else 0
+            payload = tuple((job.handle, *job.storage.extents[index], fields)
+                            for job, fields in zip(jobs, spans, strict=True))
+            call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
+            call.add_done_callback(lambda _: self.wake.set())
+            calls.append(call)
+        return jobs, ranks, calls, dispatched, next(self.batch_ids)
+
     def _run(self):
         pending = [dict(store=deque(), load=deque()) for _ in range(len(self.owners) // self.tp)]
-        previous_direction = {}
+        next_writer = [0] * len(pending)
         active = {}
         with ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="cache-owner-rpc") as executor:
             while True:
                 self.wake.clear()
-                for partition, (jobs, calls, dispatched, batch_id) in tuple(active.items()):
-                    if all(call.done() for call in calls):
-                        self._finish(jobs, calls, dispatched, batch_id)
+                for partition, batches in tuple(active.items()):
+                    if all(call.done() for _, _, calls, _, _ in batches for call in calls):
+                        for batch in batches:
+                            self._finish(*batch)
+                        self._last_batch[partition] = (self._last_batch[partition][0], 0, 0)
                         del active[partition]
                 while True:
                     try:
@@ -366,14 +425,15 @@ class SimplerBackend:
                 for partition, waiting in enumerate(pending):
                     if partition in active or not any(waiting.values()):
                         continue
+                    previous = self._last_batch.get(partition, (None, 0, 0))[0]
                     direction = ("load" if waiting["load"] and
-                                 (previous_direction.get(partition) != "load" or not waiting["store"])
+                                 (previous != "load" or not waiting["store"])
                                  else "store")
                     queue = waiting[direction]
                     jobs, payload_bytes, descriptors = [], 0, 0
                     while queue:
                         job = queue.popleft()
-                        size, count = job.storage.size, len(job.spans)
+                        size, count = job.storage.size, len(self.geometry["groups"][job.storage.group])
                         if jobs and (payload_bytes + size > self.batch_bytes[direction]
                                      or descriptors + count > BATCH_SPANS):
                             queue.appendleft(job)
@@ -381,6 +441,8 @@ class SimplerBackend:
                         if not job.future.set_running_or_notify_cancel():
                             with self.lock:
                                 job.storage.active -= 1
+                                if self.fanout > 1:
+                                    self.pending_bytes[partition, direction] -= size
                                 if job.operation == "store":
                                     self.extents.release(job.handle)
                                     del self.records[job.handle]
@@ -390,15 +452,18 @@ class SimplerBackend:
                         descriptors += count
                     if not jobs:
                         continue
-                    dispatched = time.monotonic_ns()
-                    calls = []
-                    for copy_index, rank in enumerate(jobs[0].ranks):
-                        payload = tuple((job.handle, *job.storage.extents[copy_index], job.spans) for job in jobs)
-                        call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
-                        call.add_done_callback(lambda _: self.wake.set())
-                        calls.append(call)
-                    active[partition] = jobs, calls, dispatched, next(self.batch_ids)
-                    previous_direction[partition] = direction
+                    ranks = jobs[0].ranks
+                    if direction == "store" and self.fanout > 1:
+                        # Stripe whole pages, never have two ranks write the same extent.
+                        first = next_writer[partition]
+                        active[partition] = [
+                            self._dispatch(executor, jobs[i::self.tp], (ranks[(first + i) % self.tp],), direction)
+                            for i in range(min(self.tp, len(jobs)))
+                        ]
+                        next_writer[partition] = (first + len(jobs)) % self.tp
+                    else:
+                        active[partition] = [self._dispatch(executor, jobs, ranks, direction)]
+                    self._last_batch[partition] = (direction, payload_bytes, active[partition][0][3])
                 if self.closing and not active and self.queue.empty() and all(not any(q.values()) for q in pending):
                     try:
                         if self.work_unknown or any(

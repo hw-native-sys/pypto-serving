@@ -41,12 +41,12 @@ class CacheCopyOwners:
                 pool = {name: value for name, value in pool.items() if name != "ssd"}
             endpoint.call("ready")
 
-    def register(self, tensors, groups, tp):
+    def register(self, tensors, groups, tp, *, replicated=False):
         fields = dict.fromkeys(region[0] for regions in groups.values() for region in regions)
         for name in fields:
             for rank, (endpoint, shard) in enumerate(zip(self.endpoints, tensors[name].shards, strict=True)):
                 self._register_shard(name, rank, endpoint, shard)
-        self.metadata.put(dict(groups=groups, ranks=len(self.endpoints), tp=tp))
+        self.metadata.put(dict(groups=groups, ranks=len(self.endpoints), tp=tp, replicated=replicated))
 
     def _register_shard(self, name, rank, endpoint, shard):
         from simpler.buffer_export import BufferExportError

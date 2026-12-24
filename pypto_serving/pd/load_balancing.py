@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Decode load estimates for PD reservation placement."""
 
+from dataclasses import dataclass
+
 from pypto_serving.serving.memory.reservation import GroupReservationState
 
 
@@ -60,14 +62,23 @@ def _decode_loads(cache, requests):
 
 def decode_prefix_score(cache, requests, chunk):
     """Prefer a short handoff unless it concentrates imminent Decode work."""
-    loads = _decode_loads(cache, requests)
-    first = cache._next_group_partition
+    return _DecodePrefixScore(_decode_loads(cache, requests), cache._next_group_partition, chunk)
 
-    def rank(partition, hit):
-        imminent, active_tokens, assigned, tokens = loads[partition]
+
+@dataclass(frozen=True)
+class _DecodePrefixScore:
+    loads: list
+    first: int
+    chunk: int
+
+    def __call__(self, partition, hit, restore_bytes=0):
+        return self.with_restore(partition, hit, restore_bytes, restore_bytes)
+
+    def with_restore(self, partition, hit, restore_bytes, fresh_bytes):
+        imminent, active_tokens, assigned, tokens = self.loads[partition]
         # Count both reserved slots and their progress. Bound the price of
         # escaping congestion so a long local prefix still wins.
-        penalty = min(1, max(0, assigned + imminent - 2)) * chunk
-        return penalty - hit, assigned, imminent, active_tokens, tokens, (partition - first) % len(loads)
-
-    return rank
+        penalty = min(1, max(0, assigned + imminent - 2)) * self.chunk
+        # Preserve HBM locality first. For equal missing bytes, join an existing LOAD.
+        return (penalty - hit, assigned, imminent, restore_bytes, fresh_bytes, active_tokens, tokens,
+                (partition - self.first) % len(self.loads))

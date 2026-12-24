@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+from math import ceil
 import threading
 
 from pypto_serving.pd.adapter import MooncakeAdapter
@@ -20,7 +21,7 @@ from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
-from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, REPLAY_TOKENS
+from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, HISTORY_FIELDS, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
 from .serving_config import A3_MAX_PREFILL_TOKENS
 
@@ -33,12 +34,7 @@ POOLS = {
     **{
         f"{group}_{suffix}": (group, tensor)
         for group in ("c2a", "c1a")
-        for suffix, tensor in (
-            ("payload", "compressed_cache"),
-            ("scale", "compressed_scales"),
-            ("index", "index_cache"),
-            ("index_scale", "index_scales"),
-        )
+        for suffix, tensor in HISTORY_FIELDS
     },
     "state": ("state", "state_cache"),
 }
@@ -57,7 +53,20 @@ DSPARK_COMPONENTS = (
 DSPARK_DRAFT_KV_ROWS = 3 * 384
 
 
+def _history_score(backend, dp, work, chunks, hit, needs_load, size):
+    # Unique TP4 bytes through the last reader, including time queued behind STORE.
+    ready = 0
+    if needs_load:
+        reads, writes, direction, active, elapsed = backend.load_backlog(dp, size)
+        read_rate, write_rate = 640_000, 850_000  # bytes/ms
+        remaining = max(0, active / (read_rate if direction == "load" else write_rate) - elapsed)
+        # The measured A3 median step is 840 ms. Even a shared LOAD needs a publication boundary.
+        ready = max(1, ceil((remaining + reads / read_rate + writes / write_rate) / 840))
+    return max(work, ready) + chunks, -hit, needs_load, size, work
+
+
 class DeepSeekV41A3(MooncakeAdapter):
+    overlap_decode_restore = True
     partial_pages = True
     needs_prompt_history = True
 
@@ -65,7 +74,7 @@ class DeepSeekV41A3(MooncakeAdapter):
         runtime = engine_config.runtime_config
         options = engine_config.executor_kwargs
         if (
-            not engine_config.enable_prefix_cache or engine_config.resolve_dplb() or runtime.kv_offload_bytes
+            not engine_config.enable_prefix_cache or engine_config.resolve_dplb()
             or runtime.num_speculative_tokens != DSPARK_SPEC_TOKENS or not runtime.prefix_cache_replay_before_hit
             or runtime.prefill_chunk_alignment != C2A_BLOCK_TOKENS
             or runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS
@@ -77,12 +86,16 @@ class DeepSeekV41A3(MooncakeAdapter):
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
-            scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
+            if runtime.kv_offload_bytes and options.get("tp_size") == 4:
+                # Shared history allows binding up to the physical slot limit.
+                scheduling = dict(short_turns=True, tiered_score=_history_score)
+            elif not runtime.kv_offload_bytes:
+                scheduling = dict(binding_limit=16, prefer_hbm=True, short_turns=True)
         logging.getLogger(__name__).info(
-            "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s",
+            "[a3-prefill] binding_limit=%d prefer_hbm=%s short_turns=%s tiered=%s",
             scheduling.get("binding_limit", engine_config.max_num_running_reqs),
             scheduling.get("prefer_hbm", False),
-            scheduling.get("short_turns", False),
+            scheduling.get("short_turns", False), "tiered_score" in scheduling,
         )
         return scheduling, {}
 
@@ -90,7 +103,7 @@ class DeepSeekV41A3(MooncakeAdapter):
     def decode_score(cache, requests, config):
         if (
             cache.group_partition_count == 16 and config.max_num_running_reqs == 64
-            and cache.enable_prefix_cache and not cache.enable_dplb and cache.tiering is None
+            and cache.enable_prefix_cache and not cache.enable_dplb
             and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
         ):
             return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS)
@@ -197,6 +210,11 @@ class A3Extension:
     def worker_ready(self):
         self.transfer.worker_ready()
         self.worker()._w._ensure_comm_base()
+
+    def model_ready(self):
+        if self.runner.cache_offload is None:
+            raise RuntimeError("V4.1 A3 PD cache offload is not configured")
+        self.runner.cache_offload.model_ready()
 
     def geometry(self):
         return self.runner.cache_pools.pd_geometry
