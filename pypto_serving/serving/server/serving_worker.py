@@ -286,6 +286,10 @@ class WorkerProcess:
 
             return DeepSeekV41A3PyptoExecutor
         if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+            if os.environ.get("PYPTO_V41_MOCK_SIM", "").strip().lower() in ("1", "true", "yes", "on"):
+                from pypto_serving.model.deepseek_v41.mock_sim import DeepSeekV41TimedMockExecutor
+
+                return DeepSeekV41TimedMockExecutor
             from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 
             return DeepSeekV41PyptoExecutor

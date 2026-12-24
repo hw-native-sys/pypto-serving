@@ -396,12 +396,13 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if config.provider in ("mooncake", "hccs"):
-        from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-        if not hasattr(os, "pidfd_open"):
-            raise ValueError("A3 transfer processes require Linux Python with os.pidfd_open")
-        check_buffer_exports()
-    provider_class(config.provider).check_available()
+    if os.environ.get("PYPTO_V41_MOCK_SIM", "").strip().lower() not in ("1", "true", "yes", "on"):
+        if config.provider in ("mooncake", "hccs"):
+            from pypto_serving.serving.utils.native_buffers import check_buffer_exports
+            if not hasattr(os, "pidfd_open"):
+                raise ValueError("A3 transfer processes require Linux Python with os.pidfd_open")
+            check_buffer_exports()
+        provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()
     configure_profiler(engine_config.profile_config, process_name="pd-api", initially_active=False)
