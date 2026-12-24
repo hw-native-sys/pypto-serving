@@ -81,8 +81,9 @@ def _make_cache_groups(dp_size: int = 4, max_seq_len: int = 512, request_slots: 
     )
 
 
-@pytest.mark.parametrize("k", [3, 5])
+@pytest.mark.parametrize("k", range(1, 8))
 def test_dspark_host_state_engram_history_init_and_reset(monkeypatch, k):
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(k))
     assert _STATE_HEADER_WIDTH == _STATE_ENGRAM_HISTORY_START + _STATE_ENGRAM_HISTORY_WIDTH == 9
     layout = DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64)
@@ -566,8 +567,9 @@ class _StubV41ZosExecutor:
         self.released.append(tuple(request_ids))
 
 
-@pytest.mark.parametrize("k", [3, 5])
+@pytest.mark.parametrize("k", range(1, 8))
 def test_v41_zos_pipelined_worker_eos_preemption_error_shutdown(monkeypatch, k):
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(k))
     runtime = RuntimeConfig(
         page_size=128, max_seq_len=512, max_batch_size=4,
@@ -2051,11 +2053,12 @@ def test_v41_engram_stage_ids_rolls_back_history_on_mid_batch_error():
     assert engram_host.raw_history["r1"] == [4, 5, 6]
 
 
-@pytest.mark.parametrize("k", [3, 5])
+@pytest.mark.parametrize("k", range(1, 8))
 def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
     from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile
     from pypto_serving.model.deepseek_v41.topology import SegmentTopology
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
     with draft_profile(k):
         rows = k + 1
@@ -2068,7 +2071,7 @@ def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
         assert SegmentTopology.for_decode(dp=4).local_capacity == 16 * rows
         runner, model, worker = _make_zos_runner(k=k)
         pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
-        for slot, count in enumerate((2, rows)):
+        for slot, count in enumerate((min(2, k), rows)):
             start = runner.ledger.owners["a"].length
             batch = _make_decode_batch("a", seq_len=start + 1, pages=pages)
             tokens = list(range(10, 10 + count))
@@ -2082,10 +2085,11 @@ def test_dspark_profile_shapes_and_acceptance(monkeypatch, k):
             assert runner.ledger.owners["a"].length == start + count
 
 
-@pytest.mark.parametrize("k", [0, 3, 5])
+@pytest.mark.parametrize("k", range(8))
 def test_dspark_empty_width_allows_worker_selection(monkeypatch, k):
     from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile, draft_width
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", "")
     assert draft_width() == 3
     with draft_profile(k):
@@ -2093,18 +2097,48 @@ def test_dspark_empty_width_allows_worker_selection(monkeypatch, k):
     assert os.environ["PYPTO_V41_DSPARK_K"] == ""
 
 
-@pytest.mark.parametrize("value", [" ", "4", "05"])
+@pytest.mark.parametrize("value", [" ", "0", "8", "05"])
 def test_dspark_rejects_invalid_worker_profile(monkeypatch, value):
     from pypto_serving.model.deepseek_v41.dspark_runtime import select_draft_width
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", value)
-    with pytest.raises(ValueError, match="must be 3 or 5"):
+    with pytest.raises(ValueError, match="must be an integer from 1 to 7"):
         select_draft_width(5)
 
 
 def test_dspark_rejects_mismatched_worker_profile(monkeypatch):
     from pypto_serving.model.deepseek_v41.dspark_runtime import select_draft_width
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", "3")
     with pytest.raises(ValueError, match="disagrees"):
         select_draft_width(5)
+
+
+@pytest.mark.parametrize("k", range(1, 8))
+def test_dspark_decode_seq_and_width_must_agree(monkeypatch, k):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile, draft_width
+
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    monkeypatch.setenv("PYPTO_V41_DECODE_SEQ", str(k + 1))
+    assert draft_width() == k
+    with draft_profile(k):
+        assert draft_width() == k
+    other = k % 7 + 1
+    with pytest.raises(ValueError, match="disagrees"):
+        with draft_profile(other):
+            pytest.fail("inconsistent profile")
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(other))
+    with pytest.raises(ValueError, match="must equal"):
+        draft_width()
+
+
+@pytest.mark.parametrize("value", [" ", "1", "9", "06"])
+def test_dspark_rejects_invalid_decode_seq(monkeypatch, value):
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_width
+
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    monkeypatch.setenv("PYPTO_V41_DECODE_SEQ", value)
+    with pytest.raises(ValueError, match="must be an integer from 2 to 8"):
+        draft_width()

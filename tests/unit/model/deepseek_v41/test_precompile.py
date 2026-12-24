@@ -57,28 +57,31 @@ def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(mon
 
 @pytest.fixture
 def v41_lib(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
     model = tmp_path / "models/deepseek_v4_1_flash"
     model.mkdir(parents=True)
     (model / "config.py").write_text(
         "BLOCK_SIZE = 128\nC2A_STORAGE_ROWS = 64\nC1A_STORAGE_ROWS = 128\n"
         "COMPRESSED_POOL_UNIT_ROWS = 64\nDECODE_BATCH = 16\nDECODE_SEQ = 4\n"
-        "DSPARK_SPEC_TOKENS = DECODE_SEQ - 1\nDSPARK_SUPPORTED_K = (3, 5)\n"
+        "DSPARK_SPEC_TOKENS = DECODE_SEQ - 1\nDSPARK_SUPPORTED_K = (1, 2, 3, 4, 5, 6, 7)\n"
     )
     return tmp_path
 
 
-@pytest.mark.parametrize("declaration", ["", "DSPARK_SUPPORTED_K = (3,)"])
-def test_precompile_rejects_k5_before_loading_incompatible_lib(v41_lib, declaration):
+@pytest.mark.parametrize("k", [1, 2, 4, 5, 6, 7])
+@pytest.mark.parametrize("declaration", ["", "DSPARK_SUPPORTED_K = (True, 3)"])
+def test_precompile_rejects_unsupported_width_before_loading_lib(v41_lib, declaration, k):
     config = v41_lib / "models/deepseek_v4_1_flash/config.py"
-    config.write_text(config.read_text().replace("DSPARK_SUPPORTED_K = (3, 5)", declaration))
+    config.write_text(config.read_text().replace("DSPARK_SUPPORTED_K = (1, 2, 3, 4, 5, 6, 7)", declaration))
     with pytest.raises(v41_precompile.MissingCompositeInterface, match="DSPARK_SUPPORTED_K"):
-        v41_precompile.precompile_v41_programs(num_speculative_tokens=5, lib_root=v41_lib)
-    # A failed K=5 probe must leave the legacy K=3 resolver usable.
+        v41_precompile.precompile_v41_programs(num_speculative_tokens=k, lib_root=v41_lib)
+    # A failed probe must leave the legacy K=3 resolver usable.
     assert v41_precompile.selected_decode_topology(v41_lib, dp_size=4).local_capacity == 64
 
 
-def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch, v41_lib):
+@pytest.mark.parametrize("k", range(1, 8))
+def test_precompile_v41_programs_uses_canonical_devices(monkeypatch, v41_lib, k):
     calls = []
 
     class _FakeCompiler:
@@ -126,12 +129,12 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch, v41_lib)
     )
 
     compiled = v41_precompile.precompile_v41_programs(
-        platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
+        platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=k,
         chip_runtime="host_build_graph", lib_root=v41_lib,
     )
 
     assert set(compiled) == {"decode", "prefill", "generation_head"}
-    assert decode_rows == [96]
+    assert decode_rows == [16 * (k + 1)]
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
         ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),

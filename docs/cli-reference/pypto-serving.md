@@ -136,15 +136,18 @@ Prefix caching reuses KV cache state for repeated prompt prefixes when the model
 
 For DeepSeek V4.1 Flash on A5, use
 `--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
-or replace 3 with 5. Omitting the option keeps target-only decoding.
-K=5 requires a pypto-lib checkout that declares `DSPARK_SUPPORTED_K`.
-Set `PYPTO_LIB_ROOT` to that checkout if the bundled revision only supports K=3.
+and set `num_speculative_tokens` (K) to an integer from 1 to 7.
+Omitting the option keeps target-only decoding. The existing K=3 command
+works with a legacy K=3 library. For other widths, set `PYPTO_LIB_ROOT` to
+a pypto-lib checkout that lists the selected K in `DSPARK_SUPPORTED_K`.
+
 Use the same K for CPU precompilation (`--num-speculative-tokens` on the
 V4.1 precompile command), prefill and decode. Each worker sets
-`PYPTO_V41_DSPARK_K` before importing the model. An empty environment
-value lets the worker select the configured width. A conflicting nonempty
-value raises an error. Restart workers to switch profiles.
-At 16 requests per rank, K=3 reserves 64 verification rows and K=5 reserves 96.
+`PYPTO_V41_DSPARK_K` before importing the model. If supplied,
+`PYPTO_V41_DECODE_SEQ` must equal K + 1. Empty environment values are
+ignored. Conflicting settings raise an error. Restart workers and use
+separate graph artifacts when changing K. At 16 requests per rank,
+verification reserves 16 × (K + 1) rows, from 32 to 128.
 
 
 ## Profiling Arguments

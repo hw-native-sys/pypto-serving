@@ -1839,7 +1839,7 @@ class V41ModelRunner:
                     raise
 
     def run_dspark_decode_batch(self, model, batch):
-        """Lower and execute one K5 round within its request transaction."""
+        """Lower and execute one DSpark round within its request transaction."""
         if self.resources is None:
             raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
         with self._decode_cond:
@@ -1979,11 +1979,15 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None):
         if isinstance(value, ast.Constant):
             cache_values["LOGICAL_BLOCK_SIZE"] = value.value
     validate_lib_cache_abi(SimpleNamespace(**cache_values))
-    if draft_width() == 5:
+    width = draft_width()
+    if width != 3:
         supported = values.get("DSPARK_SUPPORTED_K")
         if not isinstance(supported, ast.Tuple) or not any(
-                isinstance(item, ast.Constant) and item.value == 5 for item in supported.elts):
-            raise MissingCompositeInterface("V4.1 K=5 requires a pypto-lib revision supporting DSPARK_SUPPORTED_K")
+                isinstance(item, ast.Constant) and type(item.value) is int and item.value == width
+                for item in supported.elts):
+            raise MissingCompositeInterface(
+                f"V4.1 K={width} requires a pypto-lib revision declaring it in DSPARK_SUPPORTED_K"
+            )
     batch = values.get("DECODE_BATCH")
     spec = values.get("DSPARK_SPEC_TOKENS")
     rows = values.get("DECODE_SEQ")

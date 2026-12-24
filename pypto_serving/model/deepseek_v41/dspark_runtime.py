@@ -27,25 +27,35 @@ from typing import Any, Mapping, Protocol, Sequence
 DSPARK_SPECULATIVE_TOKENS = 3
 DSPARK_ROWS_PER_REQUEST = DSPARK_SPECULATIVE_TOKENS + 1
 
-SUPPORTED_DRAFT_WIDTHS = (3, 5)
+SUPPORTED_DRAFT_WIDTHS = tuple(range(1, 8))
 _WIDTH_ENV = "PYPTO_V41_DSPARK_K"
+_SEQ_ENV = "PYPTO_V41_DECODE_SEQ"
+_WIDTH_VALUES = {str(k): k for k in SUPPORTED_DRAFT_WIDTHS}
+_SEQ_VALUES = {str(k + 1): k for k in SUPPORTED_DRAFT_WIDTHS}
 
 
 def draft_width() -> int:
     """Read the worker's import-time graph profile, including in spawned workers."""
-    value = os.environ.get(_WIDTH_ENV) or str(DSPARK_SPECULATIVE_TOKENS)
-    if value not in ("3", "5"):
-        raise ValueError(f"{_WIDTH_ENV} must be 3 or 5")
-    return int(value)
+    width = os.environ.get(_WIDTH_ENV)
+    seq = os.environ.get(_SEQ_ENV)
+    if width and width not in _WIDTH_VALUES:
+        raise ValueError(f"{_WIDTH_ENV} must be an integer from 1 to 7")
+    if seq and seq not in _SEQ_VALUES:
+        raise ValueError(f"{_SEQ_ENV} must be an integer from 2 to 8")
+    if width and seq and _WIDTH_VALUES[width] != _SEQ_VALUES[seq]:
+        raise ValueError(f"{_SEQ_ENV} must equal {_WIDTH_ENV} + 1")
+    if seq:
+        return _SEQ_VALUES[seq]
+    return _WIDTH_VALUES[width] if width else DSPARK_SPECULATIVE_TOKENS
 
 
 def select_draft_width(tokens: int) -> None:
     """Select one ABI before importing the lib model or constructing resource layouts."""
     if type(tokens) is not int or tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
-        raise ValueError("V4.1 requires target-only decoding or DSpark K=3 or K=5")
+        raise ValueError("V4.1 requires target-only decoding or DSpark K from 1 to 7")
     tokens = tokens or DSPARK_SPECULATIVE_TOKENS
-    if os.environ.get(_WIDTH_ENV) and draft_width() != tokens:
-        raise ValueError(f"{_WIDTH_ENV} disagrees with num_speculative_tokens={tokens}. Use a fresh worker.")
+    if (os.environ.get(_WIDTH_ENV) or os.environ.get(_SEQ_ENV)) and draft_width() != tokens:
+        raise ValueError(f"DSpark environment disagrees with num_speculative_tokens={tokens}. Use a fresh worker.")
     os.environ[_WIDTH_ENV] = str(tokens)
 
 
@@ -67,7 +77,7 @@ DECODE_STAGE_ORDER = ("decode",)
 
 # These names are the serving-to-lib handoff, rather than an implementation
 # detail of any one runner.  Keep the contract explicit so a provider cannot
-# accidentally dispatch a stage with only a subset of the six-row buffers.
+# accidentally dispatch a stage with only a subset of the verification buffers.
 _STATE_KEYS = (
     "slot_ids", "generations", "tokens", "meta",
     "mtp_token_ids_pool", "mtp_confidence_pool",

@@ -26,7 +26,7 @@ def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | 
         raise ValueError("V4.1 --speculative-config requires method='dspark'")
     tokens = config.get("num_speculative_tokens")
     if type(tokens) is not int or tokens not in SUPPORTED_DRAFT_WIDTHS:
-        raise ValueError("V4.1 DSpark requires num_speculative_tokens=3 or 5")
+        raise ValueError("V4.1 DSpark requires num_speculative_tokens from 1 to 7")
     return tokens
 
 

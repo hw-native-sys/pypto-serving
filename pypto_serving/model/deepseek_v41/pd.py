@@ -96,8 +96,10 @@ class V41Adapter(ModelAdapter):
         if engine.platform != "a5" or len(engine.worker_device_ids()) not in (4, 8):
             raise ValueError("V4.1 PD requires four or eight A5 devices per node")
         runtime = engine.runtime_config
-        if runtime.num_speculative_tokens not in (0, *SUPPORTED_DRAFT_WIDTHS):
-            raise ValueError("V4.1 PD requires K0 or DSpark K3/K5")
+        if type(runtime.num_speculative_tokens) is not int or runtime.num_speculative_tokens not in (
+            0, *SUPPORTED_DRAFT_WIDTHS,
+        ):
+            raise ValueError("V4.1 PD requires target-only decoding or DSpark K from 1 to 7")
         if runtime.kv_offload_bytes and not engine.enable_prefix_cache:
             raise ValueError("DDR offload requires prefix caching")
         if config.provider != "fabric_v2":

@@ -45,11 +45,10 @@ from pypto_serving.serving.memory.tiering.cache import TieredCache
 
 @pytest.mark.parametrize("ranks,k,prefix,ddr,ssd,provider,error", [
     (4, 0, False, 0, 0, "fabric_v2", None),
-    (4, 3, False, 0, 0, "fabric_v2", None),
-    (8, 3, False, 0, 0, "fabric_v2", None),
-    (4, 5, False, 0, 0, "fabric_v2", None),
-    (8, 5, False, 0, 0, "fabric_v2", None),
-    (4, 4, False, 0, 0, "fabric_v2", "K3"),
+    *((ranks, k, False, 0, 0, "fabric_v2", None) for ranks in (4, 8) for k in range(1, 8)),
+    (4, 8, False, 0, 0, "fabric_v2", "1 to 7"),
+    (4, -1, False, 0, 0, "fabric_v2", "1 to 7"),
+    (4, True, False, 0, 0, "fabric_v2", "1 to 7"),
     (4, 3, True, 0, 0, "fabric_v2", None),
     (4, 3, True, 4096, 0, "fabric_v2", None),
     (4, 0, True, 4096, 8192, "fabric_v2", None),
@@ -90,6 +89,7 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
                                         runner_extension_factory=Mock(return_value=ext))
     model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})
     runtime = SimpleNamespace(kv_cache_groups=bindings.cache_groups, max_batch_size=4)
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", "3")
     executor.register_model("m", SimpleNamespace(runtime=runtime, runtime_model=model))
     offload.assert_called_once_with(runner=runner, fabric_owners=ext.transfer.owners)
@@ -388,8 +388,9 @@ def test_v41_exported_draft_resets_at_nonzero_prefill_replay(monkeypatch):
     resources.dspark_cache.clear_slot.assert_called_once_with(0, 2, resources._draft_slot_reset)
 
 
-@pytest.fixture(params=[0, 3, 5], ids=["K0", "K3", "K5"])
+@pytest.fixture(params=range(8), ids=lambda k: f"K{k}")
 def decoder(request, monkeypatch):
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", str(request.param or 3))
     k = request.param
     plan = SimpleNamespace(placement=SimpleNamespace(dp_size=4, ep_size=4), layers=())
