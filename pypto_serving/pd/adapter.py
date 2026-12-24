@@ -47,6 +47,7 @@ class ModelAdapter(Protocol):
     partial_pages = False
     needs_prompt_history = False
     commit_received_state = False
+    overlap_decode_restore = False
     mapping = staticmethod(rank_mapping)
 
     def validate_mapping(self, source, destination, placement, mapping):

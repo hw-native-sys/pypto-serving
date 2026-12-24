@@ -378,6 +378,75 @@ def test_async_shared_restore_cancel_and_unknown(outcome):
     asyncio.run(run())
 
 
+def a3_history(tp, role=None):
+    from pypto_serving.model.deepseek_v41_a3.serving_config import configure
+    from tests.unit.model.deepseek_v41_a3.test_a3_runner import _options
+    from tests.unit.pd.test_service import warm as warm_history
+
+    runtime = configure(_options(tp=tp, dp=16 // tp, pd_role=role, enable_prefix_caching=True)).runtime
+    cache = KvCacheManager(enable_prefix_cache=True)
+    cache.init_groups(runtime.kv_cache_groups, max_batch_size=runtime.max_batch_size)
+    cache.tiering = TieredCache(cache, Backend(), 1 << 20)
+    tokens = tuple(range(1025))
+    warm_history(cache, tokens, 512)
+    cache.tiering.progress()
+    cache.tiering.progress()
+    evict(cache)
+    return cache, runtime, tokens
+
+
+def test_decode_equal_load_prefers_resident_then_shared_over_fresh_restore():
+    from pypto_serving.pd.load_balancing import decode_prefix_score
+    from tests.unit.pd.test_service import warm as warm_history
+
+    cache, _, tokens = a3_history(1, "decode")
+    tier = cache.tiering
+    hashes = cache.compute_group_block_hashes(tokens)
+    warm_history(cache, tokens, 512, partition=2)
+    cache._next_group_partition = 0
+    score = decode_prefix_score(cache, {}, 8192)  # Freeze equal load for the placement checks.
+    assert score(2, 512) < score(0, 512, 6) < score(0, 0)
+    tier.backend.hold = True
+    assert tier.prepare("peer", hashes, len(tokens), maximum=512, partition=1) == (False, None)
+
+    def choose(owners, policy=score):
+        _, hit, selected = tier.match_prefix(hashes, 512, partitions=owners, token_count=len(tokens),
+                                             placement_score=policy)
+        assert hit == 512
+        return selected
+
+    assert choose((0, 1), lambda partition, hit: partition) == 0
+    assert choose((0, 1)) == 1
+    assert choose((0, 1, 2)) == 2
+    tier.cancel("peer")
+    for future in tier.backend.waiting:
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    assert not tier.loads and not tier.pending
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_a3_ordinary_restore_replays_one_private_window(tp):
+    cache, runtime, tokens = a3_history(tp)
+    config = SchedulerConfig(prefill_chunk_alignment=runtime.prefill_chunk_alignment,
+        speculative_prefix_cache_replay_tokens=runtime.speculative_prefix_cache_replay_tokens,
+        prefix_cache_replay_before_hit=runtime.prefix_cache_replay_before_hit)
+    sched = Scheduler(config, cache)
+    req = Request("resume", list(tokens), max_new_tokens=2)
+    sched.add_request(req)
+    assert not sched.schedule().scheduled_requests and len(cache.tiering.loads) == 6
+    cache.tiering.progress()
+    output = sched.schedule()
+    step, = output.scheduled_requests
+    assert (req.prefix_cache_hit_tokens, step.num_computed_tokens, step.num_new_tokens) == (512, 384, 641)
+    sched.update_from_output(output, {"resume": [42]})
+    decode, = sched.schedule().scheduled_requests
+    assert not decode.is_prefill and decode.cache_partition == step.cache_partition
+    for name in ("c1a", "c2a"):
+        ids = step.block_ids_by_group[name]
+        assert decode.block_ids_by_group[name][:len(ids)] == ids
+
+
 @pytest.mark.parametrize('cancelled', [False, True])
 @pytest.mark.parametrize('v41', [False, True], ids=['v4', 'v41'])
 def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):

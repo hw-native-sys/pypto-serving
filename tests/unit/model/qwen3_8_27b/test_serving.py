@@ -160,10 +160,11 @@ def test_qwen38_groups_reject_invalid_context(invalid):
 
 def test_rule_names_and_task_signatures_match_pypto_lib():
     kernel_dir = executor_module.find_kernel_dir()
-    layer_weight_specs = executor_module.load_module("contract").layer_weight_specs
-    for layer in range(64):
-        expected = {spec.name for spec in layer_weight_specs(layer) if not spec.is_zero_offset}
-        assert set(qwen38_layer_weight_names(layer)) == expected
+    with executor_module._qwen38_import_context(kernel_dir) as load:
+        layer_weight_specs = load("contract").layer_weight_specs
+        for layer in range(64):
+            expected = {spec.name for spec in layer_weight_specs(layer) if not spec.is_zero_offset}
+            assert set(qwen38_layer_weight_names(layer)) == expected
 
     sources = (
         ("prefill_text_fwd.py", "qwen3_prefill_text_fwd", "l3_prefill_fwd", _PREFILL_ORDER),
@@ -204,8 +205,14 @@ def test_serving_contract_loads_config_from_selected_checkout(tmp_path, monkeypa
         (kernel_dir / "config.py").write_text(f"KV_PAGE_SIZE = {page_size}\n")
         (kernel_dir / "serving_contract.py").write_text(
             "from types import SimpleNamespace\n"
-            "from .config import KV_PAGE_SIZE\n"
-            "def make_serving_contract(config): return SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
+            + (
+                "from .config import KV_PAGE_SIZE\n"
+                "def make_serving_contract(config):\n"
+                "    return SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
+                if page_size == 128 else
+                "from models.qwen3_8_27b_w8a8.config import KV_PAGE_SIZE\n"
+                "QWEN3_8_27B_SERVING_CONTRACT = SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
+            )
         )
         contract = executor_module.load_qwen38_serving_contract(str(root))
         assert contract.kv_page_tokens == page_size
@@ -216,22 +223,24 @@ def test_serving_contract_loads_config_from_selected_checkout(tmp_path, monkeypa
 
 def test_kernel_imports_restore_other_models_on_success_and_failure(tmp_path, monkeypatch):
     other_config = SimpleNamespace(marker="other-model")
-    monkeypatch.setitem(sys.modules, "config", other_config)
-    monkeypatch.delitem(sys.modules, "cleanup_test_entry", raising=False)
-    (tmp_path / "config.py").write_text("marker = 'qwen'\n")
-    (tmp_path / "cleanup_test_entry.py").write_text("import config\nmarker = config.marker\n")
+    kernel_dir = tmp_path / "models" / "qwen3_8_27b_w8a8"
+    kernel_dir.mkdir(parents=True)
+    package = "models.qwen3_8_27b_w8a8"
+    monkeypatch.setitem(sys.modules, f"{package}.config", other_config)
+    (kernel_dir / "config.py").write_text("marker = 'qwen'\n")
+    (kernel_dir / "cleanup_test_entry.py").write_text(f"from {package} import config\nmarker = config.marker\n")
     original_path = list(sys.path)
     for fail in (False, True):
         try:
-            with executor_module._qwen38_import_context(tmp_path):
-                entry = executor_module._load_pypto_lib_qwen38_module("cleanup_test_entry", tmp_path)
+            with executor_module._qwen38_import_context(kernel_dir) as load:
+                entry = load("cleanup_test_entry")
                 assert entry.marker == "qwen"
                 if fail:
                     raise RuntimeError("compile failed")
         except RuntimeError as exc:
             assert str(exc) == "compile failed"
-        assert sys.modules["config"] is other_config
-        assert "cleanup_test_entry" not in sys.modules
+        assert sys.modules[f"{package}.config"] is other_config
+        assert f"{package}.cleanup_test_entry" not in sys.modules
         assert sys.path == original_path
 
 

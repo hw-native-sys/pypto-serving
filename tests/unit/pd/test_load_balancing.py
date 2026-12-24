@@ -17,6 +17,7 @@ import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.pd.integration import PrefillCore, ReplicaEngineCore
+from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.scheduler import PrefillScheduler
 from pypto_serving.pd.service import PREFILL_CHUNK_QUEUE_CAPACITY, Service
 from pypto_serving.serving.memory.kv_cache import KVCacheBlock, KVCacheCapacityError, KvCacheManager
@@ -171,6 +172,32 @@ def test_hbm_first_balances_short_hits_after_replay(length, hit, expected):
     batch = sched.schedule()
     assert incoming.cache_partition == expected
     assert batch.is_empty == (expected == 1)
+
+
+@pytest.mark.parametrize("length,expected", [
+    (8319, [(7808, 511)]), (8320, [(8064, 256)]), (16256, [(8064, 8192)]),
+    (16257, [(8064, 8064), (16128, 129)]), (24577, [(8064, 8064), (16128, 8192), (24320, 257)]),
+])
+def test_replay_aligns_publication_without_rounding_the_terminal_chunk(length, expected):
+    manager = KvCacheManager(enable_prefix_cache=True)
+    manager.init_groups((
+        KVCacheGroupSpec("c1a", (20,), KVCacheSpec(128, 16), 512, num_blocks=512),
+        KVCacheGroupSpec("c2a", (2,), KVCacheSpec(256, 16, 2), 256, num_blocks=256),
+    ), max_batch_size=16)
+    tokens = list(range(length))
+    warm(manager, tokens, 8192, 0)
+    sched = scheduler(manager, prefill_chunk_alignment=256, prefix_cache_replay_before_hit=True,
+                      speculative_prefix_cache_replay_tokens=128)
+    req = Request("hot", tokens, max_new_tokens=1)
+    sched.add_request(req)
+    for start, size in expected:
+        out = sched.schedule()
+        step, = out.scheduled_requests
+        assert (step.num_computed_tokens, step.num_new_tokens) == (start, size)
+        assert req.prefix_cache_hit_tokens == expected[0][0] + 128
+        apply(sched, out)
+    sched.finish_prefilled_request("hot")
+    assert not sched.requests
 
 
 @pytest.mark.parametrize("slots, expected", [(1, 0), (8, 1)])
@@ -474,6 +501,19 @@ def test_decode_keeps_count_and_kv_axes_for_runnable_requests(incoming, selected
     assert manager.select_group_partition("probe", incoming) == selected
 
 
+@pytest.mark.parametrize("length", [31, 32])
+def test_cold_decode_scores_both_sides_of_page_boundary(length):
+    manager = cache(enabled=False)
+    manager.ensure_group_blocks("long", 1024, partition=0)
+    manager.ensure_group_blocks("short", 32, partition=1)
+    lease = manager.reserve_group_cache(
+        "new", "new", length, partitions=(0, 1), shareable_group_names=("kv",),
+        prefix_block_hashes=manager.compute_group_block_hashes(list(range(length))),
+        placement_score=decode_prefix_score(manager, {}, 8192),
+    )
+    assert (lease.partition, lease.prefix_hit_tokens) == (1, 0)
+
+
 def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
     manager = cache()
     service = decode_service(manager)
@@ -486,6 +526,10 @@ def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
     assert manager.select_group_partition("probe", 32) == 1
     service.requests["receiving-0"].end = 0
     assert manager.select_group_partition("probe", 32) == 0
+    manager.reserve_group_cache("busy", "busy", 256, partition=1)
+    ready(manager, "busy")
+    score = decode_prefix_score(manager, service.requests, 8192)
+    assert score(1, 16384) < score(0, 0) < score(1, 256)
 
 
 def test_future_decode_owners_still_enforce_capacity_and_uncertain_write_safety():

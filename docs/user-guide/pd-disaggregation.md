@@ -369,6 +369,42 @@ later request per round and reduces the head's remaining lookahead by one.
 When the head leaves the queue, the lookahead resets. Set the window to 1 to
 assign new Prefill requests in queue order.
 
+`pd.prefill_inflight_limit` is an optional positive integer per Prefill node
+in one Router. For example, set it to 32 to limit how many requests can wait
+for Decode placement, queue on that Prefill node or be handed off at once.
+When all eligible Prefill windows are full, requests wait in the existing
+bounded admission queue before either node is bound. The Prefill HTTP task
+returns its slot when it ends. Decode retains its own slot through generation,
+and the nodes still require native completion before releasing memory.
+Omit this setting to use only the existing per-node `pd.capacity` limit.
+
+For V4.1 A3, Prefill replays the last 128 tokens of a nonempty prefix
+hit to rebuild private sliding-window state. Hits and nonterminal chunks
+end at 256-token C2A page boundaries. With an 8192-token budget, a hot
+nonterminal first chunk processes 8064 rows, including the replay. This
+is an approximate recovery of multi-layer state. It can change logits
+relative to a cold prompt. Only the compressed history and index pages
+are shared between requests. The Decode placement option
+`pd.decode_prefix_balance` lets Decode trade at most one chunk of prefix
+reuse for a less loaded partition at admission. It defaults to `false`.
+
+Either A3 node can use its own [DDR history pool](kv-cache-offload.md)
+with prefix caching. With DDR enabled, Decode reserves the full prompt and
+immediately starts loading missing prefix pages. Prefill can write the
+disjoint suffix and final private state while the LOAD runs. Decode waits
+for both completions before it adopts the request. With
+`pd.decode_prefix_balance`, equal prefix and load scores favor the group
+that needs fewer bytes restored from DDR. For equal restore sizes, Decode
+prefers the group that can reuse more in-flight LOAD bytes.
+
+To use the V4.1 A3 W8A8 fused target MoE, set
+`PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)
+and the dedicated Decode service. The default is `0`. The enabled graph
+uses NZ routed weights and supports at most 64 owned rows per rank.
+The DSpark drafter retains its own ND expert weights. Prefill and mixed
+workers ignore this switch. Check the Decode startup log for
+`fused_moe=True packed_routed_weights=True` before benchmarking.
+
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode
 reservation failure moves that request one position closer to the front.

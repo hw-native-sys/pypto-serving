@@ -845,7 +845,6 @@ class A3DSparkEngine:
     def attach(
         self,
         worker,
-        cache_pools,
         *,
         rope_cos_cpu: torch.Tensor,
         rope_sin_cpu: torch.Tensor,
@@ -854,7 +853,6 @@ class A3DSparkEngine:
         from pypto.runtime import StackedDeviceTensor
 
         self.worker = worker
-        self.cache_pools = cache_pools
         self._rope_cos_cpu = rope_cos_cpu[0]  # base RoPE profile [max_seq_len, 32]
         self._rope_sin_cpu = rope_sin_cpu[0]
         worker_ids = list(range(self.ep_size))

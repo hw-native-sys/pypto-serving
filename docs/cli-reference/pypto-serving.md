@@ -123,7 +123,7 @@ The HTTP completion path always ignores EOS. Chat requests can set `max_completi
 | `--enable-dplb` / `--no-enable-dplb` | disabled | Balance grouped DP admission by request count and logical KV length. In PD mode, Prefill can wait briefly for a reusable prefix and Decode weighs runnable and arriving requests. |
 | `--enable-prefix-caching` / `--no-enable-prefix-caching` | enabled | Enable or disable prefix caching for supported paths. |
 | `--enable-chunked-prefill` / `--no-enable-chunked-prefill` | enabled | Enable or disable chunked prefill. |
-| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; currently supported by DeepSeek V4. |
+| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; supported by DeepSeek V4 and V4.1. |
 | `--num-speculative-tokens K` | unset | Deprecated alias for the DeepSeek V4 MTP draft-token count. |
 
 ### Feature Flag Semantics
@@ -132,7 +132,25 @@ Chunked prefill breaks long prompts into scheduler-visible chunks when a prompt 
 
 Prefix caching reuses KV cache state for repeated prompt prefixes when the model executor supports it. The flag is enabled by default, but model-specific decoding modes may disable caching or require an explicit choice; consult the model guide.
 
-`--speculative-config` selects a model-supported decoding method and its parameters. Currently only DeepSeek V4 accepts this option; see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+`--speculative-config` selects a model-supported decoding method and its parameters. For DeepSeek V4, see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+
+For DeepSeek V4.1 Flash on A5, use
+`--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
+and set `num_speculative_tokens` (K) to an integer from 1 to 7.
+Omitting the option keeps target-only decoding. The existing K=3 command
+works with a legacy K=3 library. For other widths, set `PYPTO_LIB_ROOT` to
+a pypto-lib checkout that lists the selected K in `DSPARK_SUPPORTED_K`.
+
+Use the same K for CPU precompilation (`--num-speculative-tokens` on the
+V4.1 precompile command), prefill and decode. Configure K on both PD
+workers. The cache handoff checks layout compatibility and cannot
+distinguish different nonzero K values. Each worker sets
+`PYPTO_V41_DSPARK_K` before importing the model. If supplied,
+`PYPTO_V41_DECODE_SEQ` must equal K + 1. Empty environment values are
+ignored. Conflicting settings raise an error. Restart workers and use
+separate graph artifacts when changing K. At 16 requests per rank,
+verification reserves 16 × (K + 1) rows, from 32 to 128.
+
 
 ## Profiling Arguments
 

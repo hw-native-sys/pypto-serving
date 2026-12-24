@@ -162,7 +162,7 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
     )
     from pypto_serving.serving.server import serving_worker
     from tests.unit.model.deepseek_v41_a3.test_a3_runner import (
-        _make_lightweight_prefill_runner,
+        _make_lightweight_prefill_runner, _options, configure,
     )
 
     # 1. Verify worker startup advertises requires_prefill_prefix_tokens via cache_capacity.
@@ -198,19 +198,21 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
     assert cap == [16, 0, 1]
 
     # 2. Verify Engine sends ONLY the cached prefix slice when executor opts in and hit > 0.
-    prompt = [7] * 128 + list(range(100, 116))
+    runtime = configure(_options(enable_prefix_caching=True)).runtime
+    prompt = [7] * 512 + list(range(256))
     req_hit = Request(request_id="a3_hit", prompt_token_ids=prompt, max_new_tokens=4)
-    req_hit.prefix_cache_hit_tokens = 128
+    req_hit.prefix_cache_hit_tokens = 512
+    start = req_hit.prefix_cache_hit_tokens - runtime.speculative_prefix_cache_replay_tokens
     sr_hit = ScheduledRequest(
         request=req_hit,
-        num_computed_tokens=128,
-        num_new_tokens=16,
+        num_computed_tokens=start,
+        num_new_tokens=len(prompt) - start,
         is_prefill=True,
         block_ids=[0, 1],
         block_ids_by_group={
             "window": [0, 1, 2, 3],
-            "c2a": [0, 1],
-            "c1a": [0, 1, 2, 3],
+            "c2a": [0, 1, 2],
+            "c1a": list(range(6)),
         },
         cache_partition=0,
     )
@@ -222,7 +224,7 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
     core_a5._worker_requires_prefill_prefix_tokens = False
     cmd_a5 = core_a5._build_step_command(SchedulerOutput(scheduled_requests=[sr_hit]), [], step_id=1)
     assert cmd_a5.new_requests[0].prompt_token_ids == []
-    assert cmd_a5.new_requests[0].prompt_length == 144
+    assert cmd_a5.new_requests[0].prompt_length == len(prompt)
 
     # A3 opt-in executor with hit == 0 still keeps prompt_token_ids empty.
     core_a3 = ReplicaEngineCore.__new__(ReplicaEngineCore)
@@ -233,13 +235,13 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
     sr_miss = ScheduledRequest(request=req_miss, num_new_tokens=16, is_prefill=True, block_ids=[0])
     cmd_miss = core_a3._build_step_command(SchedulerOutput(scheduled_requests=[sr_miss]), [], step_id=1)
     assert cmd_miss.new_requests[0].prompt_token_ids == []
-    assert cmd_miss.new_requests[0].prompt_length == 144
+    assert cmd_miss.new_requests[0].prompt_length == len(prompt)
 
-    # A3 opt-in executor with hit == 128 sends only the 128 prefix tokens (not all 144).
+    # The engine sends the hit, the worker seeds only the part before scheduled replay.
     cmd_a3 = core_a3._build_step_command(SchedulerOutput(scheduled_requests=[sr_hit]), [], step_id=2)
     decoded = decode_command(encode_command(cmd_a3))
-    assert decoded.new_requests[0].prompt_token_ids == [7] * 128
-    assert decoded.new_requests[0].prompt_length == 144
+    assert decoded.new_requests[0].prompt_token_ids == [7] * 512
+    assert decoded.new_requests[0].prompt_length == len(prompt)
 
     # 3. Feed IPC-decoded command through WorkerProcess._make_prefill_batch into A3ModelRunner.
     worker = serving_worker.WorkerProcess.__new__(serving_worker.WorkerProcess)
@@ -252,11 +254,13 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
         decoded.prefill_requests,
         SimpleNamespace(runtime=SimpleNamespace(device="cpu")),
     )
-    assert batch.prompt_lens == [144]
-    assert batch.prefix_token_ids == {"a3_hit": tuple([7] * 128)}
+    assert batch.prompt_lens == [len(prompt)]
+    assert batch.prefix_token_ids == {"a3_hit": tuple([7] * start)}
+    assert batch.token_ids.tolist() == prompt[start:]
     batch.allow_device_greedy_sampling = True
 
-    runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=256)
+    runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=512)
+    runner.runtime_config = runtime
     submitted_slots: list[int] = []
     runner.worker = SimpleNamespace(
         submit=lambda _prog, slot_id, *, config: (
@@ -268,8 +272,8 @@ def test_engine_to_worker_to_a3_prefix_cache_replay_sends_hit_prefix_only(monkey
     runner.extension = None
     result = runner.run_prefill_in_slot(batch, buffer_slot=0)
     assert result.sampled_token_ids.tolist() == [0]
-    assert runner._requests["a3_hit"].committed == 144
-    assert len(submitted_slots) == 2
+    assert runner._requests["a3_hit"].committed == len(prompt)
+    assert submitted_slots == [0]
 
 
 def test_pipelined_worker_skips_registration_barrier_for_brand_new_request_id():

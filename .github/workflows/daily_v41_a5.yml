@@ -139,7 +139,7 @@ jobs:
           PYTHONPATH="$checkout:${PYTHONPATH:-}" \
             PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
             python -m pypto_serving.model.deepseek_v41.precompile \
-            --platform a5 --dp "$DEVICE_COUNT" --max-num-batched-tokens 1024 \
+            --platform a5 --dp "$DEVICE_COUNT" --max-num-batched-tokens 4096 \
             --num-speculative-tokens 3 --chip-runtime host_build_graph --skip-if-uncacheable
           printf -v checkout_q '%q' "$checkout"
           printf -v model_q '%q' "$PYPTO_DSV41_MODEL_DIR"

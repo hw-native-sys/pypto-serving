@@ -40,7 +40,12 @@ from _daily_perf_common import (  # noqa: E402
 # 32 generated tokens plus DSpark K3 depth-2 lookahead never hit position_limit.
 MAX_MODEL_LEN = 1048576
 LONG_PROMPT_TOKENS = MAX_MODEL_LEN - 128  # 1,048,448
-CASES = ((8000, 24, 96, 600), (131072, 24, 96, 1200), (LONG_PROMPT_TOKENS, 1, 1, 2100))
+PREFILL_CHUNK = 4096
+CASES = (
+    (8000, 24, 96, 5 * 60),
+    (131072, 24, 96, 45 * 60),
+    (LONG_PROMPT_TOKENS, 1, 1, 15 * 60),
+)
 OUTPUT = 32
 SPECULATIVE_TOKENS = 3
 SUPPORTED_HASH_ID_SCOPES = frozenset({"local", "global"})
@@ -246,6 +251,7 @@ async def measure(core, prompts, concurrency, seconds, generate):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     metrics = dict(completed=len(rows), unfinished=len(prompts) - len(rows), output_tok_s=observed / elapsed)
+    metrics.update(elapsed_s=elapsed, budget_s=seconds)
     for metric in ("ttft_ms", "tpot_ms"):
         values = [r[metric] for r in rows if r[metric] is not None]
         metrics[metric] = [percentile(values, q) for q in (0.5, 0.9)] if values else [None, None]
@@ -297,14 +303,15 @@ def render_report_header(manifest: dict[str, object]) -> str:
         "## Daily V4.1 A5 Performance",
         "",
         f"- **Config**: TP1/DP8/EP8, `max-num-seqs=12` (96 slots), `max-model-len={MAX_MODEL_LEN}`, "
-        f"chunk=1024, DSpark K{SPECULATIVE_TOKENS}, `output_tokens={OUTPUT}`, prefix caching enabled.",
+        f"chunk={PREFILL_CHUNK}, DSpark K{SPECULATIVE_TOKENS}, `output_tokens={OUTPUT}`, prefix caching enabled.",
         f"- **Revisions**: serving=`{revs['serving']}`, pypto-lib=`{revs['lib']}`, "
         f"pypto=`{revs['pypto']}`, simpler=`{revs['simpler']}`.",
         f"- **Environment**: {pkg_line}; CANN=`{cann_summary}`; prepacked=`{prepacked}`.",
         f"- **AgentX Prefix Assumption**: {prefix_info['assumption']}.",
         "",
-        "| Input | Clients | Done | Unfinished | Output tok/s | TTFT ms P50/P90 | TPOT ms P50/P90 | Accept (%) | Prefix Hit (%) |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Input | Clients | Done | Unfinished | Elapsed / limit (s) | Output tok/s | "
+        "TTFT ms P50/P90 | TPOT ms P50/P90 | Accept (%) | Prefix Hit (%) |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     return "\n".join(lines) + "\n"
 
@@ -353,9 +360,9 @@ async def main(args):
         "--max-model-len",
         str(MAX_MODEL_LEN),
         "--max-num-batched-tokens",
-        "1024",
+        str(PREFILL_CHUNK),
         "--long-prefill-token-threshold",
-        "1024",
+        str(PREFILL_CHUNK),
         "--enable-chunked-prefill",
         "--enable-prefix-caching",
         "--speculative-config",
@@ -419,6 +426,7 @@ async def main(args):
             with report.open("a", encoding="utf-8") as f:
                 print(
                     f"| {length} | {concurrency} | {len(rows)} | {planned - len(rows)} | "
+                    f"{metrics['elapsed_s']:.2f} / {seconds} | "
                     f"{metrics['output_tok_s']:.2f} | {pairs[0]} | {pairs[1]} | "
                     f"{_fmt_pct(metrics['acceptance_rate'])} | {_fmt_pct(metrics['prefix_cache_hit_rate'])} |",
                     file=f,

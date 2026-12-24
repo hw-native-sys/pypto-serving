@@ -154,6 +154,7 @@ def test_prepare_decode_runs_staging_outside_runner_lock():
     runner.preflight = lambda: None
     runner._committed_upper_bounds = {}
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
+    runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(cache_groups=groups)
 
     ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
@@ -222,6 +223,7 @@ def test_prepare_prefill_stages_engram_off_lock_and_commits_after_reset():
     runner.closed = False
     runner.preflight = lambda: None
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
+    runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(
         cache_groups=groups,
         reset_request=lambda *_a, **_kw: None,
@@ -382,6 +384,7 @@ def test_prepare_prefill_falls_back_on_same_step_restart_with_prefix_cache_hit()
     runner.closed = False
     runner.preflight = lambda: None
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
+    runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(cache_groups=groups, reset_request=lambda *_a, **_kw: None)
     runner.ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
 
@@ -466,6 +469,7 @@ def test_prepare_decode_propagates_internal_type_error_and_locks_legacy_stub():
     runner.preflight = lambda: None
     runner._committed_upper_bounds = {}
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
+    runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(cache_groups=groups)
 
     ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))

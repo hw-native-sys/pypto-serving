@@ -31,7 +31,7 @@ from pypto_serving.model.model_loader import SafetensorsDirectoryLoader, _build_
 from pypto_serving.model.tokenizer import load_tokenizer
 
 from .dspark import DSPARK_SPEC_TOKENS
-from .npu_runner import A3ModelRunner, PREFILL_CAPACITY
+from .npu_runner import A3ModelRunner, PREFILL_CAPACITY, PreparedFusedDSparkSlot
 
 
 class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
@@ -118,6 +118,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         pypto_build_dir: str | None = None,
         execution_role: str = "mixed",
         runner_extension_factory=None,
+        cache_offload_factory=None,
         num_speculative_tokens: int = 0,
         capture_prefill_tail: bool = False,
         engram_storage: str = "host",
@@ -147,6 +148,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self.engram_storage = engram_storage
         self.requires_prefill_prefix_tokens = execution_role in ("prefill", "mixed") and prefill_prefix_cache
         self._extension_factory = runner_extension_factory
+        self._offload_factory = cache_offload_factory
         self.device_ids = tuple(device_ids)
         self.pypto_build_dir = pypto_build_dir
         self.tp_size = tp_size
@@ -155,6 +157,8 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         self._runners: dict[str, A3ModelRunner] = {}
 
     def register_model(self, model_id: str, record) -> int:
+        if self._offload_factory is not None and self._runners:
+            raise ValueError("DDR offload requires a single A3 runner")
         if model_id in self._runners:
             raise ValueError("model already registered")
         runtime = record.runtime
@@ -176,15 +180,17 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             ring_task_window=runtime.ring_task_window,
         )
         self._runners[model_id] = runner
+        if self._offload_factory is not None:
+            runner.cache_offload = self._offload_factory(runner=runner)
         if self._extension_factory is not None:
             runner.extension = self._extension_factory(runner=runner)
-            # Bounded replay reconstructs rolling state from the scheduled page.
-            runner.extension.cache_prefix = self.requires_prefill_prefix_tokens and not runtime.prefix_cache_replay_before_hit
             runner.extension.worker_ready()
         return self.cache_group_sizes(model_id)["window"]
 
     def runtime_extensions(self):
-        return tuple(r.extension for r in self._runners.values() if r.extension is not None)
+        # PD delegates the single model-ready notification to the local tier.
+        return tuple(ext for r in self._runners.values()
+                     if (ext := r.extension or r.cache_offload) is not None)
 
     @property
     def supports_device_embedding(self) -> bool:
@@ -254,6 +260,23 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         return all(
             runner.can_defer_finished_release(finished_request_ids, batch)
             for runner in self._runners.values()
+        )
+
+    def can_overlap_decode_join(self, prepared, batch, registrations) -> bool:
+        # Only a dedicated Decode runner can consume an imported seed on dispatch.
+        if self.execution_role != "decode" or len(self._runners) != 1:
+            return False
+        runner, = self._runners.values()
+        if (not runner.fused_dspark or runner.extension is None
+                or not isinstance(prepared, PreparedFusedDSparkSlot)
+                or prepared.requires_host_token or batch.constraint_states or batch.stop_token_masks):
+            return False
+        handoffs = dict(batch.prefill_first_tokens)
+        return all(
+            item.initialize_from_cache and item.constraint_spec is None and not item.min_tokens
+            and item.initial_output_token_ids == (handoffs.get(item.request_id),)
+            and item.request_id in batch.request_ids
+            for item in registrations
         )
 
     def prepared_decode_requires_token(self, prepared) -> bool:

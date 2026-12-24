@@ -46,6 +46,7 @@ class GroupCacheReservation:
     state: GroupReservationState
     shared_prefix_snapshot: GroupBlockSnapshot | None = field(default=None, repr=False, compare=False)
     write_authorized: bool = False
+    restore_pending: bool = False
     publication_valid_from: dict[str, int] = field(default_factory=dict)
     quarantined_block_ids_by_group: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
@@ -69,6 +70,7 @@ class GroupedCacheReservations:
         shareable_group_names: tuple[str, ...] = (),
         preferred_partition: int | None = None,
         partitions: Sequence[int] | None = None,
+        placement_score=None, restoring_prefix=None,
     ) -> GroupCacheReservation:
         """Atomically reserve every configured group through the existing allocator.
 
@@ -112,7 +114,18 @@ class GroupedCacheReservations:
             shared_ids: dict[str, list[int]] = {name: [] for name in self.manager._group_pools}
             prefix_hit_tokens = 0
             selected_prefix_partition = None
-            if prefix_hashes and self.manager.enable_prefix_cache:
+            if restoring_prefix is not None:
+                # The tier already pinned the exact history and unpublished LOAD targets.
+                # Claim them in place. No shared rolling ring can change these owners.
+                tables, boundary, owner = restoring_prefix
+                if any(blocks and self.manager._group_pools[name].spec.sliding_window is not None
+                       for name, blocks in tables.items()):
+                    raise ValueError("only full history can overlap a remote handoff")
+                shared_ids, prefix_hit_tokens, selected_prefix_partition = self.manager.claim_group_prefix_blocks(
+                    request_id, tables, boundary, owner, load_tokens=load_tokens)
+                if placement_score is not None:
+                    self.manager._next_group_partition = (owner + 1) % self.manager.group_partition_count
+            elif prefix_hashes and self.manager.enable_prefix_cache:
                 (
                     shared_ids,
                     prefix_hit_tokens,
@@ -127,7 +140,7 @@ class GroupedCacheReservations:
                     partitions=partitions,
                     token_count=prompt_tokens if partitions is not None else None,
                     load_tokens=load_tokens,
-                    allocation_tokens=load_tokens,
+                    allocation_tokens=load_tokens, placement_score=placement_score,
                 )
                 if prefix_hit_tokens:
                     # A cached page may otherwise have only this request as an
@@ -156,7 +169,7 @@ class GroupedCacheReservations:
             try:
                 selected = allocate()
             except KVCacheCapacityError:
-                if not prefix_hit_tokens:
+                if not prefix_hit_tokens or restoring_prefix is not None:
                     raise
                 # Like local Scheduler admission, a rank-local hit must not
                 # strand a request when cold capacity is available. No writer
@@ -210,6 +223,7 @@ class GroupedCacheReservations:
             published_block_counts=cached_counts,
             state=GroupReservationState.CONSTRUCTING,
             shared_prefix_snapshot=shared_snapshot,
+            restore_pending=restoring_prefix is not None,
         )
         self._group_reservations[reservation_id] = reservation
         return reservation
@@ -226,6 +240,12 @@ class GroupedCacheReservations:
             self._group_reservations[reservation_id] = current
             return current
         raise ValueError(f"cannot authorize a reservation in state {current.state.value}")
+
+    def finish_restore(self, reservation_id: str, success: bool) -> None:
+        """Only the last successful local copy can clear this gate, never cancellation."""
+        if success:
+            current = self._require_group_reservation(reservation_id)
+            self._group_reservations[reservation_id] = replace(current, restore_pending=False)
 
     def commit_group_cache(
         self,
@@ -245,6 +265,8 @@ class GroupedCacheReservations:
             raise ValueError(f"cannot commit a reservation in state {current.state.value}")
         if not current.write_authorized:
             raise ValueError("cannot commit a reservation before remote-write authorization")
+        if current.restore_pending:
+            raise RuntimeError("cannot publish a reservation while its prefix is loading")
         published = self.manager.cache_group_blocks(
             current.request_id,
             {name: list(values) for name, values in current.prefix_block_hashes.items()},

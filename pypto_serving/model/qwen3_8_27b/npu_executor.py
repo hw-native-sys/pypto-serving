@@ -53,53 +53,35 @@ def load_qwen38_serving_contract(
     path = find_kernel_dir(pypto_lib_root) / "serving_contract.py"
     if not path.is_file():
         raise FileNotFoundError(f"Qwen3.8 serving contract not found at {path}")
-    # Give relative imports a package rooted in this checkout, isolated from flat kernel imports.
-    package_name = f"_pypto_lib_qwen38_contract_{abs(hash(path))}"
-    package_spec = ModuleSpec(package_name, loader=None, is_package=True)
-    package_spec.submodule_search_locations = [str(path.parent)]
-    sys.modules.setdefault(package_name, module_from_spec(package_spec))
-    module = importlib.import_module(f"{package_name}.serving_contract")
-    if hasattr(module, "make_serving_contract"):
-        contract = module.make_serving_contract(config)
-    else:
-        contract = module.QWEN3_8_27B_SERVING_CONTRACT
+    with _qwen38_import_context(path.parent) as load:
+        module = load("serving_contract")
+        if hasattr(module, "make_serving_contract"):
+            contract = module.make_serving_contract(config)
+        else:
+            contract = getattr(module, "QWEN3_8_27B_SERVING_CONTRACT", None)
     if getattr(contract, "schema_version", None) != "1":
         raise ValueError("Qwen3.8 requires serving contract schema version 1")
     return contract
 
 
-def _load_pypto_lib_qwen38_module(name: str, kernel_dir: Path):
-    """Import one flat PyPTO kernel module without silently reusing another family's file."""
-    path = kernel_dir / f"{name}.py"
-    if not path.is_file():
-        raise FileNotFoundError(f"Missing Qwen3.8 kernel module: {path}")
-    existing = sys.modules.get(name)
-    if existing is not None:
-        found = getattr(existing, "__file__", None)
-        if found is None or Path(found).resolve() != path.resolve():
-            raise RuntimeError(f"kernel module {name!r} is already loaded from {found}, not {path}")
-        return existing
-    sys.path.insert(0, str(kernel_dir))
-    try:
-        module = importlib.import_module(name)
-    finally:
-        sys.path.pop(0)
-    if Path(module.__file__).resolve() != path.resolve():
-        raise RuntimeError(f"kernel module {name!r} resolved to {module.__file__}, not {path}")
-    return module
-
-
 @contextmanager
 def _qwen38_import_context(kernel_dir: Path):
-    """Isolate the flat pypto-lib imports from other model families."""
-    missing = object()
-    previous = {path.stem: sys.modules.get(path.stem, missing) for path in kernel_dir.glob("*.py")}
+    """Resolve Lib's absolute W8A8 imports in the selected checkout."""
+    package = f"models.{kernel_dir.name}"
+    spec = ModuleSpec(package, loader=None, is_package=True)
+    spec.submodule_search_locations = [str(kernel_dir)]
     old_path = list(sys.path)
-    for name in previous:
-        sys.modules.pop(name, None)
-    sys.path[:0] = [str(kernel_dir), str(kernel_dir.parents[1])]
+    missing = object()
+    names = [package, *(f"{package}.{path.stem}" for path in kernel_dir.glob("*.py"))]
+    previous = {name: sys.modules.pop(name, missing) for name in names}
+    sys.modules[package] = module_from_spec(spec)
+    sys.path.insert(0, str(kernel_dir.parents[1]))
+
+    def load(name: str):
+        return importlib.import_module(f"{package}.{name}")
+
     try:
-        yield
+        yield load
     finally:
         sys.path[:] = old_path
         for name, module in previous.items():
@@ -176,11 +158,11 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
         # The original 27B factories take no model options and default to 27B.
         model_options = {"config": cfg} if cfg == QWEN3_5_0_8B else {}
         hidden_options = {"hidden": cfg.hidden_size} if cfg == QWEN3_5_0_8B else {}
-        with _qwen38_import_context(kernel_dir):
-            prefill_module = _load_pypto_lib_qwen38_module("prefill_text_fwd", kernel_dir)
-            decode_module = _load_pypto_lib_qwen38_module("decode_fwd", kernel_dir)
-            embedding_module = _load_pypto_lib_qwen38_module("embedding", kernel_dir)
-            head_module = _load_pypto_lib_qwen38_module("rms_lm_head", kernel_dir)
+        with _qwen38_import_context(kernel_dir) as load:
+            prefill_module = load("prefill_text_fwd")
+            decode_module = load("decode_fwd")
+            embedding_module = load("embedding")
+            head_module = load("rms_lm_head")
 
             prefill_by_rows = {}
             for rows in range(1, layout.max_prefill_kernel_rows + 1):

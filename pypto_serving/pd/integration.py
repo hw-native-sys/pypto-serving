@@ -51,6 +51,7 @@ class Chunk:
     blocks: dict[str, tuple[int, ...]]
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
+    prefix_hit: int | None = None
 
 
 class PrefillCore(ReplicaEngineCore):
@@ -338,7 +339,7 @@ class Application:
                         raise RuntimeError("Prefill has no cache partition")
                     result = Chunk(rid, entry.produced_chunks, scheduled.num_computed_tokens,
                         end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                        scheduled.cache_partition)
+                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens)
                     self.service.pins.retain(result, snapshot=scheduled.group_block_snapshot)
                     scheduled.group_block_snapshot = None
                     results.append((entry, result))

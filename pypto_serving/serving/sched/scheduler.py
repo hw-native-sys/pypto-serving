@@ -1027,10 +1027,18 @@ class Scheduler:
                 return 0
         scheduled = max(0, min(needed, limit, self.config.max_seq_len - start))
         if is_prefill and start + scheduled < request.num_prompt_tokens:
-            # KDA's BF16 recurrence boundaries must stay fixed across dispatches.
-            # Leave arbitrary final tails intact; defer unfinished work when the
-            # remaining shared budget cannot fit one recurrence block.
-            scheduled -= scheduled % self.config.prefill_chunk_alignment
+            # A replay can start halfway through a shared page. Align the
+            # publication boundary while preserving an arbitrary final tail.
+            alignment = self.config.prefill_chunk_alignment
+            if self.config.prefix_cache_replay_before_hit and start % alignment:
+                scheduled = max(0, scheduled - (start + scheduled) % alignment)
+                # Leave a replay-only fragment for the next budget if it can
+                # also fit fresh tokens there. Tiny chunk limits still progress.
+                if (scheduled and scheduled == self.config.speculative_prefix_cache_replay_tokens
+                        and self._single_prefill_dispatch_limit() >= min(needed, scheduled + alignment)):
+                    return 0
+            else:
+                scheduled -= scheduled % alignment
         return scheduled
 
     def _is_tail_held(self, request: Request) -> bool:

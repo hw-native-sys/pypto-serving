@@ -47,16 +47,17 @@ def rank_mapping(source_topology, destination_topology, source_partition, destin
                  for rank in destination_topology.groups[destination_partition])
 
 
-def rolling_bounds(group, p_hit, end, alignment):
+def rolling_bounds(group, p_hit, end, alignment, *, accept_legacy_tail=False):
     """Keep the Decode tail and the latest queryable checkpoint, when resident."""
     page = group.spec.token_capacity
     boundary = max(0, end - 1) // alignment * alignment
     lower = max(p_hit - group.sliding_window, max(0, boundary - group.sliding_window))
     upper = max(0, end - group.sliding_window) // page * page
-    return lower, upper
+    # Older A3 senders included earlier pages. Decode still verifies every declared byte.
+    return (lower if group.prefix_cacheable or accept_legacy_tail else upper), upper
 
 
-def valid_from(groups, components, p_hit, end, source, destination, *, partial_pages=False):
+def valid_from(groups, components, p_hit, end, source, destination):
     final = {c.group for c in components if c.final}
     alignment = math.lcm(*(g.spec.token_capacity for g in groups))
     floors = {}
@@ -70,8 +71,7 @@ def valid_from(groups, components, p_hit, end, source, destination, *, partial_p
                     len(destination[group.name]))) * page)
         if floor > upper:
             raise ValueError("rolling snapshot cannot cover the Decode tail")
-        # Whole-page transfers of private rings need only the Decode window.
-        floors[group.name] = floor if partial_pages or group.prefix_cacheable else upper
+        floors[group.name] = floor
     return floors
 
 
@@ -164,7 +164,7 @@ def plan_chunk(binding, chunk, placement, contract, groups, source, destination,
                for table in tables.values()):
             raise ValueError("invalid physical block table")
     floors = (valid_from(groups, contract.components, p_hit, chunk.end, chunk.blocks,
-                         placement.blocks, partial_pages=partial_pages) if chunk.final else {})
+                         placement.blocks) if chunk.final else {})
     copies, units, mapped = [], [], {}
     for sr, dr in mapping:
         for component in contract.components:

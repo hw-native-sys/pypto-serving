@@ -42,8 +42,9 @@ Each `messages` item has a `role` and optional `content`, `reasoning`, `tool_cal
 | `max_completion_tokens` | integer or null | Maximum new tokens. A non-null value takes precedence over `max_tokens`; otherwise the non-null `max_tokens` or server default applies. |
 | `min_tokens` | non-negative integer or null | Minimum generated tokens before EOS can be sampled. Must not exceed the selected maximum; see model-specific limits below. |
 | `ignore_eos` | boolean or null | Override the server's EOS setting for this chat request. |
-| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` | Model-specific thinking control. |
-| `include_reasoning` | boolean | Include parsed reasoning in the response; defaults to `true`. |
+| `reasoning_effort` | string or integer | DeepSeek V4.1 chat defaults to thinking at effort 75 (`high`) on a scale of 1 to 100. This value guides the model through the prompt. Use `max_completion_tokens` to limit generation. Accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or an integer from 1 to 100. Other models may support fewer options. |
+| `thinking` | boolean or object | Set `false`, `{"type":"disabled"}`, or `reasoning_effort="none"` to disable thinking. |
+| `include_reasoning` | boolean | Defaults to `true`. With an active output parser, `false` hides parsed reasoning without disabling thinking. Without a parser, as in tool-free Qwen chat, it leaves `content` unchanged. |
 | `chat_template_kwargs` | object or null | Passed to the model tokenizer/chat formatter, for example Qwen's `enable_thinking`. |
 | `tools` | array or null | Function definitions for models with a tool parser. |
 | `tool_choice` | string, object, or null | Select tool behavior where supported. |
