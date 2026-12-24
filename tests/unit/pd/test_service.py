@@ -563,7 +563,7 @@ def test_imported_model_state_precedes_decode_cache_commit(outcome):
         assert reservation is None and operations == ["release_write", "commit_state", "discard_state"]
 
 
-@pytest.mark.parametrize("order", ["local_first", "remote_first", "cancel"])
+@pytest.mark.parametrize("order", ["local_first", "remote_first", "cancel", "timeout"])
 def test_a3_decode_joins_ddr_and_remote_writes(order):
     from pypto_serving.pd.adapter import select_adapter
     from tests.unit.serving.memory.test_cache_offload import a3_history
@@ -595,19 +595,47 @@ def test_a3_decode_joins_ddr_and_remote_writes(order):
         if tier.backend.hold:
             with pytest.raises(RuntimeError, match="loading"):
                 cache.commit_group_cache(rid)
-        if order == "cancel":
-            await node.abort(entry)
+        if order in ("cancel", "timeout"):
+            if order == "timeout":
+                node.config = replace(node.config, handoff_timeout=.01, request_timeout=.02)
+                with pytest.raises(TimeoutError, match="Decode cache restore"):
+                    await anext(node.outputs(rid))
+            else:
+                await node.abort(entry)
             assert len(tier.loads) == 6
             assert all(load.block.ref_cnt and not load.waiters for load in tier.loads.values())
         for future in tier.backend.waiting:
             future.set_result(dict(bytes=1, stopped=True, native_completed=True))
         tier.progress()
-        if order != "cancel":
+        if order in ("local_first", "remote_first"):
             await node._wait_for_handoff(entry)
             assert cache.group_cache_reservation(rid).state.name == "READY"
             await node.abort(entry, stopped=True)
         assert not tier.loads and not tier.pending and not cache.group_cache_reservation(rid)
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_late_restore_cannot_commit_a_cancelled_or_failed_handoff(cancelled):
+    async def run():
+        node, p, d = service()
+        entry = node.register_http(Binding.create(p, d, {}), {})
+        entry.deferred_commit = {}, "digest"
+        entry.transferred.set()
+        node._commit_decode = Mock()
+
+        async def restore(_):
+            if cancelled:
+                entry.cancelled = True
+            else:
+                node.fail(entry, RuntimeError("handoff failure"))
+
+        node.cache.tiering = SimpleNamespace(wait_restore=restore)
+        await node._wait_for_handoff(entry)
+        node._commit_decode.assert_not_called()
+        assert entry.deferred_commit is not None  # Retain sender stop proof for abort.
+
+    asyncio.run(run())
 
 
 def test_final_completion_retires_cancelled_decode():

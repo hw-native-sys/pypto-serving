@@ -914,7 +914,11 @@ class Service:
         try:
             await self.cache.tiering.wait_restore(entry.binding.request)
         except RestoreCancelled as exc:
+            if entry.error is not None:
+                return
             raise RequestCancelled(str(exc)) from exc
+        if entry.error is not None or entry.cancelled:
+            return
         self._commit_decode(entry, *entry.deferred_commit)
         entry.deferred_commit = None
 
@@ -925,6 +929,8 @@ class Service:
             try:
                 await asyncio.wait_for(self._wait_for_handoff(entry), self.config.request_timeout)
             except asyncio.TimeoutError as exc:
+                if entry.deferred_commit is not None and entry.transferred.is_set():
+                    raise TimeoutError("Decode cache restore did not finish within request_timeout") from exc
                 raise TimeoutError("Prefill data did not arrive within request_timeout") from exc
             if entry.error is not None:
                 raise entry.error

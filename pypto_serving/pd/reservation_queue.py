@@ -106,7 +106,8 @@ class ReservationQueue:
         for waiter in self.pending:
             if waiter.generation == self.generation and waiter.retry_at > now:
                 retry_at = min(retry_at, waiter.retry_at)
-                if waiter.position == 1:
+                # A prior waiter may already have proved this model's Prefill window is full.
+                if waiter.position == 1 and waiter.model not in blocked:
                     break
             elif self.can_start is not None and (waiter.model in blocked or not self.can_start(waiter.model)):
                 # A full Prefill window blocks only this model, even for a priority retry.
