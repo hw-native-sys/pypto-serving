@@ -85,6 +85,7 @@ def _options(
 
 def test_pd_prefill_options_require_aligned_k5(caplog):
     from dataclasses import replace
+    from pypto_serving.model.deepseek_v41_a3.cache_offload import history_regions
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
@@ -99,6 +100,10 @@ def test_pd_prefill_options_require_aligned_k5(caplog):
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].max_blocks_per_seq == 5
     layout = A3CacheLayout.from_groups(groups, request_slots=8, compact_history=True)
+    regions = history_regions(layout)
+    assert {name: len(spans) for name, spans in regions.items()} == {"c2a": 4, "c1a": 4}
+    for c2a, c1a in zip(regions["c2a"], regions["c1a"], strict=True):
+        assert c1a == (c2a[0], 1, layout.c1a_pages, c2a[3], 3 * layout.history_pages * c2a[3])
     floor = groups["c2a"].max_blocks_per_seq
     fitted = layout.fit_history(layout.allocation_bytes() - 1, floor)
     assert fitted.c2a_usable_blocks == layout.c2a_usable_blocks - 1

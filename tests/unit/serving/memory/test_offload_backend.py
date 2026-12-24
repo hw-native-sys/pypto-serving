@@ -39,24 +39,27 @@ class Owner:
                 completed_ns=4, native_commands=len(payload[1]))
 
 
-@pytest.mark.parametrize('tp,failed', [(1, False), (4, False), (4, True)])
-def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
+@pytest.mark.parametrize('tp,failed,replicated', [(1, False, False), (4, False, False),
+                                                (4, True, False), (4, False, True)])
+def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated):
     owners = [Owner(failed and i == 0) for i in range(2 * tp)]
-    backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}),
-                             tp*4*PAGESIZE)
+    groups = {'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}
+    backend = SimplerBackend(owners, dict(tp=tp, groups=groups, replicated=replicated), tp*4*PAGESIZE)
+    copies = 1 if replicated else tp
     try:
         assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
-        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
+        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == copies
         future = backend.store(1, ('idx', 0, 0))
         if failed:
             with pytest.raises(RuntimeError, match='unknown'):
                 future.result(2)
         else:
-            assert future.result(2)['bytes'] == tp*264
+            assert future.result(2)['bytes'] == copies*264
             loaded, = backend.load(((1, ('idx', 1, 2)),), request='r')
             assert loaded.result(2)['native_completed']
             assert list(backend.pop_completed('load')) == [(1, 1)]
-            for owner, extent in zip(owners[tp:], backend.records[1].extents):
+            extents = backend.records[1].extents * (tp // copies)
+            for owner, extent in zip(owners[tp:], extents, strict=True):
                 load, = [payload for op, payload in owner.calls if op == 'copy_batch']
                 direction, ((handle, offset, size, spans),) = load
                 assert (direction, handle, (offset, size)) == ('load', 1, extent)
