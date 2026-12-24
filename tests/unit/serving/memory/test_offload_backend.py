@@ -231,7 +231,11 @@ def test_v41_executor_offload_assembly(monkeypatch, enabled):
     monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
     monkeypatch.setattr(npu_executor, "V41ModelRunner", create_runner)
     cache_groups = (SimpleNamespace(num_partitions=4, max_requests_per_partition=1),)
-    bindings = SimpleNamespace(cache_groups=cache_groups, segment_topology=SimpleNamespace(dp=4))
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    bindings = SimpleNamespace(cache_groups=cache_groups, segment_topology=SegmentTopology.for_decode(dp=4))
     record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=cache_groups, max_batch_size=4),
                              runtime_model=SimpleNamespace(extra={"model_dir": "model"}))
     executor = npu_executor.DeepSeekV41PyptoExecutor(

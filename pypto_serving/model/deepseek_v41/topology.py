@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .dspark_runtime import draft_width, resolve_draft_width
+
 
 
 
@@ -91,10 +93,10 @@ class SegmentTopology:
 
     @classmethod
     def for_decode(cls, *, tp: int = 1, dp: int = 8, lm_head_tp: int | None = None):
-        """Match the current lib's 16-request, four-row decode extent."""
+        """Match the current lib's 16-request decode extent."""
         if type(tp) is not int or tp not in (1, 2, 4, 8):
             raise ValueError("unsupported decode TP size")
-        decode_tokens = 16 * 4
+        decode_tokens = _MAX_REQUESTS_PER_DP * (draft_width() + 1)
         row_tile = 16
         local_rows = (decode_tokens + tp - 1) // tp
         return cls(
@@ -103,6 +105,16 @@ class SegmentTopology:
             local_capacity=(local_rows + row_tile - 1) // row_tile * row_tile,
             lm_head_tp=lm_head_tp,
         )
+
+    def validate_decode_width(self, tokens: int) -> None:
+        """V4.1 serving binds one fixed TP1 decode slab per DP partition."""
+        width = resolve_draft_width(tokens)
+        expected = _MAX_REQUESTS_PER_DP * (width + 1)
+        if self.tp != 1 or self.local_capacity != expected:
+            raise ValueError(
+                f"V4.1 decode capacity mismatch for K={width}: expected TP1 with {expected} rows, "
+                f"got TP{self.tp} with {self.local_capacity} rows"
+            )
 
     def __post_init__(self):
         if self.tp not in (1, 2, 4, 8) or type(self.tp) is not int:

@@ -91,6 +91,8 @@ def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
 
 @pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
     ([], 0, 4096, 4),
+    *((["--speculative-config", json.dumps({"method": "dspark", "num_speculative_tokens": k})], k, 4096, 4)
+      for k in range(1, 8)),
     (["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}',
       "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 3, 512, 2),
 ])
@@ -98,6 +100,8 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
     from pypto_serving.model.deepseek_v41 import npu_runner
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
     model = tmp_path / "checkpoint"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
@@ -112,7 +116,9 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     alias = tmp_path / "served-alias"
     alias.symlink_to(model, target_is_directory=True)
     group = KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16), 8, num_partitions=4)
-    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology.for_decode(dp=4))
+    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology(
+        dp=4, lm_head_tp=head_tp, local_capacity=16 * ((tokens or 3) + 1),
+    ))
     load = Mock(return_value=bindings)
     monkeypatch.setattr(npu_runner, "load_composite_bindings", load)
 
@@ -131,7 +137,19 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.max_num_batched_tokens_per_partition == budget
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
     assert config.long_prefill_token_threshold == budget
-    assert config.async_scheduling is (tokens == 3)
+    assert config.async_scheduling is (tokens > 0)
+    if tokens == 5:
+        bindings.segment_topology = npu_runner.SegmentTopology.for_decode(dp=4)
+        with pytest.raises(ValueError, match="decode capacity"):
+            cli.build_serving_engine_config(args)
+
+
+@pytest.mark.parametrize("k", [None, False, True, -1, 0, 8, 1.0, "3"])
+def test_v41_rejects_invalid_draft_count(k):
+    from pypto_serving.model.deepseek_v41.serving_config import resolve_draft_tokens
+
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        resolve_draft_tokens({"method": "dspark", "num_speculative_tokens": k}, None)
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(

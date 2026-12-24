@@ -12,7 +12,7 @@
 from dataclasses import replace
 
 from pypto_serving.config.types import KVCacheGroupSpec
-from pypto_serving.model.deepseek_v41.dspark_runtime import DSPARK_SPECULATIVE_TOKENS
+from pypto_serving.model.deepseek_v41.dspark_runtime import SUPPORTED_DRAFT_WIDTHS, draft_profile
 from pypto_serving.model.deepseek_v41.encoding import V41TextConfig
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
@@ -25,8 +25,8 @@ def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | 
     if config.get("method") != "dspark":
         raise ValueError("V4.1 --speculative-config requires method='dspark'")
     tokens = config.get("num_speculative_tokens")
-    if type(tokens) is not int or tokens != DSPARK_SPECULATIVE_TOKENS:
-        raise ValueError(f"V4.1 DSpark requires num_speculative_tokens={DSPARK_SPECULATIVE_TOKENS}")
+    if type(tokens) is not int or tokens not in SUPPORTED_DRAFT_WIDTHS:
+        raise ValueError("V4.1 DSpark requires num_speculative_tokens from 1 to 7")
     return tokens
 
 
@@ -70,12 +70,18 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         )
     request_slots = runtime.max_batch_size
     global_max_seqs = request_slots * dp
-    bindings = load_composite_bindings(
-        options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
-    )
+    with draft_profile(runtime.num_speculative_tokens):
+        bindings = load_composite_bindings(
+            options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
+        )
+        prefill = SegmentTopology.for_prefill(
+            dp=dp, max_tokens=runtime.max_num_batched_tokens,
+            lm_head_tp=lm_head_tp,
+        )
     bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
     if bindings.segment_topology is None:
         raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
+    bindings.segment_topology.validate_decode_width(runtime.num_speculative_tokens)
     groups = tuple(bindings.cache_groups)
     if not groups or any(not isinstance(group, KVCacheGroupSpec) for group in groups):
         raise MissingCompositeInterface("V4.1 bindings must provide concrete grouped cache specifications")
@@ -83,10 +89,6 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError(f"V4.1 cache groups must use {dp} logical DP partitions")
     if len({group.name for group in groups}) != len(groups):
         raise ValueError("V4.1 cache group names must be unique")
-    prefill = SegmentTopology.for_prefill(
-        dp=dp, max_tokens=runtime.max_num_batched_tokens,
-        lm_head_tp=lm_head_tp,
-    )
     per_dp_tokens = min(runtime.max_num_batched_tokens, prefill.capacity)
     if not options.enable_chunked_prefill and per_dp_tokens < runtime.max_seq_len:
         raise ValueError(
@@ -113,5 +115,5 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             speculative_prefix_cache_replay_tokens=128, prefix_cache_replay_before_hit=True,
             prefill_chunk_alignment=runtime.page_size if options.enable_prefix_caching else 1,
         ),
-        supports_async_scheduling=runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS,
+        supports_async_scheduling=runtime.num_speculative_tokens in SUPPORTED_DRAFT_WIDTHS,
     )
