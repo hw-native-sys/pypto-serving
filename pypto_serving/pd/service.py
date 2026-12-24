@@ -24,7 +24,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .load_balancing import decode_partition_load
-from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
+from .planner import (Geometry, SourcePins, inspect_copies, merge_ranges, page_indices, page_ranges, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
                        Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
@@ -79,6 +79,8 @@ class Request:
 
 
 class Service:
+    native = None
+
     def __init__(self, config, endpoint, role, adapter, core, progress):
         self.config, self.endpoint, self.role = config, endpoint, role
         self.adapter, self.core, self.progress = adapter, core, progress
@@ -101,7 +103,9 @@ class Service:
         self.fabric = None
         if getattr(config, "provider", None) == "hccs":
             from .hccs_control import FabricPeers
+            from .hccs_native import load
             self.fabric = FabricPeers(self)
+            self.native = load()
 
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
@@ -353,7 +357,10 @@ class Service:
             nonlocal writer
             reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port,
                                                            ssl=self.fabric.client if self.fabric else None)
-            await send(writer, dict(node=self.node, registry=self.registry))
+            hello = dict(node=self.node, registry=self.registry)
+            if self.fabric:
+                hello["unmapped"] = self.fabric.receipt(node.key)
+            await send(writer, hello)
             return reader, await receive(reader)
 
         try:
@@ -364,7 +371,7 @@ class Service:
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if self.fabric:
-                await self.fabric.install(peer, hello["registry"], writer)
+                await self.fabric.install(peer, hello["registry"], reader, writer)
             else:
                 await self.worker("install", hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
@@ -372,7 +379,7 @@ class Service:
             return session
         except BaseException:
             if writer is not None:
-                writer.transport.abort()  # Setup has not authorized any writes.
+                writer.transport.abort()  # Closing the socket does not retire a Fabric probe.
             raise
 
     async def _accept(self, reader, writer):
@@ -390,7 +397,7 @@ class Service:
                 self.fabric.authenticate(peer, writer)
                 if "detach" in hello:
                     await self.fabric.detach(peer, hello["detach"])
-                    await send(writer, dict(detached=self.node.key))
+                    await send(writer, dict(detached=hello["detach"]))
                     return
             if self.role != "decode" or self.closing:
                 raise NodeUnavailable("Decode is not accepting handoffs")
@@ -402,7 +409,8 @@ class Service:
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
                 await self.worker("install", hello["registry"])
             if self.fabric:
-                await self.fabric.lend(peer, reader, writer)
+                if not await self.fabric.lend(peer, reader, writer, hello.get("unmapped")):
+                    return
             else:
                 await send(writer, dict(node=self.node, registry=self.registry))
             connected = True
@@ -632,29 +640,25 @@ class Service:
         sources = {g.name: g for g in geometry}
         component_group = {c.name: c.group for c in self.node.contract.components}
         partial = self.adapter.partial_pages
-        occupied, writable_sets = {}, {}
-        for copy in plan.copies:
-            if ((copy.destination_rank, copy.component) not in expected
-                    or not 0 <= copy.source_rank < source_topology.ranks):
+        writable_sets = {}
+
+        def limits(sr, dr, name):
+            if (dr, name) not in expected or not 0 <= sr < source_topology.ranks:
                 raise ValueError("copy outside rank/component mapping")
-            if (copy.source_rank, copy.destination_rank) not in plan.mapping:
+            if (sr, dr) not in plan.mapping:
                 raise ValueError("copy outside request rank mapping")
-            g, src = geo[copy.component], sources[copy.component]
-            if (g.layout != src.layout or min(copy.source_offset, copy.destination_offset) < 0
-                    or copy.length <= 0 or copy.length % (g.row_bytes if partial else g.page_bytes)
-                    or copy.destination_offset % g.page_bytes or copy.source_offset % src.page_bytes
-                    or copy.destination_offset + copy.length > g.extent
-                    or copy.source_offset + copy.length > src.extent):
+            g, src = geo[name], sources[name]
+            if g.layout != src.layout:
                 raise ValueError("copy outside compatible physical layout")
-            group_name = component_group[copy.component]
+            group_name = component_group[name]
             if group_name not in writable_sets:
                 writable = (entry.reservation.writable_block_ids_by_group[group_name]
                             if group_name in entry.reservation.writable_block_ids_by_group
                             else (entry.state_slots[group_name],))
                 writable_sets[group_name] = frozenset(writable)
-            begin = copy.destination_offset
-            end = begin + copy.length
-            occupied.setdefault((copy.destination_rank, copy.component), []).append((begin, end))
+            return src.extent, g.extent, g.page_bytes, g.row_bytes if partial else g.page_bytes
+
+        occupied = inspect_copies(plan.copies, limits, split=False, native=self.native)
         required, local_ranges = {}, {}
         groups = {group.name: group for group in self.cache.group_specs}
         state_ranges = self.adapter.state_ranges(self.cache.group_specs, plan.end) if plan.final else {}
@@ -681,8 +685,8 @@ class Service:
                         if not blocks.issubset(writable_sets.get(component.group, ())):
                             raise ValueError("write aliases shared Prefix or another write")
                         if partial:
-                            local_ranges[key] = [(block * g.rows, block * g.rows + (rows or g.rows))
-                                                 for block, rows in spans]
+                            local_ranges[key] = merge_ranges(
+                                (block * g.rows, block * g.rows + (rows or g.rows)) for block, rows in spans)
                         else:
                             local_ranges[key] = [(start * g.rows, end * g.rows)
                                                  for start, end in page_ranges(blocks)]
@@ -690,7 +694,7 @@ class Service:
                         ((layer * g.blocks * g.rows + start) * g.row_bytes,
                          (layer * g.blocks * g.rows + end) * g.row_bytes)
                         for layer in range(len(g.layers)) for start, end in local_ranges[key])
-                actual = merge_ranges(occupied.get((rank, component.name), ()), reject_overlap=True)
+                actual = occupied.get((rank, component.name), ())
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
 
@@ -846,7 +850,8 @@ class Service:
                                                                    chunk.partition, placement.partition),
                                               entry.normalized_digest,
                                               self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages)
+                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages,
+                                              native=self.native)
                         with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
                             plan_digest = digest(plan)
                     plan_timing.update(construct_ms=construct_timing["duration_ms"],

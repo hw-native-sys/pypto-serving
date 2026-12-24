@@ -90,9 +90,12 @@ def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
             adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("length", [127, 128, 129, 255, 256, 385])
 @pytest.mark.parametrize("dp", range(4))
-def test_a3_partial_handoff(length, dp):
+def test_a3_partial_handoff(length, dp, native):
+    from pypto_serving.pd import hccs_native
+
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
     groups = (
@@ -124,6 +127,7 @@ def test_a3_partial_handoff(length, dp):
         ),
     )
     service = object.__new__(Service)
+    service.native = hccs_native.load() if native else None
     service.node, service.geometry, service.adapter = d, geometry, adapter
     service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
     mapping = adapter.mapping(topology, topology, (dp + 1) % 4, dp)
@@ -134,7 +138,7 @@ def test_a3_partial_handoff(length, dp):
         chunk = Chunk(rid, index, start, end, final, 17 if final else None, src, (dp + 1) % 4, {"state": 2})
         plan = plan_chunk(
             binding, chunk, placement, contract, groups, geometry, geometry, 0, mapping,
-            entry.normalized_digest, {}, partial_pages=True,
+            entry.normalized_digest, {}, partial_pages=True, native=service.native,
         )
         service.validate_plan(entry, plan, geometry, 0, topology)
         slices = [c for c in plan.copies if c.destination_rank == dp * 4]

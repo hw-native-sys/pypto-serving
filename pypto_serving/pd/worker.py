@@ -23,6 +23,7 @@ import msgspec
 from pypto_serving.tools.observe import record, span
 from .protocol import Completion, MAX_FRAME, Plan, Topology, decode, digest
 from .maintenance import TransferGate
+from .planner import inspect_copies
 from .transfer import Region, TransferError, TransferWorker
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,8 @@ def _shutdown(channel):
 
 
 class WorkerRuntime:
+    native = None
+
     def __init__(self, settings, model, progress_channel=None):
         self.settings, self.model = settings, model
         self.owners = ()
@@ -87,6 +90,9 @@ class WorkerRuntime:
 
     def worker_ready(self):
         # Create consumer channels only after compute owners have forked.
+        if self.settings.provider == "hccs":
+            from .hccs_native import load
+            self.native = load()
         if not self.owners and self.settings.provider == "hccs" and self.settings.role == "decode":
             from .hccs import FabricReceiver
             self.owners = tuple(FabricReceiver(self.settings.boot, i) for i in range(self.model.ranks))
@@ -206,24 +212,13 @@ class WorkerRuntime:
         if self.peer_fingerprints[peer] != plan.binding.decode[2]:
             raise ValueError("destination registry fingerprint mismatch")
         local, remote = self.local_regions, self.peer_regions[peer]
-        batches = {}
-        occupied = {}
-        for copy in plan.copies:
-            if (copy.source_rank, copy.destination_rank) not in plan.mapping:
+
+        def limits(sr, dr, name):
+            if (sr, dr) not in plan.mapping:
                 raise ValueError("copy does not belong to request rank mapping")
-            src = local[copy.source_rank, copy.component]
-            dst = remote[copy.destination_rank, copy.component]
-            if (min(copy.source_offset, copy.destination_offset) < 0 or copy.length <= 0
-                    or copy.source_offset + copy.length > src.extent
-                    or copy.destination_offset + copy.length > dst.extent):
-                raise ValueError("copy outside source/destination registration")
-            key = copy.destination_rank, copy.component
-            occupied.setdefault(key, []).append((copy.destination_offset, copy.destination_offset + copy.length))
-            batches.setdefault((copy.source_rank, copy.destination_rank), []).append(copy)
-        for intervals in occupied.values():
-            ordered = sorted(intervals)
-            if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
-                raise ValueError("overlapping destination writes")
+            return local[sr, name].extent, remote[dr, name].extent, 1, 1
+
+        batches = inspect_copies(plan.copies, limits, split=True, native=self.native)
         job = digest(plan)
         observation = dict(request=plan.binding.request, plan_digest=job,
                            prefill=plan.binding.prefill, decode=plan.binding.decode)
@@ -250,7 +245,7 @@ class WorkerRuntime:
                 raise TransferError("partial rank submission", uncertain=True) from exc
             self.jobs[job] = (plan, futures)
         record(logger, "transfer.submit", **observation, bytes=sum(c.length for c in plan.copies),
-               rank_batches=len(batches), lower_ms=timing["duration_ms"],
+               segments=len(plan.copies), rank_batches=len(batches), lower_ms=timing["duration_ms"],
                lower_thread_cpu_ms=timing["thread_cpu_ms"])
         return job
 

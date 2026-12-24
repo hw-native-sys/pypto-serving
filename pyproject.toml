@@ -33,4 +33,5 @@ include = ["pypto_serving*"]
 namespaces = false
 
 [tool.setuptools.package-data]
+"pypto_serving.pd" = ["hccs.cpp"]
 "pypto_serving.serving.memory.tiering" = ["*.cpp"]

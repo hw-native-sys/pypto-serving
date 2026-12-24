@@ -39,6 +39,13 @@ Both model nodes need Linux with `pidfd_open`, matching PyPTO and Simpler builds
 that export Fabric V2 buffers, and devices in one SuperPoD. IPC-only allocations
 and cross-pod imports are rejected. Mooncake remains the default.
 
+At startup each HCCS node builds a small Host extension once and shares it
+with its local workers. Use a C++17 compiler (`CXX`, default `g++`), Python
+development headers, PyTorch with its bundled pybind11 headers and an
+executable `TMPDIR`. For a prebuilt extension, set `PYPTO_PD_HCCS_LIBRARY`
+to the absolute path of a trusted `_pd_hccs.so` built from the same Serving
+revision for the same Python ABI and architecture.
+
 Set `PYPTO_PD_HCCS_TLS_DIR` on each model node to a private directory containing
 `ca.pem`, `cert.pem` and `key.pem`. Use a dedicated CA and a separate node
 certificate valid for TLS 1.3 client and server authentication, with the exact
@@ -51,9 +58,22 @@ on demand and reuse the mappings across requests. Each sender waits for its own
 ACL stream before confirming a write. Local DDR copies hold separate leases.
 D may restore its prefix while P writes the remaining pages. Decode waits for both.
 
+The transfer plan orders physical page pairs together. Adjacent ranges merge
+only when both addresses advance by the full preceding length. A partial
+page contributes only its valid rows. The `transfer.submit` log reports
+`segments` after merging and before any strided ACL grouping.
+
 Drain requests, then stop Router, P and D. D retains its exports until P confirms
 unmapping, even on a broken control connection. A timeout does not prove completion.
 Do not retry an uncertain write through another provider.
+
+If a probe fails before any uncertain write, P detaches all participating
+ranks before asking D to return the probe permit. If a drained P cannot
+deliver its final unmap acknowledgement, it saves a receipt under
+`$XDG_STATE_HOME/pypto-serving/hccs` (default `~/.local/state/pypto-serving/hccs`).
+Keep this private directory writable and persistent across P restarts.
+The next authenticated connection can confirm only the recorded pair of
+boots and registries. The receipt contains no addresses or Fabric handles.
 
 ## DeepSeek V4.1 Flash on A3
 

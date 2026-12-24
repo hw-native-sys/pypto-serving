@@ -14,10 +14,10 @@ from dataclasses import asdict
 
 import msgspec
 
-from .fabric import acl_function, check_acl, copy_ranges
+from .fabric import acl_function, check_acl
+from .hccs_native import load
 from .transfer import ExportOwner, Region, TransferError
 
-_D2D = 3  # ACL_MEMCPY_DEVICE_TO_DEVICE
 PROBE = "link_probe"
 PROBE_WIDTH = 64
 
@@ -83,29 +83,10 @@ class _Stream:
         check_acl(acl_function(acl, "aclrtCreateStream", ct.POINTER(p))(ct.byref(self.stream)),
                   "create HCCS stream")
 
-    def write(self, ranges, copies):
-        i = 0
-        while i < len(ranges):
-            first = ranges[i]
-            src, dst, width = first.source, first.destination, first.length
-            end = i + 1
-            if end < len(ranges) and width % 32 == 0:
-                sp, dp = ranges[end].source - src, ranges[end].destination - dst
-                if width <= min(sp, dp) and max(sp, dp) <= 16 << 20:
-                    while (end < len(ranges) and copies[end].component == copies[i].component
-                           and copies[end].destination_rank == copies[i].destination_rank
-                           and ranges[end].length == width
-                           and ranges[end].source == src + (end - i) * sp
-                           and ranges[end].destination == dst + (end - i) * dp):
-                        end += 1
-            if end - i >= 3:
-                status = self.copy2d(dst, dp, src, sp, width, end - i, _D2D, self.stream)
-                i = end
-            else:
-                status = self.copy(dst, width, src, width, _D2D, self.stream)
-                i += 1
-            check_acl(status, "submit HCCS write", uncertain=True)
-        check_acl(self.sync(self.stream), "synchronize HCCS stream", uncertain=True)
+        self.functions = tuple(ct.cast(f, p).value for f in (self.copy, self.copy2d, self.sync))
+
+    def write(self, batch):
+        check_acl(batch.submit(self.stream.value or 0, *self.functions), "HCCS stream write", uncertain=True)
 
     def close(self):
         check_acl(self.destroy(self.stream), "destroy HCCS stream", uncertain=True)
@@ -120,6 +101,7 @@ class HCCS:
             raise ValueError("HCCS transfer processes require Linux Python with pidfd support")
         if not hasattr(BufferExport, "handle_type") or not hasattr(BufferExport, "fabric_handle"):
             raise ValueError("HCCS requires Simpler Fabric V2 BufferExport support")
+        load()  # Compile once here, before the worker and all rank processes spawn.
 
     def __init__(self, hostname):
         self.rank = self.superpod_id = self.stream = None
@@ -151,7 +133,7 @@ class HCCS:
                 raise ValueError("Fabric registration changed within the same boot")
         self.remote.update((r.key, r) for r in regions)
 
-    def _address(self, peer, descriptor, offset, _length):
+    def _address(self, peer, descriptor):
         # Import only the allocations actually selected by rank_mapping, once per D boot.
         maps = self.targets.setdefault(peer, {})
         if descriptor not in maps:
@@ -168,20 +150,27 @@ class HCCS:
                     maps[descriptor] = mapping, None
                     self._unmap(maps, descriptor)
                 raise TransferError("Fabric import failed before submission") from exc
-        return maps[descriptor][1] + offset
+        return maps[descriptor][1]
 
     def write(self, peer, copies):
         if self.uncertain:
             raise TransferError("HCCS completion unknown", uncertain=True)
         if not copies:
             return
-        ranges = copy_ranges(self.rank, self.local, self.remote, peer, copies,
-                             lambda address, offset, _: address + offset,
-                             lambda *args: self._address(peer, *args), aligned_size=False)
+
+        def resolve(sr, dr, name):
+            if sr != self.rank:
+                raise ValueError("Fabric source rank differs from data process")
+            src, dst = self.local[name], self.remote[peer, dr, name]
+            base = self._address(peer, dst.handle["fabric"])
+            return src.handle["fabric"], base + dst.handle["offset"], src.extent, dst.extent
+
+        # Resolve and validate the whole batch before any DMA becomes possible.
+        batch = load().Batch(copies, resolve)
         if self.stream is None:
             self.stream = _Stream()
         try:
-            self.stream.write(ranges, copies)
+            self.stream.write(batch)
         except Exception as exc:
             self.uncertain = True
             if isinstance(exc, TransferError):

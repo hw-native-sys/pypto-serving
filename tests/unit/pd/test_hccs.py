@@ -15,9 +15,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import msgspec
 import pytest
 
 from pypto_serving.pd import hccs, hccs_control
+from pypto_serving.pd.planner import inspect_copies
 from pypto_serving.pd.protocol import Copy
 from pypto_serving.pd.transfer import TransferError
 from pypto_serving.pd.worker import WorkerRuntime, WorkerSettings
@@ -58,6 +60,8 @@ def buffers(monkeypatch):
     acl.aclrtMemcpy2dAsync.side_effect = copy
     acl.aclrtMemcpyAsync.side_effect = lambda d, n, s, m, *args: copy(d, n, s, m, n, 1, *args)
     monkeypatch.setattr(hccs.ct, "CDLL", lambda _: acl)
+    monkeypatch.setattr(hccs, "acl_function", lambda lib, name, *params:
+                        ct.CFUNCTYPE(ct.c_int, *params)(getattr(lib, name)))
     sender = hccs.HCCS("p")
     sender.check_source(Export())
     assert not sender.register("p", 0, "kv", ct.addressof(source), 256).handle
@@ -119,6 +123,30 @@ def test_registration_and_write_fences(buffers):
     assert not sdk.BufferMapping.return_value.close.called
 
 
+def test_native_batch_rejects_partial_submission_failure(buffers):
+    sender, _, _, _, acl = buffers
+    sender.install([hccs.fabric_region("d", 1, "kv", Export(), 5, 0, 256)])
+    acl.aclrtMemcpyAsync.side_effect = [0, 7]
+    with pytest.raises(TransferError) as error:
+        sender.write("d", [Copy("kv", 0, 1, i, i, 4) for i in (0, 32, 64)])
+    assert error.value.uncertain and acl.aclrtMemcpyAsync.call_count == 2
+    with pytest.raises(TransferError):
+        sender.detach("d")
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_check_copies_across_interleaved_ranks(native):
+    kernel = hccs.load() if native else None
+    def limits(*_):
+        return 256, 256, 32, 4
+    rows = (Copy("kv", 0, 0, 0, 0, 32), Copy("kv", 1, 1, 0, 0, 32), Copy("kv", 0, 0, 32, 32, 4))
+    assert inspect_copies(rows, limits, split=False, native=kernel)[0, "kv"] == ((0, 36),)
+    assert inspect_copies(rows, limits, split=True, native=kernel)[0, 0] == [rows[0], rows[2]]
+    for split in (False, True):
+        with pytest.raises(ValueError):
+            inspect_copies((*rows, rows[0]), limits, split=split, native=kernel)
+
+
 @pytest.mark.parametrize("incomplete", [False, True])
 def test_failed_import_keeps_unconfirmed_mapping(buffers, incomplete):
     sender, _, _, sdk, acl = buffers
@@ -173,26 +201,90 @@ def test_receiver_requires_authenticated_unmap(monkeypatch):
     assert holders.peers == {peer.key}
 
 
-def test_probe_requires_real_completion_before_first_handoff(monkeypatch):
-    from pypto_serving.pd.planner import rank_mapping
+@pytest.fixture
+def peers(monkeypatch, tmp_path):
     from pypto_serving.pd.protocol import Component, Contract, Node, Topology
 
     contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
     p = Node("p", "prefill", "pboot", contract, "p1", Topology.for_tp(16, 4), "hccs")
     d = Node("d", "decode", "dboot", contract, "d1", Topology.for_tp(16, 1), "hccs")
     monkeypatch.setenv("PYPTO_PD_HCCS_TLS_DIR", "tls")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(hccs_control, "_context", Mock())
-    send = AsyncMock()
-    monkeypatch.setattr(hccs_control, "send", send)
-    service = Mock(node=p)
+    monkeypatch.setattr(hccs_control, "send", AsyncMock())
+    monkeypatch.setattr(hccs_control, "receive", AsyncMock())
+    return p, d
+
+
+@pytest.mark.parametrize("failure", ["safe", "rejected", "uncertain", "unmap"])
+def test_probe_requires_real_completion_before_first_handoff(peers, failure):
+    from pypto_serving.pd.planner import rank_mapping
+
+    p, d = peers
+    service = Mock(node=p, role=p.role)
     service.config.prefill = (service.endpoint,)
+    service.config.handoff_timeout = 1
     service.adapter.mapping = rank_mapping
-    service.worker = AsyncMock(side_effect=[None, {"admitted": True}, "job"])
-    service.progress.wait = AsyncMock(side_effect=TransferError("unknown", uncertain=True))
+    submit = [TransferError("rejected"), None] if failure == "rejected" else ["job"]
+    detach = TransferError("unmap", uncertain=True) if failure == "unmap" else None
+    service.worker = AsyncMock(side_effect=[None, {"admitted": True}, *submit, detach])
+    service.progress.wait = AsyncMock(side_effect=TransferError("failed", uncertain=failure == "uncertain"))
+    hccs_control.receive.return_value = {"detached": list(d.key)}
+    sender = hccs_control.FabricPeers(service)
     with pytest.raises(TransferError):
-        asyncio.run(hccs_control.FabricPeers(service).install(d, {"regions": [{"boot": d.boot}]}, Mock()))
-    plan = service.worker.await_args.args[1]
+        asyncio.run(sender.install(d, {"regions": [{"boot": d.boot}]}, Mock(), Mock()))
+    plan = service.worker.await_args_list[2].args[1]
     assert plan.mapping == tuple(sorted((group * 4 + rank % 4, rank) for group in range(4) for rank in range(16)))
     assert len({(c.destination_rank, c.destination_offset) for c in plan.copies}) == 64
     assert all(c.component == hccs.PROBE and c.length == 64 for c in plan.copies)
-    send.assert_not_awaited()
+    ops = [call.args[0] for call in service.worker.await_args_list]
+    if failure in ("uncertain", "unmap"):
+        assert sender.peers == {d.key} and not sender.unmapped
+        assert ("detach" in ops) == (failure == "unmap")
+        hccs_control.send.assert_not_awaited()
+        return
+    assert ops[-1] == "detach" and ("release_write" in ops) == (failure == "rejected")
+    assert not sender.peers
+    hccs_control.receive.return_value = hccs_control.send.await_args.args[1]
+    receiver = _holders(d)
+    assert not asyncio.run(receiver.lend(p, Mock(), Mock(), None))
+    assert not receiver.peers and not receiver.probes
+
+
+def _holders(node):
+    service = Mock(node=node, role=node.role, closing=False, worker=AsyncMock(return_value={"admitted": True}))
+    service.config.handoff_timeout = 1
+    return hccs_control.FabricPeers(service)
+
+
+@pytest.mark.parametrize("initiator", ["prefill", "decode"])
+def test_lost_shutdown_notice_only_recovers_the_unmapped_boot_pair(peers, initiator):
+    from pypto_serving.pd.protocol import NodeUnavailable, digest
+
+    p, d = peers
+    sender = _holders(p)
+    sender.peers.add(d.key)
+    sender._notify = AsyncMock(side_effect=ConnectionError)
+    sender.service.worker.side_effect = TransferError("unmap", uncertain=True)
+    with pytest.raises(TransferError):
+        asyncio.run(sender.close())
+    assert sender.receipt(d.key) is None
+    sender.service.worker.side_effect = None
+    if initiator == "decode":
+        asyncio.run(sender.detach(d, p.key))
+    asyncio.run(sender.close())
+    new = msgspec.structs.replace(p, boot="new", registry="p2")
+    restarted = _holders(new)
+    asyncio.run(restarted.detach(d, p.key))
+    with pytest.raises(ValueError, match="stale"):
+        asyncio.run(restarted.detach(d, (p.node_id, p.boot, "other")))
+    with pytest.raises(ValueError, match="stale"):
+        asyncio.run(restarted.detach(msgspec.structs.replace(d, boot="other"), p.key))
+    receiver = _holders(d)
+    receiver.peers.add(p.key)
+    with pytest.raises(NodeUnavailable):
+        asyncio.run(receiver.lend(new, Mock(), Mock(), "wrong"))
+    assert receiver.peers == {p.key}
+    hccs_control.receive.return_value = {"verified": digest((new.key, d.key))}
+    assert asyncio.run(receiver.lend(new, Mock(), Mock(), restarted.receipt(d.key)))
+    assert receiver.peers == {new.key} and not receiver.probes

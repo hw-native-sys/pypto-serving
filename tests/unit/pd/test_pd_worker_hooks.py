@@ -11,15 +11,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.pd import hccs_native
 from pypto_serving.pd.adapter import DeepSeekDSpark
 from pypto_serving.pd.planner import Geometry, plan_chunk
-from pypto_serving.pd.protocol import Binding, Component, Contract, Placement
+from pypto_serving.pd.protocol import Binding, Component, Contract, Placement, digest
 from pypto_serving.pd.transfer import Region, TransferWorker
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.serving.server.ipc import PrefillRequest
@@ -74,6 +78,40 @@ def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled():
     )
     assert len(partial_plan.copies) == 1
     assert partial_plan.copies[0].length == (128 + 5) * 64
+
+
+@pytest.mark.parametrize("p,d,tail,segments", [
+    ((3, 2, 1), (6, 5, 4), 128, 1),  # Both sides descend.
+    ((3, 2, 1), (6, 5, 4), 5, 2),    # The partial page is physically first.
+    ((2, 1, 3), (5, 4, 6), 5, 1),    # Paired permutation followed by a short tail.
+    ((1, 2, 3), (6, 5, 4), 5, 3),
+    ((3, 2, 1), (4, 5, 6), 128, 3),
+])
+@pytest.mark.parametrize("native", [False, True])
+def test_paired_runs_preserve_every_row(p, d, tail, segments, native):
+    group = KVCacheGroupSpec("kv", (0, 1), KVCacheSpec(128, 512), 8)
+    contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
+    geo = (Geometry("kv", (0, 1), 8, 128, 4, "torch.uint8"),)
+    binding = Binding("r", ("p", "b", "r"), ("d", "b", "r"), "request")
+    chunk = Chunk("r", 0, 0, 256 + tail, True, 7, {"kv": p}, 0, {})
+    placement = Placement("r", 0, 0, {"kv": d})
+    plan = plan_chunk(binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "", {},
+                      partial_pages=True, native=hccs_native.load() if native else None)
+    assert len(plan.copies) == 2 * segments
+    for value in (plan, msgspec.structs.replace(plan, valid_from={"z": 1, "a": 2}),
+                  msgspec.structs.replace(plan, continuation_digest="\u8de8\u673a\x7f")):
+        legacy = json.dumps(msgspec.to_builtins(value), sort_keys=True, separators=(",", ":"))
+        assert digest(value) == hashlib.sha256(legacy.encode()).hexdigest()
+    source = b"".join(i.to_bytes(4, "little") for i in range(16 * 128))
+    actual, expected = bytearray(b"!" * len(source)), bytearray(b"!" * len(source))
+    for c in plan.copies:
+        start = c.destination_offset
+        actual[start:start + c.length] = source[c.source_offset:c.source_offset + c.length]
+    for base in (0, 8):
+        for s, t, rows in zip(p, d, (128, 128, tail), strict=True):
+            src, dst = (base + s) * 512, (base + t) * 512
+            expected[dst:dst + rows * 4] = source[src:src + rows * 4]
+    assert actual == expected
 
 
 def test_transfer_worker_reuses_backing_export_with_byte_offset():

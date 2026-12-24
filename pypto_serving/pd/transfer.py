@@ -424,7 +424,7 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                 elif op == "write":
                     with span(logger, "pd.owner.decode", log=False, thread_cpu=True,
                               **request["observation"]):
-                        copies = tuple(decode(c, Copy) for c in request["copies"])
+                        copies = decode(request["copies"], tuple[Copy, ...])
                     with span(logger, "pd.native.write", cat="native-transfer",
                               **request["observation"], bytes=sum(c.length for c in copies),
                               segments=len(copies)):
