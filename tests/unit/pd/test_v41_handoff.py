@@ -90,6 +90,7 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
                                         runner_extension_factory=Mock(return_value=ext))
     model = SimpleNamespace(config=SimpleNamespace(model_id="m"), extra={"model_dir": "model"})
     runtime = SimpleNamespace(kv_cache_groups=bindings.cache_groups, max_batch_size=4)
+    monkeypatch.setenv("PYPTO_V41_DSPARK_K", "3")
     executor.register_model("m", SimpleNamespace(runtime=runtime, runtime_model=model))
     offload.assert_called_once_with(runner=runner, fabric_owners=ext.transfer.owners)
     initialize_loaded(executor)

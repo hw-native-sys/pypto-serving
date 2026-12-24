@@ -99,6 +99,7 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
     from pypto_serving.model.deepseek_v41 import npu_runner
 
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
     model = tmp_path / "checkpoint"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({

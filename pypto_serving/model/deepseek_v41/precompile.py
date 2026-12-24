@@ -39,6 +39,7 @@ from .npu_runner import (
     compile_prefill_fwd,
     load_segment_modules,
     prefill_ring_heap,
+    selected_decode_topology,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -120,7 +121,7 @@ def _precompile(*, platform, dp, max_num_batched_tokens, num_speculative_tokens,
                 lm_head_tp, lib_root, skip_if_uncacheable):
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
-    decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
+    decode_topology = selected_decode_topology(root, dp_size=dp, lm_head_tp=resolved_lm_head_tp)
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),

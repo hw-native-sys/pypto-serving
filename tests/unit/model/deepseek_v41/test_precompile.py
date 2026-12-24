@@ -55,7 +55,30 @@ def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(mon
     assert vars(rebound_prog).get("_artifact_runtime") is sentinel_runtime
 
 
-def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
+@pytest.fixture
+def v41_lib(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    model = tmp_path / "models/deepseek_v4_1_flash"
+    model.mkdir(parents=True)
+    (model / "config.py").write_text(
+        "BLOCK_SIZE = 128\nC2A_STORAGE_ROWS = 64\nC1A_STORAGE_ROWS = 128\n"
+        "COMPRESSED_POOL_UNIT_ROWS = 64\nDECODE_BATCH = 16\nDECODE_SEQ = 4\n"
+        "DSPARK_SPEC_TOKENS = DECODE_SEQ - 1\nDSPARK_SUPPORTED_K = (3, 5)\n"
+    )
+    return tmp_path
+
+
+@pytest.mark.parametrize("declaration", ["", "DSPARK_SUPPORTED_K = (3,)"])
+def test_precompile_rejects_k5_before_loading_incompatible_lib(v41_lib, declaration):
+    config = v41_lib / "models/deepseek_v4_1_flash/config.py"
+    config.write_text(config.read_text().replace("DSPARK_SUPPORTED_K = (3, 5)", declaration))
+    with pytest.raises(v41_precompile.MissingCompositeInterface, match="DSPARK_SUPPORTED_K"):
+        v41_precompile.precompile_v41_programs(num_speculative_tokens=5, lib_root=v41_lib)
+    # A failed K=5 probe must leave the legacy K=3 resolver usable.
+    assert v41_precompile.selected_decode_topology(v41_lib, dp_size=4).local_capacity == 64
+
+
+def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch, v41_lib):
     calls = []
 
     class _FakeCompiler:
@@ -104,7 +127,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
 
     compiled = v41_precompile.precompile_v41_programs(
         platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
-        chip_runtime="host_build_graph", lib_root="/tmp/fake-lib",
+        chip_runtime="host_build_graph", lib_root=v41_lib,
     )
 
     assert set(compiled) == {"decode", "prefill", "generation_head"}
@@ -117,7 +140,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     ]
 
 
-def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
+def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch, v41_lib):
     calls = []
 
     class _FakeCompiler:
@@ -140,14 +163,14 @@ def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
 
     compiled = v41_precompile.precompile_v41_programs(
         platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
-        lib_root="/tmp/fake-lib", skip_if_uncacheable=True,
+        lib_root=v41_lib, skip_if_uncacheable=True,
     )
 
     assert set(compiled) == {"generation_head"}
     assert calls == ["v41_generation_head"]
 
 
-def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
+def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch, v41_lib):
     from pypto_serving.model.deepseek_v41.npu_runner import MissingCompositeInterface
 
     imported = []
@@ -167,7 +190,7 @@ def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
     with pytest.raises(MissingCompositeInterface, match="l3_generation_head"):
         v41_precompile.precompile_v41_programs(
             platform="a5", dp=4, max_num_batched_tokens=4096, num_speculative_tokens=3,
-            lib_root="/tmp/fake-lib",
+            lib_root=v41_lib,
         )
 
     assert imported == ["models.deepseek_v4_1_flash.decode_fwd"]
