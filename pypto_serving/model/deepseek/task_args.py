@@ -21,6 +21,9 @@ from runner accessors.  The ``_X_TENSOR_ORDER`` constants below ARE each
 kernel's positional contract -- this module is their single source of truth
 (they replace the runner's ``_X_fwd_args`` builders +
 ``_mark_resident_args`` pipeline).
+
+AR offload resolves routed weights and the appended cache slots lazily from
+the shared ``ExpertPool``.
 """
 
 from __future__ import annotations
@@ -520,6 +523,22 @@ def _prefill_slot_specs(
     }
 
 
+def _offload_routed_fields(runner: DeepSeekV4ModelRunner) -> frozenset[str]:
+    if getattr(runner._compiled, "offload", None) is None:
+        return frozenset()
+    from .offload.config import ROUTED_FIELDS
+
+    return frozenset(ROUTED_FIELDS)
+
+
+def _add_expert_slots(ta: TaskArgs, runner: DeepSeekV4ModelRunner) -> None:
+    if getattr(runner._compiled, "offload", None) is not None:
+        from .offload.config import EXPERT_SLOT_NAMES
+
+        for name in EXPERT_SLOT_NAMES:
+            ta.add_arg(name, lambda n=name: runner._require_expert_pool().slots[n])
+
+
 def prefill_task_args(
     runner: DeepSeekV4ModelRunner,
     hidden: int,
@@ -542,6 +561,7 @@ def prefill_task_args(
     )
     static_weights = set(_PREFILL_STATIC_WEIGHTS)
     cache_pools = set(_PREFILL_CACHE_POOLS)
+    routed_fields = _offload_routed_fields(runner)
 
     ta = DeepSeekPrefillTaskArgs(layout.ranks)
     for name in _PREFILL_FWD_TENSOR_ORDER:
@@ -552,10 +572,13 @@ def prefill_task_args(
             ta.add_arg(name, _static_weight_source(runner, name))
         elif name in cache_pools:
             ta.add_arg(name, lambda n=name: runner._device_cache_values()[n])
+        elif name in routed_fields:
+            ta.add_arg(name, lambda n=name: runner._require_expert_pool().routed_weights[n])
         else:
             # stacked layer weight -- resolved lazily so construction does not
             # require the stacked weights to be loaded yet.
             ta.add_arg(name, lambda n=name: runner._require_stacked_weights().tensors[n])
+    _add_expert_slots(ta, runner)
     return ta
 
 
@@ -613,6 +636,7 @@ def decode_task_args(
     slot_specs = _decode_slot_specs(layout, hidden, vocab)
     static_weights = set(_DECODE_STATIC_WEIGHTS)
     cache_pools = set(_DECODE_CACHE_POOLS)
+    routed_fields = _offload_routed_fields(runner)
     ta = TaskArgs(stacked=True)
     for name in _DECODE_FWD_TENSOR_ORDER:
         if name in slot_specs:
@@ -646,8 +670,11 @@ def decode_task_args(
             ta.add_arg(name, _static_weight_source(runner, name))
         elif name in cache_pools:
             ta.add_arg(name, lambda n=name: runner._device_cache_values()[n])
+        elif name in routed_fields:
+            ta.add_arg(name, lambda n=name: runner._require_expert_pool().routed_weights[n])
         else:
             ta.add_arg(name, lambda n=name: runner._require_stacked_weights().tensors[n])
+    _add_expert_slots(ta, runner)
     return ta
 
 
