@@ -441,6 +441,9 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
         node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
         node.adapter, node.state_slot_capacity = DeepSeekDSpark(), 1
+        if worker_full:
+            node.config = replace(node.config, decode_prefix_balance=True)
+            node.adapter.decode_score = Mock(return_value=lambda owner, hit: -hit)
         for partition, hit in enumerate((896, 384)):
             warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
 
@@ -466,6 +469,8 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         placement = await reserve()
         assert (placement.partition, placement.hit) == (1, 384)
         assert attempts == [0, 1]
+        if worker_full:
+            assert node.adapter.decode_score.call_count == 2
         for entry in entries:
             entry.response_closed = True
             await node.abort(entry, stopped=True)

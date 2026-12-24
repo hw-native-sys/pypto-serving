@@ -280,6 +280,10 @@ class Service:
                 if restored_partition is not None and restored_partition not in partitions:
                     excluded.add(restored_partition)
                     continue
+            if getattr(self.config, "decode_prefix_balance", False):
+                score = getattr(self.adapter, "decode_score", None)
+                if score is not None:
+                    requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
                 reservation = self.cache.reserve_group_cache(
                     request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
@@ -777,7 +781,8 @@ class Service:
                     if chunk is None:
                         raise RequestCancelled("request cancelled")
                     if p_hit is None:
-                        p_hit = chunk.start
+                        # The compute cursor may precede the complete shared prefix by a replay window.
+                        p_hit = chunk.start if chunk.prefix_hit is None else chunk.prefix_hit
                         entry.p_hit = p_hit
                     if inflight is not None:
                         await inflight

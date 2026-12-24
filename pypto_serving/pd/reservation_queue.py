@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Order pending Router requests when Decode reservation is temporarily full."""
+"""Order pending Router requests waiting for Prefill or Decode capacity."""
 
 import asyncio
 from collections import deque
@@ -26,12 +26,14 @@ class ReservationWaiter:
     retry_at: float = 0.0
     queued: bool = False
     ready: asyncio.Event = field(default_factory=asyncio.Event)
+    model: str | None = None
 
 
 class ReservationQueue:
-    def __init__(self, capacity, first_position):
+    def __init__(self, capacity, first_position, *, can_start=None):
         self.capacity = capacity
         self.first_position = first_position
+        self.can_start = can_start
         self.pending = deque()
         self.protected = None
         self.generation = 0
@@ -43,7 +45,7 @@ class ReservationQueue:
     def put(self, waiter, *, generation=None, rejected=False):
         protected = self.protected is waiter
         if not protected and len(self.pending) + (self.protected is not None) >= self.capacity:
-            raise RouterError(503, "capacity_exhausted", "Decode reservation wait queue is full")
+            raise RouterError(503, "capacity_exhausted", "PD admission wait queue is full")
         if rejected:
             waiter.position = max(1, waiter.position - 1) if waiter.position else self.first_position
         waiter.generation = self.generation if generation is None else generation
@@ -57,21 +59,28 @@ class ReservationQueue:
             self.pending.insert(max(protected_count, waiter.position - 1), waiter)
         else:
             self.pending.append(waiter)
-        self._wake_next()
+        self.wake_next()
 
     def released(self):
         self.generation += 1
-        if self.pending and self.protected is None:
-            self._wake_next()
+        self.wake_next()
 
     def take(self, waiter):
         if waiter is not self._next:
+            return False
+        if self.can_start is not None and not self.can_start(waiter.model):
+            self.wake_next()
             return False
         self.pending.remove(waiter)
         waiter.queued = False
         if waiter.position == 1:
             self.protected = waiter
-        self._wake_next()
+        if self.can_start is None:
+            self.wake_next()
+        else:
+            # The caller binds synchronously. Check the next slot after that count changes.
+            self._next = None
+            asyncio.get_running_loop().call_soon(self.wake_next)
         return True
 
     def leave(self, waiter):
@@ -82,9 +91,9 @@ class ReservationQueue:
             waiter.queued = False
         else:
             return
-        self._wake_next()
+        self.wake_next()
 
-    def _wake_next(self):
+    def wake_next(self):
         if self._timer is not None:
             self._timer.cancel()
         self._next = self._timer = None
@@ -93,12 +102,18 @@ class ReservationQueue:
         loop = asyncio.get_running_loop()
         now = loop.time()
         retry_at = float("inf")
+        blocked = set()
         for waiter in self.pending:
-            if waiter.generation != self.generation or waiter.retry_at <= now:
+            if waiter.generation == self.generation and waiter.retry_at > now:
+                retry_at = min(retry_at, waiter.retry_at)
+            elif self.can_start is not None and (waiter.model in blocked or not self.can_start(waiter.model)):
+                # All waiters for a model see the same synchronous snapshot.
+                blocked.add(waiter.model)
+            else:
                 self._next = waiter
                 waiter.ready.set()
                 return
-            retry_at = min(retry_at, waiter.retry_at)
             if waiter.position == 1:
                 break
-        self._timer = loop.call_at(retry_at, self._wake_next)
+        if retry_at < float("inf"):
+            self._timer = loop.call_at(retry_at, self.wake_next)

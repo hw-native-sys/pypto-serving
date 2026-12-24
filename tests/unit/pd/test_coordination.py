@@ -133,7 +133,7 @@ def test_default_pd_client_reaches_nodes_despite_ambient_proxy(monkeypatch):
 def test_decode_retry_retires_the_attempt_before_requeue(outcome):
     async def run():
         cfg = config()
-        cfg.pd_options["reservation_retry_position"] = 1
+        cfg.pd_options.update(reservation_retry_position=1, capacity=4, prefill_inflight_limit=1)
         peers = Peers(cfg)
         peers.errors = {name: httpx.Response(503, json={"code": "capacity_exhausted", "stage": DECODE_RESERVATION})
                         for name in peers.nodes}
@@ -166,6 +166,24 @@ def test_decode_retry_retires_the_attempt_before_requeue(outcome):
     asyncio.run(run())
 
 
+def test_prefill_timeout_precedes_full_queue(monkeypatch):
+    from pypto_serving.pd.coordinator import _PrefillAtCapacity
+
+    async def run():
+        cfg = config()
+        proxy = Peers(cfg).router(cfg).proxy
+
+        async def blocked(request, path, owner, payload, session_id, waiter, deadline):
+            proxy.reservations.put(ReservationWaiter())
+            monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: deadline)
+            raise _PrefillAtCapacity
+
+        monkeypatch.setattr(proxy, "_attempt", blocked)
+        response = await proxy.forward(request({}), "/v1/completions")
+        assert json.loads(response.body)["message"] == "Timed out waiting for PD admission capacity"
+    asyncio.run(run())
+
+
 def test_retry_priority_advances_to_a_protected_head():
     async def run():
         queue = ReservationQueue(8, 5)
@@ -188,6 +206,7 @@ def test_retry_priority_advances_to_a_protected_head():
 def test_json_and_sse_generation(stream):
     async def run():
         cfg = config()
+        cfg.pd_options.update(capacity=4, prefill_inflight_limit=1, handoff_timeout=1)
         peers = Peers(cfg)
         if stream:
             peers.p_hold = asyncio.Event()
@@ -198,7 +217,13 @@ def test_json_and_sse_generation(stream):
             if stream:
                 first = await anext(response.body_iterator)
                 assert "answer" in first and not peers.p_hold.is_set()
+                pending = asyncio.create_task(router.proxy.forward(request({}), "/v1/completions"))
+                while not router.proxy.reservations.pending and not pending.done():
+                    await asyncio.sleep(0)
+                assert not pending.done() and len(peers.requests) == 2
                 peers.p_hold.set()
+                assert (await asyncio.wait_for(pending, 2)).status_code == 200
+                assert [s.outstanding for s in router.registry.states] == [0, 1]
                 body = first + "".join([part async for part in response.body_iterator])
                 assert body.endswith("data: [DONE]\n\n")
             else:

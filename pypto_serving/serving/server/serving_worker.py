@@ -1066,9 +1066,20 @@ class WorkerProcess:
             and prepared.batch is not None
             and cmd.decode_requests
             and not cmd.prefill_requests
-            and not cmd.new_requests
             and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
+            and (not cmd.new_requests or self._can_overlap_decode_join(cmd, prepared))
         )
+
+    def _can_overlap_decode_join(self, cmd, prepared):
+        # Keep release+register on the original FIFO lifecycle. A pure join
+        # consumes the imported seed and cannot alias an older registration.
+        allow = getattr(self.executor, "can_overlap_decode_join", None)
+        if cmd.finished_request_ids or not callable(allow):
+            return False
+        with self._pending_decode_condition:
+            if any(item.request_id in self._pending_decode_request_counts for item in cmd.new_requests):
+                return False
+        return allow(prepared.prepared, prepared.batch, cmd.new_requests)
 
     def _can_defer_finished_release(
         self,

@@ -25,13 +25,16 @@ class _Assignment(Enum):
 
 
 class PrefillScheduler(Scheduler):
-    def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False):
+    def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False,
+                 short_turns=False):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
         # Limit early placement, not the physical slots or the ready/continuation queues.
         if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
             raise ValueError("Prefill binding limit must be a positive integer")
         self._binding_limit = min(config.max_num_running_reqs, binding_limit or config.max_num_running_reqs)
         self._prefer_hbm = prefer_hbm
+        self._short_turns = short_turns
+        self._progress = {}  # request -> (chunks since last yield, turns yielded)
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
@@ -60,6 +63,7 @@ class PrefillScheduler(Scheduler):
         self._remaining = [tokens] * partitions
         self._rows = [rows] * partitions
         self._continuing = {}
+        self._yielding = {}
         self._admitted_partitions = set()
         self._tails = set()
         self._after_dispatch = None
@@ -70,10 +74,39 @@ class PrefillScheduler(Scheduler):
                     and not request.prefill_complete and not request.terminal_prefill_in_flight):
                 partition = request.cache_partition if cache.has_groups else 0
                 self._continuing.setdefault(partition, request.request_id)
-                if self._continuing[partition] == request.request_id and request.scheduling_held:
+                if self._continuing[partition] != request.request_id:
+                    continue
+                if request.scheduling_held:
+                    self._remaining[partition] = 0
+                elif self._short_turns and self._reserve_short_turn(request, partition):
                     self._remaining[partition] = 0
         # A pending send can free pages even with no compute batch in flight.
         return super()._schedule(output, allow_reject_stalled=False)
+
+    def _reserve_short_turn(self, request, partition):
+        ready = self._ready.get(partition)
+        chunks, turns = self._progress.get(request.request_id, (0, 0))
+        if not ready or chunks < 4 or turns >= 8 or request.num_new_tokens_needed <= self._chunk:
+            return False
+        # Pack only already-bound, single-step hits. Keep the continuation's
+        # pages and leave the other ready entries in their original order.
+        selected = []
+        used = 0
+        for key in ready:
+            step = self._prepared[key]
+            other = step.request
+            if (other.prefix_cache_hit_tokens and not other.scheduling_held and not other.status.is_finished
+                    and step.num_new_tokens == other.num_new_tokens_needed
+                    and used + step.num_new_tokens <= self._chunk):
+                selected.append(key)
+                used += step.num_new_tokens
+        if not selected:
+            return False
+        for key in reversed(selected):
+            ready.remove(key)
+            ready.appendleft(key)
+        self._yielding[partition] = (request.request_id, used)
+        return True
 
     def _available_bindings(self):
         return self._binding_limit - len(self.running) - len(self._prepared)
@@ -109,6 +142,9 @@ class PrefillScheduler(Scheduler):
         cache = self.kv_cache_manager
         if not cache.has_groups or self._requires_single_prefill_dispatch():
             return super()._schedule_waiting(output, token_budget, partition_token_budgets=partition_token_budgets)
+        for partition, (_, used) in self._yielding.items():
+            self._continuing.pop(partition)
+            self._remaining[partition] = used
         if partition_token_budgets is not None:
             for partition, available in partition_token_budgets.items():
                 self._remaining[partition] = min(self._remaining[partition], available)
@@ -120,6 +156,9 @@ class PrefillScheduler(Scheduler):
                 self._release_waiting_prefix_blocks(step.request)
                 self.waiting.appendleft(step.request)
         token_budget = self._take_ready(output, token_budget)
+        for partition, (key, _) in self._yielding.items():
+            if partition in self._admitted_partitions:
+                self._progress[key] = (0, self._progress[key][1] + 1)
         self._assign_waiting(token_budget, output=output)
         return output
 
@@ -216,24 +255,43 @@ class PrefillScheduler(Scheduler):
                 partitions.add(partition)
         return frozenset(partitions)
 
+    def _prefill_rounds(self, start, remaining, first=None):
+        """Count a partial first page only when it shortens a nonterminal dispatch."""
+        alignment = self.config.prefill_chunk_alignment
+        if (not self.config.prefix_cache_replay_before_hit
+                or self.config.speculative_prefix_cache_replay_tokens % alignment == 0):
+            return ceil(remaining / self._chunk)
+        if first is None:
+            if remaining <= self._chunk:
+                return int(remaining > 0)
+            first = self._chunk - (start + self._chunk) % alignment
+        rest = remaining - first
+        if rest <= self._chunk:
+            return 1 + int(rest > 0)
+        stride = self._chunk - self._chunk % alignment
+        return 2 + ceil((rest - self._chunk) / max(1, stride))
+
     def _group_loads(self):
         cache = self.kv_cache_manager
         work = [0] * cache.group_partition_count
         headroom = [{} for _ in work]
-        rolling = {group.name for group in cache.group_specs if group.sliding_window is not None}
+        rolling = {group.name for group in cache.group_specs
+                   if group.sliding_window is not None and group.prefix_cacheable}
         assigned = chain(self.running, (step.request for step in self._prepared.values()))
         for request in assigned:
             if not request.is_prefill or request.status.is_finished:
                 continue
             partition = request.cache_partition
-            work[partition] += ceil(request.num_new_tokens_needed / self._chunk)
             first = self._prepared.get(request.request_id)
+            work[partition] += self._prefill_rounds(
+                request.num_computed_tokens, request.num_new_tokens_needed, first.num_new_tokens if first else None
+            )
             if (request.request_id in self._tails or
                     (first is not None and request.num_computed_tokens + first.num_new_tokens >= request.num_prefill_tokens)):
                 continue
             for name, target in cache.required_group_block_counts(request.num_prefill_tokens).items():
-                # Prepared reads can share a rolling generation with a
-                # continuation. Leave space to replace that generation.
+                # Only shared rings need a replacement generation. Private
+                # rings overwrite their own slots after the initial growth.
                 growth = target if name in rolling else target - len(request.allocated_group_block_ids.get(name, ()))
                 headroom[partition][name] = max(headroom[partition].get(name, 0), growth)
         return work, headroom
@@ -269,7 +327,7 @@ class PrefillScheduler(Scheduler):
         margin = {name: max(headroom.get(name, 0), count - first[name]) for name, count in full.items()}
         if occupied and end < request.num_prefill_tokens:
             for group in cache.group_specs:
-                if group.sliding_window is not None:
+                if group.sliding_window is not None and group.prefix_cacheable:
                     margin[group.name] = max(margin[group.name], full[group.name])
         if not cache.can_place_group_prefix(
             partition, tables, hit, end, fresh, headroom=None if cache.enable_dplb and not occupied else margin,
@@ -295,8 +353,8 @@ class PrefillScheduler(Scheduler):
         # destination that needs DDR cannot finish sooner, even at the maximum hit.
         last_start = self._prefill_start(request, boundary)
         start = self._prefill_start(request, hit)
-        if ceil((request.num_prefill_tokens - start) / self._chunk) > ceil(
-            (request.num_prefill_tokens - last_start) / self._chunk
+        if self._prefill_rounds(start, request.num_prefill_tokens - start) > self._prefill_rounds(
+            last_start, request.num_prefill_tokens - last_start
         ):
             return None
         plan = self._candidate(request, match, token_budget, full, headroom[partition],
@@ -362,13 +420,14 @@ class PrefillScheduler(Scheduler):
             suffix = request.num_prefill_tokens - start
             if finish_only and (not runnable or needs_load or candidate[1] < suffix):
                 continue
+            chunks = self._prefill_rounds(start, suffix, candidate[1])
             if self._prefer_hbm:
                 # Prefer an idle DP over a fully replayed hit or one block saved on a
                 # full-size prompt with no fewer chunks. Keep affinity when all DPs are busy.
                 weak_hit = not start or (
                     start <= self.config.prefill_chunk_alignment
                     and request.num_prefill_tokens >= self._chunk
-                    and ceil(suffix / self._chunk) == ceil(request.num_prefill_tokens / self._chunk)
+                    and chunks == self._prefill_rounds(0, request.num_prefill_tokens)
                 )
                 score = (0 if weak_hit else -hit, bool(work[partition]), -hit, work[partition], offset)
                 if best_score is None or score < best_score:
@@ -377,7 +436,6 @@ class PrefillScheduler(Scheduler):
             # LOAD can run while earlier chunks execute. At this scale one
             # compute round is about 700 ms and copy throughput is 6.6 GB/s.
             copy = (max(1, size / 4.62e9) + tiering.restore_queue_rounds(partition)) if needs_load else 0
-            chunks = ceil(suffix / self._chunk)
             score = (max(work[partition], copy) + chunks, -hit, size, offset)
             if not runnable and not needs_load:
                 if not cache.enable_dplb and (deferred_score is None or score < deferred_score):
@@ -470,6 +528,7 @@ class PrefillScheduler(Scheduler):
 
     def _free_request_blocks(self, request):
         request_id = request.request_id
+        self._progress.pop(request_id, None)
         if request.status.is_finished:
             self._hbm_fallback.discard(request_id)
         step = self._prepared.pop(request_id, None)
@@ -512,6 +571,11 @@ class PrefillScheduler(Scheduler):
         if scheduled.num_computed_tokens + scheduled.num_new_tokens < scheduled.request.num_prefill_tokens:
             self._continuing[partition] = scheduled.request.request_id
             self._remaining[partition] = 0
+            if self._short_turns:
+                req = scheduled.request
+                if req.num_prefill_tokens - self._prefill_start(req, req.prefix_cache_hit_tokens) >= 65536:
+                    chunks, turns = self._progress.get(req.request_id, (0, 0))
+                    self._progress[req.request_id] = (chunks + 1, turns)
         else:
             self._continuing.pop(partition, None)
             self._remaining[partition] -= scheduled.num_new_tokens

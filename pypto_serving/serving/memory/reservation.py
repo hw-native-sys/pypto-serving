@@ -69,6 +69,7 @@ class GroupedCacheReservations:
         shareable_group_names: tuple[str, ...] = (),
         preferred_partition: int | None = None,
         partitions: Sequence[int] | None = None,
+        placement_score=None,
     ) -> GroupCacheReservation:
         """Atomically reserve every configured group through the existing allocator.
 
@@ -127,7 +128,7 @@ class GroupedCacheReservations:
                     partitions=partitions,
                     token_count=prompt_tokens if partitions is not None else None,
                     load_tokens=load_tokens,
-                    allocation_tokens=load_tokens,
+                    allocation_tokens=load_tokens, placement_score=placement_score,
                 )
                 if prefix_hit_tokens:
                     # A cached page may otherwise have only this request as an

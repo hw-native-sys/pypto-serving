@@ -23,6 +23,7 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     PrefillBatch,
     PrefillResult,
     RuntimeConfig,
@@ -31,7 +32,7 @@ from pypto_serving.config.types import (
 from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
-from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
+from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
 from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
 from .dspark import (
     A3DSparkEngine,
@@ -48,14 +49,13 @@ from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, Res
 
 logger = logging.getLogger(__name__)
 
+# First dispatch takes another ~1.3 GiB on A3. Allow for PD registration and VMM alignment too.
+PREFILL_RESERVE_BYTES = 2 * 1024**3
 PIPELINE_SLOTS = 2
-PREFILL_REPLAY_SLOT = PIPELINE_SLOTS
-PREFILL_HOST_SLOTS = PIPELINE_SLOTS + 1
 MAX_LOGIT_ROWS = 16
 SAMPLED_IDS_PAD = 8
 PREFILL_CAPACITY = 8192
 PREFILL_MOE_TOKENS = 2048
-C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 INDEX_TOPK = 512
 CANDIDATE_TOPK_BLOCKS = 2048
 TAP_WIDTH = 15360
@@ -73,6 +73,7 @@ class RequestState:
     generation: int = 1
     device_seeded: bool = False
     engram_tail: tuple[int, ...] = ()
+    window_tail: int | None = None
     last_anchor_token: int | None = None
     optimistic_committed: int = 0
     in_flight_steps: int = 0
@@ -145,7 +146,6 @@ class PreparedPrefillSlot:
     dp_groups: dict[int, list[tuple[str, int, int, int, tuple[int, ...], dict[str, tuple[int, ...]], bool]]]
     row_to_selection: list[tuple[int, int] | None]  # (owner_rank, logit_slot) or None for intermediate
     dense_engram_uploads: dict[int, torch.Tensor]
-    prefix_restores: tuple[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]], ...]
     tap_plans: tuple[tuple[str, int, int, tuple[int, ...]], ...] = ()
     host_prepare_ms: float = 0.0
     total_tokens: int = 0
@@ -171,6 +171,7 @@ class PreparedFusedDSparkSlot:
     requires_host_token: bool = False
     assumed_seeded_rids: frozenset[str] = frozenset()
     host_prepare_ms: float = 0.0
+    index_views: tuple[torch.Tensor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,6 +294,63 @@ def _window_slots_and_indices(
         raise ValueError("A3 window read block has no physical allocation")
     indices = read_block * BLOCK_SIZE + absolute.remainder(BLOCK_SIZE)
     return slots, indices.masked_fill(~valid, -1).to(torch.int32)
+
+
+def _prefill_budget(samples: list[tuple[int, int]], limit: float) -> tuple[int, int]:
+    """Use the same page geometry on all TP peers, even with asymmetric available HBM."""
+    budgets = [int(total * limit) - (total - free) - PREFILL_RESERVE_BYTES for free, total in samples]
+    return min(enumerate(budgets), key=lambda pair: pair[1])
+
+
+def _chunk_window(ring, start, count, prompt, scratch):
+    """Map this chunk's transient rows into a disjoint slice of the DP workspace."""
+    if start % BLOCK_SIZE or (start + count < prompt and (start + count) % C2A_BLOCK_TOKENS):
+        raise ValueError("A3 shared SWA requires a window-aligned start and a full nonterminal C2A page")
+    first = start // BLOCK_SIZE
+    stop = (start + count + BLOCK_SIZE - 1) // BLOCK_SIZE
+    keep = (prompt + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES
+    # Only the preceding page is read. Dispatch patches the two live boundaries
+    # once the previous step has completed.
+    table = [-1] * (stop - first + 1)
+    for page in range(max(0, first - 1), stop):
+        table[page % len(table)] = (scratch + page - first if first <= page < keep
+                                    else ring[page % len(ring)])
+    return tuple(table)
+
+
+def _bind_window_edges(bufs, peers, offset, state, start, count, base, *, origin=0, bounded=False):
+    """Patch at most 127 read rows and 128 write rows without redoing the 8K lookup."""
+    keep = ((state.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES) * BLOCK_SIZE
+    end = start + count
+    reads = bufs["window_indices"]
+    slots = bufs["window_slots"]
+    # Packed decoder rows use their own offsets and stay in the private tail.
+    stages = slice(1) if bounded else slice(None)
+    if start > origin and start <= keep:
+        if state.window_tail is None:
+            raise ValueError("A3 continuation has no live SWA page")
+        rows = min(count, BLOCK_SIZE - 1)
+        target = reads[peers, stages, offset:offset + rows]
+        # Each successive row reads one fewer column of the preceding page.
+        indices = torch.arange(1, BLOCK_SIZE + rows).unfold(0, BLOCK_SIZE, 1)
+        torch.where(indices < BLOCK_SIZE, indices.int() + state.window_tail * BLOCK_SIZE, target, out=target)
+    if end <= keep:
+        first = base + 2 * state.state_slot
+        page = first + int(state.window_tail == first)
+        target = reads[peers, stages, offset + count - BLOCK_SIZE:offset + count]
+        if start == origin and count == BLOCK_SIZE:
+            # The first window is left-aligned even for a replay-only chunk.
+            indices = torch.arange(BLOCK_SIZE, dtype=torch.int32)
+            torch.where(target >= 0, indices + page * BLOCK_SIZE, target, out=target)
+        else:
+            indices = torch.arange(1 - BLOCK_SIZE, BLOCK_SIZE).unfold(0, BLOCK_SIZE, 1)
+            torch.where(indices >= 0, indices.int() + page * BLOCK_SIZE, target, out=target)
+        slots[peers, stages, offset + count - BLOCK_SIZE:offset + count].copy_(
+            torch.arange(BLOCK_SIZE) + page * BLOCK_SIZE
+        )
+        state.window_tail = page
+    else:
+        state.window_tail = None
 
 
 def _prefill_window_indices(positions, query_ends, window_tables, *, origins=None):
@@ -569,7 +627,6 @@ class A3ModelRunner:
             if self.speculative
             else 1
         )
-        self.prefix_alignment = math.lcm(*(g.spec.token_capacity for g in runtime.kv_cache_groups))
 
         self.attention_format = AttentionFormat.read(self.model_path)
         self._modules = load_w8a8_modules(
@@ -640,10 +697,19 @@ class A3ModelRunner:
             self.engram_window_sources = None
 
         # Cache layout & block table widths.
+        # Private terminal pages are scheduler-owned. Intermediate pages are only
+        # live during one forward. Two pages per slot bridge adjacent forwards.
+        self.shared_window = (
+            execution_role == "prefill" and self.groups["window"].max_blocks_per_seq == PREFILL_TAIL_PAGES
+            and self.groups["c1a"].max_blocks_per_seq > PREFILL_TAIL_PAGES
+            and runtime.max_prefill_tokens_per_request == PREFILL_CAPACITY
+        )
         self.cache_layout = A3CacheLayout.from_groups(
             self.groups,
             request_slots=self.request_slots,
             include_draft_cache=self.has_draft_cache,
+            compact_history=execution_role == "prefill",
+            window_scratch=self.prefill_capacity // BLOCK_SIZE + 2 * self.request_slots if self.shared_window else 0,
         )
         self.window_table_pages = self.groups["window"].max_blocks_per_seq
         self.c2a_table_pages = self.groups["c2a"].max_blocks_per_seq
@@ -664,15 +730,13 @@ class A3ModelRunner:
             else None
         )
 
-        # Pre-allocate shared-memory host buffers BEFORE DistributedWorker forks:
-        # 2 ping-pong pipeline slots plus 1 dedicated prefill prefix-replay slot.
+        # Allocate shared-memory ping-pong slots before DistributedWorker forks.
         self._prefill_host_slots: list[dict[str, torch.Tensor]] = []
-        self._prefill_replay_slot = PREFILL_REPLAY_SLOT
         self._decode_host_slots: list[dict[str, torch.Tensor]] = []
         self._fused_dspark_host_slots: list[dict[str, torch.Tensor]] = []
         inherited: list[torch.Tensor] = []
         if "prefill" in self.phases:
-            for _ in range(PREFILL_HOST_SLOTS):
+            for _ in range(PIPELINE_SLOTS):
                 slot_bufs = self._alloc_prefill_host_slot()
                 self._prefill_host_slots.append(slot_bufs)
                 inherited.extend(slot_bufs.values())
@@ -715,14 +779,6 @@ class A3ModelRunner:
                     )
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
-
-            # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
-            self.cache_pools = A3CachePools(
-                self.worker,
-                self.cache_layout,
-                ranks=self.ep_size,
-                exportable=True,
-            )
 
             # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
             self._resident_args: dict[str, object] = {}
@@ -1156,12 +1212,27 @@ class A3ModelRunner:
             t_dspark0 = time.perf_counter()
             self.dspark.attach(
                 self.worker,
-                self.cache_pools,
                 rope_cos_cpu=rope_cos,
                 rope_sin_cpu=rope_sin,
             )
             logger.info("[a3-startup] dspark weights uploaded in %.2fs", time.perf_counter() - t_dspark0)
 
+        if self.execution_role == "prefill":
+            # Simpler prewarms the ring arena at worker creation. It is already in device usage.
+            samples = [self.worker.device_memory_info(i) for i in range(self.ep_size)]
+            limit = self.runtime_config.npu_memory_utilization
+            rank, budget = _prefill_budget(samples, limit)
+            self.cache_layout = self.cache_layout.fit_history(budget, self.c2a_table_pages)
+            logger.info(
+                "[a3-prefill] rank=%d free=%d total=%d utilization=%s reserve=%d budget=%d "
+                "cache_bytes=%d pages=%s history_tokens_per_dp=%d",
+                rank, *samples[rank], limit, PREFILL_RESERVE_BYTES, budget,
+                self.cache_layout.allocation_bytes(), self.cache_group_sizes(),
+                self.cache_layout.c1a_usable_blocks * BLOCK_SIZE,
+            )
+        self.cache_pools = A3CachePools(self.worker, self.cache_layout, ranks=self.ep_size, exportable=True)
+        if self.dspark is not None:
+            self.dspark.cache_pools = self.cache_pools
         if self.fused_dspark:
             self._init_fused_dspark_resources()
 
@@ -1558,6 +1629,8 @@ class A3ModelRunner:
                 except BaseException as exc:
                     with self._lock:
                         self._quarantined_slots[:0] = pending_resets[idx:]
+                    if isinstance(exc, ExecutorFatalError):
+                        raise
                     if not raise_on_error and isinstance(exc, Exception):
                         logger.warning(
                             "Deferred quarantine slot reset failed; leaving %d slot(s) quarantined",
@@ -1741,15 +1814,13 @@ class A3ModelRunner:
             dp_groups: dict[int, list] = {dp: [] for dp in range(self.dp_size)}
             row_to_selection: list[tuple[int, int] | None] = [None] * len(batch.request_ids)
             logit_counts = [0] * self.dp_size
-            prefix_restores: list[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]]] = []
             tap_plans: list[tuple[str, int, int, tuple[int, ...]]] = []
-            aligned_replay = getattr(getattr(self, "extension", None), "aligned_replay", False)
             runtime = getattr(self, "runtime_config", None)
             bounded = getattr(runtime, "bounded_decoder_replay", False)
             replay_prefix = getattr(runtime, "prefix_cache_replay_before_hit", False)
-            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != C2A_BLOCK_TOKENS:
-                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={C2A_BLOCK_TOKENS} for replay")
-            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if aligned_replay or replay_prefix else ()
+            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS:
+                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={REPLAY_TOKENS} for replay")
+            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if replay_prefix else ()
             if prefix_hits and len(prefix_hits) != len(batch.request_ids):
                 raise ValueError("A3 prefix_cache_hit_tokens must have one entry per request")
 
@@ -1768,19 +1839,12 @@ class A3ModelRunner:
                     state = self._requests.get(rid)
                     dp = state.dp if state is not None else (row_idx % self.dp_size)
                 is_terminal = start + len(chunk) >= prompt_len
-                prefix = batch.prefix_token_ids.get(rid)
-                if prefix:
-                    if replay_prefix:
-                        # The worker also sends history at the hit boundary. The
-                        # previous chunk may still be in flight during prepare.
-                        if not prefix_hits or len(prefix) != start:
-                            raise ValueError("A3 bounded prefix replay requires matching prefix history")
-                        restore = start == prefix_hits[row_idx] - C2A_BLOCK_TOKENS
-                    else:
-                        existing = self._requests.get(rid)
-                        restore = existing is None or existing.committed == 0
-                    if restore:
-                        prefix_restores.append((rid, dp, prompt_len, tuple(prefix), tables))
+                if prefix_hits:
+                    hit = prefix_hits[row_idx]
+                    if hit % C2A_BLOCK_TOKENS or hit > start + len(chunk):
+                        raise ValueError("A3 Prefill requires a page-aligned hit covered by the first chunk")
+                    if start and start == hit - REPLAY_TOKENS and len(batch.prefix_token_ids.get(rid, ())) != start:
+                        raise ValueError("A3 bounded prefix replay requires matching prefix history")
                 dp_groups[dp].append((rid, row_idx, start, prompt_len, chunk, tables, is_terminal))
                 if is_terminal:
                     slot_idx = logit_counts[dp]
@@ -1833,7 +1897,7 @@ class A3ModelRunner:
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
                     hit = prefix_hits[row_idx] if prefix_hits else 0
-                    encoder_origins.append(max(0, hit - C2A_BLOCK_TOKENS) if replay_prefix else 0)
+                    encoder_origins.append(max(0, hit - REPLAY_TOKENS) if replay_prefix else 0)
                     if hit > start:
                         cached = min(chunk_len, hit - start)
                         shared_history.append(slice(req_row_start, req_row_start + cached))
@@ -1841,7 +1905,11 @@ class A3ModelRunner:
                     positions.extend(range(start, start + chunk_len))
                     owners.extend([local_req] * chunk_len)
                     query_ends.append(len(all_tokens))
-                    window_tables.append(tuple(tables["window"]))
+                    ring = tuple(tables["window"])
+                    if getattr(self, "shared_window", False) and chunk_len:
+                        scratch = self.cache_layout.window_usable_blocks + 2 * self.request_slots + req_row_start // BLOCK_SIZE
+                        ring = _chunk_window(ring, start, chunk_len, prompt_len, scratch)
+                    window_tables.append(ring)
                     c2a_t = tuple(tables["c2a"])
                     c1a_t = tuple(tables["c1a"])
                     c2a_tables.append(c2a_t)
@@ -1963,7 +2031,6 @@ class A3ModelRunner:
                 dp_groups=dp_groups,
                 row_to_selection=row_to_selection,
                 dense_engram_uploads=dense_engram_uploads,
-                prefix_restores=tuple(prefix_restores),
                 tap_plans=tuple(tap_plans),
                 host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
                 total_tokens=total_tokens,
@@ -2004,44 +2071,9 @@ class A3ModelRunner:
                     engram_last_counts = torch.zeros((self.ep_size,), dtype=torch.int32)
                     self._prefill_engram_last_counts = engram_last_counts
 
-            # Handle optional PD or standalone prefix checkpoint restore or incremental replay fallback.
-            replay_slot = getattr(self, "_prefill_replay_slot", PREFILL_REPLAY_SLOT)
-            for rid, dp, prompt_len, prefix_tokens, tables in prepared.prefix_restores:
-                state = self._admit_or_get(rid, dp, prompt_len)
-                if state.committed >= len(prefix_tokens):
-                    continue
-                restored_tokens = 0
-                if getattr(getattr(self, "runtime_config", None), "prefix_cache_replay_before_hit", False):
-                    # The scheduler starts at hit - 256. The scheduled rows rebuild
-                    # private SWA and compressor state, so only seed Engram here.
-                    self._commit_engram_history(prefix_tokens, 0, rid)
-                    restored_tokens = len(prefix_tokens)
-                elif self.extension is not None and (
-                    not getattr(self.extension, "aligned_replay", False)
-                    or prompt_len - len(prefix_tokens) >= 2 * self.prefix_alignment
-                ):
-                    restored_tokens = int(
-                        self.extension.restore_prefix_partial(rid, dp, state.state_slot, prefix_tokens, tables)
-                    )
-                if restored_tokens > 0:
-                    state.committed = restored_tokens
-                    tail = tuple(
-                        int(t) for t in reversed(prefix_tokens[max(0, restored_tokens - 3) : restored_tokens])
-                    )
-                    state.engram_tail = (tail + state.engram_tail)[:3]
-                if restored_tokens < len(prefix_tokens):
-                    # Missing exact-boundary checkpoint or standalone prefix hit: replay only the
-                    # uncached tail [restored_tokens .. len(prefix_tokens)) in the dedicated slot.
-                    self._replay_prefix_chunks(
-                        rid,
-                        dp,
-                        prefix_tokens,
-                        tables,
-                        start_pos=restored_tokens,
-                        replay_slot=replay_slot,
-                        prompt_len=prompt_len,
-                    )
-
+            runtime = getattr(self, "runtime_config", None)
+            bounded = getattr(runtime, "bounded_decoder_replay", False)
+            prefix_hits = batch.prefix_cache_hit_tokens if getattr(runtime, "prefix_cache_replay_before_hit", False) else ()
             for dp, group in prepared.dp_groups.items():
                 owner = dp * self.tp_size
                 peers = range(owner, owner + self.tp_size)
@@ -2064,14 +2096,28 @@ class A3ModelRunner:
                 hash_tokens: list[tuple[int, ...]] = []
                 hash_starts: list[int] = []
                 hash_requests: list[str] = []
-                for local_req, (rid, _row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
+                offset = 0
+                for local_req, (rid, row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
                     state = self._admit_or_get(rid, dp, prompt_len)
+                    origin = max(0, prefix_hits[row_idx] - REPLAY_TOKENS) if prefix_hits else 0
+                    if start and start == origin and not state.committed:
+                        # Only Engram needs the older token history. This forward rebuilds SWA and C2A.
+                        prefix = batch.prefix_token_ids[rid]
+                        self._commit_engram_history(prefix, 0, rid)
+                        state.engram_tail = tuple(reversed(prefix[-3:]))
+                        state.committed = start
                     if start > 0 and state.committed != start:
                         raise ValueError(
                             f"A3 Prefill chunk start mismatch for {rid!r}: "
                             f"committed={state.committed} start={start}"
                         )
                     state_bt[local_req, 0] = state.state_slot
+                    if chunk and getattr(self, "shared_window", False):
+                        _bind_window_edges(
+                            bufs, slice(owner, owner + self.tp_size), offset, state, start, len(chunk),
+                            self.cache_layout.window_usable_blocks, origin=origin, bounded=bounded,
+                        )
+                        offset += len(chunk)
                     if chunk:
                         tail = tuple(int(t) for t in reversed(chunk[-3:]))
                         state.engram_tail = (tail + state.engram_tail)[:3]
@@ -2191,63 +2237,6 @@ class A3ModelRunner:
                     window_rows=DSPARK_CONTEXT_ROWS,
                 )
 
-    def _replay_prefix_chunks(
-        self,
-        request_id: str,
-        dp: int,
-        prefix_tokens: tuple[int, ...],
-        tables: dict[str, tuple[int, ...]],
-        *,
-        start_pos: int = 0,
-        replay_slot: int = PREFILL_REPLAY_SLOT,
-        prompt_len: int | None = None,
-    ) -> None:
-        """Recompute missing rolling window/state/draft_cache by replaying prefix tail chunks synchronously."""
-        if replay_slot < PIPELINE_SLOTS or replay_slot >= len(self._prefill_host_slots):
-            raise ValueError(
-                f"A3 prefix replay requires a dedicated host slot outside ping-pong slots "
-                f"0..{PIPELINE_SLOTS - 1}, got replay_slot={replay_slot} "
-                f"(allocated={len(self._prefill_host_slots)})"
-            )
-        total = len(prefix_tokens)
-        if start_pos < 0 or start_pos >= total:
-            raise ValueError(f"A3 prefix replay start_pos={start_pos} out of bounds for total={total}")
-        for start in range(start_pos, total, self.prefill_capacity):
-            chunk = prefix_tokens[start : start + self.prefill_capacity]
-            replay_batch = PrefillBatch(
-                request_ids=[request_id],
-                token_ids=torch.tensor(chunk, dtype=torch.int64),
-                input_embeddings=None,
-                seq_lens=[start + len(chunk)],
-                chunk_starts=[start],
-                chunk_lens=[len(chunk)],
-                chunk_offsets=[0],
-                # The synthetic non-terminal length alone cannot locate the actual draft tail.
-                prompt_lens=[max(total + 1, prompt_len or 0)],
-                prefix_cache_hit_tokens=[total],
-                block_ids=[],
-                block_ids_by_group=[tables],
-                cache_partitions=[dp],
-            )
-            prepared = self.prepare_prefill(replay_batch, buffer_slot=replay_slot)
-            pending = self.dispatch_prepared_prefill(replay_batch, prepared)
-            try:
-                _wait_ordered_handles(pending.handle, pending.producer_handle)
-                self._publish_prefill_taps(prepared)
-                self.mark_committed(request_id, start + len(chunk))
-            except BaseException as exc:
-                pending.reclaim_error = exc
-                raise
-            finally:
-                with self._lock:
-                    if self._in_flight_prefill is pending:
-                        self._in_flight_prefill = None
-                pending.scratch_released.set()
-        self.mark_committed(request_id, total)
-        if self.extension is not None:
-            state = self._requests[request_id]
-            self.extension.save_prefix_checkpoint(dp, state.state_slot, tables, total)
-
     def reclaim_prepared_prefill(self, pending: PendingPrefill) -> PrefillResult:
         """Wait for prefill completion, project DSpark tail taps, extract outputs, and publish PD metadata."""
         with profile_span("a3.reclaim_prefill", args={"slot": pending.buffer_slot}):
@@ -2323,6 +2312,22 @@ class A3ModelRunner:
             return False
         return True
 
+    def _decode_index_views(self, bufs, groups):
+        """Narrow only dynamic index dimensions, using the owned slot's contiguous storage."""
+        if (self.c1a_table_pages, self.c2a_table_pages) != (8192, 4096):
+            return ()
+        # Preserve the 1M scoring and tie-breaking branches. The C1A selector
+        # changes at 512K. Six C2A verify rows must exceed the 128.25 MiB
+        # expanded-key limit. Non-speculative single rows retain full width.
+        def view(name, minimum):
+            table = bufs[name + "_index_block_table"]
+            used = max((len(row[3][name]) for group in groups.values() for row in group), default=0)
+            pages = max(minimum, (used + 127) // 128 * 128)
+            shape = (*table.shape[:-1], pages)
+            return table.view(-1)[:math.prod(shape)].view(shape)
+
+        return view("c1a", 4224), view("c2a", 768)
+
     def _prepare_fused_dspark_decode(
         self, batch: DecodeBatch, *, buffer_slot: int, t_prep0: float
     ) -> PreparedFusedDSparkSlot | PreparedFallbackSpeculativeSlot:
@@ -2395,6 +2400,18 @@ class A3ModelRunner:
                     )
 
         bufs = self._fused_dspark_host_slots[buffer_slot]
+        views = self._decode_index_views(bufs, dp_groups)
+        if views and views[1].size(-1) < self.c2a_table_pages:
+            for group in dp_groups.values():
+                if len(group) != 1:
+                    continue
+                idx, _, state, tables = group[0]
+                pos = max(state.committed, state.optimistic_committed, int(seq_lens[idx]) - 1)
+                if not self._can_speculate(pos, tables):
+                    views = ()
+                    break
+        if views:
+            bufs = dict(bufs, c1a_index_block_table=views[0], c2a_index_block_table=views[1])
         row_map: list[tuple[int, str, int, int, bool]] = []
         max_reqs = self.fused_dspark_max_reqs
         for dp in range(self.dp_size):
@@ -2454,6 +2471,7 @@ class A3ModelRunner:
             row_map=tuple(row_map),
             requires_host_token=not all_seeded,
             assumed_seeded_rids=frozenset(assumed_seeded),
+            index_views=views,
             host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
         )
 
@@ -2692,6 +2710,12 @@ class A3ModelRunner:
             timing = getattr(self, "_timing", None)
             submit_ts_ms = timing.now_ms() if timing is not None else 0.0
             args = self._fused_dspark_bound_args[prepared.buffer_slot]
+            if prepared.index_views:
+                names = self.programs["decode_dspark"].param_names
+                dynamic = list(args)
+                for name, view in zip(("c1a", "c2a"), prepared.index_views, strict=True):
+                    dynamic[names.index(name + "_index_block_table")] = view
+                args = tuple(dynamic)
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 handle = self.worker.submit(self.programs["decode_dspark"].compiled, *args, config=self.run_config)

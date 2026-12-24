@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from types import SimpleNamespace
 
@@ -25,6 +25,10 @@ from .weights import V41_A3_DEFAULTS, V41A3ModelDims
 STATE_CAPACITY = 8
 STATE_WIDTH = 1024
 BLOCK_SIZE = 128
+C2A_BLOCK_TOKENS = 2 * BLOCK_SIZE
+REPLAY_TOKENS = BLOCK_SIZE
+# The private ring holds the terminal window while earlier rows use shared scratch.
+PREFILL_TAIL_PAGES = 5
 DRAFT_LAYERS = 3
 DRAFT_CACHE_ROWS = 3 * BLOCK_SIZE
 
@@ -54,6 +58,8 @@ class A3CacheLayout:
     c1a_layers: tuple[int, ...]
     dims: V41A3ModelDims = V41_A3_DEFAULTS
     include_draft_cache: bool = False
+    compact_history: bool = False
+    window_scratch: int = 0
 
     @classmethod
     def from_groups(
@@ -63,6 +69,8 @@ class A3CacheLayout:
         request_slots: int,
         dims: V41A3ModelDims = V41_A3_DEFAULTS,
         include_draft_cache: bool = False,
+        compact_history: bool = False,
+        window_scratch: int = 0,
     ) -> A3CacheLayout:
         window_spec = groups["window"]
         c2a_spec = groups["c2a"]
@@ -70,8 +78,13 @@ class A3CacheLayout:
         if window_spec.num_blocks is None or c2a_spec.num_blocks is None or c1a_spec.num_blocks is None:
             raise ValueError("A3 cache groups require explicit num_blocks")
         # Reserve one trailing sentinel page in window and history pools for idle/padded rows.
-        window_pages = window_spec.num_blocks + 1
-        history_pages = max(c2a_spec.num_blocks, c1a_spec.num_blocks) + 1
+        window_pages = window_spec.num_blocks + window_scratch + 1
+        # Dedicated P uses three single C2A banks and one double-width C1A bank.
+        # Decode and mixed execution retain the original four equal banks.
+        if compact_history and (len(c2a_spec.layer_indices), len(c1a_spec.layer_indices)) != (3, 1):
+            raise ValueError("Compact A3 Prefill requires three C2A sources and one C1A source")
+        c1a_pages = (c1a_spec.num_blocks + 1) // 2 if compact_history else c1a_spec.num_blocks
+        history_pages = max(c2a_spec.num_blocks, c1a_pages) + 1
         return cls(
             window_pages=window_pages,
             history_pages=history_pages,
@@ -84,11 +97,17 @@ class A3CacheLayout:
             c1a_layers=tuple(c1a_spec.layer_indices),
             dims=dims,
             include_draft_cache=include_draft_cache,
+            compact_history=compact_history,
+            window_scratch=window_scratch,
         )
+
+    @property
+    def c1a_pages(self) -> int:
+        return self.history_pages * (2 if self.compact_history else 1)
 
     def prefill_specs(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         dims = self.dims
-        kv_sources = len(dims.kv_source_layer_ids)
+        kv_sources = len(dims.kv_source_layer_ids) + int(self.compact_history)
         c2a_sources = len(self.c2a_layers)
         specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
             "window_cache": ((dims.num_hidden_layers, self.window_pages, BLOCK_SIZE, 1, dims.head_dim), torch.uint8),
@@ -107,6 +126,35 @@ class A3CacheLayout:
             )
         return specs
 
+    def allocation_bytes(self) -> int:
+        """HBM occupied by the native allocations, including all sentinel pages."""
+        return sum(prod(shape) * dtype.itemsize for shape, dtype in self.prefill_specs().values())
+
+    def fit_history(self, budget: int, minimum: int) -> A3CacheLayout:
+        """Fit whole C2A/C1A page pairs without changing request or block-table limits."""
+        def at(pairs: int) -> A3CacheLayout:
+            c1a = min(2 * pairs, self.c1a_usable_blocks)
+            return replace(
+                self, history_pages=(pairs if self.compact_history else c1a) + 1,
+                c2a_usable_blocks=pairs, c1a_usable_blocks=c1a,
+            )
+
+        low, high = minimum, min(self.c2a_usable_blocks, (self.c1a_usable_blocks + 1) // 2)
+        if high < low or at(low).allocation_bytes() > budget:
+            raise RuntimeError(
+                f"A3 Prefill cache needs {at(low).allocation_bytes()} bytes for one maximum-length prompt, "
+                f"available budget={budget} bytes. Increase --npu-memory-utilization or reduce --max-model-len."
+            )
+        if self.allocation_bytes() <= budget:
+            return self
+        while low < high:
+            mid = (low + high + 1) // 2
+            if at(mid).allocation_bytes() <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        return at(low)
+
     def decode_shape(self, prefill_name: str) -> tuple[int, ...]:
         shape, _ = self.prefill_specs()[prefill_name]
         return (shape[0] * shape[1], *shape[2:])
@@ -121,10 +169,10 @@ class A3CacheLayout:
             ("c2a_scale", self.c2a_layers, self.history_pages, "compressed_scales"),
             ("c2a_index", self.c2a_layers, self.history_pages, "index_cache"),
             ("c2a_index_scale", self.c2a_layers, self.history_pages, "index_scales"),
-            ("c1a_payload", self.c1a_layers, self.history_pages, "compressed_cache"),
-            ("c1a_scale", self.c1a_layers, self.history_pages, "compressed_scales"),
-            ("c1a_index", self.c1a_layers, self.history_pages, "index_cache"),
-            ("c1a_index_scale", self.c1a_layers, self.history_pages, "index_scales"),
+            ("c1a_payload", self.c1a_layers, self.c1a_pages, "compressed_cache"),
+            ("c1a_scale", self.c1a_layers, self.c1a_pages, "compressed_scales"),
+            ("c1a_index", self.c1a_layers, self.c1a_pages, "index_cache"),
+            ("c1a_index_scale", self.c1a_layers, self.c1a_pages, "index_scales"),
             ("state", self.c2a_layers, self.state_blocks, "state_cache"),
         ):
             shape, dtype = specs[tensor_name]
@@ -212,7 +260,7 @@ class A3CachePools:
             elem_bytes = torch.empty((), dtype=dtype).element_size()
             source_bytes = prod(shape[1:]) * elem_bytes
             c2a_shape = (c2a_sources, *shape[1:])
-            c1a_shape = (c1a_sources, *shape[1:])
+            c1a_shape = (c1a_sources, self.layout.c1a_pages, *shape[2:])
             c1a_offset = c2a_sources * source_bytes
             base_shards = self.prefill_shards[tensor_name]
             regions[f"c2a_{suffix}"] = SimpleNamespace(
