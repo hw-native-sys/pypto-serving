@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from pypto_serving.model.common.runner.task_args import TaskArgs
+    from pypto_serving.model.deepseek.offload.config import ExpertOffloadPlan
+    from pypto_serving.model.deepseek.offload.expert_pool import ExpertCache
     from pypto_serving.model.deepseek.task_args import DeepSeekPrefillTaskArgs
 
 import numpy as np
@@ -28,6 +30,7 @@ from pypto.runtime import DeviceTensor, StackedDeviceTensor
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     KVCacheGroupSpec,
     KVCacheSpec,
     ModelConfig,
@@ -142,6 +145,7 @@ def build_deepseek_v4_cache_group_specs(
     enable_mtp: bool = False,
     max_seq_len: int = DEEPSEEK_V4_MAX_SEQ_LEN,
     max_requests_per_partition: int | None = None,
+    ranks: int = DEEPSEEK_V4_RANKS,
 ) -> tuple[KVCacheGroupSpec, ...]:
     """Describe cache namespaces independently from their runtime pool sizes.
 
@@ -256,7 +260,7 @@ def build_deepseek_v4_cache_group_specs(
             # Each request may address this many pages through its logical ring;
             # physical capacity across concurrent requests is runtime-sized.
             max_blocks_per_seq=blocks_per_request,
-            num_partitions=DEEPSEEK_V4_RANKS,
+            num_partitions=ranks,
             sliding_window=sliding_window,
             max_requests_per_partition=max_requests_per_partition,
             is_eagle_group=is_eagle_group,
@@ -937,6 +941,9 @@ class DeepSeekV4CompiledKernels:
     num_hash_layers: int = 3
     embedding_weight: torch.Tensor | None = None
     num_speculative_tokens: int = 0
+    lm_head_tp: int = DEEPSEEK_V4_LM_HEAD_TP_SIZE
+    offload: ExpertOffloadPlan | None = None
+    expert_cache: ExpertCache | None = None
 
     def l3_callables(self) -> tuple[DeepSeekV4L3Callable, ...]:
         """Return every compiled L3 program that the shared worker may run."""
@@ -1201,6 +1208,9 @@ def accept_mtp_tokens(main_token_ids: torch.Tensor, draft_token_ids: torch.Tenso
 class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
     """Runner boundary for DeepSeekV4 W8A8 kernels and model-specific caches."""
 
+    _include_routed = True
+    _allow_multi_request_async_ar = False
+
     def __init__(
         self,
         *,
@@ -1319,6 +1329,7 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             decode_batch=self._compiled.layout.decode_batch,
             enable_mtp=self._compiled.num_speculative_tokens == 1,
             max_seq_len=runtime.max_seq_len,
+            ranks=self._compiled.layout.ranks,
         )
         names = tuple(spec.name for spec in specs)
         if names != DEEPSEEK_V4_CACHE_GROUP_NAMES:
@@ -1525,9 +1536,7 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
     def load_packed_global_weights(self) -> DeepSeekV4GlobalWeights:
         """Load global tensors and shard the device LM head across its TP ranks."""
         if self._global_weights is None:
-            loaded = self._compiled.weight_store.load_packed_global_weights(
-                ranks=DEEPSEEK_V4_LM_HEAD_TP_SIZE
-            )
+            loaded = self._compiled.weight_store.load_packed_global_weights(ranks=self._compiled.lm_head_tp)
             embed_weight = loaded.embed_weight.to(
                 device="cpu",
                 dtype=torch.bfloat16,
@@ -1552,6 +1561,7 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
             compress_ratios=compress_ratios,
             num_hash_layers=self._compiled.num_hash_layers,
             use_prepacked=False,
+            include_routed=self._include_routed,
         )
 
     def load_mtp_weights(self) -> DeepSeekV4MtpWeights:
@@ -1850,7 +1860,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 self._reserve_mtp_request_state(request_id, rank)
         actual_batch = len(batch.request_ids)
         active_seq = self._compiled.layout.decode_seq if fused_mtp else 1
-        if not fused_mtp and max(assignment.per_rank_counts) > 1:
+        multi_request_ar = self._allow_multi_request_async_ar and self._compiled.layout.decode_seq == 1
+        if not fused_mtp and not multi_request_ar and max(assignment.per_rank_counts) > 1:
             raise ValueError(
                 "DeepSeekV4 non-MTP decode supports at most one request per DP rank"
             )
@@ -2542,6 +2553,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 program = self._require_prefill_callable()
                 args = align_positional_args(program, self._prefill_task_args.names, args)
                 self._run_l3(program, *args)
+        except ExecutorFatalError:
+            raise
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed prefill dispatch failed "
@@ -3115,6 +3128,8 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 if callable_param_names(program):
                     args = align_positional_args(program, ta.names, args)
                 self._run_l3(program, *args)
+        except ExecutorFatalError:
+            raise
         except RuntimeError as exc:
             raise RuntimeError(
                 "DeepSeekV4 packed decode dispatch failed "
@@ -4419,6 +4434,10 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 self._mtp_prefill_task_args.allocate_device(worker, None)
                 self._materialize_mtp_device_state_tokens()
                 self._materialize_mtp_device_state_meta()
+        self._upload_model_weights(worker)
+        worker.release_inherited_host_tensor_refs()
+
+    def _upload_model_weights(self, worker: Any) -> None:
         if self._stacked_device_weights is None:
             host_weights = self._stacked_host_weights
             if not host_weights:
@@ -4445,7 +4464,6 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
                 "DeepSeekV4 resident MTP weights uploaded; released_parent_host_bytes=%d",
                 parent_host_bytes,
             )
-        worker.release_inherited_host_tensor_refs()
 
     def _shared_l3_worker(self) -> Any:
         worker = self._l3_worker
@@ -4488,13 +4506,17 @@ class DeepSeekV4ModelRunner(L3DispatchMixin, ModelRunner):
         not fail loudly: copy-on-write leaves the child reading its pre-fork snapshot and the
         upload carries stale bytes.
         """
-        tensors = list(self._stacked_host_weights.values()) if self._stacked_host_weights else []
+        tensors = list(self._inherited_tensors(self._stacked_host_weights or {}))
         global_weights = getattr(self, "_global_weights", None)
         if global_weights is not None:
             tensors.append(global_weights.embed_weight)
         if self._mtp_buffers is not None:
             tensors.extend(self._mtp_buffers.weights.values())
         return tensors
+
+    @staticmethod
+    def _inherited_tensors(weights: dict[str, torch.Tensor]) -> Iterable[torch.Tensor]:
+        return weights.values()
 
     def _alloc_empty_stacked_tensor(
         self,

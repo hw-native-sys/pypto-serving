@@ -40,6 +40,8 @@ class ServingOptions:
     eplb: EplbConfig | None
     max_requests_explicit: bool = True
     engram_storage: str = "host"
+    moe_offload_expert_slots: int = 0
+    moe_offload_cache_bytes: int = 0
 
     def parallel_config(self, placement_mode: str, *, model_local_attention: bool = False) -> ParallelConfig:
         # DSpark and V4.1 manage attention DP/TP inside one EP-wide worker.
@@ -74,6 +76,7 @@ class SelectedModel:
     default_prefill_chunk_threshold: int | None = 2048
     default_temperature: float = 0.0
     default_chat_max_new_tokens_to_max_len: bool = False
+    supports_moe_offload: bool = False
 
 
 def _configure_qwen(options: ServingOptions) -> ModelServingConfig:
@@ -124,6 +127,7 @@ def select_model(
         return SelectedModel(
             configure, tokens,
             default_max_requests=deepseek_v4_decode_layout(tokens).decode_batch,
+            supports_moe_offload=tokens == 0,
         )
     if speculative_config is not None or legacy_tokens:
         raise ValueError("--speculative-config/--num-speculative-tokens is only supported for DeepSeek V4")

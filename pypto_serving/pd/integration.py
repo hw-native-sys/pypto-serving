@@ -396,10 +396,10 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if config.provider == "mooncake":
+    if config.provider in ("mooncake", "hccs"):
         from pypto_serving.serving.utils.native_buffers import check_buffer_exports
         if not hasattr(os, "pidfd_open"):
-            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
+            raise ValueError("A3 transfer processes require Linux Python with os.pidfd_open")
         check_buffer_exports()
     provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)

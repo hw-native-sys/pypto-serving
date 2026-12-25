@@ -15,7 +15,7 @@ import logging
 from math import ceil
 import threading
 
-from pypto_serving.pd.adapter import MooncakeAdapter
+from pypto_serving.pd.adapter import A3Adapter
 from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
@@ -65,7 +65,7 @@ def _history_score(backend, dp, work, chunks, hit, needs_load, size):
     return max(work, ready) + chunks, -hit, needs_load, size, work
 
 
-class DeepSeekV41A3(MooncakeAdapter):
+class DeepSeekV41A3(A3Adapter):
     overlap_decode_restore = True
     partial_pages = True
     needs_prompt_history = True
@@ -193,7 +193,7 @@ class DeepSeekV41A3(MooncakeAdapter):
 
 
 class A3Extension:
-    """Expose native exportable A3 cache pools directly to Mooncake RDMA with zero bounce copies."""
+    """Expose native exportable A3 cache pools to the selected transfer provider with zero bounce copies."""
 
     def __init__(self, *, runner, settings, progress_channel=None):
         self.runner = runner

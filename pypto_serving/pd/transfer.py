@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """VMM imports in independent transfer processes; HTTP does not establish DMA completion."""
 
+import ctypes as ct
 from dataclasses import asdict
 import importlib
 import logging
@@ -41,6 +42,18 @@ class TransferError(RuntimeError):
     def __init__(self, message, *, uncertain=False):
         super().__init__(message)
         self.uncertain = uncertain
+
+
+def acl_function(lib, name, *argtypes):
+    function = getattr(lib, name)
+    function.argtypes = argtypes
+    function.restype = ct.c_int
+    return function
+
+
+def check_acl(status, operation, *, uncertain=False):
+    if status:
+        raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
 
 
 class Region(msgspec.Struct, frozen=True):
@@ -208,17 +221,48 @@ def _receive(channel):
     return msgspec.msgpack.decode(exact(size))
 
 
-class TransferWorker:
+class ExportOwner:
+    """Retain one allocation-owner lease for all views of a rank's backing."""
+
+    def __init__(self, boot, rank):
+        self.boot, self.rank = boot, rank
+        self.retained = []
+        self._exported_buffers = {}
+
+    def _export(self, runtime, tensor):
+        from simpler.buffer_export import BufferExportError
+
+        backing = getattr(tensor, "buffer", None)
+        key = f"buf:{id(backing)}" if backing is not None else None
+        if key in self._exported_buffers:
+            return key, self._exported_buffers[key], False
+        try:
+            exported = runtime.export_buffer(tensor, worker_id=self.rank)
+        except BufferExportError as error:
+            self.retained.append((runtime, error.exported))
+            raise
+        self.retained.append((runtime, exported))
+        if key is not None:
+            self._exported_buffers[key] = exported
+        return key, exported, True
+
+    def release(self):
+        self._exported_buffers.clear()
+        while self.retained:
+            runtime, exported = self.retained[0]
+            runtime.release_export(exported)
+            self.retained.pop(0)
+
+
+class TransferWorker(ExportOwner):
     """Controller for one fixed transfer process and its allocation-owner leases."""
     def __init__(self, boot, rank, hostname, provider="mooncake", factory=provider_factory):
-        self.boot, self.rank = boot, rank
+        super().__init__(boot, rank)
         self.hostname, self.provider, self.provider_factory = hostname, provider, factory
         self.parent, self.child = socket.socketpair()
         self.parent.settimeout(45)
         self.lock = threading.Lock()
         self.sequence = 0
-        self.retained = []
-        self._exported_buffers = {}
         self.uncertain = False
         self.profile_config = get_profiler(initially_active=False).config
         self.monitor_stop = threading.Event()
@@ -277,40 +321,22 @@ class TransferWorker:
         return pid
 
     def register(self, runtime, tensor, name):
-        from simpler.buffer_export import BufferExportError
-        byte_offset = int(getattr(tensor, "byte_offset", 0))
-        backing = getattr(tensor, "buffer", None)
-        buffer_key = f"buf:{id(backing)}" if backing is not None else None
-        exported_payload = None
-        if buffer_key is None or buffer_key not in self._exported_buffers:
-            try:
-                exported = runtime.export_buffer(tensor, worker_id=self.rank)
-            except BufferExportError as error:
-                self.retained.append((runtime, error.exported))
-                raise
-            self.retained.append((runtime, exported))
-            exported_payload = asdict(exported)
-            if buffer_key is not None:
-                self._exported_buffers[buffer_key] = exported
+        buffer_key, exported, first = self._export(runtime, tensor)
         return decode(
             self.call(
                 "register",
-                exported=exported_payload,
+                exported=asdict(exported) if first else None,
                 buffer_key=buffer_key,
                 name=name,
                 extent=tensor.nbytes,
-                byte_offset=byte_offset,
+                byte_offset=int(getattr(tensor, "byte_offset", 0)),
             ),
             Region,
         )
 
     def release(self):
         self.call("release")
-        self._exported_buffers.clear()
-        while self.retained:
-            runtime, exported = self.retained[0]
-            runtime.release_export(exported)
-            self.retained.pop(0)
+        super().release()
 
     def close(self, *, startup_failed=False):
         if self.retained:
@@ -387,6 +413,8 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                         exported = BufferExport(**request["exported"])
                         if exported.device_id != device_id:
                             raise ValueError("export belongs to a different device")
+                        if provider_name == "hccs":
+                            provider.check_source(exported)
                         mapping = BufferMapping(exported)
                         mappings.append(mapping)
                         if buffer_key is not None:
@@ -403,10 +431,13 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                                                         mapping.base + byte_offset, extent)
                 elif op == "install":
                     provider.install(tuple(decode(r, Region) for r in request["regions"]))
+                elif op == "detach" and provider_name == "hccs":
+                    if provider is not None:
+                        provider.detach(request["peer"])
                 elif op == "write":
                     with span(logger, "pd.owner.decode", log=False, thread_cpu=True,
                               **request["observation"]):
-                        copies = tuple(decode(c, Copy) for c in request["copies"])
+                        copies = decode(request["copies"], tuple[Copy, ...])
                     with span(logger, "pd.native.write", cat="native-transfer",
                               **request["observation"], bytes=sum(c.length for c in copies),
                               segments=len(copies)):

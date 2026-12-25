@@ -55,10 +55,11 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
 
 
 @pytest.mark.parametrize("tokens", [0, 5])
-def test_a3_pd_deployment(tokens):
+@pytest.mark.parametrize("provider", ["mooncake", "hccs"])
+def test_a3_pd_deployment(tokens, provider):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     engine = SimpleNamespace(runtime_config=SimpleNamespace(num_speculative_tokens=tokens))
-    config = SimpleNamespace(provider="mooncake")
+    config = SimpleNamespace(provider=provider)
     assert adapter.needs_prompt_history and adapter.partial_pages and not adapter.commit_received_state
     for role, expected in (("prefill", 0), ("decode", tokens)):
         count, kwargs = adapter.deployment(engine, config, role)
@@ -89,9 +90,12 @@ def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
             adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("length", [127, 128, 129, 255, 256, 385])
 @pytest.mark.parametrize("dp", range(4))
-def test_a3_partial_handoff(length, dp):
+def test_a3_partial_handoff(length, dp, native):
+    from pypto_serving.pd import hccs_native
+
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
     groups = (
@@ -123,6 +127,7 @@ def test_a3_partial_handoff(length, dp):
         ),
     )
     service = object.__new__(Service)
+    service.native = hccs_native.load() if native else None
     service.node, service.geometry, service.adapter = d, geometry, adapter
     service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
     mapping = adapter.mapping(topology, topology, (dp + 1) % 4, dp)
@@ -133,7 +138,7 @@ def test_a3_partial_handoff(length, dp):
         chunk = Chunk(rid, index, start, end, final, 17 if final else None, src, (dp + 1) % 4, {"state": 2})
         plan = plan_chunk(
             binding, chunk, placement, contract, groups, geometry, geometry, 0, mapping,
-            entry.normalized_digest, {}, partial_pages=True,
+            entry.normalized_digest, {}, partial_pages=True, native=service.native,
         )
         service.validate_plan(entry, plan, geometry, 0, topology)
         slices = [c for c in plan.copies if c.destination_rank == dp * 4]
@@ -152,6 +157,9 @@ def test_a3_partial_handoff(length, dp):
                     service.validate_plan(entry, msgspec.structs.replace(plan, valid_from=old.valid_from),
                                           geometry, 0, topology)
             copy = next(c for c in slices if c.component == "c1a_payload")
+            with pytest.raises(ValueError, match="overlap|aliases"):
+                duplicate = msgspec.structs.replace(plan, copies=(*plan.copies, copy))
+                service.validate_plan(entry, duplicate, geometry, 0, topology)
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(
                 plan, copies=tuple(oversized if c == copy else c for c in plan.copies)
