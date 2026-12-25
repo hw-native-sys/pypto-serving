@@ -808,6 +808,25 @@ class ReplicaEngineCore:
         """Start SA profiling in this replica's worker."""
         await self._set_profile_active(True)
 
+    def can_reset_prefix_cache(self) -> bool:
+        """Return whether this replica core is idle and safe for prefix cache reset."""
+        return (
+            self.is_ready()
+            and not self.scheduler.running
+            and not self.scheduler.waiting
+            and not self._batch_queue
+            and not self._request_contexts
+            and self.kv_cache_manager.can_reset_prefix_cache()
+        )
+
+    def reset_prefix_cache(self) -> int | None:
+        """Clear all prefix-cache hash entries when this replica core is idle."""
+        if not self.is_ready():
+            raise RuntimeError("Serving engine is not ready")
+        if not self.can_reset_prefix_cache():
+            return None
+        return self.kv_cache_manager.reset_prefix_cache()
+
     async def stop_profile(self) -> None:
         """Flush and stop SA profiling in this replica's worker."""
         await self._set_profile_active(False)
@@ -2399,6 +2418,20 @@ class AsyncLLMEngine:
     def is_ready(self) -> bool:
         """Report whether every replica core can still serve requests."""
         return bool(self._cores) and all(core.is_ready() for core in self._cores)
+
+    def reset_prefix_cache(self) -> int | None:
+        """Clear all prefix-cache hash entries across every replica when idle."""
+        if not self.is_ready():
+            raise RuntimeError("Serving engine is not ready")
+        if not all(core.can_reset_prefix_cache() for core in self._cores):
+            return None
+        cleared = 0
+        for core in self._cores:
+            result = core.reset_prefix_cache()
+            if result is None:
+                return None
+            cleared += result
+        return cleared
 
     async def start_profile(self) -> None:
         """Start SA profiling in every replica worker."""

@@ -509,6 +509,7 @@ class ServingServer:
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
         self.app.add_api_route("/v1/chat/completions", self._chat_completions, methods=["POST"], response_model=None)
+        self.app.add_api_route("/reset_prefix_cache", self._reset_prefix_cache, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
             self.app.add_api_route("/metrics/json", self._metrics_json, methods=["GET"])
@@ -541,6 +542,21 @@ class ServingServer:
 
     async def _metrics_json(self) -> JSONResponse:
         return JSONResponse(self.engine.metrics.snapshot())
+
+    async def _reset_prefix_cache(self) -> JSONResponse:
+        if not self.engine.is_ready():
+            return JSONResponse({"status": "not_ready"}, status_code=503)
+        try:
+            cleared = self.engine.reset_prefix_cache()
+        except RuntimeError as exc:
+            return JSONResponse({"status": "error", "error": str(exc)}, status_code=400)
+        if cleared is None:
+            return JSONResponse(
+                {"status": "busy", "error": "Cannot reset prefix cache while requests are active"},
+                status_code=409,
+            )
+        logger.info("Prefix cache reset: cleared %d cached block entries", cleared)
+        return JSONResponse({"status": "ok", "cleared_blocks": cleared}, status_code=200)
 
     async def _start_profile(self) -> Response:
         async with self._profile_lock:
