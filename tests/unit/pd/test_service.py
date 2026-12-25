@@ -22,13 +22,13 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
+from pypto_serving.config.types import GenerateConfig, KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
 from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
 from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpark
 from pypto_serving.pd.config import Config, Endpoint
-from pypto_serving.pd.integration import Application, Chunk
+from pypto_serving.pd.integration import Application, Chunk, Server
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
 from pypto_serving.pd.protocol import (
     DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract,
@@ -38,6 +38,32 @@ from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
+
+
+def test_parallel_prefill_tokenization_keeps_request_identity_and_drains():
+    async def run():
+        barrier = threading.Barrier(4, timeout=5)
+        engine = Mock(config=SimpleNamespace(model_id="m", runtime_config=None))
+        service = Mock(role="prefill", prefill=AsyncMock())
+        server = Server(service, engine, GenerateConfig())
+
+        def tokenize(prompt):
+            barrier.wait()
+            return [int(prompt)]
+
+        engine._tokenize_prompt = tokenize
+        server.prepare_completion = lambda req: (req.prompt, GenerateConfig())
+        try:
+            await asyncio.gather(*(server._prefill(
+                i, SimpleNamespace(prompt=str(i), max_tokens=1), "completion", None) for i in range(4)))
+            assert {entry: item.tokens for (entry, item, _), _kw in service.prefill.await_args_list} == {
+                i: (i,) for i in range(4)}
+        finally:
+            await server.close_inputs()
+        with pytest.raises(RuntimeError, match="shutdown"):
+            server._tokenizer_pool.submit(int, "1")
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(("draft_tokens", "accepted"), [(1, False), (2, False), (5, True), (7, True)])

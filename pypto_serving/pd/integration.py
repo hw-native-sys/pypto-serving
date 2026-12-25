@@ -105,7 +105,7 @@ class Server(ServingServer):
             chat_default_max_new_tokens=chat_default_max_new_tokens,
         )
         service.preflight = self._preflight_constraint
-        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
+        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=4, thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
     async def close_inputs(self):
