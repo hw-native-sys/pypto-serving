@@ -730,3 +730,54 @@ def test_fabric_store_persists_target_mappings_across_writes_and_evicts_peer(acl
     assert acl.mock_calls[-1] == call.aclFinalize()
 
 
+def test_v41_state_operations_use_independent_progress_channel():
+    import socket
+    import msgspec
+    from pypto_serving.pd.service import Service
+    from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
+
+    async def run():
+        handled = []
+
+        class FakeV41Model:
+            ranks = 1
+
+            def is_host_only_command(self, operation):
+                return operation in ("reserve_state", "commit_state")
+
+            def handle(self, operation, value):
+                handled.append((operation, value))
+                if value.get("fail"):
+                    raise ValueError("slot init failed")
+                return {"compressor": 3} if operation == "reserve_state" else None
+
+        parent, child = socket.socketpair()
+        runtime = WorkerRuntime(WorkerSettings("d", "d", "fabric_v2", 4, 2, role="decode"), FakeV41Model())
+        server = ProgressServer(child, runtime.handle_progress, timeout=2)
+        progress = Progress(parent, timeout=2, capacity=4)
+        core = Mock()
+        core.kv_cache_manager = Mock()
+        core.call_worker = AsyncMock(return_value=msgspec.msgpack.encode(None))
+        config = SimpleNamespace(prefill=(0,), decode=(0,), provider="fabric_v2")
+        service = Service(config, SimpleNamespace(node_id="d0"), "decode", V41Adapter(), core, progress)
+        try:
+            res = await service.worker("reserve_state", {"request": "r1", "partition": 0, "prompt_len": 16})
+            assert res == {"compressor": 3}
+            assert await service.worker("commit_state", {"request": "r1", "tokens": [1]}) is None
+            with pytest.raises(RuntimeError, match="slot init failed"):
+                await service.worker("commit_state", {"request": "r2", "fail": True})
+            core.call_worker.assert_not_awaited()
+
+            # discard_state stays ordered on the compute command lane.
+            await service.worker("discard_state", "r1")
+            core.call_worker.assert_awaited_once()
+            assert core.call_worker.await_args.args[0] == "discard_state"
+            assert [op for op, _ in handled] == ["reserve_state", "commit_state", "commit_state"]
+        finally:
+            await progress.close()
+            server.close()
+            runtime.pool.shutdown(wait=True)
+
+    asyncio.run(run())
+
+

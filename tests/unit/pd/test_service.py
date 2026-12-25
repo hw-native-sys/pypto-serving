@@ -785,3 +785,132 @@ def test_cancelled_submit_ack_is_observed_until_native_completion(shutdown):
             await progress.close()
             server.close()
     asyncio.run(run())
+
+
+def test_inspect_copies_fast_path_out_of_order_and_overlap():
+    from pypto_serving.pd.planner import inspect_copies
+    from pypto_serving.pd.protocol import Copy
+
+    def limits(_sr, _dr, _name):
+        return (4096, 4096, 64, 64)
+
+    # Monotonic adjacent + separated spans coalesce in O(N).
+    ordered = (
+        Copy("kv", 0, 0, 0, 0, 64),
+        Copy("kv", 0, 0, 64, 64, 64),
+        Copy("kv", 0, 0, 256, 256, 64),
+    )
+    assert inspect_copies(ordered, limits, split=False) == {(0, "kv"): ((0, 128), (256, 320))}
+
+    # Out-of-order non-overlapping spans fall back cleanly and merge identically.
+    unsorted = (ordered[2], ordered[0], ordered[1])
+    assert inspect_copies(unsorted, limits, split=False) == {(0, "kv"): ((0, 128), (256, 320))}
+
+    # Overlapping spans are rejected on both the fast path and unsorted fallback.
+    with pytest.raises(ValueError, match="aliases"):
+        inspect_copies((Copy("kv", 0, 0, 0, 0, 128), Copy("kv", 0, 0, 64, 64, 64)), limits, split=False)
+    with pytest.raises(ValueError, match="aliases"):
+        inspect_copies((
+            Copy("kv", 0, 0, 256, 256, 64),
+            Copy("kv", 0, 0, 0, 0, 128),
+            Copy("kv", 0, 0, 64, 64, 64),
+        ), limits, split=False)
+
+
+def test_plan_validation_offloads_to_thread_and_guards_concurrent_or_cancelled():
+    async def run():
+        case = handoff(128, enabled=False)
+        service, entry, plan = case.destination, case.entry, case.plans[-1]
+        entry.chunk, entry.end = plan.chunk, plan.start
+        service.worker = AsyncMock(return_value={"admitted": True})
+        payload = msgspec.to_builtins(dict(binding=entry.binding, plan=plan, p_hit=0))
+
+        loop_thread = threading.get_ident()
+        entered = threading.Event()
+        release = threading.Event()
+        seen_threads = []
+        orig_validate = service.validate_plan
+
+        def tracked_validate(*args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            entered.set()
+            assert release.wait(2)
+            return orig_validate(*args, **kwargs)
+
+        service.validate_plan = tracked_validate
+        task = asyncio.create_task(service.control(case.nodes[0], case.source_geometry, "plan", payload))
+        assert await asyncio.to_thread(entered.wait, 2)
+        # Event loop remains responsive while validation executes off-thread, and
+        # concurrent duplicate plan calls on the same request are rejected.
+        with pytest.raises(ValueError, match="invalid chunk sequence"):
+            await service.control(case.nodes[0], case.source_geometry, "plan", payload)
+        release.set()
+        plan_digest = await task
+        assert plan_digest == digest(plan)
+        assert seen_threads and seen_threads[0] != loop_thread
+        assert not entry.validating
+
+        # Cancellation arriving during off-thread validation prevents authorization.
+        case2 = handoff(128, enabled=False)
+        svc2, entry2, plan2 = case2.destination, case2.entry, case2.plans[-1]
+        entry2.chunk, entry2.end = plan2.chunk, plan2.start
+        svc2.worker = AsyncMock(return_value={"admitted": True})
+        payload2 = msgspec.to_builtins(dict(binding=entry2.binding, plan=plan2, p_hit=0))
+        entered.clear()
+        release.clear()
+        orig2 = svc2.validate_plan
+
+        def cancel_validate(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            return orig2(*args, **kwargs)
+
+        svc2.validate_plan = cancel_validate
+        task2 = asyncio.create_task(svc2.control(case2.nodes[0], case2.source_geometry, "plan", payload2))
+        assert await asyncio.to_thread(entered.wait, 2)
+        entry2.cancelled = True
+        release.set()
+        with pytest.raises(RequestCancelled):
+            await task2
+        assert entry2.pending is None and not entry2.validating
+
+    asyncio.run(run())
+
+
+def test_progress_pipelines_fast_rpcs_without_blocking_behind_slow_submit():
+    async def run():
+        parent, child = socket.socketpair()
+        submit_started = threading.Event()
+        release_submit = threading.Event()
+
+        def handle(operation, payload):
+            if operation == "submit":
+                submit_started.set()
+                assert release_submit.wait(2)
+                return msgspec.msgpack.encode({"job": "j1"})
+            return msgspec.msgpack.encode({"op": operation, "val": msgspec.msgpack.decode(payload)})
+
+        server = ProgressServer(child, handle, timeout=2)
+        progress = Progress(parent, timeout=2, capacity=4)
+        try:
+            slow = asyncio.create_task(progress.call("submit", msgspec.msgpack.encode("p")))
+            assert await asyncio.to_thread(submit_started.wait, 2)
+            # reserve_state / commit_state / reserve_write must complete without
+            # waiting for the blocked submit or tripping transfer capacity.
+            fast = await asyncio.gather(*(
+                progress.call(op, msgspec.msgpack.encode(i))
+                for i, op in enumerate(
+                    ["reserve_write", "reserve_state", "commit_state", "reserve_state", "commit_state"]
+                )
+            ))
+            decoded = [msgspec.msgpack.decode(raw) for raw in fast]
+            assert [d["val"] for d in decoded] == [0, 1, 2, 3, 4]
+            assert not slow.done()
+            release_submit.set()
+            assert msgspec.msgpack.decode(await slow) == {"job": "j1"}
+        finally:
+            release_submit.set()
+            await progress.close()
+            server.close()
+
+    asyncio.run(run())

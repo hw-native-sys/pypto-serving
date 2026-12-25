@@ -217,16 +217,19 @@ class WorkerRuntime:
                 owner.call("detach", peer=boot)
             del self.peers[boot], self.peer_fingerprints[boot], self.peer_regions[boot]
 
-    def _lower(self, plan):
-        if (plan.binding.prefill[1] != self.settings.boot
-                or plan.binding.prefill[2] != self.registry_digest):
-            raise ValueError("source boot or registry mismatch")
-        peer = plan.binding.decode[1]
-        if peer not in self.peers:
-            raise ValueError("destination registry not installed")
-        if self.peer_fingerprints[peer] != plan.binding.decode[2]:
-            raise ValueError("destination registry fingerprint mismatch")
-        local, remote = self.local_regions, self.peer_regions[peer]
+    def _lower(self, plan, *, local=None, remote=None):
+        if local is None or remote is None:
+            if (plan.binding.prefill[1] != self.settings.boot
+                    or plan.binding.prefill[2] != self.registry_digest):
+                raise ValueError("source boot or registry mismatch")
+            peer = plan.binding.decode[1]
+            if peer not in self.peers:
+                raise ValueError("destination registry not installed")
+            if self.peer_fingerprints[peer] != plan.binding.decode[2]:
+                raise ValueError("destination registry fingerprint mismatch")
+            local, remote = self.local_regions, self.peer_regions[peer]
+        else:
+            peer = plan.binding.decode[1]
 
         def limits(sr, dr, name):
             if (sr, dr) not in plan.mapping:
@@ -242,9 +245,24 @@ class WorkerRuntime:
     def submit(self, plan):
         with self.lock:
             self._check_accepting()
-            with span(logger, "pd.transfer.lower", log=False, thread_cpu=True,
-                      request=plan.binding.request, chunk=plan.chunk) as timing:
-                peer, batches, job, observation = self._lower(plan)
+            if (plan.binding.prefill[1] != self.settings.boot
+                    or plan.binding.prefill[2] != self.registry_digest):
+                raise ValueError("source boot or registry mismatch")
+            peer = plan.binding.decode[1]
+            if peer not in self.peers:
+                raise ValueError("destination registry not installed")
+            expected_fp = plan.binding.decode[2]
+            if self.peer_fingerprints[peer] != expected_fp:
+                raise ValueError("destination registry fingerprint mismatch")
+            local = self.local_regions
+            remote = self.peer_regions[peer]
+        with span(logger, "pd.transfer.lower", log=False, thread_cpu=True,
+                  request=plan.binding.request, chunk=plan.chunk) as timing:
+            peer, batches, job, observation = self._lower(plan, local=local, remote=remote)
+        with self.lock:
+            self._check_accepting()
+            if self.peer_fingerprints.get(peer) != expected_fp:
+                raise ValueError("destination registry not installed")
             self.gate.require("out:" + job)
             if len(self.jobs) >= self.settings.capacity or job in self.jobs:
                 raise ValueError("transfer capacity exceeded or duplicate submission")
@@ -322,6 +340,12 @@ class WorkerRuntime:
             result = self.model.handle(operation, value)
         return msgspec.msgpack.encode(result)
 
+    def _is_independent_state_op(self, operation):
+        checker = getattr(self.model, "is_host_only_command", None)
+        if callable(checker):
+            return bool(checker(operation))
+        return operation == "reserve_state" and not getattr(self.model, "reserve_state_requires_drain", False)
+
     def handle_progress(self, operation, payload):
         """Only these operations may run beside the compute command lane."""
         try:
@@ -355,6 +379,8 @@ class WorkerRuntime:
                 with self.lock:
                     self._check_accepting()
                     result = self.model.source_state(value)
+            elif operation in ("reserve_state", "commit_state") and self._is_independent_state_op(operation):
+                result = self.model.handle(operation, value)
             else:
                 raise ValueError("unknown independent transfer operation")
         except Exception as exc:
@@ -446,12 +472,35 @@ class Services:
         self.extension.set_profile_active(active)
 
 
+def _set_future_result(future, result):
+    if not future.done():
+        future.set_result(result)
+
+
+def _set_future_exception(future, exc):
+    if not future.done():
+        future.set_exception(exc)
+
+
 class ProgressServer:
-    def __init__(self, channel, handle, timeout=300.0):
+    def __init__(self, channel, handle, timeout=300.0, *, max_workers=4):
         self.channel, self.handle, self.timeout = channel, handle, timeout
         self.stop = threading.Event()
+        self._send_lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pd-progress")
         self.thread = threading.Thread(target=self._run, name="pd-completion", daemon=False)
         self.thread.start()
+
+    def _dispatch(self, sequence, operation, payload, deadline):
+        try:
+            with span(logger, "pd.progress.handle", log=False,
+                      command_id=sequence, operation=operation):
+                result = self.handle(operation, payload)
+            frame = msgspec.msgpack.encode((sequence, result))
+            with self._send_lock:
+                _send_frame(self.channel, frame, deadline)
+        except (EOFError, OSError, ValueError, TimeoutError):
+            pass
 
     def _run(self):
         try:
@@ -460,13 +509,11 @@ class ProgressServer:
                     deadline = time.monotonic() + self.timeout
                     sequence, operation, payload = msgspec.msgpack.decode(
                         _receive_frame(self.channel, deadline), type=tuple[int, str, bytes])
-                    with span(logger, "pd.progress.handle", log=False,
-                              command_id=sequence, operation=operation):
-                        result = self.handle(operation, payload)
-                    _send_frame(self.channel, msgspec.msgpack.encode((sequence, result)), deadline)
+                    self._pool.submit(self._dispatch, sequence, operation, payload, deadline)
         except (EOFError, OSError, ValueError, msgspec.DecodeError):
             pass
         finally:
+            self._pool.shutdown(wait=True)
             self.channel.close()
 
     def close(self):
@@ -479,6 +526,8 @@ class ProgressServer:
 
 
 class Progress:
+    _INLINE_SEND_BYTES = 32768
+
     def __init__(self, channel, timeout, capacity):
         self.channel, self.timeout, self.capacity = channel, timeout, capacity
         self.pending = {}
@@ -488,72 +537,135 @@ class Progress:
         self.accepting = True
         self.closed = False
         self.error = None
+        self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._inflight: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Future, str]] = {}
+        self._reader_thread: threading.Thread | None = None
 
-    def _exchange(self, sequence, packet, deadline):
-        _send_frame(self.channel, packet, deadline)
-        reply, result = msgspec.msgpack.decode(_receive_frame(self.channel, deadline), type=tuple[int, bytes])
-        if reply != sequence:
-            raise ValueError("independent transfer reply correlation mismatch")
-        return result
+    def _ensure_reader(self):
+        with self._state_lock:
+            if self._reader_thread is None:
+                self._reader_thread = threading.Thread(
+                    target=self._read_loop, name="pd-progress-client", daemon=True,
+                )
+                self._reader_thread.start()
+
+    def _send_packet(self, packet, deadline):
+        with self._send_lock:
+            _send_frame(self.channel, packet, deadline)
+
+    def _read_loop(self):
+        try:
+            while not self.closed:
+                try:
+                    ready = select.select((self.channel,), (), (), .02)[0]
+                except (OSError, ValueError):
+                    if self.closed:
+                        return
+                    raise
+                if not ready:
+                    continue
+                deadline = time.monotonic() + max(self.timeout, 1.0)
+                reply, result = msgspec.msgpack.decode(
+                    _receive_frame(self.channel, deadline), type=tuple[int, bytes],
+                )
+                with self._state_lock:
+                    entry = self._inflight.pop(reply, None)
+                if entry is None:
+                    raise ValueError("independent transfer reply correlation mismatch")
+                loop, future, _op = entry
+                try:
+                    loop.call_soon_threadsafe(_set_future_result, future, result)
+                except RuntimeError:
+                    pass
+        except Exception as exc:
+            if not self.closed:
+                self._fail_channel(exc)
 
     def _fail_channel(self, error):
-        self.error = TransferError(str(error), uncertain=True)
+        err = error if isinstance(error, TransferError) else TransferError(str(error), uncertain=True)
+        with self._state_lock:
+            if self.error is None:
+                self.error = err
+            pending = tuple(self._inflight.values())
+            self._inflight.clear()
         _shutdown(self.channel)
-        self.channel.close()
+        try:
+            self.channel.close()
+        except OSError:
+            pass
+        for loop, future, _op in pending:
+            try:
+                loop.call_soon_threadsafe(_set_future_exception, future, self.error)
+            except RuntimeError:
+                pass
 
     async def call(self, operation, payload):
         if self.closed or (not self.accepting and operation != "poll"):
             raise TransferError("transfer observer is closing", uncertain=False)
-        counted = operation not in ("poll", "release_write", "detach")
+        if self.error is not None:
+            raise self.error
+        counted = operation not in ("poll", "release_write", "detach", "reserve_state", "commit_state")
         if counted and self.calls >= self.capacity:
             raise TransferError("transfer command capacity exceeded", uncertain=False)
         self.calls += counted
         self.sequence += 1
         sequence = self.sequence
         deadline = time.monotonic() + self.timeout
+        loop = asyncio.get_running_loop()
+        reply_future = loop.create_future()
         try:
-            with span(logger, "pd.progress.wait_channel", log=False, operation=operation, command_id=sequence):
-                await asyncio.wait_for(self.lock.acquire(), _remaining(deadline))
-            try:
+            packet = msgspec.msgpack.encode((sequence, operation, payload))
+            if len(packet) > MAX_FRAME:
+                raise TransferError("transfer command exceeds frame limit", uncertain=False)
+            _remaining(deadline)  # Expiry before starting I/O is a known rejection.
+            with self._state_lock:
                 if self.error is not None:
                     raise self.error
                 if self.closed or (not self.accepting and operation != "poll"):
                     raise TransferError("transfer observer is closing", uncertain=False)
-                packet = msgspec.msgpack.encode((sequence, operation, payload))
-                if len(packet) > MAX_FRAME:
-                    raise TransferError("transfer command exceeds frame limit", uncertain=False)
-                _remaining(deadline)  # Expiry before starting I/O is a known rejection.
-                with span(logger, "pd.progress.roundtrip", log=False, operation=operation, command_id=sequence):
-                    response = asyncio.create_task(asyncio.to_thread(self._exchange, sequence, packet, deadline))
-                    try:
-                        result = await asyncio.shield(response)
-                    except asyncio.CancelledError:
-                        # Keep the sole reply reader until it finishes, including
-                        # a late submit ack. Cancellation is not native completion.
-                        while not response.done():
-                            try:
-                                await asyncio.shield(response)
-                            except asyncio.CancelledError:
-                                continue
-                            except Exception:
-                                break
-                        if not response.cancelled():
-                            error = response.exception()
-                            if error is not None:
-                                self._fail_channel(error)
-                            elif operation == "submit" and not self.closed:
-                                reply = msgspec.msgpack.decode(response.result())
-                                if "job" in reply:
-                                    self._track(reply["job"])
-                        raise
-                    except Exception as exc:
-                        self._fail_channel(exc)
-                        raise self.error from exc
-                return result
-            finally:
-                self.lock.release()
-        except (asyncio.TimeoutError, TimeoutError) as exc:
-            raise TransferError("transfer command waited for channel", uncertain=False) from exc
+                self._inflight[sequence] = (loop, reply_future, operation)
+            self._ensure_reader()
+            with span(logger, "pd.progress.roundtrip", log=False, operation=operation, command_id=sequence):
+                try:
+                    if len(packet) <= self._INLINE_SEND_BYTES:
+                        self._send_packet(packet, deadline)
+                    else:
+                        await asyncio.to_thread(self._send_packet, packet, deadline)
+                except Exception as exc:
+                    with self._state_lock:
+                        self._inflight.pop(sequence, None)
+                    self._fail_channel(exc)
+                    raise self.error from exc
+                try:
+                    return await asyncio.wait_for(asyncio.shield(reply_future), _remaining(deadline))
+                except asyncio.CancelledError:
+                    # Keep waiting for our own in-flight reply until it finishes,
+                    # including a late submit ack. Cancellation is not native completion.
+                    while not reply_future.done():
+                        try:
+                            await asyncio.shield(reply_future)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not reply_future.cancelled():
+                        error = reply_future.exception()
+                        if error is not None:
+                            self._fail_channel(error)
+                        elif operation == "submit" and not self.closed:
+                            reply = msgspec.msgpack.decode(reply_future.result())
+                            if "job" in reply:
+                                self._track(reply["job"])
+                    raise
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    self._fail_channel(exc)
+                    raise TransferError("transfer command waited for channel", uncertain=False) from exc
+                except TransferError:
+                    raise
+                except Exception as exc:
+                    self._fail_channel(exc)
+                    raise self.error from exc
         finally:
             self.calls -= counted
 
@@ -601,8 +713,17 @@ class Progress:
     async def close(self):
         self.accepting = False
         async def drain():
-            async with self.lock:
-                pass  # Finish accepted command replies, including late submit acks.
+            while True:
+                with self._state_lock:
+                    pending_replies = [
+                        future for (_, future, op) in self._inflight.values()
+                        if op != "poll" and not future.done()
+                    ]
+                if not pending_replies:
+                    break
+                await asyncio.gather(*pending_replies, return_exceptions=True)
+                # Let cancelled submit tasks run their post-reply _track() hook.
+                await asyncio.sleep(0)
             if self.task is not None:
                 await asyncio.shield(self.task)
         try:
@@ -616,4 +737,10 @@ class Progress:
         finally:
             self.closed = True
             _shutdown(self.channel)
-            self.channel.close()
+            reader = self._reader_thread
+            if reader is not None and reader.is_alive():
+                await asyncio.to_thread(reader.join, 2)
+            try:
+                self.channel.close()
+            except OSError:
+                pass
