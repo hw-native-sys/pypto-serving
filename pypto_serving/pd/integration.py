@@ -31,6 +31,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
 from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
 from pypto_serving.serving.server.serving_worker import spawn_worker
+from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
 from .config import Config, log_context
 from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
@@ -317,7 +318,10 @@ class Application:
     async def lifespan(self, app):
         await self.start()
         try:
-            yield
+            tier = self.service.cache.tiering
+            with defer_full_gc(enabled=self.service.role == "decode" and tier is not None,
+                               idle=lambda: not self.service.requests and not tier.loads):
+                yield
         finally:
             await self.stop()
 

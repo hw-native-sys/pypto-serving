@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import gc
 import logging
 import multiprocessing as mp
 import os
@@ -37,7 +36,7 @@ from pypto_serving.serving.constraints.provider import ConstraintState, XGrammar
 from pypto_serving.serving.sampling.capabilities import SamplingCapabilities
 from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 from pypto_serving.observability.decode_metrics import DecodeStepRecorder
-from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
+from pypto_serving.serving.utils.gc_utils import collect_if_due, defer_full_gc, freeze_gc_heap
 from pypto_serving.serving.utils.env import configure_runtime_logging
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
@@ -333,32 +332,13 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        # On CPython 3.10-3.13 keep young collections enabled. A full scan
-        # stops all three worker threads, including output reclaim. Raise the
-        # gen2 threshold to a high safety cap rather than infinity so continuous
-        # traffic with no idle window still bounds cyclic-garbage growth.
-        thresholds = gc.get_threshold()
-        self._idle_gc_threshold = None
-        if (
-            gc.isenabled()
-            and thresholds[0]
-            and thresholds[1]
-            and thresholds[2]
-            and sys.version_info < (3, 14)
-        ):
-            self._idle_gc_threshold = thresholds[2]
-            busy_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2000))
-            gc.set_threshold(thresholds[0], thresholds[1], busy_gen2)
-        try:
+        with defer_full_gc() as self._idle_gc_threshold:
             if async_enabled and executor is not None and (
                 executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
             ):
                 self._pipelined_busy_loop()
             else:
                 self._serial_busy_loop()
-        finally:
-            if self._idle_gc_threshold is not None:
-                gc.set_threshold(*thresholds)
         logger.info("Worker exiting")
 
     def _worker_is_idle(self) -> bool:
@@ -383,8 +363,7 @@ class WorkerProcess:
                 return self.input_queue.get(timeout=0.25)
             except queue.Empty:
                 if self._worker_is_idle():
-                    if gc.isenabled() and gc.get_count()[2] > threshold:
-                        gc.collect(2)
+                    collect_if_due(threshold)
                     return self.input_queue.get()
 
     def _resolve_step_page_tables(self, cmd: StepCommand) -> None:

@@ -33,7 +33,7 @@ class RestorePins:
     remaining: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Load:
     page: Page | FilePage
     block: object
