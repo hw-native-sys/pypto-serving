@@ -366,3 +366,204 @@ def test_pack_qkv_proj_weights_raw_bit_exact_with_nz_roundtrip(indexed):
 
     assert actual.dtype == expected.dtype == torch.uint8
     assert torch.equal(actual, expected)
+
+
+def test_packed_engram_shard_stream_bit_exact_and_edge_cases(tmp_path):
+    import numpy as np
+    from pypto_serving.model.deepseek_v41.engram import _PackedEngramShardStream
+
+    payload_bytes = 256
+    scale_bytes = 8
+    row_bytes = payload_bytes + scale_bytes
+    shard_rows = 400
+    # Layer 0 has full shard + extra rows; layer 1 has fewer rows than shard_rows (zero-padded tail).
+    l0_rows = 600
+    l1_rows = 310
+    p0 = np.random.default_rng(1).integers(0, 256, size=(l0_rows, payload_bytes), dtype=np.uint8)
+    s0 = np.random.default_rng(2).integers(0, 256, size=(l0_rows, scale_bytes), dtype=np.uint8)
+    p1 = np.random.default_rng(3).integers(0, 256, size=(l1_rows, payload_bytes), dtype=np.uint8)
+    s1 = np.random.default_rng(4).integers(0, 256, size=(l1_rows, scale_bytes), dtype=np.uint8)
+
+    # Layer 0 shares one file for payload+scale with non-zero offsets; layer 1 uses separate files.
+    f0 = tmp_path / "l0.bin"
+    f0_p_off = 16
+    f0_s_off = f0_p_off + p0.nbytes + 24
+    f0.write_bytes(b"\xaa" * f0_p_off + p0.tobytes() + b"\xbb" * 24 + s0.tobytes())
+    f1p = tmp_path / "l1_p.bin"
+    f1s = tmp_path / "l1_s.bin"
+    f1p.write_bytes(b"\xcc" * 8 + p1.tobytes())
+    f1s.write_bytes(b"\xdd" * 8 + s1.tobytes())
+
+    payload_spans = [
+        (f0, f0_p_off, (l0_rows, payload_bytes), torch.float8_e4m3fn),
+        (f1p, 8, (l1_rows, payload_bytes), torch.float8_e4m3fn),
+    ]
+    scale_spans = [
+        (f0, f0_s_off, (l0_rows, scale_bytes), torch.float8_e8m0fnu),
+        (f1s, 8, (l1_rows, scale_bytes), torch.float8_e8m0fnu),
+    ]
+
+    expected_l0 = np.concatenate([p0[:shard_rows], s0[:shard_rows]], axis=1).tobytes()
+    expected_l1_live = np.concatenate([p1[:l1_rows], s1[:l1_rows]], axis=1).tobytes()
+    expected_l1 = expected_l1_live + bytes((shard_rows - l1_rows) * row_bytes)
+    expected = expected_l0 + expected_l1
+
+    # Read with odd chunk size that forces unaligned leading/trailing partial rows + MT full rows.
+    with _PackedEngramShardStream(
+        payload_spans, scale_spans, rank=0, shard_rows=shard_rows,
+        payload_bytes=payload_bytes, scale_bytes=scale_bytes,
+    ) as stream:
+        out = bytearray(len(expected))
+        mv = memoryview(out)
+        pos = 0
+        # 80_003 bytes -> >300 rows (exercises MT path) and not divisible by 264 or 8!
+        chunk_sz = 80_003
+        while pos < len(expected):
+            n = stream.readinto(mv[pos:min(pos + chunk_sz, len(expected))])
+            assert n > 0
+            pos += n
+        assert bytes(out) == expected
+
+        # Seek back to unaligned offset in layer 0 and verify layer switch + reread.
+        stream.seek(13)
+        reread = bytearray(1000)
+        got = stream.readinto(reread)
+        assert bytes(reread[:got]) == expected[13:13 + got]
+
+    # Truncated file must raise EOFError.
+    trunc = tmp_path / "trunc.bin"
+    trunc.write_bytes(b"\x00" * 100)
+    with _PackedEngramShardStream(
+        [(trunc, 0, (10, payload_bytes), torch.float8_e4m3fn)],
+        [(trunc, 0, (10, scale_bytes), torch.float8_e8m0fnu)],
+        rank=0, shard_rows=10, payload_bytes=payload_bytes, scale_bytes=scale_bytes,
+    ) as stream:
+        with pytest.raises(EOFError, match="truncated Engram checkpoint shard"):
+            stream.readinto(bytearray(row_bytes * 2))
+
+
+def test_pack_native_expert_scale_validation():
+    n, half_k = 256, 128
+    weight = torch.zeros((n, half_k), dtype=torch.int8)
+    # Valid boundary codes 0, 248, and 255 sentinel must succeed.
+    scale_valid = torch.zeros((n, half_k // 16), dtype=torch.uint8)
+    scale_valid[0, 0] = 248
+    scale_valid[0, 1] = 255
+    packed_w, packed_s = pack_native_expert(
+        weight, scale_valid.view(torch.float8_e8m0fnu), is_w2=False,
+    )
+    assert packed_w.shape == (n * half_k // 128, 128)
+    assert packed_s.shape == (2 * half_k // 32, n)
+    # Invalid exponent codes 249..254 must fail loudly.
+    scale_bad = torch.zeros((n, half_k // 16), dtype=torch.uint8)
+    scale_bad[1, 1] = 249
+    with pytest.raises(ValueError, match="scale exponent must be 0..248 or 255"):
+        pack_native_expert(weight, scale_bad.view(torch.float8_e8m0fnu), is_w2=False)
+
+
+def test_direct_slice_session_caches_safetensors_header(tmp_path, monkeypatch):
+    import pypto_serving.model.deepseek_v41.weight_loader as wl
+
+    shard = tmp_path / "model-cache.safetensors"
+    tensor = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    _write_minimal_safetensors(shard, {"x.weight": tensor})
+    store = _V41SafetensorsStore(model_dir=tmp_path, weight_map={"x.weight": shard.name})
+
+    monkeypatch.setattr(wl, "_SAFETENSORS_HEADER_CACHE", {})
+    parse_calls = 0
+    orig_loads = wl.json.loads
+
+    def _counting_loads(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_loads(*args, **kwargs)
+
+    monkeypatch.setattr(wl.json, "loads", _counting_loads)
+    for _ in range(3):
+        with store.slice_session() as session:
+            loaded = session.load_tensor("x.weight")
+            assert torch.equal(loaded, tensor)
+    assert parse_calls == 1
+
+
+def test_direct_slice_session_invalidates_replaced_shard_with_same_mtime_and_size(tmp_path, monkeypatch):
+    import os
+    import pypto_serving.model.deepseek_v41.weight_loader as wl
+
+    shard = tmp_path / "model-replace.safetensors"
+    t1 = torch.full((4, 8), 1.0, dtype=torch.bfloat16)
+    t2 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    _write_minimal_safetensors(shard, {"a.weight": t1, "b.weight": t2})
+    orig_st = shard.stat()
+
+    store = _V41SafetensorsStore(
+        model_dir=tmp_path,
+        weight_map={"a.weight": shard.name, "b.weight": shard.name},
+    )
+    monkeypatch.setattr(wl, "_SAFETENSORS_HEADER_CACHE", {})
+    with store.slice_session() as session:
+        assert torch.equal(session.load_tensor("a.weight"), t1)
+        assert torch.equal(session.load_tensor("b.weight"), t2)
+
+    # Atomically replace the shard with swapped tensor order, identical size and mtime.
+    replacement = tmp_path / "model-replace.tmp"
+    _write_minimal_safetensors(replacement, {"b.weight": t2, "a.weight": t1})
+    os.utime(replacement, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    os.replace(replacement, shard)
+    assert shard.stat().st_size == orig_st.st_size
+    assert shard.stat().st_mtime_ns == orig_st.st_mtime_ns
+
+    with store.slice_session() as session:
+        assert torch.equal(session.load_tensor("a.weight"), t1)
+        assert torch.equal(session.load_tensor("b.weight"), t2)
+
+
+def test_packed_engram_shard_stream_releases_mmap_views_even_if_pool_retains_args(tmp_path):
+    from concurrent.futures import Future
+    import numpy as np
+    from pypto_serving.model.deepseek_v41.engram import _PackedEngramShardStream
+
+    class _RetainingPool:
+        """Simulates CPython _WorkItem retaining submit args after future.set_result()."""
+
+        def __init__(self):
+            self.retained = []
+
+        def submit(self, fn, *args, **kwargs):
+            self.retained.append((fn, args, kwargs))
+            fut = Future()
+            fut.set_result(fn(*args, **kwargs))
+            return fut
+
+        def shutdown(self, wait=True):
+            pass
+
+    payload_bytes, scale_bytes = 256, 8
+    row_bytes = payload_bytes + scale_bytes
+    shard_rows = 300  # >= _MT_MIN_ROWS (256)
+    p0 = np.full((shard_rows, payload_bytes), 7, dtype=np.uint8)
+    s0 = np.full((shard_rows, scale_bytes), 3, dtype=np.uint8)
+    p1 = np.full((shard_rows, payload_bytes), 9, dtype=np.uint8)
+    s1 = np.full((shard_rows, scale_bytes), 5, dtype=np.uint8)
+    f0 = tmp_path / "layer0.bin"
+    f1 = tmp_path / "layer1.bin"
+    f0.write_bytes(p0.tobytes() + s0.tobytes())
+    f1.write_bytes(p1.tobytes() + s1.tobytes())
+
+    pool = _RetainingPool()
+    with _PackedEngramShardStream(
+        [(f0, 0, (shard_rows, payload_bytes), torch.float8_e4m3fn),
+         (f1, 0, (shard_rows, payload_bytes), torch.float8_e4m3fn)],
+        [(f0, p0.nbytes, (shard_rows, scale_bytes), torch.float8_e8m0fnu),
+         (f1, p1.nbytes, (shard_rows, scale_bytes), torch.float8_e8m0fnu)],
+        rank=0, shard_rows=shard_rows, payload_bytes=payload_bytes, scale_bytes=scale_bytes,
+    ) as stream:
+        stream._pool = pool
+        buf0 = bytearray(shard_rows * row_bytes)
+        buf1 = bytearray(shard_rows * row_bytes)
+        # Layer 0 pooled read followed immediately by layer 1 switch (closes layer 0 mmap).
+        assert stream.readinto(buf0) == len(buf0)
+        assert stream.readinto(buf1) == len(buf1)
+        assert len(pool.retained) > 0
+    assert bytes(buf0) == np.concatenate([p0, s0], axis=1).tobytes()
+    assert bytes(buf1) == np.concatenate([p1, s1], axis=1).tobytes()

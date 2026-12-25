@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
@@ -23,6 +24,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Condition, Lock
 
+import numpy as np
 import torch
 
 from pypto_serving.model.common.weights.store import LazySafetensorsStore
@@ -65,6 +67,48 @@ _CHECKPOINT_METADATA_CACHE: dict[
     tuple[str, int, int, int, int], tuple[V41TextConfig, dict, dict, dict]
 ] = {}
 _CHECKPOINT_METADATA_LOCK = Lock()
+_SAFETENSORS_HEADER_CACHE: dict[tuple[str, int, int, int, int, int], tuple[dict, int, int]] = {}
+_SAFETENSORS_HEADER_LOCK = Lock()
+
+
+def _load_libc_pread():
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pread = libc.pread
+        pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long]
+        pread.restype = ctypes.c_ssize_t
+        return pread
+    except (OSError, AttributeError):
+        return None
+
+
+_LIBC_PREAD = _load_libc_pread()
+
+
+def _pread_into_array(fd: int, buf: np.ndarray, offset: int, nbytes: int, name: str) -> None:
+    """Read *nbytes* from *fd* at *offset* directly into *buf* without allocating."""
+    if _LIBC_PREAD is not None:
+        base_ptr = buf.ctypes.data
+        done = 0
+        while done < nbytes:
+            got = _LIBC_PREAD(fd, base_ptr + done, nbytes - done, offset + done)
+            if got < 0:
+                err = ctypes.get_errno()
+                if err == os.errno.EINTR if hasattr(os, "errno") else err == 4:
+                    continue
+                raise OSError(err, os.strerror(err))
+            if got == 0:
+                raise EOFError(f"short safetensors tensor read: {name}")
+            done += got
+        return
+    view = memoryview(buf).cast("B")
+    done = 0
+    while done < nbytes:
+        chunk = os.pread(fd, nbytes - done, offset + done)
+        if not chunk:
+            raise EOFError(f"short safetensors tensor read: {name}")
+        view[done:done + len(chunk)] = chunk
+        done += len(chunk)
 
 
 def _unique(pairs):
@@ -112,15 +156,25 @@ class _DirectSliceSession(ExitStack):
     def tensor_span(self, name, path, *, shape=None, dtype=None):
         if path not in self.files:
             handle = self.enter_context(path.open("rb", buffering=0))
-            size = os.fstat(handle.fileno()).st_size
-            prefix = handle.read(8)
-            if len(prefix) != 8:
-                raise ValueError(f"short safetensors header prefix: {path}")
-            length = int.from_bytes(prefix, "little")
-            if not 0 < length <= min(100_000_000, size - 8):
-                raise ValueError(f"invalid safetensors header size: {path}")
-            header = json.loads(handle.read(length), object_pairs_hook=_unique)
-            self.files[path] = handle, header, 8 + length, size
+            st = os.fstat(handle.fileno())
+            size = st.st_size
+            cache_key = (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, size)
+            with _SAFETENSORS_HEADER_LOCK:
+                cached = _SAFETENSORS_HEADER_CACHE.get(cache_key)
+            if cached is not None:
+                header, data_start, _ = cached
+            else:
+                prefix = handle.read(8)
+                if len(prefix) != 8:
+                    raise ValueError(f"short safetensors header prefix: {path}")
+                length = int.from_bytes(prefix, "little")
+                if not 0 < length <= min(100_000_000, size - 8):
+                    raise ValueError(f"invalid safetensors header size: {path}")
+                header = json.loads(handle.read(length), object_pairs_hook=_unique)
+                data_start = 8 + length
+                with _SAFETENSORS_HEADER_LOCK:
+                    _SAFETENSORS_HEADER_CACHE[cache_key] = (header, data_start, size)
+            self.files[path] = handle, header, data_start, size
         handle, header, data_start, size = self.files[path]
         entry = header[name]
         actual_shape = tuple(entry["shape"])
@@ -672,29 +726,70 @@ def pack_megamoe_routed_scales(
     return torch.cat(chunks, dim=-1).contiguous().reshape(scaled_kn.shape).view(scaled_kn.dtype)
 
 
-def pack_native_expert(weight, scale, *, is_w2: bool = False):
-    """Pack checkpoint FP4 as sub-paneled ZN bytes and E8M0 scales into 32-pair L1 chunks."""
-    n, half_k = weight.shape
+def _pack_native_expert_weight_into(
+    weight_u8: np.ndarray, dst_u8: np.ndarray, *, n: int, half_k: int, is_w2: bool,
+) -> None:
+    """Pack raw FP4 weight bytes [n, half_k] directly into ZN sub-panels in *dst_u8*."""
     k = 2 * half_k
     panel_cols = 256 if is_w2 else 128
     sub_panels = panel_cols // 128
     if k % 256 or n % panel_cols:
         raise ValueError(f"routed MegaMoE panel shape ({k}, {n}) must align to (256, {panel_cols})")
-    packed = (
-        weight.contiguous().view(torch.uint8)
-        .reshape(n // panel_cols, sub_panels, 128, k // 256, 8, 16)
-        .permute(0, 3, 1, 4, 2, 5)
-        .contiguous()
-        .reshape(n * half_k // 128, 128)
-    )
+    src = weight_u8.view(np.complex128).reshape(n // panel_cols, sub_panels, 128, k // 256, 8)
+    dst = dst_u8.view(np.complex128).reshape(n // panel_cols, k // 256, sub_panels, 8, 128)
+    np.copyto(dst, src.transpose(0, 3, 1, 4, 2))
 
-    # MegaMoE expands FP4 values divided by 64. Restore the exponent in the scale.
-    codes = scale.contiguous().view(torch.uint8)
-    if not bool(((codes <= 248) | (codes == 255)).all()):
-        raise ValueError("MegaMoE routed weight scale exponent must be 0..248 or 255")
-    scaled_kn = torch.where(codes == 255, codes, codes + 6).T.contiguous().view(scale.dtype)
-    packed_scale = pack_megamoe_routed_scales(scaled_kn, k=k, n=n, is_w2=is_w2)
-    return packed, packed_scale.reshape(k // 32, n)
+
+def _pack_native_expert_scale_into(
+    codes_u8: np.ndarray, dst_u8: np.ndarray, *, k: int, n: int, is_w2: bool,
+    forbid_nonfinite: bool = False, scale_name: str = "",
+) -> None:
+    """Validate, shift (+6), and pack E8M0 routed scales [n, k//32] directly into *dst_u8*."""
+    panel_cols = 256 if is_w2 else 128
+    if k % 64 or n % panel_cols:
+        raise ValueError(f"routed MegaMoE scale shape ({k}, {n}) must align to (64, {panel_cols})")
+    max_code = int(codes_u8.max()) if codes_u8.size else 0
+    if max_code <= 248:
+        shifted = codes_u8 + np.uint8(6)
+    else:
+        if forbid_nonfinite and bool(np.any(codes_u8 == 255)):
+            raise ValueError(f"non-finite E8M0 scale: {scale_name}")
+        if bool(np.any((codes_u8 > 248) & (codes_u8 < 255))):
+            raise ValueError("MegaMoE routed weight scale exponent must be 0..248 or 255")
+        shifted = np.where(codes_u8 == 255, codes_u8, codes_u8 + np.uint8(6))
+    k_pairs = k // 64
+    n_panels = n // panel_cols
+    p16 = panel_cols // 16
+    view = shifted.reshape(n_panels, p16, 16, k_pairs, 2)
+    dst_panels = dst_u8.reshape(n_panels, -1)
+    col_off = 0
+    for k0 in range(0, k_pairs, 32):
+        k1 = min(k0 + 32, k_pairs)
+        ck = k1 - k0
+        chunk_bytes = p16 * ck * 32
+        dst_view = dst_panels[:, col_off:col_off + chunk_bytes].reshape(n_panels, p16, ck, 16, 2)
+        np.copyto(dst_view, view[:, :, :, k0:k1, :].transpose(0, 1, 3, 2, 4))
+        col_off += chunk_bytes
+
+
+def pack_native_expert(weight, scale, *, is_w2: bool = False):
+    """Pack checkpoint FP4 as sub-paneled ZN bytes and E8M0 scales into 32-pair L1 chunks."""
+    n, half_k = weight.shape
+    k = 2 * half_k
+    panel_cols = 256 if is_w2 else 128
+    if k % 256 or n % panel_cols:
+        raise ValueError(f"routed MegaMoE panel shape ({k}, {n}) must align to (256, {panel_cols})")
+    packed = torch.empty((n * half_k // 128, 128), dtype=torch.uint8)
+    _pack_native_expert_weight_into(
+        weight.contiguous().view(torch.uint8).numpy(), packed.numpy(), n=n, half_k=half_k, is_w2=is_w2,
+    )
+    packed_scale = torch.empty((k // 32, n), dtype=scale.dtype)
+    _pack_native_expert_scale_into(
+        scale.contiguous().view(torch.uint8).numpy(),
+        packed_scale.view(torch.uint8).numpy(),
+        k=k, n=n, is_w2=is_w2,
+    )
+    return packed, packed_scale
 
 
 def stack_expert_scales(scales, *, native_moe):
@@ -833,6 +928,104 @@ def _routed_projection_reservation(loader, layer_id, rank, ep_size, name):
     return max(1, 3 * source_bytes)
 
 
+def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_bytes, *, target_workers):
+    """Pre-resolve safetensors spans and preallocate per-rank routed expert outputs."""
+    out_weights = {}
+    out_scales = {}
+    held_by_proj = {}
+    tasks = []
+    open_fds: dict[Path, int] = {}
+    routed_retained_bytes = 0
+    # Use a single session to resolve headers from cache (or parse once).
+    first_loader = ranked_loaders[0][1]
+    try:
+        with first_loader.store.slice_session() as session:
+            num_projs = len(ranked_loaders) * 3
+            per_proj_splits = max(1, target_workers // max(1, num_projs))
+            for rank, loader in ranked_loaders:
+                count = loader.text["n_routed_experts"] // ep_size
+                first_expert = rank * count
+                for name in ("w1", "w2", "w3"):
+                    reservation = _routed_projection_reservation(loader, layer_id, rank, ep_size, name)
+                    if reservation > max_bundle_bytes:
+                        raise ValueError(
+                            f"routed projection requires {reservation} bytes; budget={max_bundle_bytes}"
+                        )
+                    routed_retained_bytes += reservation // 3
+                    is_w2 = name == "w2"
+                    w0 = f"layers.{layer_id}.ffn.experts.{first_expert}.{name}.weight"
+                    spec0 = loader.specs[w0]
+                    if spec0.dtype != "I8":
+                        raise ValueError("direct native MoE loader requires I8 FP4 routed weights")
+                    n, half_k = spec0.shape
+                    k = 2 * half_k
+                    if n % 256 or k % 256:
+                        raise ValueError("routed FP4 weights require complete 256x256 tiles")
+                    out_w = torch.empty((count, n * half_k // 128, 128), dtype=torch.uint8)
+                    out_s = torch.empty((count, k // 32, n), dtype=torch.float8_e8m0fnu)
+                    out_weights[(rank, name)] = out_w
+                    out_scales[(rank, name)] = out_s
+                    held_by_proj[(rank, name)] = out_w.nbytes + out_s.nbytes
+                    out_w_np = out_w.numpy()
+                    out_s_np = out_s.view(torch.uint8).numpy()
+                    step = (count + per_proj_splits - 1) // per_proj_splits
+                    for i0 in range(0, count, step):
+                        i1 = min(i0 + step, count)
+                        items = []
+                        for idx in range(i0, i1):
+                            expert = first_expert + idx
+                            w_name = f"layers.{layer_id}.ffn.experts.{expert}.{name}.weight"
+                            s_name = f"layers.{layer_id}.ffn.experts.{expert}.{name}.scale"
+                            w_ranges = loader._ranges(w_name)
+                            w_spec = loader.specs[w_name]
+                            s_spec = loader.specs[s_name]
+                            if w_spec.dtype != "I8" or w_spec.shape != (n, half_k):
+                                raise ValueError(f"checkpoint shape/dtype mismatch: {w_name}")
+                            s_ranges = (w_ranges[0], slice(w_ranges[1].start // 16, w_ranges[1].stop // 16))
+                            loader._estimate([(w_name, w_ranges), (s_name, s_ranges)])
+                            w_path = loader.store.path_for(w_name)
+                            s_path = loader.store.path_for(s_name)
+                            _, w_off, _, _ = session.tensor_span(
+                                w_name, w_path, shape=w_spec.shape, dtype=w_spec.dtype,
+                            )
+                            _, s_off, _, _ = session.tensor_span(
+                                s_name, s_path, shape=s_spec.shape, dtype=s_spec.dtype,
+                            )
+                            w_fd = open_fds.get(w_path)
+                            if w_fd is None:
+                                w_fd = os.open(w_path, os.O_RDONLY)
+                                open_fds[w_path] = w_fd
+                            s_fd = open_fds.get(s_path)
+                            if s_fd is None:
+                                s_fd = os.open(s_path, os.O_RDONLY)
+                                open_fds[s_path] = s_fd
+                            items.append((
+                                idx, w_fd, w_off, n * half_k, w_name,
+                                s_fd, s_off, n * (k // 32), s_name,
+                            ))
+                        tasks.append((items, n, half_k, is_w2, out_w_np, out_s_np))
+    except BaseException:
+        for fd in open_fds.values():
+            os.close(fd)
+        raise
+    return out_weights, out_scales, held_by_proj, tasks, open_fds, routed_retained_bytes
+
+
+def _run_direct_routed_task(task):
+    items, n, half_k, is_w2, out_w_np, out_s_np = task
+    k = 2 * half_k
+    w_buf = np.empty(n * half_k, dtype=np.uint8)
+    s_buf = np.empty(n * (k // 32), dtype=np.uint8)
+    s_2d = s_buf.reshape(n, k // 32)
+    for idx, w_fd, w_off, w_len, w_name, s_fd, s_off, s_len, s_name in items:
+        _pread_into_array(w_fd, w_buf, w_off, w_len, w_name)
+        _pread_into_array(s_fd, s_buf, s_off, s_len, s_name)
+        _pack_native_expert_weight_into(w_buf, out_w_np[idx], n=n, half_k=half_k, is_w2=is_w2)
+        _pack_native_expert_scale_into(
+            s_2d, out_s_np[idx], k=k, n=n, is_w2=is_w2, forbid_nonfinite=True, scale_name=s_name,
+        )
+
+
 def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_only,
                         include_moe=True, loaders=None, parallel_experts=False, executor=None,
                         stack_ranks=True, ranks=None):
@@ -869,29 +1062,57 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
     routed = None
     routed_futures = None
     local_pool = None
-    if parallel_experts:
-        routed = {rank: ({}, 0) for rank in ranks}
-        jobs = tuple((loader, layer_id, rank, topology.world, name,
-                      _routed_projection_reservation(
-                          loader, layer_id, rank, topology.world, name))
-                     for rank, loader in ranked_loaders for name in ("w1", "w2", "w3"))
-        budget = _ByteBudget(max_bundle_bytes)
-        routed_retained_bytes = sum(job[-1] // 3 for job in jobs)
-
-        def load_routed(job):
-            loader, selected_layer, rank, ep_size, name, reservation = job
-            budget.acquire(reservation)
-            try:
-                return _load_routed_projection(loader, selected_layer, rank, ep_size, name)
-            finally:
-                budget.release(reservation)
-
-        active_pool = executor
-        if active_pool is None:
-            local_pool = ThreadPoolExecutor(max_workers=min(12, len(jobs)))
-            active_pool = local_pool
-        routed_futures = [active_pool.submit(load_routed, job) for job in jobs]
+    direct_routed_fds: dict[Path, int] = {}
+    direct_out_weights = None
+    direct_out_scales = None
     try:
+        if parallel_experts:
+            routed = {rank: ({}, 0) for rank in ranks}
+            use_direct_routed = (
+                topology.tp == 1
+                and all(
+                    loader.native_moe and getattr(loader.store, "_direct_reads", False)
+                    for _, loader in ranked_loaders
+                )
+            )
+            routed_futures = []
+            if use_direct_routed:
+                target_workers = min(24, len(ranked_loaders) * 6)
+                (
+                    direct_out_weights, direct_out_scales, _held_by_proj,
+                    direct_tasks, direct_routed_fds, routed_retained_bytes,
+                ) = _prepare_direct_routed_jobs(
+                    ranked_loaders, layer_id, topology.world, max_bundle_bytes,
+                    target_workers=target_workers,
+                )
+                active_pool = executor
+                if active_pool is None:
+                    local_pool = ThreadPoolExecutor(max_workers=target_workers)
+                    active_pool = local_pool
+                for task in direct_tasks:
+                    routed_futures.append(active_pool.submit(_run_direct_routed_task, task))
+            else:
+                jobs = tuple((loader, layer_id, rank, topology.world, name,
+                              _routed_projection_reservation(
+                                  loader, layer_id, rank, topology.world, name))
+                             for rank, loader in ranked_loaders for name in ("w1", "w2", "w3"))
+                budget = _ByteBudget(max_bundle_bytes)
+                routed_retained_bytes = sum(job[-1] // 3 for job in jobs)
+
+                def load_routed(job):
+                    loader, selected_layer, rank, ep_size, name, reservation = job
+                    budget.acquire(reservation)
+                    try:
+                        return _load_routed_projection(loader, selected_layer, rank, ep_size, name)
+                    finally:
+                        budget.release(reservation)
+
+                active_pool = executor
+                if active_pool is None:
+                    local_pool = ThreadPoolExecutor(max_workers=min(12, len(jobs)))
+                    active_pool = local_pool
+                for job in jobs:
+                    routed_futures.append(active_pool.submit(load_routed, job))
         for rank, loader in ranked_loaders:
             prefix = f"layers.{layer_id}."
             a, m = {}, {}
@@ -961,17 +1182,25 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
                         del bundles
                 moe.append(m)
         if routed_futures is not None:
-            for future in routed_futures:
-                rank, name, weight, scale, held = future.result()
-                fields, prior = routed[rank]
-                fields["routed_" + name] = weight
-                fields["routed_" + name + "_scale"] = scale
-                routed[rank] = fields, prior + held
-            for rank, m in zip(ranks, moe, strict=True):
-                packed, _retained = routed[rank]
-                for name in ("w1", "w2", "w3"):
-                    m["routed_" + name] = packed["routed_" + name]
-                    m["routed_" + name + "_scale"] = packed["routed_" + name + "_scale"]
+            if direct_out_weights is not None:
+                for future in routed_futures:
+                    future.result()
+                for rank, m in zip(ranks, moe, strict=True):
+                    for name in ("w1", "w2", "w3"):
+                        m["routed_" + name] = direct_out_weights[(rank, name)]
+                        m["routed_" + name + "_scale"] = direct_out_scales[(rank, name)].flatten(0, 1)
+            else:
+                for future in routed_futures:
+                    rank, name, weight, scale, held = future.result()
+                    fields, prior = routed[rank]
+                    fields["routed_" + name] = weight
+                    fields["routed_" + name + "_scale"] = scale
+                    routed[rank] = fields, prior + held
+                for rank, m in zip(ranks, moe, strict=True):
+                    packed, _retained = routed[rank]
+                    for name in ("w1", "w2", "w3"):
+                        m["routed_" + name] = packed["routed_" + name]
+                        m["routed_" + name + "_scale"] = packed["routed_" + name + "_scale"]
     finally:
         if routed_futures is not None:
             for future in routed_futures:
@@ -981,6 +1210,8 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
                     future.result()
                 except BaseException:
                     pass
+        for fd in direct_routed_fds.values():
+            os.close(fd)
         if local_pool is not None:
             local_pool.shutdown(wait=True)
     if len(ranks) == 1 and topology.world > 1:
@@ -1126,7 +1357,7 @@ def iter_decode_weight_slices(model_dir, topology, *, max_bundle_bytes=32 << 30,
         ep_size=topology.world, ep_rank=rank, max_load_bytes=512 << 20,
         native_moe=native_moe,
     ) for rank in ranks)
-    pool = ThreadPoolExecutor(max_workers=min(12, len(ranks) * 3)) if parallel_experts else None
+    pool = ThreadPoolExecutor(max_workers=min(24, len(ranks) * 6)) if parallel_experts else None
     try:
         for layer in layers:
             attention, moe = _load_layer_weights(
