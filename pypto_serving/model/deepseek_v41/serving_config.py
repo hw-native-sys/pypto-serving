@@ -14,6 +14,10 @@ from dataclasses import replace
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.model.deepseek_v41.dspark_runtime import SUPPORTED_DRAFT_WIDTHS, draft_profile
 from pypto_serving.model.deepseek_v41.encoding import V41TextConfig
+from pypto_serving.model.deepseek_v41.topology import (
+    MAX_SUPPORTED_REQUESTS_PER_DP,
+    _MAX_REQUESTS_PER_DP,
+)
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
 
 
@@ -58,9 +62,9 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         raise ValueError("V4.1 batch and token capacities must be positive")
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     # --max-num-seqs and --max-num-batched-tokens are per-DP-partition limits.
-    if runtime.max_batch_size > 16:
+    if runtime.max_batch_size > MAX_SUPPORTED_REQUESTS_PER_DP:
         raise ValueError(
-            "V4.1 supports at most 16 requests per DP partition "
+            f"V4.1 supports at most {MAX_SUPPORTED_REQUESTS_PER_DP} requests per DP partition "
             f"(--max-num-seqs is per DP, got {runtime.max_batch_size})"
         )
     if runtime.max_num_batched_tokens > MAX_PREFILL_TOKENS_PER_DP:
@@ -77,6 +81,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         prefill = SegmentTopology.for_prefill(
             dp=dp, max_tokens=runtime.max_num_batched_tokens,
             lm_head_tp=lm_head_tp,
+            max_requests=max(_MAX_REQUESTS_PER_DP, request_slots),
         )
     bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
     if bindings.segment_topology is None:

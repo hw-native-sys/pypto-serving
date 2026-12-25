@@ -153,6 +153,7 @@ def test_prepare_decode_runs_staging_outside_runner_lock():
     runner.closed = False
     runner.preflight = lambda: None
     runner._committed_upper_bounds = {}
+    runner._draft_tokens = 3
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
     runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(cache_groups=groups)
@@ -468,6 +469,7 @@ def test_prepare_decode_propagates_internal_type_error_and_locks_legacy_stub():
     runner.closed = False
     runner.preflight = lambda: None
     runner._committed_upper_bounds = {}
+    runner._draft_tokens = 3
     runner.runtime = RuntimeConfig(num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024)
     runner._draft_tokens = runner.runtime.num_speculative_tokens
     runner.bindings = SimpleNamespace(cache_groups=groups)
@@ -527,3 +529,199 @@ def test_commit_pre_hashed_initializes_history_bufs_when_missing():
     host.commit_pre_hashed("r_init", 0, tokens, comp)
     assert hasattr(host, "_history_buf") and "r_init" in host._history_buf
     assert host.history["r_init"].numel() == 4
+
+
+def _make_async_prefill_runner(*, world: int = 2, vocab: int = 128, logit_cap: int = 32):
+    from pypto_serving.model.deepseek_v41.resident_resources import V41ResidentResources
+    from pypto_serving.model.deepseek_v41.topology import _SAMPLING_INPUTS
+
+    def _make_slot():
+        return SimpleNamespace(
+            topology=SimpleNamespace(world=world, dp=world, tp=1, local_capacity=16),
+            _last_group_counts=(1, 1),
+            _full_logit_rows_cap=logit_cap,
+            fields={
+                "full_sampled_ids": torch.full((world, logit_cap, 8), -1, dtype=torch.int32),
+                "full_sampling_temperatures": torch.full((world, logit_cap), 1e-5, dtype=torch.float32),
+                "full_sampling_top_ks": torch.full((world, logit_cap), -1, dtype=torch.int32),
+                "full_sampling_top_ps": torch.ones((world, logit_cap), dtype=torch.float32),
+                "full_sampling_seeds": torch.zeros((world, logit_cap), dtype=torch.int64),
+                "full_sampling_positions": torch.zeros((world, logit_cap), dtype=torch.int32),
+            },
+        )
+
+    slots = (_make_slot(), _make_slot())
+    submitted = []
+    cleared_draft_slots = []
+
+    class _StubHandle:
+        def __init__(self, slot_idx, tok_id):
+            self.slot_idx = slot_idx
+            self.tok_id = tok_id
+
+        def result(self):
+            slots[self.slot_idx].fields["full_sampled_ids"][0, 0, 0] = self.tok_id
+
+    class _StubPrefillFwd:
+        arguments = {name: None for name in _SAMPLING_INPUTS}
+
+        def submit(self, **kwargs):
+            submitted.append(kwargs)
+            slot_idx = 0 if kwargs["metadata"] is slots[0] else 1
+            return _StubHandle(slot_idx, 42 + slot_idx)
+
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.closed = False
+    res.failed = False
+    res._step = None
+    res._group_counts = None
+    res._output_rows = None
+    res._active_prefill_slot = 0
+    res._active_prefill_steps = {}
+    res._first_dispatches = {"prefill"}
+    res.prefill_hosts = slots
+    res.engram_host = None
+    res.engram = None
+    res._draft_slot_reset = "reset_buf"
+    res.dspark_cache = SimpleNamespace(
+        clear_slot=lambda rank, slot, reset_buf: cleared_draft_slots.append((rank, slot, reset_buf))
+    )
+    res._prefill_fwd = _StubPrefillFwd()
+    res._prefill_binding = (True,)
+    res.final = SimpleNamespace(
+        device_logits="dev_logits",
+        host=SimpleNamespace(logits=torch.zeros((world, logit_cap, vocab), dtype=torch.float32)),
+    )
+    res._activate_prefill = lambda: None
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner._lock = threading.Lock()
+    runner._prefill_cond = threading.Condition(runner._lock)
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._in_flight_decodes = 0
+    runner._deferred_resets = []
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 8
+    runner.runtime = SimpleNamespace(num_speculative_tokens=0)
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=world, sliding_groups=("window",))
+    runner.resources = res
+    runner._reset_request = lambda key, owner: None
+    return runner, res, slots, submitted, cleared_draft_slots
+
+
+def test_async_terminal_prefill_dispatch_and_reclaim_uses_slot_buffers(monkeypatch):
+    from pypto_serving.config.types import SamplingParams
+    from pypto_serving.model.deepseek_v41.npu_runner import V41PreparedPrefill
+
+    runner, res, slots, submitted, cleared_draft_slots = _make_async_prefill_runner()
+    assert runner.supports_async_terminal_prefill is True
+
+    monkeypatch.setenv("PYPTO_V41_ASYNC_TERMINAL_PREFILL", "0")
+    assert runner.supports_async_terminal_prefill is False
+    monkeypatch.delenv("PYPTO_V41_ASYNC_TERMINAL_PREFILL", raising=False)
+    assert runner.supports_async_terminal_prefill is True
+
+    prepared = V41PreparedPrefill(
+        buffer_slot=1,
+        requests=(("req1", 0, 0, (1, 2), 2, {"window": (0,)}),),
+        prefix_hits=MappingProxyType({}),
+        predicted_slots=MappingProxyType({"req1": (0, 0)}),
+        embeddings=None,
+        device_embedding=True,
+    )
+    batch = PrefillBatch(
+        request_ids=["req1"],
+        token_ids=torch.tensor([1, 2], dtype=torch.long),
+        input_embeddings=None,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        chunk_offsets=[0],
+        chunk_starts=[0],
+        chunk_lens=[2],
+        prompt_lens=[2],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": (0,)}],
+        cache_partitions=[0],
+        sampling_params={"req1": SamplingParams(temperature=0.0, top_p=1.0)},
+    )
+    pending = runner.dispatch_prepared_prefill(
+        SimpleNamespace(config=SimpleNamespace(model_id="m")), batch, prepared,
+    )
+    assert len(submitted) == 1
+    assert len(cleared_draft_slots) == 1
+    assert submitted[0]["sampled_ids"] is slots[1].fields["full_sampled_ids"]
+    assert submitted[0]["sampling_inputs"]["sampling_temperatures"] is slots[1].fields["full_sampling_temperatures"]
+    assert submitted[0]["logits"] == "dev_logits"
+
+    out = runner.reclaim_prepared_prefill(pending)
+    assert out.sampled_token_ids is not None
+    assert int(out.sampled_token_ids[0].item()) == 43
+    assert 1 not in res._active_prefill_steps
+    assert runner._in_flight_prefills == 0
+
+
+def test_validate_page_tables_and_ledger_identity_fast_paths():
+    import pytest
+    from types import MappingProxyType
+    from pypto_serving.model.deepseek_v41.npu_runner import validate_page_tables
+
+    groups = (
+        KVCacheGroupSpec(
+            name="window",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=2,
+            sliding_window=256,
+            max_blocks_per_seq=3,
+            num_blocks=16,
+            prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=2,
+            max_blocks_per_seq=16,
+            num_blocks=32,
+        ),
+    )
+    ledger = RequestLedger(max_requests=4, max_seq_len=2048, partitions=2, sliding_groups=("window",))
+    step_p = ledger.begin_prefill([
+        ("r0", 0, 0, (1, 2), 2, {"window": (0,), "c2a": (0,)}),
+        ("r1", 0, 0, (3, 4), 2, {"window": (1,), "c2a": (1,)}),
+    ])
+    ledger.commit(step_p)
+    ledger.owners["r0"].anchor_token = 10
+    ledger.owners["r1"].anchor_token = 11
+
+    prev_pages = [ledger.owners["r0"].pages, ledger.owners["r1"].pages]
+    # Unchanged tuples reuse the exact committed MappingProxyType objects.
+    same_input = [
+        {"window": prev_pages[0]["window"], "c2a": prev_pages[0]["c2a"]},
+        {"window": prev_pages[1]["window"], "c2a": prev_pages[1]["c2a"]},
+    ]
+    validated = validate_page_tables(
+        same_input, [0, 0], [6, 6], groups, defer_ownership=True, previous_pages=prev_pages,
+    )
+    assert isinstance(validated[0], MappingProxyType)
+    assert validated[0] is prev_pages[0]
+    assert validated[1] is prev_pages[1]
+
+    # Depth-2 pipelined decode hits the O(batch) committed-unchanged fast path.
+    reqs0 = (("r0", 0, 2, 10, validated[0]), ("r1", 0, 2, 11, validated[1]))
+    drafts = {"r0": (0, 0, 0), "r1": (0, 0, 0)}
+    s0 = ledger.begin_decode(reqs0, drafts=drafts, max_in_flight=2, optimistic=True)
+    assert s0.requests[0].pages is prev_pages[0]
+    reqs1 = (("r0", 0, 6, 0, validated[0]), ("r1", 0, 6, 0, validated[1]))
+    s1 = ledger.begin_decode(reqs1, drafts=drafts, max_in_flight=2, optimistic=True)
+    assert s1.requests[0].pages is prev_pages[0]
+
+    # Mutating a page to alias another live request still triggers full validation error.
+    ledger.commit(s0, accepted_counts=[2, 2])
+    ledger.commit(s1, accepted_counts=[2, 2])
+    aliased = (("r0", 0, 6, 0, {"window": (1,), "c2a": (0,)}),)
+    with pytest.raises(ValueError, match="cache page belongs to another live request"):
+        ledger.begin_decode(aliased, drafts={"r0": (0, 0, 0)}, max_in_flight=2, optimistic=True)
+

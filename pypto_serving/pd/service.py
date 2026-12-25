@@ -267,7 +267,18 @@ class Service:
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if requirements is None:
-                entry.prefix = self.adapter.prefix_spec(entry.continuation.tokens, self.cache)
+                tokens = entry.continuation.tokens
+                if len(tokens) >= 4096:
+                    entry.prefix = await asyncio.to_thread(self.adapter.prefix_spec, tokens, self.cache)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled during prefix hashing")
+                    if not self.is_ready():
+                        raise NodeUnavailable("PD node is unavailable")
+                    partitions = self._decode_partitions(excluded)
+                    if not partitions:
+                        break
+                else:
+                    entry.prefix = self.adapter.prefix_spec(tokens, self.cache)
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
             score = (getattr(self.adapter, "decode_score", None)
                      if getattr(self.config, "decode_prefix_balance", False) else None)
@@ -555,9 +566,26 @@ class Service:
                 await self.release_transfer_permit(entry)
                 if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
                     try:
-                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
-                            request=request, tokens=entry.continuation.tokens, first_token=plan.first_token,
-                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        tail_limit = getattr(self.adapter, "commit_state_tail_tokens", None)
+                        prompt_tokens = entry.continuation.tokens
+                        if tail_limit is not None and len(prompt_tokens) > tail_limit:
+                            commit_payload = dict(
+                                request=request,
+                                prompt_len=len(prompt_tokens),
+                                tokens=prompt_tokens[-tail_limit:],
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        else:
+                            commit_payload = dict(
+                                request=request,
+                                tokens=prompt_tokens,
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", commit_payload))
                         await asyncio.shield(entry.state_task)
                     except Exception as exc:
                         self.fail(entry, exc)

@@ -26,14 +26,18 @@ from fastapi import Request as HTTPRequest
 from fastapi.responses import JSONResponse, StreamingResponse
 import msgspec
 
-from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, ReplicaEngineCore
+from pypto_serving.serving.engine.async_engine import (
+    _TOKENIZE_POOL_MAX_WORKERS,
+    AsyncLLMEngine,
+    ReplicaEngineCore,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
 from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExhausted, Continuation, Node,
                        NodeUnavailable, RequestCancelled, decode)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
@@ -104,7 +108,8 @@ class Server(ServingServer):
             chat_default_max_new_tokens=chat_default_max_new_tokens,
         )
         service.preflight = self._preflight_constraint
-        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
+        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=_TOKENIZE_POOL_MAX_WORKERS,
+                                                   thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
     async def close_inputs(self):
@@ -176,11 +181,18 @@ class Server(ServingServer):
 
     async def descriptor(self):
         node = self.service.node
-        headers = {CLOSING_HEADER: "1"} if self.service.closing else None
+        headers = {}
+        if self.service.closing:
+            headers[CLOSING_HEADER] = "1"
+        if self.service.role == "decode":
+            max_running = getattr(getattr(self.service.core, "config", None), "max_num_running_reqs", None)
+            if type(max_running) is int and max_running > 0:
+                headers[MAX_RUNNING_HEADER] = str(max_running)
+        response_headers = headers or None
         if node is None:
-            return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
+            return JSONResponse(dict(error="node initializing"), status_code=503, headers=response_headers)
         return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(
-            node, healthy=self.service.is_ready())), headers=headers)
+            node, healthy=self.service.is_ready())), headers=response_headers)
 
     async def abort(self, request: HTTPRequest):
         binding = decode(await request.json(), Binding)

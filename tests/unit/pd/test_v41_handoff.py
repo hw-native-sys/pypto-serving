@@ -423,7 +423,9 @@ def test_v41_import_reservation_and_reset(decoder):
         retired = ledger.reserve_import("retired", 3, 128)
         runner._deferred_resets.extend(ledger.detach_for_deferred_reset(("retired",)))
     host_only = Services((decoder,), None).is_host_only_command("reserve_state")
-    assert host_only == (runner.runtime.num_speculative_tokens == 0)
+    assert host_only is True
+    assert Services((decoder,), None).is_host_only_command("commit_state") is True
+    assert Services((decoder,), None).is_host_only_command("discard_state") is False
     request = dict(request="r", partition=3, prompt_len=1025)
     assert decoder.handle("reserve_state", request) == {"compressor": 1}
     if decoder.use_dspark:
@@ -471,6 +473,44 @@ def test_v41_import_continues_from_the_received_slot(decoder, hit):
     ledger.commit_import("other", (1,), {"window": (1,), "c1a": (8,)}, 0)
     new = ledger.reserve_import("next", 3, 129)
     assert new.slot == owner.slot and new.generation > owner.generation
+
+
+def test_v41_dspark_buffers_defer_copy_on_reserve_and_commit():
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        allocate_dspark_host_resources,
+    )
+    from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkBuffers
+
+    layout = DSparkResourceLayout(dp_size=4, max_seq_len=2048, vocab_size=2048)
+    host = allocate_dspark_host_resources(layout)
+    buf = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buf.host = host
+    buf._dirty_slots = set()
+    copied = []
+
+    def copy_maybe_fail(rank, slot):
+        if rank == 3:
+            raise RuntimeError("transient copy failure")
+        copied.append((rank, slot))
+
+    buf._copy_slot_header = copy_maybe_fail
+
+    buf.reset_slot_host_only(2, 1, 5)
+    assert not copied and not buf.has_dirty_slots()
+    buf.initialize_slot(
+        2, 1, generation=5, prompt_length=128, anchor_token=77,
+        position_limit=2048, engram_history=[1, 2, 3], defer_device_copy=True,
+    )
+    buf.initialize_slot(
+        3, 0, generation=5, prompt_length=128, anchor_token=77,
+        position_limit=2048, engram_history=[1, 2, 3], defer_device_copy=True,
+    )
+    assert not copied and buf.has_dirty_slots()
+    with pytest.raises(RuntimeError, match="transient copy failure"):
+        buf.flush_dirty_slots()
+    # Succeeded slot (2, 1) was cleared; failed slot (3, 0) remains dirty.
+    assert copied == [(2, 1)] and buf._dirty_slots == {(3, 0)}
 
 
 def test_fabric_sender_pids_are_consistent_per_rank():
@@ -584,3 +624,109 @@ def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(acl, statu
     ranges, count = acl.fabric.copy.call_args.args
     assert count == 2
     assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
+
+
+def test_a5_owner_native_fabric_export_lifecycle(monkeypatch):
+    from pypto_serving.pd.a5_fabric import FABRIC_DESCRIPTOR, pack_native_fabric_descriptor
+    from pypto_serving.pd.a5_owner import A5Owner
+
+    handle_bytes = bytes(range(128))
+    exported = SimpleNamespace(
+        handle_type="fabric",
+        fabric_handle=handle_bytes,
+        mapping_bytes=2 * 1024 * 1024,
+        superpod_id=7,
+    )
+    expected_desc = FABRIC_DESCRIPTOR.pack(handle_bytes, 2 * 1024 * 1024, 7)
+    assert pack_native_fabric_descriptor(exported) == expected_desc
+
+    bad = SimpleNamespace(handle_type="ipc", fabric_handle=b"", mapping_bytes=4096, superpod_id=-1)
+    with pytest.raises(RuntimeError, match="Fabric V2"):
+        pack_native_fabric_descriptor(bad)
+
+    runtime = Mock()
+    runtime.export_buffer.return_value = exported
+
+    # Decode role: exports once per base allocation, returns packed 144B Descriptor, no PID auth needed.
+    d_settings = WorkerSettings("d-boot", "host", "fabric_v2", 8, 2, role="decode")
+    d_owner = A5Owner(d_settings, 2, 2, native_export=True)
+    assert d_owner.factory is None
+    d_owner.start(2)
+    t1 = SimpleNamespace(data_ptr=0x1000, byte_offset=0, nbytes=1024)
+    t2 = SimpleNamespace(data_ptr=0x1200, byte_offset=512, nbytes=512)
+    r1 = d_owner.register(runtime, t1, "c2a_kv")
+    r2 = d_owner.register(runtime, t2, "c1a_kv")
+    runtime.export_buffer.assert_called_once_with(t1, worker_id=2)
+    assert r1.handle == {"fabric": expected_desc, "offset": 0}
+    assert r2.handle == {"fabric": expected_desc, "offset": 512}
+    d_owner.call("install", regions=(Region("p-boot", 2, "c2a_kv", 1024, {"data_pid": 4321}),))
+    with pytest.raises(TransferError, match="still holds cache references"):
+        d_owner.close()
+    d_owner.release()
+    runtime.release_export.assert_called_once_with(exported)
+    d_owner.close()
+
+    # Prefill role: spawns data process, keeps descriptors local, publishes data_pid to peer.
+    fake_data = Mock()
+    fake_data.pid = 4321
+    fake_data.process = SimpleNamespace(pid=4321)
+    fake_data.stop_acknowledged = False
+    monkeypatch.setattr("pypto_serving.pd.a5_owner.FabricDataProcess", lambda rank, dev, timeout: fake_data)
+    p_settings = WorkerSettings("p-boot", "host", "fabric_v2", 8, 2, role="prefill")
+    p_owner = A5Owner(p_settings, 2, 2, native_export=True)
+    p_owner.start(2)
+    runtime.reset_mock()
+    runtime.export_buffer.return_value = exported
+    p_region = p_owner.register(runtime, t1, "c2a_kv")
+    assert p_region.handle == {"data_pid": 4321}
+    p_owner.call("prepare")
+    fake_data.channel.call.assert_called_once_with(
+        "prepare",
+        regions=(Region("p-boot", 2, "c2a_kv", 1024, {"fabric": expected_desc, "offset": 0}),),
+    )
+    p_owner.release()
+    runtime.release_export.assert_called_once_with(exported)
+    p_owner.close()
+    fake_data.close.assert_called_once_with(startup_failed=False)
+
+
+def test_fabric_store_persists_target_mappings_across_writes_and_evicts_peer(acl):
+    store = FabricStore(0, 5)
+    acl.fabric.import_region.side_effect = [
+        (4096, 512, "source"),
+        (8192, 512, "dest_d1"),
+        (16384, 512, "dest_d2"),
+    ]
+    acl.fabric.copy.return_value = 0
+    store.prepare((Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32}),))
+    store.install((
+        Region("d1", 0, "kv", 256, {"fabric": b"d1_0", "offset": 0}),
+        Region("d2", 0, "kv", 256, {"fabric": b"d2_0", "offset": 0}),
+    ))
+
+    copies = (Copy("kv", 0, 0, 32, 0, 64),)
+    first = store.write("d1", copies)
+    second = store.write("d1", copies)
+    assert first["unmap_ms"] == 0.0 and second["unmap_ms"] == 0.0
+    # Destination d1_0 must be imported only once across repeated writes.
+    assert acl.fabric.import_region.call_args_list == [call(b"p0"), call(b"d1_0")]
+    acl.fabric.unmap.assert_not_called()
+
+    # Invalid copy on a second peer must not disturb existing cached mappings.
+    with pytest.raises(ValueError):
+        store.write("d2", (Copy("kv", 0, 0, 0, 224, 64),))
+    assert b"d1_0" in store.target_maps and b"d2_0" not in store.target_maps
+    acl.fabric.unmap.assert_not_called()
+
+    # Valid write to d2 caches d2_0; evict("d1") unmaps only d1_0.
+    store.write("d2", copies)
+    store.evict("d1")
+    assert b"d1_0" not in store.target_maps and b"d2_0" in store.target_maps
+    assert acl.fabric.unmap.call_args_list == [call("dest_d1")]
+
+    # Clean stop closes remaining cached target mapping (d2_0) and local source mapping.
+    store.stop()
+    assert acl.fabric.unmap.call_args_list == [call("dest_d1"), call("dest_d2"), call("source")]
+    assert acl.mock_calls[-1] == call.aclFinalize()
+
+

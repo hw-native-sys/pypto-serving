@@ -13,6 +13,7 @@ from functools import cached_property
 from math import prod
 from threading import Lock
 
+from pypto_serving.pd.a5_fabric import native_fabric_export_available, overlay_fabric_available
 from pypto_serving.pd.a5_owner import A5Owner
 from pypto_serving.pd.adapter import ModelAdapter, cache_prefix
 from pypto_serving.pd.planner import Geometry
@@ -72,7 +73,13 @@ DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, Tru
 
 class V41Adapter(ModelAdapter):
     commit_received_state = True
+    commit_state_tail_tokens = 16
     prefix_spec = staticmethod(cache_prefix)
+
+    def prefill_options(self, engine_config):
+        if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
+            return dict(prefer_hbm=True), {}
+        return {}, {}
 
     @staticmethod
     def state_slot_capacity(geometry):
@@ -130,7 +137,10 @@ class V41Extension:
         self.runner = runner
         self.ranks, self.tp = runner.plan.placement.dp_size, 1
         self.use_dspark = runner.runtime.num_speculative_tokens in SUPPORTED_DRAFT_WIDTHS
-        self.reserve_state_requires_drain = self.use_dspark
+        # Both reserve_state and commit_state touch only private, unscheduled slots
+        # via non-deferred control copies; drain lazily only when a partition's
+        # free list is exhausted while deferred resets are pending.
+        self.reserve_state_requires_drain = False
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
@@ -148,8 +158,13 @@ class V41Extension:
         self.cache_offload.model_ready()
 
     def chip_service_factories(self):
-        self.transfer.owners = tuple(A5Owner(self.transfer.settings, rank, device)
-                                     for rank, device in enumerate(self.runner.device_ids))
+        use_native = native_fabric_export_available() and not overlay_fabric_available()
+        self.transfer.owners = tuple(
+            A5Owner(self.transfer.settings, rank, device, native_export=use_native)
+            for rank, device in enumerate(self.runner.device_ids)
+        )
+        if use_native:
+            return None
         return {owner.rank: owner.factory for owner in self.transfer.owners}
 
     @cached_property
@@ -204,35 +219,68 @@ class V41Extension:
             for request in request_ids:
                 self._source_slots.pop(request, None)
 
+    def is_host_only_command(self, operation):
+        return operation in ("reserve_state", "commit_state")
+
     def handle(self, operation, value):
         runner = self.runner
         with runner._lock:
             ledger = runner._request_ledger()
             if operation == "reserve_state":
-                if self.use_dspark:
-                    # The DSpark control barrier has drained Decode, just like a local Prefill boundary.
-                    runner._flush_deferred_resets_locked()
                 request = value["request"]
-                owner = ledger.reserve_import(request, value["partition"], value["prompt_len"])
+                partition = value["partition"]
+                prompt_len = value["prompt_len"]
+                owner = ledger.reserve_import(request, partition, prompt_len)
+                if owner is None and self.use_dspark:
+                    # Only drain in-flight Decode if this partition has no free slot
+                    # and quarantined resets or in-flight deferred releases may free one.
+                    if getattr(runner, "_in_flight_decodes", 0) > 0:
+                        decode_cond = getattr(runner, "_decode_cond", None)
+                        if decode_cond is not None:
+                            while getattr(runner, "_in_flight_decodes", 0) > 0:
+                                decode_cond.wait()
+                    if getattr(runner, "_deferred_resets", None):
+                        runner._flush_deferred_resets_locked()
+                    owner = ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
-                # K0 receives a complete compressor slot before Decode. Only DSpark needs a draft reset.
+                # K0 receives a complete compressor slot before Decode. DSpark only needs
+                # host-side draft metadata reset here; device headers are flushed in a
+                # coalesced batch before the first decode step that schedules the slot.
                 if self.use_dspark:
                     try:
-                        runner._reset_request(request, owner)
+                        if getattr(runner.resources, "dspark_buffers", None) is not None:
+                            preview_tails = getattr(runner, "_engram_preview_tails", None)
+                            if preview_tails is not None:
+                                preview_tails.pop(request, None)
+                            runner.resources.reset_request_host_only(request, owner)
+                        else:
+                            runner._reset_request(request, owner)
                     except Exception:
                         ledger.poisoned = True
                         raise
                 return {STATE: owner.slot}
             if operation == "commit_state":
                 request, tokens = value["request"], value["tokens"]
+                prompt_len = value.get("prompt_len")
                 if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                     raise ValueError("imported V4.1 pages must match all cache groups")
-                ledger.commit_import(request, tokens, value["pages"], value["hit"])
+                ledger.commit_import(
+                    request,
+                    prompt_len if prompt_len is not None else tokens,
+                    value["pages"],
+                    value["hit"],
+                )
                 if runner.resources.engram_host is not None:
-                    runner.resources.engram_host.host.seed_continuation(request, tokens)
+                    runner.resources.engram_host.host.seed_continuation(
+                        request, tokens, prompt_length=prompt_len,
+                    )
                 if self.use_dspark:
-                    runner.finalize_prefill((request,), (value["first_token"],))
+                    runner.finalize_prefill(
+                        (request,),
+                        (value["first_token"],),
+                        defer_device_copy=getattr(runner.resources, "dspark_buffers", None) is not None,
+                    )
                 return None
             if operation == "discard_state":
                 runner.release_finished_requests((value,))
