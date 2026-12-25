@@ -338,6 +338,7 @@ def test_async_decode_two_slot_ping_pong_and_release_drain():
     from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 4
     runner.tp_size = 4
     runner.ep_size = 16
