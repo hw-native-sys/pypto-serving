@@ -139,7 +139,8 @@ class Qwen38Layout:
     @property
     def kv_layer_stride(self) -> int:
         # Prefill and decode run serially and share scratch pages beyond the live pool.
-        scratch_pages = max(self.decode_batch_pad, self.prefill_tokens // self.page_size)
+        prefill_pages = self.prefill_tokens // self.page_size if self.packed_prefill else 0
+        scratch_pages = max(self.decode_batch_pad, prefill_pages)
         return (self.num_kv_pages + scratch_pages) * self.page_size
 
     @property
@@ -147,13 +148,18 @@ class Qwen38Layout:
         return (len(self.attention_layers) * self.kv_layer_stride, self.config.attention_kv_width)
 
     @property
+    def decode_scratch_state_base(self) -> int:
+        # Only packed prefill needs an extra state block for padding.
+        return self.prefill_scratch_state_base + (len(self.gdn_layers) if self.packed_prefill else 0)
+
+    @property
     def conv_pool_shape(self) -> tuple[int, int, int]:
-        return ((self.capacity_slots + 1) * len(self.gdn_layers) + self.decode_batch_pad,
+        return (self.decode_scratch_state_base + self.decode_batch_pad,
                 self.config.linear_conv_kernel_dim - 1, self.config.qkv_width)
 
     @property
     def recurrent_pool_shape(self) -> tuple[int, int, int, int]:
-        return ((self.capacity_slots + 1) * len(self.gdn_layers) + self.decode_batch_pad,
+        return (self.decode_scratch_state_base + self.decode_batch_pad,
                 self.config.linear_num_value_heads, self.config.linear_value_head_dim,
                 self.config.linear_key_head_dim)
 
@@ -164,7 +170,7 @@ class Qwen38Layout:
     def decode_scratch_state_row(self, batch_row: int) -> int:
         if not 0 <= batch_row < self.decode_batch_pad:
             raise IndexError(f"decode row {batch_row} outside [0, {self.decode_batch_pad})")
-        return self.prefill_scratch_state_base + len(self.gdn_layers) + batch_row
+        return self.decode_scratch_state_base + batch_row
 
     def decode_scratch_kv_page(self, batch_row: int) -> int:
         if not 0 <= batch_row < self.decode_batch_pad:
@@ -287,9 +293,10 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         self._active_values: dict[str, Any] = {}
         self._run_config: Any | None = None
         self._static_host = {**compiled.weights, **compiled.globals, **_static_tables(self._layout.page_size)}
-        self._static_host["zero_prefill_residual"] = torch.zeros(
-            self._layout.prefill_tokens, self._layout.config.hidden_size, dtype=torch.float32
-        )
+        if self._layout.packed_prefill:
+            self._static_host["zero_prefill_residual"] = torch.zeros(
+                self._layout.prefill_tokens, self._layout.config.hidden_size, dtype=torch.float32
+            )
         self._static_host["zero_decode_residual"] = torch.zeros(
             self._layout.decode_batch_pad, self._layout.config.hidden_size, dtype=torch.float32
         )
@@ -370,15 +377,18 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 ) from exc
 
     def _scratch_specs(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
-        t = self._layout.prefill_tokens
-        b = self._layout.decode_batch_pad
-        return {
-            "prefill_residual": ((t, self._layout.config.hidden_size), torch.float32),
-            "prefill_delta": ((t, self._layout.config.hidden_size), torch.bfloat16),
-            "decode_delta_a": ((b, self._layout.config.hidden_size), torch.bfloat16),
-            "decode_delta_b": ((b, self._layout.config.hidden_size), torch.bfloat16),
-            "decode_residual_b": ((b, self._layout.config.hidden_size), torch.float32),
+        hidden = self._layout.config.hidden_size
+        decode_shape = (self._layout.decode_batch_pad, hidden)
+        specs = {
+            "decode_delta_a": (decode_shape, torch.bfloat16),
+            "decode_delta_b": (decode_shape, torch.bfloat16),
+            "decode_residual_b": (decode_shape, torch.float32),
         }
+        if self._layout.packed_prefill:
+            prefill_shape = (self._layout.prefill_tokens, hidden)
+            specs["prefill_residual"] = (prefill_shape, torch.float32)
+            specs["prefill_delta"] = (prefill_shape, torch.bfloat16)
+        return specs
 
     def init_kv_cache(self, model_id: str, config: ModelConfig, runtime: RuntimeConfig) -> int:
         """Allocate fixed-shape K/V and GDN pools after resident weights and rings."""
@@ -393,8 +403,11 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             )
         from pypto.runtime import RunConfig  # noqa: PLC0415
 
+        ring_heap = runtime.ring_heap
+        if ring_heap is None and self._compiled.prefill_ring_heap:
+            ring_heap = list(self._compiled.prefill_ring_heap)
         self._run_config = RunConfig(
-            ring_heap=list(self._compiled.prefill_ring_heap) if runtime.ring_heap is None else runtime.ring_heap,
+            ring_heap=ring_heap,
             ring_task_window=runtime.ring_task_window,
             ring_dep_pool=runtime.ring_dep_pool,
         )
@@ -447,7 +460,8 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                     worker.free_tensor(tensor)
                 raise
             self._cache = _HybridCache(*allocated)
-            self._zero_state_range(layout.prefill_scratch_state_base, layout.config.num_linear_layers)
+            if layout.packed_prefill:
+                self._zero_state_range(layout.prefill_scratch_state_base, layout.config.num_linear_layers)
             self._zero_state_range(layout.decode_scratch_state_row(0), layout.decode_batch_pad)
             logger.info("%s cache: %d attention pages, %d sequence slots", layout.config.name,
                         layout.num_kv_pages, layout.capacity_slots)

@@ -39,6 +39,11 @@ from pypto_serving.model.qwen3_8_27b.weight_spec import (
 )
 
 
+def uses_packed_prefill(family: str, platform: str) -> bool:
+    # Packed prefill produces non-finite logits for 0.8B on A5 with this pypto-lib.
+    return not (family == "qwen3_5_0_8b" and platform.startswith("a5"))
+
+
 def load_qwen38_serving_contract(
     pypto_lib_root: str | None = None, *, config: kernel_api.Qwen38Config | None = None,
 ):
@@ -113,10 +118,10 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
             runtime,
             num_kv_pages=runtime.max_batch_size * pages_per_seq,
             config=cfg,
-            # Packed prefill produces non-finite logits for 0.8B on A5 with this pypto-lib.
-            packed_prefill=not (family == "qwen3_5_0_8b" and platform.startswith("a5")),
+            packed_prefill=uses_packed_prefill(family, platform),
         )
-        contract.validate_prefill_tokens(layout.prefill_tokens)
+        if layout.packed_prefill:
+            contract.validate_prefill_tokens(layout.prefill_tokens)
         return layout
 
     def _compile_model(self, model: RuntimeModel) -> Qwen38CompiledKernels:
@@ -128,24 +133,28 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
         model_options = {"config": cfg} if family == "qwen3_5_0_8b" else {}
         hidden_options = {"hidden": cfg.hidden_size} if family == "qwen3_5_0_8b" else {}
         with _qwen38_import_context(kernel_dir) as load:
-            prefill_module = load("prefill_text_fwd")
             decode_module = load("decode_fwd")
             embedding_module = load("embedding")
             head_module = load("rms_lm_head")
 
             prefill_by_rows = {}
-            for rows in range(1, layout.max_prefill_kernel_rows + 1):
-                prefill_by_rows[rows] = self._compiler.compile(
-                    f"{family}_prefill_text_packed_t{layout.prefill_tokens}_r{rows}"
-                    f"_p{layout.max_blocks_per_seq}_k{layout.kv_layer_stride}"
-                    f"_s{layout.conv_pool_shape[0]}",
-                    prefill_module.build_l3_kernel(
-                        t=layout.prefill_tokens, rows=rows,
-                        max_pages=layout.max_blocks_per_seq,
-                        kv_layer_stride=layout.kv_layer_stride,
-                        state_count=layout.conv_pool_shape[0], **model_options,
-                    ),
-                )
+            prefill_ring_heap = ()
+            if layout.packed_prefill:
+                prefill_module = load("prefill_text_fwd")
+                prefill_ring_heap = tuple(prefill_module.text_ring_heap(layout.prefill_tokens))
+                for rows in range(1, layout.max_prefill_kernel_rows + 1):
+                    prefill_by_rows[rows] = self._compiler.compile(
+                        f"{family}_prefill_text_packed_t{layout.prefill_tokens}_r{rows}"
+                        f"_p{layout.max_blocks_per_seq}_k{layout.kv_layer_stride}"
+                        f"_s{layout.conv_pool_shape[0]}",
+                        prefill_module.build_l3_kernel(
+                            t=layout.prefill_tokens, rows=rows,
+                            max_pages=layout.max_blocks_per_seq,
+                            kv_layer_stride=layout.kv_layer_stride,
+                            state_count=layout.conv_pool_shape[0], **model_options,
+                        ),
+                    )
+
             decode_fwd_by_rows = {}
             for rows in (layout.decode_batch_pad, *range(1, min(2, layout.max_batch_size) + 1)):
                 active_rows = 0 if rows == layout.decode_batch_pad else rows
@@ -179,7 +188,7 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
             globals=globals_,
             layout=layout,
             kernel_dir=str(kernel_dir),
-            prefill_ring_heap=tuple(prefill_module.text_ring_heap(layout.prefill_tokens)),
+            prefill_ring_heap=prefill_ring_heap,
         )
 
     @staticmethod

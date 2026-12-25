@@ -1,9 +1,15 @@
 # Qwen3.5-0.8B
 
-The text model runs on one Ascend A2/A3 NPU. Its 24 layers share the
+The text model runs on one Ascend A2/A3 or A5 NPU. Its 24 layers share the
 [hybrid Qwen runner](qwen3-8-27b.md#shape-and-cache-constraints) with
 Qwen3.8-27B. Each request owns state for 18 Gated DeltaNet layers and
 paged K/V for six full-attention layers.
+
+On A2/A3, packed prefill requires an effective chunk size of 2048 or
+4096 tokens. On A5, packed prefill can produce non-finite logits, so
+the runner processes prompts one token at a time through the decode
+kernel. This increases prompt latency but allows smaller token budgets
+such as `--max-num-batched-tokens 1024`.
 
 ## Checkpoint and kernels
 

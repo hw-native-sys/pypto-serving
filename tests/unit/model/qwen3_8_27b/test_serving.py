@@ -11,6 +11,7 @@ import ast
 import json
 import re
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from pypto_serving.config.types import PrefillBatch
+from pypto_serving.config.types import PrefillBatch, RuntimeConfig
 from pypto_serving.model import model_loader
 from pypto_serving.model.model_family import detect_model_family
 from pypto_serving.model.qwen3_8_27b import kernel_api
@@ -30,6 +31,7 @@ from pypto_serving.model.qwen3_8_27b.npu_runner import (
     Qwen38ModelRunner,
     resident_view,
 )
+from pypto_serving.model.qwen3_8_27b.serving_config import configure
 from pypto_serving.model.qwen3_8_27b.task_args import (
     _DECODE_ORDER,
     _EMBEDDING_ORDER,
@@ -50,6 +52,7 @@ from pypto_serving.model.qwen3_8_27b.weight_spec import (
     qwen38_layer_weight_names,
     stage_qwen38_weights,
 )
+from pypto_serving.model.serving_config import ServingOptions
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 
 
@@ -196,6 +199,81 @@ def test_kernel_capabilities_match_dispatch_geometry():
     assert contract.decode_batch_tile == layout.decode_batch_pad
     assert contract.prefill_tile_tokens == layout.prefill_tokens
     assert contract.prefill_request_alignment * Qwen38Layout(4096, 16, 2048, 512).max_prefill_rows == 2048
+
+
+@pytest.mark.parametrize("family, platform, packed", [
+    ("qwen3_5_0_8b", "a5", False),
+    ("qwen3_5_0_8b", "a5sim", False),
+    ("qwen3_5_0_8b", "a2a3", True),
+    ("qwen3_8_27b", "a5", True),
+])
+def test_prefill_budget_follows_kernel_selection(family, platform, packed):
+    config = kernel_api.model_config(family)
+    runtime = RuntimeConfig(page_size=128, max_num_batched_tokens=1024)
+    options = ServingOptions(
+        checkpoint={
+            "model_type": "qwen3_5", "hidden_size": config.hidden_size,
+            "num_hidden_layers": config.num_hidden_layers, "num_attention_heads": config.num_attention_heads,
+            "full_attention_interval": config.full_attention_interval,
+        },
+        model_dir="", runtime=runtime, platform=platform, devices=(0,), dp_size=1, tp_size=1, ep_size=1,
+        data_parallel_routing="least_pending_tokens", lm_head_tp=None, pd_role=None,
+        enable_chunked_prefill=True, long_prefill_token_threshold=2048,
+        enable_prefix_caching=False, eplb=None,
+    )
+    model = SimpleNamespace(config=config, extra={"family": family})
+    validate = executor_module.Qwen38PyptoExecutor._validate_model
+    if packed:
+        with pytest.raises(ValueError, match="Packed prefill requires"):
+            configure(options)
+        valid = configure(replace(options, runtime=replace(runtime, max_num_batched_tokens=2048)))
+        model.runtime = valid.runtime
+        assert validate(model, platform).packed_prefill
+        model.runtime = replace(valid.runtime, max_prefill_tokens_per_request=1024)
+        with pytest.raises(ValueError, match="Packed prefill requires"):
+            validate(model, platform)
+    else:
+        model.runtime = configure(options).runtime
+        assert model.runtime.max_prefill_tokens_per_request == 1024
+        layout = validate(model, platform)
+        assert layout.prefill_tokens == 1024
+        assert not layout.packed_prefill
+        with pytest.raises(ValueError, match="positive"):
+            configure(replace(options, runtime=replace(runtime, max_num_batched_tokens=0)))
+
+
+def test_decode_only_prefill_skips_packed_kernels_and_scratch(monkeypatch):
+    config = kernel_api.model_config("qwen3_5_0_8b")
+    layout = Qwen38Layout(8192, 2, 8192, 128, config=config, packed_prefill=False)
+    executor = object.__new__(executor_module.Qwen38PyptoExecutor)
+    executor._platform = "a5"
+    executor._compiler = Mock()
+    executor._validate_model = Mock(return_value=layout)
+    executor._stage_weights = Mock(return_value=({}, {}))
+    modules = {name: Mock() for name in ("decode_fwd", "embedding", "rms_lm_head")}
+    monkeypatch.setattr(executor_module, "_qwen38_import_context", lambda _: nullcontext(modules.__getitem__))
+    compiled = executor._compile_model(SimpleNamespace(extra={"family": "qwen3_5_0_8b"}))
+    assert not compiled.prefill_by_rows
+    assert not compiled.prefill_ring_heap
+
+    runner = Qwen38ModelRunner(model_id="small", compiled=compiled)
+    assert "zero_prefill_residual" not in runner._static_host
+    assert "zero_decode_residual" in runner._static_host
+    assert set(runner._scratch_specs()) == {"decode_delta_a", "decode_delta_b", "decode_residual_b"}
+    assert layout.kv_layer_stride == (layout.num_kv_pages + layout.decode_batch_pad) * layout.page_size
+    live_rows = layout.capacity_slots * config.num_linear_layers
+    assert layout.decode_scratch_state_row(0) == live_rows
+    assert layout.conv_pool_shape[0] == layout.recurrent_pool_shape[0] == live_rows + layout.decode_batch_pad
+
+    worker = Mock()
+    worker.device_memory_info.return_value = (2**35, 2**35)
+    runner._shared_l3_worker = Mock(return_value=worker)
+    runner._upload_static = Mock()
+    runner._alloc_kv_cache_tensor = Mock()
+    runner._zero_state_range = Mock()
+    runner.init_kv_cache("small", config, RuntimeConfig())
+    assert runner._run_config.ring_heap is None
+    runner._zero_state_range.assert_called_once_with(live_rows, layout.decode_batch_pad)
 
 
 def test_serving_contract_loads_config_from_selected_checkout(tmp_path, monkeypatch):
