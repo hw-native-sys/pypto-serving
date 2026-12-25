@@ -13,17 +13,11 @@ from __future__ import annotations
 import math
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
-from pypto_serving.model.qwen3_8_27b.kernel_api import QWEN3_8_27B, Qwen38Config, config as kernel_config
-
-
-# The ModelSlim weight packer only handles the 27B checkpoint.
-QWEN38_NUM_LAYERS = QWEN3_8_27B.num_hidden_layers
-QWEN38_ATTENTION_LAYERS = QWEN3_8_27B.layers_of_type(kernel_config.FULL_ATTENTION)
-QWEN38_GDN_LAYERS = QWEN3_8_27B.layers_of_type(kernel_config.LINEAR_ATTENTION)
+from pypto_serving.model.qwen3_8_27b import kernel_api
 
 
 def build_qwen38_cache_group_specs(
-    max_seq_len: int, config: Qwen38Config = QWEN3_8_27B,
+    max_seq_len: int, config: kernel_api.Qwen38Config | None = None,
 ) -> tuple[KVCacheGroupSpec, KVCacheGroupSpec]:
     """Declare independent attention KV and per-sequence GDN state pools.
 
@@ -33,6 +27,9 @@ def build_qwen38_cache_group_specs(
     """
     if isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int):
         raise ValueError("max_seq_len must be a non-boolean integer")
+    kernel_config = kernel_api.load_module("config")
+    if config is None:
+        config = kernel_config.QWEN3_8_27B
     if not 0 < max_seq_len <= config.max_position_embeddings:
         raise ValueError(
             f"max_seq_len must be in [1, {config.max_position_embeddings}]"

@@ -526,14 +526,14 @@ class Qwen38W8A8DirectoryLoader(HybridQwenDirectoryLoader):
     checkpoint_format = "w8a8-modelslim"
 
     def _required_weights(self) -> set[str]:
+        from pypto_serving.model.qwen3_8_27b.kernel_api import model_config
         from pypto_serving.model.qwen3_8_27b.weight_spec import (
             QWEN38_GLOBAL_RULES,
-            QWEN38_NUM_LAYERS,
             qwen38_layer_weight_names,
         )
 
         required = {rule.source for rule in QWEN38_GLOBAL_RULES}
-        for layer_id in range(QWEN38_NUM_LAYERS):
+        for layer_id in range(model_config(self.family).num_hidden_layers):
             required.update(qwen38_layer_weight_names(layer_id))
         return required
 

@@ -20,11 +20,11 @@ import torch
 from pypto_serving.config.types import PrefillBatch
 from pypto_serving.model import model_loader
 from pypto_serving.model.model_family import detect_model_family
+from pypto_serving.model.qwen3_8_27b import kernel_api
 from pypto_serving.model.qwen3_8_27b import npu_executor as executor_module
 from pypto_serving.model.qwen3_8_27b import npu_runner as runner_module
 from pypto_serving.model.qwen3_8_27b.cache import build_qwen38_cache_group_specs
 from pypto_serving.model.qwen3_8_27b.npu_runner import (
-    QWEN38_KV_WIDTH,
     Qwen38Layout,
     Qwen38ModelRunner,
     resident_view,
@@ -206,12 +206,13 @@ def test_serving_contract_loads_config_from_selected_checkout(tmp_path, monkeypa
         root = tmp_path / str(page_size)
         kernel_dir = root / "models" / "qwen3_8_27b_w8a8"
         kernel_dir.mkdir(parents=True)
-        (kernel_dir / "config.py").write_text(f"KV_PAGE_SIZE = {page_size}\n")
+        (kernel_dir / "config.py").write_text(f"KV_PAGE_SIZE = {page_size}\nQWEN3_8_27B = object()\n")
         (kernel_dir / "serving_contract.py").write_text(
             "from types import SimpleNamespace\n"
             + (
-                "from .config import KV_PAGE_SIZE\n"
+                "from .config import KV_PAGE_SIZE, QWEN3_8_27B\n"
                 "def make_serving_contract(config):\n"
+                "    assert config is QWEN3_8_27B\n"
                 "    return SimpleNamespace(schema_version='1', kv_page_tokens=KV_PAGE_SIZE)\n"
                 if page_size == 128 else
                 "from models.qwen3_8_27b_w8a8.config import KV_PAGE_SIZE\n"
@@ -246,6 +247,75 @@ def test_kernel_imports_restore_other_models_on_success_and_failure(tmp_path, mo
         assert sys.modules[f"{package}.config"] is other_config
         assert f"{package}.cleanup_test_entry" not in sys.modules
         assert sys.path == original_path
+
+
+def test_hybrid_config_and_weights_follow_selected_checkout(tmp_path, monkeypatch):
+    package = "models.qwen3_8_27b_w8a8"
+    other_models = SimpleNamespace()
+    other_config = SimpleNamespace(marker="other")
+    monkeypatch.setitem(sys.modules, "models", other_models)
+    monkeypatch.setitem(sys.modules, f"{package}.config", other_config)
+    original_path = sys.path.copy()
+    model = SimpleNamespace(extra={"family": "qwen3_5_0_8b", "model_dir": str(tmp_path)})
+    layouts = []
+    for marker, page_size in (("first", 128), ("second", 256)):
+        root = tmp_path / marker
+        directory = root / "models" / "qwen3_8_27b_w8a8"
+        directory.mkdir(parents=True)
+        (directory / "serving_contract.py").touch()
+        (directory / "config.py").write_text(
+            "from types import SimpleNamespace\n"
+            f"KV_PAGE_SIZE = {page_size}\nMAX_DECODE_BATCH = 128\n"
+            f"QWEN3_5_0_8B = SimpleNamespace(name={marker!r})\n"
+            f"QWEN3_8_27B = SimpleNamespace(name={marker!r} + '-27B')\n"
+        )
+        (directory / "hf_weights.py").write_text(
+            "import sys\nsys.path.insert(0, 'temporary-entry')\n"
+            "TEXT_TENSORS = {}\n"
+            "def load_checkpoint(path, cfg):\n"
+            f"    from {package}.config import QWEN3_5_0_8B\n"
+            "    assert cfg is QWEN3_5_0_8B\n"
+            "    return QWEN3_5_0_8B.name\n"
+            "def pack_layers(tensors, cfg): return tensors\n"
+            "def stack_weights(layers, cfg): return layers\n"
+        )
+        monkeypatch.setenv("PYPTO_LIB_ROOT", str(root))
+        cfg = kernel_api.model_config("qwen3_5_0_8b")
+        assert cfg.name == marker
+        assert cfg is kernel_api.QWEN3_5_0_8B
+        assert kernel_api.QWEN3_8_27B.name == marker + "-27B"
+        layout = Qwen38Layout(4096, 2, 2048, 64)
+        assert layout.config.name == marker + "-27B"
+        layouts.append(layout)
+        weights, _ = executor_module.Qwen38PyptoExecutor._stage_weights(model, cfg)
+        assert weights == marker
+        assert sys.modules["models"] is other_models
+        assert sys.modules[f"{package}.config"] is other_config
+        assert f"{package}.hf_weights" not in sys.modules
+        assert sys.path == original_path
+    assert [layout.max_blocks_per_seq for layout in layouts] == [32, 16]
+
+
+def test_failed_kernel_import_restores_path_and_package(tmp_path, monkeypatch):
+    directory = tmp_path / "models" / "qwen3_8_27b_w8a8"
+    directory.mkdir(parents=True)
+    (directory / "serving_contract.py").touch()
+    (directory / "helper.py").touch()
+    (directory / "contract.py").write_text(
+        "import sys\nsys.path.insert(0, 'temporary-entry')\n"
+        "from . import helper\nraise RuntimeError('failed to import contract')\n"
+    )
+    monkeypatch.setenv("PYPTO_LIB_ROOT", str(tmp_path))
+    original_path = sys.path.copy()
+
+    def model_modules():
+        return {k: v for k, v in sys.modules.items() if k == "models" or k.startswith("models.")}
+
+    previous = model_modules()
+    with pytest.raises(RuntimeError, match="failed to import contract"):
+        kernel_api.load_module("contract")
+    assert sys.path == original_path
+    assert model_modules() == previous
 
 
 def test_hybrid_config_routes_away_from_qwen14b(qwen38_config):
@@ -388,7 +458,7 @@ def test_cache_row_geometry_and_task_arg_order():
 
 
 def test_partial_rotary_tables_and_slots_follow_model_config():
-    config = replace(runner_module.QWEN3_8_27B, head_dim=8, partial_rotary_factor=0.5, vocab_size=16)
+    config = replace(kernel_api.QWEN3_8_27B, head_dim=8, partial_rotary_factor=0.5, vocab_size=16)
     layout = Qwen38Layout(4096, 2, 2048, 64, config=config)
     for build, rows in (
         (prefill_task_args, layout.prefill_tokens),
@@ -408,12 +478,13 @@ def test_partial_rotary_tables_and_slots_follow_model_config():
 
 @pytest.fixture(params=[128, 256])
 def kv_page_size(request, monkeypatch):
-    monkeypatch.setattr(runner_module.kernel_config, "KV_PAGE_SIZE", request.param)
+    monkeypatch.setattr(kernel_api.config, "KV_PAGE_SIZE", request.param)
     return request.param
 
 
 def test_decode_tail_mask_covers_one_kv_page(kv_page_size):
-    mask = runner_module._static_tables()["tail_mask"]
+    layout = Qwen38Layout(4096, 2, 2048, 64)
+    mask = runner_module._static_tables(layout.page_size)["tail_mask"]
     assert mask.shape == (kv_page_size + 1, kv_page_size)
     assert torch.all(mask[-1] == 0)
     assert mask[-2, -1] < 0
@@ -927,8 +998,9 @@ class _DirtyKvWorker:
         return self.storage
 
 
-@pytest.mark.parametrize("shape", [(3, QWEN38_KV_WIDTH), (128, QWEN38_KV_WIDTH)])
-def test_kv_cache_allocation_clears_recycled_nan_pages(shape):
+@pytest.mark.parametrize("rows", [3, 128])
+def test_kv_cache_allocation_clears_recycled_nan_pages(rows):
+    shape = (rows, kernel_api.QWEN3_8_27B.attention_kv_width)
     runner = object.__new__(Qwen38ModelRunner)
     worker = _DirtyKvWorker()
     runner._shared_l3_worker = lambda: worker

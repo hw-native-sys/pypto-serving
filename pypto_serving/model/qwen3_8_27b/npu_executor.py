@@ -10,13 +10,8 @@
 
 from __future__ import annotations
 
-import importlib
 import os
-import sys
 from collections.abc import Sequence
-from contextlib import contextmanager
-from importlib.machinery import ModuleSpec
-from importlib.util import module_from_spec
 from pathlib import Path
 
 import torch
@@ -26,12 +21,10 @@ from pypto_serving.model.common.compiler.compiler import KernelCompiler
 from pypto_serving.model.common.executor.pypto_executor import PyptoExecutor as CorePyptoExecutor
 from pypto_serving.model.common.executor.utils import build_pypto_run_config
 from pypto_serving.model.common.weights.packer import pack_globals
+from pypto_serving.model.qwen3_8_27b import kernel_api
 from pypto_serving.model.qwen3_8_27b.kernel_api import (
-    QWEN3_5_0_8B,
-    QWEN3_8_27B,
-    Qwen38Config,
     find_kernel_dir,
-    load_module,
+    kernel_import_context as _qwen38_import_context,
     model_config,
 )
 from pypto_serving.model.qwen3_8_27b.npu_runner import (
@@ -47,7 +40,7 @@ from pypto_serving.model.qwen3_8_27b.weight_spec import (
 
 
 def load_qwen38_serving_contract(
-    pypto_lib_root: str | None = None, *, config: Qwen38Config = QWEN3_8_27B,
+    pypto_lib_root: str | None = None, *, config: kernel_api.Qwen38Config | None = None,
 ):
     """Load the kernel-owned capability manifest without importing model kernels."""
     path = find_kernel_dir(pypto_lib_root) / "serving_contract.py"
@@ -56,39 +49,14 @@ def load_qwen38_serving_contract(
     with _qwen38_import_context(path.parent) as load:
         module = load("serving_contract")
         if hasattr(module, "make_serving_contract"):
+            if config is None:
+                config = load("config").QWEN3_8_27B
             contract = module.make_serving_contract(config)
         else:
             contract = getattr(module, "QWEN3_8_27B_SERVING_CONTRACT", None)
     if getattr(contract, "schema_version", None) != "1":
         raise ValueError("Qwen3.8 requires serving contract schema version 1")
     return contract
-
-
-@contextmanager
-def _qwen38_import_context(kernel_dir: Path):
-    """Resolve Lib's absolute W8A8 imports in the selected checkout."""
-    package = f"models.{kernel_dir.name}"
-    spec = ModuleSpec(package, loader=None, is_package=True)
-    spec.submodule_search_locations = [str(kernel_dir)]
-    old_path = list(sys.path)
-    missing = object()
-    names = [package, *(f"{package}.{path.stem}" for path in kernel_dir.glob("*.py"))]
-    previous = {name: sys.modules.pop(name, missing) for name in names}
-    sys.modules[package] = module_from_spec(spec)
-    sys.path.insert(0, str(kernel_dir.parents[1]))
-
-    def load(name: str):
-        return importlib.import_module(f"{package}.{name}")
-
-    try:
-        yield load
-    finally:
-        sys.path[:] = old_path
-        for name, module in previous.items():
-            if module is missing:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
 
 
 class Qwen38PyptoExecutor(CorePyptoExecutor):
@@ -131,7 +99,8 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
     @staticmethod
     def _validate_model(model: RuntimeModel, platform: str = "") -> Qwen38Layout:
         config, runtime = model.config, model.runtime
-        cfg = model_config(model.extra.get("family"))
+        family = model.extra.get("family")
+        cfg = model_config(family)
         if (config.hidden_size, config.vocab_size, config.num_hidden_layers, config.head_dim) != (
             cfg.hidden_size, cfg.vocab_size, cfg.num_hidden_layers, cfg.head_dim
         ):
@@ -145,7 +114,7 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
             num_kv_pages=runtime.max_batch_size * pages_per_seq,
             config=cfg,
             # Packed prefill produces non-finite logits for 0.8B on A5 with this pypto-lib.
-            packed_prefill=not (cfg == QWEN3_5_0_8B and platform.startswith("a5")),
+            packed_prefill=not (family == "qwen3_5_0_8b" and platform.startswith("a5")),
         )
         contract.validate_prefill_tokens(layout.prefill_tokens)
         return layout
@@ -156,8 +125,8 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
         family = model.extra["family"]
         kernel_dir = find_kernel_dir()
         # The original 27B factories take no model options and default to 27B.
-        model_options = {"config": cfg} if cfg == QWEN3_5_0_8B else {}
-        hidden_options = {"hidden": cfg.hidden_size} if cfg == QWEN3_5_0_8B else {}
+        model_options = {"config": cfg} if family == "qwen3_5_0_8b" else {}
+        hidden_options = {"hidden": cfg.hidden_size} if family == "qwen3_5_0_8b" else {}
         with _qwen38_import_context(kernel_dir) as load:
             prefill_module = load("prefill_text_fwd")
             decode_module = load("decode_fwd")
@@ -214,15 +183,16 @@ class Qwen38PyptoExecutor(CorePyptoExecutor):
         )
 
     @staticmethod
-    def _stage_weights(model: RuntimeModel, cfg: Qwen38Config):
-        if cfg == QWEN3_5_0_8B:
-            hf_weights = load_module("hf_weights")
-            checkpoint = Path(model.extra["model_dir"])
-            if not (checkpoint / "model.safetensors.index.json").is_file():
-                checkpoint = checkpoint / "model.safetensors"
-            tensors = hf_weights.load_checkpoint(checkpoint, cfg)
-            weights = hf_weights.stack_weights(hf_weights.pack_layers(tensors, cfg), cfg)
-            return weights, {name: tensors[key] for name, key in hf_weights.TEXT_TENSORS.items()}
+    def _stage_weights(model: RuntimeModel, cfg: kernel_api.Qwen38Config):
+        if model.extra["family"] == "qwen3_5_0_8b":
+            with _qwen38_import_context(find_kernel_dir()) as load:
+                hf_weights = load("hf_weights")
+                checkpoint = Path(model.extra["model_dir"])
+                if not (checkpoint / "model.safetensors.index.json").is_file():
+                    checkpoint = checkpoint / "model.safetensors"
+                tensors = hf_weights.load_checkpoint(checkpoint, cfg)
+                weights = hf_weights.stack_weights(hf_weights.pack_layers(tensors, cfg), cfg)
+                return weights, {name: tensors[key] for name, key in hf_weights.TEXT_TENSORS.items()}
 
         model_dir = model.extra.get("model_dir")
         weight_map = model.extra.get("weight_map")
