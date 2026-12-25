@@ -31,6 +31,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
 from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
 from pypto_serving.serving.server.serving_worker import spawn_worker
+from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
 from .config import Config, log_context
 from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
@@ -104,7 +105,7 @@ class Server(ServingServer):
             chat_default_max_new_tokens=chat_default_max_new_tokens,
         )
         service.preflight = self._preflight_constraint
-        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
+        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=4, thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
     async def close_inputs(self):
@@ -216,6 +217,8 @@ class Server(ServingServer):
                 try:
                     await entry.transferred.wait()
                     if entry.error is not None:
+                        if isinstance(entry.error, CapacityExhausted):
+                            return await self.capacity_exhausted(request, entry.error)
                         raise entry.error
                     if entry.task.done():
                         await entry.task
@@ -232,9 +235,12 @@ class Server(ServingServer):
                 if (entry.task is None or entry.task.done()) and binding.request not in self.service.pins.active:
                     self.service.finish(entry)
                 raise
+        accepted = False
         try:
             await asyncio.wait_for(entry.prepared.wait(), self.service.config.handoff_timeout)
             if entry.error is not None:
+                if isinstance(entry.error, CapacityExhausted):
+                    return await self.capacity_exhausted(request, entry.error)
                 raise entry.error
             if entry.cancelled:
                 raise RequestCancelled("request cancelled")
@@ -248,11 +254,12 @@ class Server(ServingServer):
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
                 response.body_iterator = self.stream(response.body_iterator)
+            accepted = True
             return response
-        except BaseException:
-            entry.response_closed = True
-            await self.service.abort(entry)
-            raise
+        finally:
+            if not accepted:
+                entry.response_closed = True
+                await self.service.abort(entry)
 
     @staticmethod
     async def stream(iterator):
@@ -311,7 +318,10 @@ class Application:
     async def lifespan(self, app):
         await self.start()
         try:
-            yield
+            tier = self.service.cache.tiering
+            with defer_full_gc(enabled=self.service.role == "decode" and tier is not None,
+                               idle=lambda: not self.service.requests and not tier.loads):
+                yield
         finally:
             await self.stop()
 

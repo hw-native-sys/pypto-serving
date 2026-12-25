@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from .dspark import FUSED_DSPARK_CAPACITY
 from .lib_loader import build_a3_run_config, compile_a3_programs, load_w8a8_modules
 from .weights import AttentionFormat
 
@@ -44,7 +45,7 @@ def precompile_v41_a3_programs(
     include_drafter = bool(dspark and "decode" in phases)
     include_fused_dspark = bool(include_drafter and tp_size == 1 and engram_storage == "device")
     if include_fused_dspark:
-        effective_decode_cap = 16 if request_slots <= 2 else 32
+        effective_decode_cap = FUSED_DSPARK_CAPACITY
     else:
         effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
     modules = load_w8a8_modules(

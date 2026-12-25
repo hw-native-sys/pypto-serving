@@ -23,9 +23,12 @@ and worker) must call it independently.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
 import gc
 import logging
 import os
+import sys
 import time
 
 logger = logging.getLogger(__name__)
@@ -45,13 +48,49 @@ def freeze_gc_heap() -> None:
     logger.info("froze %d GC-tracked objects into the permanent generation", gc.get_freeze_count())
 
 
-# NOTE: not wired into the serving path (kept off the hot loop). To profile GC
-# for a future investigation, call maybe_attach_gc_debug_callback() once per
-# process right after freeze_gc_heap() — in the worker (serving_worker.py
-# `_worker_entry`, before busy_loop()) and/or the engine (async_engine.py
-# `ReplicaEngineCore.start`, before the engine loop) — then run with
-# PYPTO_SERVING_GC_DEBUG=1 set in that process's environment.
-def maybe_attach_gc_debug_callback() -> None:
+def collect_if_due(threshold: int) -> None:
+    if gc.isenabled() and gc.get_count()[2] > threshold:
+        gc.collect(2)
+
+
+@contextmanager
+def defer_full_gc(*, enabled=True, idle=None):
+    """Keep young collections and a finite gen2 cap in a dedicated serving process.
+
+    Workers check for idle on queue timeout. The PD engine has no blocking
+    receive, so sample idle twice before collecting on its event loop.
+    """
+    thresholds = gc.get_threshold()
+    if not enabled or not gc.isenabled() or not all(thresholds) or sys.version_info >= (3, 14):
+        yield None
+        return
+    timer = None
+    was_idle = False
+
+    def poll():
+        nonlocal timer, was_idle
+        quiet = idle()
+        if quiet and was_idle:
+            collect_if_due(thresholds[2])
+        was_idle = quiet
+        timer = loop.call_later(0.25, poll)
+
+    callback = maybe_attach_gc_debug_callback()
+    try:
+        gc.set_threshold(*thresholds[:2], min(2**31 - 1, max(thresholds[2] * 200, 2000)))
+        if idle is not None:
+            loop = asyncio.get_running_loop()
+            timer = loop.call_later(0.25, poll)
+        yield thresholds[2]
+    finally:
+        if timer is not None:
+            timer.cancel()
+        gc.set_threshold(*thresholds)
+        if callback is not None:
+            gc.callbacks.remove(callback)
+
+
+def maybe_attach_gc_debug_callback():
     """Attach a gc.callbacks hook logging per-collection pause time.
 
     Enabled by ``PYPTO_SERVING_GC_DEBUG=1``. Logs, for each collection, the
@@ -80,3 +119,4 @@ def maybe_attach_gc_debug_callback() -> None:
 
     gc.callbacks.append(_callback)
     logger.info("attached GC debug callback (PYPTO_SERVING_GC_DEBUG=1)")
+    return _callback

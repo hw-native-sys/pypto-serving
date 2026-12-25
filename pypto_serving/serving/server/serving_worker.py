@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import gc
 import logging
 import multiprocessing as mp
 import os
@@ -37,7 +36,7 @@ from pypto_serving.serving.constraints.provider import ConstraintState, XGrammar
 from pypto_serving.serving.sampling.capabilities import SamplingCapabilities
 from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 from pypto_serving.observability.decode_metrics import DecodeStepRecorder
-from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
+from pypto_serving.serving.utils.gc_utils import collect_if_due, defer_full_gc, freeze_gc_heap
 from pypto_serving.serving.utils.env import configure_runtime_logging
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
@@ -333,32 +332,13 @@ class WorkerProcess:
         config = getattr(self, "config", None)
         executor = getattr(self, "executor", None)
         async_enabled = bool(config is not None and config.resolve_async_scheduling())
-        # On CPython 3.10-3.13 keep young collections enabled. A full scan
-        # stops all three worker threads, including output reclaim. Raise the
-        # gen2 threshold to a high safety cap rather than infinity so continuous
-        # traffic with no idle window still bounds cyclic-garbage growth.
-        thresholds = gc.get_threshold()
-        self._idle_gc_threshold = None
-        if (
-            gc.isenabled()
-            and thresholds[0]
-            and thresholds[1]
-            and thresholds[2]
-            and sys.version_info < (3, 14)
-        ):
-            self._idle_gc_threshold = thresholds[2]
-            busy_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2000))
-            gc.set_threshold(thresholds[0], thresholds[1], busy_gen2)
-        try:
+        with defer_full_gc() as self._idle_gc_threshold:
             if async_enabled and executor is not None and (
                 executor.supports_async_decode_prepare or getattr(executor, "supports_async_prefill_reclaim", False)
             ):
                 self._pipelined_busy_loop()
             else:
                 self._serial_busy_loop()
-        finally:
-            if self._idle_gc_threshold is not None:
-                gc.set_threshold(*thresholds)
         logger.info("Worker exiting")
 
     def _worker_is_idle(self) -> bool:
@@ -383,8 +363,7 @@ class WorkerProcess:
                 return self.input_queue.get(timeout=0.25)
             except queue.Empty:
                 if self._worker_is_idle():
-                    if gc.isenabled() and gc.get_count()[2] > threshold:
-                        gc.collect(2)
+                    collect_if_due(threshold)
                     return self.input_queue.get()
 
     def _resolve_step_page_tables(self, cmd: StepCommand) -> None:
@@ -636,8 +615,7 @@ class WorkerProcess:
                 ))
                 continue
             try:
-                split_decode = self._can_split_decode_output(cmd, prepared)
-                defer_finished_release = self._can_defer_finished_release(cmd, prepared)
+                split_decode, defer_finished_release = self._decode_overlap(cmd, prepared)
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
                         and not split_decode):
                     with self._pending_decode_condition:
@@ -710,6 +688,10 @@ class WorkerProcess:
             if split_decode:
                 assert prepared is not None and prepared.batch is not None
                 try:
+                    # Only the old owners move to the output lane. Publish imported
+                    # token counts before dispatch, just as for a pure join.
+                    if defer_finished_release and cmd.new_requests:
+                        self._register_requests(cmd.new_requests)
                     if self.executor.prepared_decode_requires_token(prepared.prepared):
                         self._wait_for_pending_decode_reclaims(
                             [request.request_id for request in cmd.decode_requests]
@@ -762,7 +744,7 @@ class WorkerProcess:
                         try:
                             self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                             self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                            self._apply_command_lifecycle(cmd, release_cache_entries)
+                            self._release_and_publish(cmd, release_cache_entries)
                         except ExecutorFatalError as cleanup_exc:
                             logger.exception(
                                 "Worker deferred release cleanup after decode dispatch failure failed"
@@ -1053,13 +1035,13 @@ class WorkerProcess:
             logger.error("Worker prefill reclaim failed: %s", exc, exc_info=True)
             return self._step_failure(exc, work.cmd.step_id)
 
-    def _can_split_decode_output(
+    def _decode_overlap(
         self,
         cmd: StepCommand,
         prepared: _PreparedDecodeWork | None,
-    ) -> bool:
-        """Return whether a command is safe for independent host reclaim."""
-        return bool(
+    ) -> tuple[bool, bool]:
+        """Decide output overlap and FIFO release against the same prepared batch."""
+        if not (
             prepared is not None
             and prepared.error is None
             and prepared.prepared is not None
@@ -1068,13 +1050,18 @@ class WorkerProcess:
             and not cmd.prefill_requests
             and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
             and (not cmd.new_requests or self._can_overlap_decode_join(cmd, prepared))
-        )
+        ):
+            return False, False
+        if not cmd.finished_request_ids:
+            return True, False
+        defer = self._can_defer_finished_release(cmd, prepared)
+        # A mixed step needs both independent registrations and disjoint
+        # release slots. Otherwise keep its synchronous lifecycle intact.
+        return not cmd.new_requests or defer, defer
 
     def _can_overlap_decode_join(self, cmd, prepared):
-        # Keep release+register on the original FIFO lifecycle. A pure join
-        # consumes the imported seed and cannot alias an older registration.
         allow = getattr(self.executor, "can_overlap_decode_join", None)
-        if cmd.finished_request_ids or not callable(allow):
+        if not callable(allow):
             return False
         with self._pending_decode_condition:
             if any(item.request_id in self._pending_decode_request_counts for item in cmd.new_requests):
@@ -1087,11 +1074,7 @@ class WorkerProcess:
         prepared: _PreparedDecodeWork | None,
     ) -> bool:
         """Return whether finished-request release can run on the FIFO output lane."""
-        if not (
-            cmd.finished_request_ids
-            and self._can_split_decode_output(cmd, prepared)
-            and bool(getattr(self.executor, "supports_async_finished_release", False))
-        ):
+        if not getattr(self.executor, "supports_async_finished_release", False):
             return False
         active_decode_ids = {request.request_id for request in cmd.decode_requests}
         if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
@@ -1100,7 +1083,7 @@ class WorkerProcess:
         can_defer = getattr(self.executor, "can_defer_finished_release", None)
         if callable(can_defer):
             return bool(can_defer(cmd.finished_request_ids, prepared.batch))
-        return True
+        return not cmd.new_requests
 
     def _step_failure(self, error: Exception, step_id: int) -> StepResult:
         """Publish permanent executor failures through the engine readiness contract."""
@@ -1273,16 +1256,22 @@ class WorkerProcess:
         expected_cache_entries: dict[str, object] | None = None,
     ) -> None:
         """Apply request release and registration on the FIFO device lane."""
-        if not hasattr(self, "_constraint_states"):
-            self._constraint_states = {}
-        if not hasattr(self, "_accepted_output_lengths"):
-            self._accepted_output_lengths = {}
+        self._release_and_publish(cmd, expected_cache_entries)
+        self._register_requests(cmd.new_requests)
+
+    def _release_and_publish(self, cmd, expected_cache_entries):
         released = self._release_finished_request_state(
             cmd.finished_request_ids,
             expected_cache_entries=expected_cache_entries,
         )
         self._publish_release(released, cmd.step_id)
-        for new_request in cmd.new_requests:
+
+    def _register_requests(self, registrations):
+        if not hasattr(self, "_constraint_states"):
+            self._constraint_states = {}
+        if not hasattr(self, "_accepted_output_lengths"):
+            self._accepted_output_lengths = {}
+        for new_request in registrations:
             self._last_tokens.pop(new_request.request_id, None)
             release_sampler = getattr(getattr(self, "sampler", None), "release_requests", None)
             if new_request.initial_output_tokens == 0 and callable(release_sampler):

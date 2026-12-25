@@ -112,7 +112,10 @@ def load_w8a8_modules(
         loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
         loaded["dspark_markov"] = importlib.import_module("dspark_markov")
     if include_fused_dspark:
+        from .dspark import FUSED_DSPARK_REQUESTS
         loaded["decode_fwd_dspark"] = importlib.import_module("decode_fwd_dspark")
+        if loaded["decode_fwd_dspark"].DSPARK_MAX_REQS != FUSED_DSPARK_REQUESTS:
+            raise ValueError("A3 fused DSpark request capacity mismatch with pypto-lib")
     return loaded
 
 
