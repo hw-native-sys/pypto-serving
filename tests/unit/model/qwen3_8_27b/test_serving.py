@@ -9,6 +9,7 @@
 
 import ast
 import json
+import re
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -393,6 +394,27 @@ def test_loader_rejects_options_not_implemented_by_fixed_kernels(tmp_path, name,
         model_loader.ModelLoader().load("qwen38", str(tmp_path))
 
 
+@pytest.mark.parametrize("family", ["qwen3_5_0_8b", "qwen3_8_27b"])
+def test_runner_errors_name_the_configured_model(family):
+    config = kernel_api.model_config(family)
+    name = re.escape(config.name)
+    with pytest.raises(ValueError, match=rf"^{name} max_batch_size"):
+        Qwen38Layout(4096, 0, 2048, 64, config=config)
+
+    runner = object.__new__(Qwen38ModelRunner)
+    runner.model_id = "test"
+    runner._layout = Qwen38Layout(4096, 2, 2048, 64, config=config)
+    runner._cache = None
+    with pytest.raises(ValueError, match=rf"^{name} compiled pool"):
+        runner.init_kv_cache("test", config, SimpleNamespace(total_kv_pages=1))
+    with pytest.raises(RuntimeError, match=rf"^{name} hybrid cache"):
+        runner._require_cache()
+    with pytest.raises(ValueError, match=rf"^{name} text prefill"):
+        runner._run_prefill_chunk(None, [], [], [], [])
+    with pytest.raises(ValueError, match=rf"^{name} decode"):
+        runner.run_decode(None, SimpleNamespace(request_ids=[]))
+
+
 @pytest.mark.parametrize("override, expected", [
     (None, [2**28, 2**32, 2**32, 2**32]),
     (0, 0),
@@ -627,8 +649,9 @@ def test_decode_weight_views_release_before_their_device_storage():
 
 
 @pytest.mark.parametrize("close_fails", [False, True])
-def test_close_continues_after_tensor_free_failures(close_fails):
+def test_close_continues_after_tensor_free_failures(close_fails, caplog):
     runner = object.__new__(Qwen38ModelRunner)
+    runner._layout = Qwen38Layout(4096, 2, 2048, 64)
     runner._init_l3_dispatch(stacked=False)
     runner._cache = SimpleNamespace(k_pages="K", v_pages="V", conv_state="C", final_state="S")
     runner._cache_pending_free = {}
@@ -663,6 +686,7 @@ def test_close_continues_after_tensor_free_failures(close_fails):
         runner.close()
         assert calls == first_pass
 
+    assert f"Failed to free {runner._layout.config.name} device tensor k_pages" in caplog.text
     assert runner._l3_worker is None
     assert runner._cache is None
     assert not runner._cache_pending_free and not runner._scratch and not runner._device
