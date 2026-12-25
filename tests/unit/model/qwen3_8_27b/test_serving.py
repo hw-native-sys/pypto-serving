@@ -94,6 +94,8 @@ def qwen38_tiny_tensor():
             return torch.full((2, 1, 3), value, dtype=torch.bfloat16)
         if suffix.endswith("in_proj_a.weight") or suffix.endswith("in_proj_b.weight"):
             return torch.full((1, 2), value, dtype=torch.bfloat16)
+        if suffix == "linear_attn.out_proj.weight":
+            return torch.full((2, 2), value, dtype=torch.bfloat16)
         if suffix.endswith("weight_scale"):
             return torch.full((2, 1), float(value))
         if suffix.endswith("layernorm.weight") or suffix.endswith("norm.weight"):
@@ -888,6 +890,43 @@ def test_kv_cache_allocation_clears_recycled_nan_pages(shape):
     assert tensor is worker.storage
     assert torch.isfinite(tensor).all()
     assert torch.count_nonzero(tensor) == 0
+
+
+def test_gdn_staging_dequantizes_int8_and_preserves_bf16(qwen38_tiny_tensor):
+    weights = {name: qwen38_tiny_tensor(name, layer)
+               for layer in range(64) for name in qwen38_layer_weight_names(layer)}
+    # Layer 0 has BF16 projections without scales. Layer 1 needs a scale per output channel.
+    bf16 = f"{qwen38_layer_prefix(0)}.linear_attn"
+    int8 = f"{qwen38_layer_prefix(1)}.linear_attn"
+    weights.update({
+        f"{bf16}.in_proj_a.weight": torch.tensor([[1.5, -2]], dtype=torch.bfloat16),
+        f"{bf16}.in_proj_b.weight": torch.tensor([[-1, 0.25]], dtype=torch.bfloat16),
+        f"{bf16}.out_proj.weight": torch.tensor([[3, 0.5], [-0.5, 4]], dtype=torch.bfloat16),
+        f"{int8}.in_proj_a.weight": torch.tensor([[2, -3]], dtype=torch.int8),
+        f"{int8}.in_proj_a.weight_scale": torch.tensor([[0.5]]),
+        f"{int8}.in_proj_b.weight": torch.tensor([[-4, 6]], dtype=torch.int8),
+        f"{int8}.in_proj_b.weight_scale": torch.tensor([[0.25]]),
+        f"{int8}.out_proj.weight": torch.tensor([[3, -2], [-6, 5]], dtype=torch.int8),
+        f"{int8}.out_proj.weight_scale": torch.tensor([[2.0], [0.5]]),
+    })
+    store = SimpleNamespace(load_many=lambda names: {name: weights[name] for name in names})
+    slabs = stage_qwen38_weights(store)
+
+    expected_ab = torch.tensor([[1.5, -2], [-1, 0.25], [1, -1.5], [-1, 1.5]], dtype=torch.bfloat16)
+    expected_out = torch.tensor([[3, 0.5], [-0.5, 4], [6, -4], [-3, 2.5]], dtype=torch.bfloat16)
+    torch.testing.assert_close(slabs["w_ab"][:4], expected_ab, rtol=0, atol=0)
+    torch.testing.assert_close(slabs["w_out"][:4], expected_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("projection", ["in_proj_a", "in_proj_b", "out_proj"])
+@pytest.mark.parametrize("shape", [(2,), (1, 2), (1, 1)])
+def test_gdn_int8_projection_rejects_invalid_scale_shape(qwen38_tiny_tensor, projection, shape):
+    raw = {name: qwen38_tiny_tensor(name, 0) for name in qwen38_layer_weight_names(0)}
+    name = f"{qwen38_layer_prefix(0)}.linear_attn.{projection}.weight"
+    raw[name] = torch.ones((2, 2), dtype=torch.int8)
+    raw[name + "_scale"] = torch.ones(shape)
+    with pytest.raises(ValueError, match=rf"{projection}\.weight_scale expected shape"):
+        pack_qwen38_layer(0, raw)
 
 
 @pytest.mark.parametrize("workers", [1, 4])
