@@ -248,8 +248,8 @@ def _static_tables() -> dict[str, torch.Tensor]:
     rows = torch.arange(128)
     bias_rows = torch.arange(64)[:, None]
     bias_cols = torch.arange(448)[None, :]
-    tail_cols = rows[None, :]
-    tail_valid = torch.arange(129)[:, None]
+    tail_cols = torch.arange(kernel_config.KV_PAGE_SIZE)[None, :]
+    tail_valid = torch.arange(kernel_config.KV_PAGE_SIZE + 1)[:, None]
     return {
         "tril": torch.tril(torch.ones(128, 128, dtype=torch.float32)),
         "mask_strict": (rows[:, None] > rows[None, :]).float(),
@@ -538,8 +538,8 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             buffers["row_base"][base:end] = base
             buffers["row_owner"][base:end] = row
             buffers["row_ends"][row] = end
-            buffers["page_bases"][row] = start // 128
-            buffers["visible_pages"][row] = (start + length) // 128
+            buffers["page_bases"][row] = start // kernel_config.KV_PAGE_SIZE
+            buffers["visible_pages"][row] = (start + length) // kernel_config.KV_PAGE_SIZE
             buffers["block_table"][row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
             base = end
         # Kernel ABI is layer-major, while the physical state pool is owner-major.
@@ -576,7 +576,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             raise ValueError("Qwen3.8 batch requires attn_kv and gdn_state block IDs") from exc
         if len(state) != 1 or not 0 <= state[0] < layout.capacity_slots:
             raise ValueError("Qwen3.8 request requires exactly one valid GDN state block")
-        pages = math.ceil(seq_len / 128)
+        pages = math.ceil(seq_len / kernel_config.KV_PAGE_SIZE)
         if (len(attention) < pages or len(attention) > layout.max_blocks_per_seq
                 or any(not 0 <= page < layout.num_kv_pages for page in attention)):
             raise ValueError("Qwen3.8 request lacks valid attention pages for its sequence length")
@@ -617,7 +617,8 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 if not 0 < length <= layout.max_seq_len:
                     raise ValueError("Qwen3.8 decode sequence length is outside configured context")
                 pages = attention_pages[row]
-                if len(pages) < math.ceil(length / 128) or len(pages) > layout.max_blocks_per_seq:
+                required_pages = math.ceil(length / kernel_config.KV_PAGE_SIZE)
+                if not required_pages <= len(pages) <= layout.max_blocks_per_seq:
                     raise ValueError("Qwen3.8 decode is missing attention pages")
                 request_pages[row, :len(pages)] = torch.tensor(pages, dtype=torch.int32)
                 attn["seq_lens"][row] = length
@@ -638,7 +639,8 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 )
         tables = attn["block_tables"].view(len(layout.attention_layers), pad, -1)
         for local, layer in enumerate(layout.attention_layers):
-            torch.add(request_pages, layout.attention_layer_base(layer) // 128, out=tables[local])
+            page_base = layout.attention_layer_base(layer) // kernel_config.KV_PAGE_SIZE
+            torch.add(request_pages, page_base, out=tables[local])
 
         if not self._decode_weight_views:
             self._decode_weight_views = {
@@ -707,11 +709,11 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
             raise ValueError("Qwen3.8 prefill requests must own distinct GDN state blocks")
         page_owners: dict[int, bool] = {}
         for start, length, pages in zip(starts, lengths, page_ids, strict=True):
-            visible = pages[:math.ceil((start + length) / 128)]
+            visible = pages[:math.ceil((start + length) / kernel_config.KV_PAGE_SIZE)]
             if len(set(visible)) != len(visible):
                 raise ValueError("Qwen3.8 prefill logical pages must map to distinct physical pages")
             for index, page in enumerate(visible):
-                writable = index >= start // 128
+                writable = index >= start // kernel_config.KV_PAGE_SIZE
                 if page in page_owners and (writable or page_owners[page]):
                     raise ValueError("Qwen3.8 prefill writes overlap another request's attention pages")
                 page_owners[page] = writable

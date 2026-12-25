@@ -20,6 +20,7 @@ from pypto_serving.config.types import PrefillBatch
 from pypto_serving.model import model_loader
 from pypto_serving.model.model_family import detect_model_family
 from pypto_serving.model.qwen3_8_27b import npu_executor as executor_module
+from pypto_serving.model.qwen3_8_27b import npu_runner as runner_module
 from pypto_serving.model.qwen3_8_27b.cache import build_qwen38_cache_group_specs
 from pypto_serving.model.qwen3_8_27b.npu_runner import (
     QWEN38_KV_WIDTH,
@@ -385,6 +386,19 @@ def test_cache_row_geometry_and_task_arg_order():
     assert decode_task_args(layout, lambda name: name).names == _DECODE_ORDER
 
 
+@pytest.fixture(params=[128, 256])
+def kv_page_size(request, monkeypatch):
+    monkeypatch.setattr(runner_module.kernel_config, "KV_PAGE_SIZE", request.param)
+    return request.param
+
+
+def test_decode_tail_mask_covers_one_kv_page(kv_page_size):
+    mask = runner_module._static_tables()["tail_mask"]
+    assert mask.shape == (kv_page_size + 1, kv_page_size)
+    assert torch.all(mask[-1] == 0)
+    assert mask[-2, -1] < 0
+
+
 @pytest.mark.parametrize("prefill_tokens,lengths,starts,bases", [
     (2048, [256, 512], [256, 0], [48, 0]),
     (4096, [256], [512], [48]),
@@ -392,9 +406,11 @@ def test_cache_row_geometry_and_task_arg_order():
     (2048, [256, 1792], [0, 512], [48, 0]),
     (2048, [256] * 8, [256 * row for row in range(8)], [48 * row for row in reversed(range(8))]),
 ])
-def test_prefill_descriptors_address_each_owner_and_layer(prefill_tokens, lengths, starts, bases):
+def test_prefill_descriptors_address_each_owner_and_layer(
+    prefill_tokens, lengths, starts, bases, kv_page_size,
+):
     rows = len(lengths)
-    layout = Qwen38Layout(max_seq_len=4096, max_batch_size=max(2, rows),
+    layout = Qwen38Layout(max_seq_len=32 * kv_page_size, max_batch_size=max(2, rows),
                           prefill_tokens=prefill_tokens, num_kv_pages=32 * max(2, rows))
     runner = object.__new__(Qwen38ModelRunner)
     runner._layout = layout
@@ -436,8 +452,8 @@ def test_prefill_descriptors_address_each_owner_and_layer(prefill_tokens, length
         assert torch.all(buffers["row_owner"][base:end] == row)
         assert buffers["row_ends"][row] == end
         assert buffers["logit_ids"][row] == end - 1
-        assert buffers["page_bases"][row] == start // 128
-        assert buffers["visible_pages"][row] == (start + length) // 128
+        assert buffers["page_bases"][row] == start // kv_page_size
+        assert buffers["visible_pages"][row] == (start + length) // kv_page_size
         assert buffers["block_table"][row].tolist() == pages[row]
         positions = torch.arange(start, start + length, dtype=torch.float64)
         assert torch.allclose(buffers["rope_cos"][base:end, 0], positions.cos().float())
@@ -450,10 +466,10 @@ def test_prefill_descriptors_address_each_owner_and_layer(prefill_tokens, length
         assert torch.all(buffers["row_owner"][end:] == rows)
         assert buffers["row_ends"][rows] == layout.prefill_tokens
         assert buffers["page_bases"][rows] == 0
-        assert buffers["visible_pages"][rows] == padding // 128
-        scratch_pages = list(range(layout.num_kv_pages, layout.num_kv_pages + padding // 128))
+        assert buffers["visible_pages"][rows] == padding // kv_page_size
+        scratch_pages = list(range(layout.num_kv_pages, layout.num_kv_pages + padding // kv_page_size))
         assert buffers["block_table"][rows, :len(scratch_pages)].tolist() == scratch_pages
-        assert scratch_pages[-1] < layout.kv_layer_stride // 128
+        assert scratch_pages[-1] < layout.kv_layer_stride // kv_page_size
         assert buffers["logit_ids"][rows] == layout.prefill_tokens - 1
     else:
         assert not resets
@@ -566,8 +582,8 @@ def test_close_continues_after_tensor_free_failures(close_fails):
 
 @pytest.mark.parametrize("emit_logits", [True, False])
 @pytest.mark.parametrize("scratch", [True, False])
-def test_decode_stack_addresses_all_owners_and_padding(emit_logits, scratch):
-    layout = Qwen38Layout(max_seq_len=2048, max_batch_size=3,
+def test_decode_stack_addresses_all_owners_and_padding(emit_logits, scratch, kv_page_size):
+    layout = Qwen38Layout(max_seq_len=16 * kv_page_size, max_batch_size=3,
                           prefill_tokens=2048, num_kv_pages=48)
     runner = object.__new__(Qwen38ModelRunner)
     runner._layout = layout
@@ -617,7 +633,7 @@ def test_decode_stack_addresses_all_owners_and_padding(emit_logits, scratch):
 
     runner._run_l3 = dispatch
     model = SimpleNamespace(config=SimpleNamespace(rope_theta=10_000_000.0))
-    logits = runner._run_decode_tokens(model, torch.tensor([11, 12]), [129, 1],
+    logits = runner._run_decode_tokens(model, torch.tensor([11, 12]), [kv_page_size + 1, 1],
                                         [[7, 8], [9]], [1, 0], scratch=scratch,
                                         emit_logits=emit_logits)
     assert calls == ["embed", "decode2"] + (["head"] if emit_logits else [])
@@ -629,12 +645,12 @@ def test_decode_stack_addresses_all_owners_and_padding(emit_logits, scratch):
         assert states[local].tolist() == expected
     tables = buffers["block_tables"].view(16, layout.decode_batch_pad, -1)
     for local, table in enumerate(tables):
-        base = local * layout.kv_layer_stride // 128
+        base = local * layout.kv_layer_stride // kv_page_size
         assert table[0, :2].tolist() == [base + 7, base + 8]
         assert table[1, 0] == base + 9
         assert table[2:, 0].tolist() == [base + layout.decode_scratch_kv_page(row)
                                       for row in range(2, layout.decode_batch_pad)]
-        assert int(table.max()) < layout.kv_pool_shape[0] // 128
+        assert int(table.max()) < layout.kv_pool_shape[0] // kv_page_size
     if emit_logits:
         assert logits.shape == (2, 248320) and torch.all(logits == 42)
     else:
@@ -652,7 +668,7 @@ def test_decode_stack_addresses_all_owners_and_padding(emit_logits, scratch):
         assert states[local, 1:].tolist() == [layout.decode_scratch_state_row(row)
                                             for row in range(1, layout.decode_batch_pad)]
     for local, table in enumerate(tables):
-        base = local * layout.kv_layer_stride // 128
+        base = local * layout.kv_layer_stride // kv_page_size
         assert int(table[0, 0]) == base + 10
         assert torch.all(table[0, 1:] == base)
         assert int(table[1, 0]) == base + layout.decode_scratch_kv_page(1)
@@ -837,6 +853,18 @@ def test_prefill_rejects_ambiguous_cache_ownership_before_any_dispatch(conflict)
     else:
         batch.chunk_offsets = [0]
     with pytest.raises(ValueError):
+        runner.run_prefill(SimpleNamespace(), batch)
+    assert calls == []
+
+
+def test_prefill_rejects_sharing_the_last_writable_token_of_a_page(kv_page_size):
+    layout = Qwen38Layout(max_seq_len=32 * kv_page_size, max_batch_size=2,
+                          prefill_tokens=2048, num_kv_pages=64)
+    runner, calls = _recording_runner(layout)
+    batch = _batch([1, 1], starts=[kv_page_size - 1] * 2)
+    for groups in batch.block_ids_by_group:
+        groups["attn_kv"] = [0]
+    with pytest.raises(ValueError, match="writes overlap"):
         runner.run_prefill(SimpleNamespace(), batch)
     assert calls == []
 
