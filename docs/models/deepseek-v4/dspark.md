@@ -91,6 +91,10 @@ at the intended context and batch sizes.
 
 ## Prefill/Decode Disaggregation
 
+Before launching P and D, copy and update the shared PD configuration (replacing
+the placeholder host addresses) and start the Router as described in
+[Prefill/decode disaggregation](../../user-guide/pd-disaggregation.md#configure-and-start).
+
 ```bash
 pypto-serving \
   --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \

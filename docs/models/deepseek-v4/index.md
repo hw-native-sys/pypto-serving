@@ -6,7 +6,7 @@ PyPTO Serving runs DeepSeek V4 Flash from a converted W8A8 checkpoint. Choose th
 | --- | --- | --- | --- |
 | [MTP](mtp.md) | 8 | `--dp 8 --ep 8 --tp 1` | Autoregressive or MTP speculative decoding. |
 | [DSpark](dspark.md) | 8 or 16 | TP4, with `--dp 2 --ep 8` or `--dp 4 --ep 16` | Target-only K=0 or DSpark speculative K=5/K=7. |
-| [V4.1 Flash](v41-deployment.md) | A5: 4 or 8; A3: 16 | A5: `--tp 1` with matching `--dp`/`--ep`; A3: `--ep 16` with `--tp 4 --dp 4` (or `--tp 1 --dp 16` on Decode) | A5: target-only K=0 or DSpark K=3; A3: target-only or DSpark K=5. |
+| [V4.1 Flash](v41-deployment.md) | A5: 4 or 8; A3: 16 | A5: `--tp 1` with matching `--dp`/`--ep`; A3: `--ep 16` with `--tp 4 --dp 4` (or `--tp 1 --dp 16` on Decode) | A5: target-only K=0 or DSpark K=1..7; A3: target-only or DSpark K=5. |
 
 MTP and DSpark use the [checkpoint conversion](mtp.md#checkpoint-conversion). MTP and DSpark have separate optional prepacked sidecars for their own weight layouts ([MTP prepacked weights](mtp.md#prepacked-weights), [DSpark prepacked weights](dspark.md#optional-prepacked-target-weights)). For the client workflow, see [Tool Calling](../../user-guide/tool-calling.md); for structural constraints on DSpark K=7, see [Tool Constraints](tool-constraints.md).
 

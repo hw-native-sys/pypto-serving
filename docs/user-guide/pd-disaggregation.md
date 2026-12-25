@@ -4,7 +4,13 @@ PD is opt-in. Without `--pd-role`, Serving does not load PD or Mooncake, create 
 
 ## Requirements
 
-P and D require identical model weights and compatible cache layouts. The DeepSeek V4 Flash DSpark adapter supports K5/K7 with greedy sampling. The DeepSeek V4.1 A3 adapter runs target-only and DSpark K5 generation on two 16-device nodes (symmetric TP4/DP4 or asymmetric TP4/DP4 Prefill to TP1/DP16 Decode). Greedy generation has been verified against mixed serving. Temperature and top-p sampling run on device, while host-only controls such as grammar constraints and stop-token masks fall back to host logits. The A5 path uses Fabric V2 with the configuration in [DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5). Use Serving's pinned PyPTO-Lib, which includes independent-head support from [Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the matching checkpoint-publication ABI from [Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
+P and D require identical model weights and compatible cache layouts. See
+[Model-specific deployment](#model-specific-deployment) for supported models,
+topologies, sampling modes, and provider requirements. Use Serving's pinned
+PyPTO-Lib, which includes independent-head support from
+[Lib PR #1542](https://github.com/hw-native-sys/pypto-lib/pull/1542) and the
+matching checkpoint-publication ABI from
+[Lib PR #1707](https://github.com/hw-native-sys/pypto-lib/pull/1707).
 
 Use matching upstream PyPTO/Simpler builds with leased VMM Buffer exports (PyPTO #3397 and Simpler #3101). PyPTO must expose `alloc_tensor(exportable=True)`, `export_buffer`, and `release_export`; Simpler supplies `BufferMapping`. The Mooncake path uses the released SDK interfaces. `RunConfig` must support explicit `backend_type` and `execution_mode` fields.
 
@@ -18,10 +24,12 @@ must all reach the same internal nodes.
 
 Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
 
-On A3, use the same `pd.provider` on the Router, P and D.
-[Mooncake](#mooncake-on-a3) is the default. If P and D share a SuperPoD,
-you can choose [native HCCS](#native-hccs-on-a3) and skip the Mooncake
-installation and RoCE setup below.
+Use the same `pd.provider` on the Router, P and D. On A3,
+[Mooncake](#mooncake-on-a3) is the default; if P and D share a SuperPoD, you
+can choose [native HCCS](#native-hccs-on-a3) (`"provider": "hccs"`, using
+native Fabric V2) and skip the Mooncake installation and RoCE setup below.
+On A5, use `"provider": "fabric_v2"` (also native Fabric V2; see
+[DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5)).
 
 ### Mooncake on A3
 
@@ -101,7 +109,7 @@ Model-specific Prefill/Decode launch commands and constraints live in each model
 
 See the [PD EPLB design assessment](../developer-guide/pd-eplb.md) for the
 maintenance transaction, capacity policy and remaining acceptance gates.
-DSpark launch options and the integration check are in [DSpark deployment](../models/deepseek-v4/dspark.md#expert-load-balancing).
+DSpark launch options and the integration check are in [DSpark deployment](../models/deepseek-v4/dspark.md#pd-eplb).
 
 ## Configure and start
 
@@ -149,14 +157,17 @@ handoff fraction. Every reservation counts fully toward page and slot capacity.
 Prefill prefix hits save computation. Decode prefix hits save transfer. The
 D-first reservation and native write completion checks govern both policies.
 
-Start the external Router, then wait for `/health` to report `ok`:
+Start the external Router with the **same** PD configuration file used by the
+model nodes, wait for `/health` to report `ok`, and send a request using the
+nodes' served model name (`--served-model-name`, or the model directory name if
+omitted):
 
 ```bash
-pypto-serving-router --replicas examples/pd.json --host 0.0.0.0 --port 8110
+pypto-serving-router --replicas "$PD_CONFIG" --host 0.0.0.0 --port 8110
 curl http://127.0.0.1:8110/health
 curl -N http://127.0.0.1:8110/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"dsv4","messages":[{"role":"user","content":"Tell me about the Forbidden City."}],"temperature":0,"max_tokens":128,"stream":true}'
+  -d '{"model":"SERVED_MODEL_NAME","messages":[{"role":"user","content":"Tell me about the Forbidden City."}],"temperature":0,"max_tokens":128,"stream":true}'
 ```
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
@@ -183,33 +194,6 @@ bounded admission queue before either node is bound. The Prefill HTTP task
 returns its slot when it ends. Decode retains its own slot through generation,
 and the nodes still require native completion before releasing memory.
 Omit this setting to use only the existing per-node `pd.capacity` limit.
-
-For V4.1 A3, Prefill replays the last 128 tokens of a nonempty prefix
-hit to rebuild private sliding-window state. Hits and nonterminal chunks
-end at 256-token C2A page boundaries. With an 8192-token budget, a hot
-nonterminal first chunk processes 8064 rows, including the replay. This
-is an approximate recovery of multi-layer state. It can change logits
-relative to a cold prompt. Only the compressed history and index pages
-are shared between requests. The Decode placement option
-`pd.decode_prefix_balance` lets Decode trade at most one chunk of prefix
-reuse for a less loaded partition at admission. It defaults to `false`.
-
-Either A3 node can use its own [DDR history pool](kv-cache-offload.md)
-with prefix caching. With DDR enabled, Decode reserves the full prompt and
-immediately starts loading missing prefix pages. Prefill can write the
-disjoint suffix and final private state while the LOAD runs. Decode waits
-for both completions before it adopts the request. With
-`pd.decode_prefix_balance`, equal prefix and load scores favor the group
-that needs fewer bytes restored from DDR. For equal restore sizes, Decode
-prefers the group that can reuse more in-flight LOAD bytes.
-
-To use the V4.1 A3 W8A8 fused target MoE, set
-`PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)
-and the dedicated Decode service. The default is `0`. The enabled graph
-uses NZ routed weights and supports at most 64 owned rows per rank.
-The DSpark drafter retains its own ND expert weights. Prefill and mixed
-workers ignore this switch. Check the Decode startup log for
-`fused_moe=True packed_routed_weights=True` before benchmarking.
 
 `pd.reservation_retry_position` sets the initial position in the Router's
 Decode reservation wait queue and defaults to 5. Each temporary Decode

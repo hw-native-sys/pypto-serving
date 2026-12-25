@@ -7,13 +7,17 @@ This page documents Prefill/Decode disaggregated deployment for DeepSeek V4.1 Fl
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
 Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Each
 16-device PD node uses EP16 — symmetrically with TP4/DP4 on both nodes (shown
-below), or asymmetrically with TP4/DP4 Prefill and TP1/DP16 Decode — in
+below), or asymmetrically with TP4/DP4 Prefill and `--tp 1 --dp 16` Decode — in
 target-only mode or with DSpark K5
 (`--speculative-config '{"method":"dspark","num_speculative_tokens":5}'`).
-Configure Mooncake and RoCE on both hosts
-as described in [Requirements](../../user-guide/pd-disaggregation.md#requirements), using a shared PD configuration with one Prefill replica and
-one Decode replica. On each host, set `PD_ROLE` to its configured role and
-`PD_PORT` to the matching port.
+Configure [Mooncake](../../user-guide/pd-disaggregation.md#mooncake-on-a3)
+(`"provider": "mooncake"`, default) or
+[native HCCS](../../user-guide/pd-disaggregation.md#native-hccs-on-a3)
+(`"provider": "hccs"`, native Fabric V2) on both hosts using a shared PD
+configuration with one Prefill replica and one Decode replica; Mooncake
+installation and RoCE setup are only required for the `mooncake` provider. On
+each host, set `PD_ROLE` to its configured role and `PD_PORT` to the matching
+port.
 
 ```bash
 task-submit --device auto --device-num 16 --run \
@@ -31,14 +35,46 @@ Start the Router with the same PD configuration.
 
 Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
 and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
-C1A at 256-token alignment. On the final chunk, P also hands off the rolling
-window, recurrent state (`STATE_CAPACITY=8`), and first token directly from
-`exportable=True` native caches over Mooncake RDMA. Greedy and stochastic
-(`temperature`, `top_p`; default `temperature: 1.0`, `top_p: 1.0`; `top_k` is
-rejected) requests read device `sampled_ids` directly; host-only controls such
-as grammar constraints and stop-token masks fall back to host logits. D rebuilds the request's Engram history and continues
-decoding with 2-slot ping-pong pipelining. Use `--no-async-scheduling` on both
-nodes for a synchronous run.
+C1A at 256-token alignment. On the final chunk, P hands off the rolling window,
+recurrent state (`STATE_CAPACITY=8`), and private `draft_kv` (for DSpark K5)
+over the native data plane; both providers share the same native cache layout.
+The first token is carried in the control-plane handoff metadata
+(`Plan.first_token`). Greedy and stochastic (`temperature`, `top_p`; default
+`temperature: 1.0`, `top_p: 1.0`; `top_k` is rejected) requests read device
+`sampled_ids` directly; host-only controls such as grammar constraints and
+stop-token masks fall back to host logits. D rebuilds the request's Engram
+history and continues decoding. Two-slot ping-pong async Decode pipelining is
+used for target-only Decode and for DSpark K5 with TP1 and device-resident
+Engram; symmetric TP4/DP4 Decode falls back to synchronous Decode when K5 is
+enabled, even if `--async-scheduling` is passed. Use `--no-async-scheduling` on
+both nodes for a synchronous run.
+
+For V4.1 A3, Prefill replays the last 128 tokens of a nonempty prefix
+hit to rebuild private sliding-window state. Hits and nonterminal chunks
+end at 256-token C2A page boundaries. With an 8192-token budget, a hot
+nonterminal first chunk processes 8064 rows, including the replay. This
+is an approximate recovery of multi-layer state. It can change logits
+relative to a cold prompt. Only the compressed history and index pages
+are shared between requests. The Decode placement option
+`pd.decode_prefix_balance` lets Decode trade at most one chunk of prefix
+reuse for a less loaded partition at admission. It defaults to `false`.
+
+Either A3 node can use its own [DDR history pool](../../user-guide/kv-cache-offload.md)
+with prefix caching. With DDR enabled, Decode reserves the full prompt and
+immediately starts loading missing prefix pages. Prefill can write the
+disjoint suffix and final private state while the LOAD runs. Decode waits
+for both completions before it adopts the request. With
+`pd.decode_prefix_balance`, equal prefix and load scores favor the group
+that needs fewer bytes restored from DDR. For equal restore sizes, Decode
+prefers the group that can reuse more in-flight LOAD bytes.
+
+To use the V4.1 A3 W8A8 fused target MoE, set
+`PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)
+and the dedicated Decode service. The default is `0`. The enabled graph
+uses NZ routed weights and supports at most 64 owned rows per rank.
+The DSpark drafter retains its own ND expert weights. Prefill and mixed
+workers ignore this switch. Check the Decode startup log for
+`fused_moe=True packed_routed_weights=True` before benchmarking.
 
 ## DeepSeek V4.1 Flash on Ascend A5
 
@@ -65,10 +101,12 @@ The compute rank must also allocate and release its own exportable Fabric V2
 cache. [Simpler #3104](https://github.com/hw-native-sys/simpler/issues/3104)
 tracks the A5 VMM allocation lifecycle.
 
-The stock A5 CI pins lack these hooks. The example overlay expects the
-Simpler chip service code from #3231 and a compatible PyPTO revision that
-still needs the service factory argument. It patches a private SDK copy
-and stops if the source layout differs.
+The stock A5 CI pins lack these hooks and are not directly compatible with
+`examples/a5_pd/prepare_sdk_overlay.py`. The overlay expects Simpler's chip
+service code from [Simpler #3231](https://github.com/hw-native-sys/simpler/pull/3231)
+paired with a compatible PyPTO revision whose `distributed_runner.py` matches
+its patch points; it patches a private SDK copy and stops immediately if the
+source layout differs.
 
 ```bash
 export PYPTO_A5_PD_FABRIC_BUILD="$PWD/build/a5-fabric"
@@ -93,7 +131,7 @@ each port equal to the `--port` its node is started with.
 }
 ```
 
-Without `pd.provider`, the configuration defaults to Mooncake and V4.1 PD
+Without `pd.provider`, the configuration defaults to Mooncake and V4.1 A5 PD
 refuses to start.
 
 Start Prefill with four assigned devices.
@@ -117,7 +155,10 @@ replace `--no-enable-prefix-caching` with `--enable-prefix-caching` and set a
 positive `--kv-offload-bytes` budget. To extend either node's cache to SSD, follow
 the [cache offload guide](../../user-guide/kv-cache-offload.md#local-ssd-tier-for-a5-v41).
 
-For DSpark K3, add `--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
-to both model commands. Prefill sends the private draft window in the final
-transfer. Decode initializes its local draft state after the received cache is
-confirmed, then continues with its regular proposal and verification steps.
+For DSpark speculative decoding, add
+`--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
+to both model commands. A5 supports draft widths from K1 through K7 (`1` to `7`);
+P and D must use the same speculative configuration. Prefill sends the private
+draft window in the final transfer. Decode initializes its local draft state
+after the received cache is confirmed, then continues with its regular proposal
+and verification steps.
