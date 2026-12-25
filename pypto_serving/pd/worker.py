@@ -435,7 +435,10 @@ class Services:
         self.extension.transfer.gate.leave(error)
 
     def is_host_only_command(self, operation):
-        # Allocate in Worker order with lease release, without draining old output.
+        # Allocate/commit in Worker order with lease release, without draining old output.
+        checker = getattr(self.extension, "is_host_only_command", None)
+        if callable(checker):
+            return bool(checker(operation))
         return operation == "reserve_state" and not getattr(self.extension, "reserve_state_requires_drain", False)
 
     def set_profile_active(self, active):

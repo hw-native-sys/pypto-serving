@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -127,6 +128,30 @@ def _positive(value, name):
     return value
 
 
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_F_SEAL_WRITE = getattr(fcntl, "F_SEAL_WRITE", 0x0008)
+
+
+def _is_staged_memfd_symlink(candidate: Path) -> bool:
+    """Allow task-submit device-stage symlinks pointing to write-sealed memfd buffers."""
+    if os.environ.get("TASK_STAGE_ROLE") != "device" or not candidate.is_symlink():
+        return False
+    try:
+        link_target = os.readlink(candidate)
+        if not link_target.startswith("/proc/"):
+            return False
+        if not os.readlink(link_target).startswith("/memfd:"):
+            return False
+        fd = os.open(candidate, os.O_RDONLY)
+        try:
+            seals = fcntl.fcntl(fd, _F_GET_SEALS)
+            return bool(seals & _F_SEAL_WRITE)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def _validate_shard_paths(model_dir, weight_map):
     filenames = {}
     shared_root = os.environ.get("PYPTO_V41_SHARED_SHARD_DIR")
@@ -141,7 +166,10 @@ def _validate_shard_paths(model_dir, weight_map):
         relative = Path(filename)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("checkpoint shard path must stay inside model directory")
-        path = (model_dir / relative).resolve()
+        candidate = model_dir / relative
+        if _is_staged_memfd_symlink(candidate):
+            continue
+        path = candidate.resolve()
         if not path.is_relative_to(model_dir) and (shared_root is None or not path.is_relative_to(shared_root)):
             raise ValueError("checkpoint shard path must stay inside model or shared shard directory")
 

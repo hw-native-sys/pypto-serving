@@ -63,6 +63,7 @@ class Config:
     request_timeout: float = 3600.0
     prefill_waiting_window: int = 5
     reservation_retry_position: int = 5
+    decode_concurrency: int | None = None
     run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
     log_enabled: bool = True
     log_root: str = "serving_log/pd_disag"
@@ -98,6 +99,9 @@ class Config:
             raise ValueError("prefill_waiting_window must be a positive integer")
         if type(self.reservation_retry_position) is not int or self.reservation_retry_position < 1:
             raise ValueError("reservation_retry_position must be a positive integer")
+        if self.decode_concurrency is not None and (
+                type(self.decode_concurrency) is not int or self.decode_concurrency < 1):
+            raise ValueError("decode_concurrency must be a positive integer")
         if not 0 < self.handoff_timeout <= self.request_timeout < float("inf"):
             raise ValueError("timeouts must be finite and request >= handoff > 0")
         if not self.run_id or Path(self.run_id).name != self.run_id or self.run_id in (".", ".."):
@@ -118,7 +122,7 @@ class Config:
         if not isinstance(runtime, dict) or set(runtime) - {
                 "provider", "policy", "capacity", "handoff_timeout", "request_timeout", "run_id",
                 "prefill_waiting_window", "prefill_inflight_limit", "reservation_retry_position",
-                "decode_prefix_balance"}:
+                "decode_prefix_balance", "decode_concurrency"}:
             raise ValueError("invalid PD options")
         if not isinstance(logs, dict):
             raise ValueError("invalid observability options")

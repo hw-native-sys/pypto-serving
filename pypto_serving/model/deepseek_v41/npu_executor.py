@@ -254,7 +254,13 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
                 if extension is None:
                     self._cache_offload = self.cache_offload_factory(runner=runner)
                 else:
-                    self._cache_offload = self.cache_offload_factory(runner=runner, fabric_owners=extension.transfer.owners)
+                    owners = extension.transfer.owners
+                    fabric_owners = (
+                        ()
+                        if owners and all(getattr(o, "native_export", False) is True for o in owners)
+                        else owners
+                    )
+                    self._cache_offload = self.cache_offload_factory(runner=runner, fabric_owners=fabric_owners)
                     extension.cache_offload = self._cache_offload
         except Exception:
             if not runner.closed:
@@ -292,6 +298,24 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
     def supports_async_prefill_reclaim(self) -> bool:
         return bool(self.runners) and all(
             runner.supports_async_prefill_reclaim for runner in self.runners.values()
+        )
+
+    @property
+    def supports_async_terminal_prefill(self) -> bool:
+        return bool(self.runners) and all(
+            getattr(runner, "supports_async_terminal_prefill", False)
+            for runner in self.runners.values()
+        )
+
+    @property
+    def supports_deferred_prefill_finalize(self) -> bool:
+        if not self.runners:
+            return False
+        if self._pd_extensions:
+            return True
+        return all(
+            getattr(runner, "supports_deferred_prefill_finalize", False)
+            for runner in self.runners.values()
         )
 
     def prepare_prefill(self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0):
@@ -387,9 +411,20 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             return None
         return min(runner.runtime.max_batch_size for runner in self.runners.values())
 
+    def cache_group_sizes(self, model_id: str) -> dict[str, int]:
+        runner = self.runners.get(model_id)
+        if runner is None or runner.resources is None or getattr(runner.resources, "cache", None) is None:
+            return {}
+        return dict(runner.resources.cache.plan.group_blocks)
+
     @property
     def max_prefill_requests_per_partition(self) -> int:
-        return 16
+        caps = [
+            runner.bindings.segment_topology.decode_batch
+            for runner in self.runners.values()
+            if getattr(getattr(runner, "bindings", None), "segment_topology", None) is not None
+        ]
+        return min(caps) if caps else 16
 
     @staticmethod
     def _runner_per_partition_tokens(runner) -> int:
@@ -430,11 +465,17 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         request_ids,
         sampled_token_ids,
         sampling_params=None,
+        *,
+        defer_device_copy: bool = False,
     ) -> None:
         model_id = model.config.model_id
         extension = self._pd_extensions.get(model_id)
         if extension is not None:
             extension.prefill_complete(request_ids)
+        elif defer_device_copy:
+            self.runners[model_id].finalize_prefill(
+                request_ids, sampled_token_ids, sampling_params, defer_device_copy=True,
+            )
         else:
             self.runners[model_id].finalize_prefill(request_ids, sampled_token_ids, sampling_params)
 

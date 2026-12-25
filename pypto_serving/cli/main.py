@@ -549,6 +549,7 @@ def run_serve(
         port=port,
         log_level="info",
         log_config=log_config,
+        timeout_keep_alive=120,
         timeout_graceful_shutdown=max(1, round(graceful_shutdown_timeout_seconds())),
     )
 

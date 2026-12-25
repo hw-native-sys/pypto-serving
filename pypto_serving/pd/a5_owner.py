@@ -17,7 +17,14 @@ from threading import Event, Thread
 
 from pypto_serving.tools.observe import record
 
-from .a5_fabric import FabricChannel, FabricDataProcess, FabricOwner, acl_function, check_acl
+from .a5_fabric import (
+    FabricChannel,
+    FabricDataProcess,
+    FabricOwner,
+    acl_function,
+    check_acl,
+    pack_native_fabric_descriptor,
+)
 from .transfer import Region, TransferError
 
 logger = logging.getLogger(__name__)
@@ -83,18 +90,34 @@ class ChipService:
 class A5Owner:
     """Coordinate one compute allocation owner and its optional Prefill data process."""
 
-    def __init__(self, settings, rank, device):
+    def __init__(self, settings, rank, device, *, native_export: bool = False):
         self.settings, self.rank = settings, rank
-        parent, self.child = Pipe()
-        self.channel = FabricChannel(parent, settings.handoff_timeout, "Fabric allocation service")
-        self.factory = partial(ChipService, channel=self.child, parent=parent, device=device)
-        self.factory.allocates_exportable = True
+        self.native_export = bool(native_export)
         self.retained = {}
+        self.exports = {}
         self.local_regions = []
         self.started = False
         self.data = None
+        if self.native_export:
+            self.child = None
+            self.channel = None
+            self.factory = None
+        else:
+            parent, self.child = Pipe()
+            self.channel = FabricChannel(parent, settings.handoff_timeout, "Fabric allocation service")
+            self.factory = partial(ChipService, channel=self.child, parent=parent, device=device)
+            self.factory.allocates_exportable = True
 
     def start(self, device):
+        if self.native_export:
+            self.started = True
+            if self.settings.role == "prefill":
+                self.data = FabricDataProcess(self.rank, device, self.settings.handoff_timeout)
+                if not 0 < self.data.pid < 1 << 31:
+                    raise RuntimeError("Fabric data process identity is invalid")
+                record(logger, "transfer.fabric.ready", rank=self.rank, device=device,
+                       allocation_pid=os.getpid(), executor_pid=self.data.process.pid)
+            return
         self.child.close()
         self.started = True
         owner_pid = self.channel.call("probe")
@@ -110,7 +133,8 @@ class A5Owner:
     def call(self, operation, **payload):
         if operation == "prepare":
             if self.data is not None:
-                self.authorize((self.data.pid,))
+                if not self.native_export:
+                    self.authorize((self.data.pid,))
                 self.data.channel.call("prepare", regions=tuple(self.local_regions))
             return None
         if operation == "install":
@@ -118,7 +142,9 @@ class A5Owner:
             if self.data is not None:
                 self.data.channel.call("install", regions=regions)
             else:
-                self.authorize(source_data_pids(regions))
+                pids = source_data_pids(regions)
+                if not self.native_export:
+                    self.authorize(pids)
             return None
         if operation == "write":
             observation = payload["observation"]
@@ -133,19 +159,53 @@ class A5Owner:
         raise ValueError(f"unsupported A5 rank operation {operation!r}")
 
     def authorize(self, pids):
+        if self.native_export:
+            if not pids or any(type(pid) is not int or not 0 < pid < 1 << 31 for pid in pids):
+                raise ValueError("invalid Fabric data process identity")
+            return
         self.channel.call("authorize", pids=pids)
 
     def describe(self, tensor):
+        if self.native_export:
+            address = tensor.data_ptr - tensor.byte_offset
+            entry = self.exports.get(address)
+            if entry is None:
+                raise KeyError("tensor backing has not been exported via A5Owner.register")
+            _, _, descriptor = entry
+            return dict(fabric=descriptor, offset=tensor.byte_offset)
         return self.channel.call("register", base=tensor.data_ptr - tensor.byte_offset,
                                  capacity=int(tensor.buffer.nbytes), offset=tensor.byte_offset, extent=tensor.nbytes)
 
     def register(self, runtime, tensor, name):
         address = tensor.data_ptr - tensor.byte_offset
-        if address not in self.retained:
-            worker = runtime._w
-            token, _ = worker.retain_service_buffer(tensor.buffer)
-            self.retained[address] = (worker, token)
-        handle = self.describe(tensor)
+        if self.native_export:
+            entry = self.exports.get(address)
+            if entry is None:
+                try:
+                    exported = runtime.export_buffer(tensor, worker_id=self.rank)
+                except Exception as exc:
+                    leaked = getattr(exc, "exported", None)
+                    if leaked is not None:
+                        try:
+                            runtime.release_export(leaked)
+                        except Exception:
+                            pass
+                    raise
+                try:
+                    descriptor = pack_native_fabric_descriptor(exported)
+                except Exception:
+                    runtime.release_export(exported)
+                    raise
+                entry = (runtime, exported, descriptor)
+                self.exports[address] = entry
+            _, _, descriptor = entry
+            handle = dict(fabric=descriptor, offset=tensor.byte_offset)
+        else:
+            if address not in self.retained:
+                worker = runtime._w
+                token, _ = worker.retain_service_buffer(tensor.buffer)
+                self.retained[address] = (worker, token)
+            handle = self.describe(tensor)
         region = Region(self.settings.boot, self.rank, name, tensor.nbytes, handle)
         if self.data is not None:
             # The peer needs the caller PID for its write grant. Source descriptors
@@ -155,6 +215,13 @@ class A5Owner:
         return region
 
     def release(self):
+        if self.native_export:
+            if self.data is not None and not self.data.stop_acknowledged:
+                self.data.channel.call("release")
+            for address, (runtime, exported, _) in tuple(self.exports.items()):
+                runtime.release_export(exported)
+                del self.exports[address]
+            return
         if self.channel.connection.closed:
             return
         if self.data is not None and not self.data.stop_acknowledged:
@@ -166,6 +233,13 @@ class A5Owner:
             del self.retained[address]
 
     def close(self, *, startup_failed=False):
+        if self.native_export:
+            if self.exports:
+                raise TransferError("A5 allocation owner still holds cache references", uncertain=True)
+            if self.data is not None:
+                self.data.close(startup_failed=startup_failed)
+                self.data = None
+            return
         if self.channel.connection.closed:
             return
         if self.retained or self.channel.uncertain:

@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import functools
+import gc
 import logging
+import os
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -101,6 +105,150 @@ LOOP_DRAIN_GRACE_SECONDS = 5.0
 _TOKENIZE_POOL_MAX_WORKERS = 4
 _TOKENIZE_EXECUTOR: ThreadPoolExecutor | None = None
 _TOKENIZE_EXECUTOR_LOCK = threading.Lock()
+_PARALLEL_ENCODE_MIN_CHARS = 16384
+_UNSET = object()
+
+
+def _build_parallel_encode_plan(tokenizer):
+    """Build a self-verified, bit-exact special-token split plan for fast Rust tokenizers.
+
+    Fast HuggingFace tokenizers (Rust ``tokenizers``) execute single-string ``encode`` on
+    one thread, which takes 150-1300 ms on 80K-500K multi-turn prompts. Splitting a
+    rendered prompt on verified special-token boundaries and calling ``encode_batch``
+    leverages Rayon multi-threading (10-15x faster) while guaranteeing bit-exact token IDs.
+    Supports both raw HuggingFace fast tokenizers and ``TransformersTokenizerAdapter``.
+    """
+    inner = tokenizer
+    if not getattr(inner, "is_fast", False):
+        wrapped = getattr(tokenizer, "tokenizer", None)
+        if wrapped is not None and getattr(wrapped, "is_fast", False):
+            inner = wrapped
+        else:
+            return None
+    backend = getattr(inner, "_tokenizer", None)
+    if (
+        backend is None
+        or not hasattr(backend, "encode_batch")
+        or not hasattr(backend, "get_added_tokens_decoder")
+    ):
+        return None
+    try:
+        probe_a_def = list(tokenizer.encode("alpha"))
+        probe_a_raw = list(inner.encode("alpha", add_special_tokens=False))
+        if not probe_a_raw:
+            return None
+        prefix_len = None
+        for idx in range(len(probe_a_def) - len(probe_a_raw) + 1):
+            if probe_a_def[idx:idx + len(probe_a_raw)] == probe_a_raw:
+                prefix_len = idx
+                break
+        if prefix_len is None:
+            return None
+        prefix = tuple(probe_a_def[:prefix_len])
+        suffix = tuple(probe_a_def[prefix_len + len(probe_a_raw):])
+        probe_b_raw = list(inner.encode(" beta", add_special_tokens=False))
+        if list(tokenizer.encode(" beta")) != [*prefix, *probe_b_raw, *suffix]:
+            return None
+        if prefix:
+            # Reject tokenizers with conditional BOS deduplication so prepending ``prefix``
+            # can never duplicate a leading BOS token in rendered chat prompts.
+            bos_str = getattr(inner, "bos_token", None)
+            if isinstance(bos_str, str) and bos_str:
+                bos_tid = inner.convert_tokens_to_ids(bos_str)
+                if (
+                    isinstance(bos_tid, int)
+                    and bos_tid >= 0
+                    and list(tokenizer.encode(f"{bos_str}alpha")) != [*prefix, bos_tid, *probe_a_raw, *suffix]
+                ):
+                    return None
+        added = backend.get_added_tokens_decoder()
+        verified: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for token_str in getattr(inner, "all_special_tokens", ()):
+            if not isinstance(token_str, str) or not token_str or token_str in seen:
+                continue
+            tid = inner.convert_tokens_to_ids(token_str)
+            if not isinstance(tid, int) or tid < 0:
+                continue
+            added_tok = added.get(tid)
+            if (
+                added_tok is None
+                or not added_tok.special
+                or added_tok.lstrip
+                or added_tok.rstrip
+                or added_tok.single_word
+                or added_tok.normalized
+            ):
+                continue
+            sample = f"alpha{token_str}beta{token_str} gamma"
+            expected = (
+                list(inner.encode("alpha", add_special_tokens=False))
+                + [tid]
+                + list(inner.encode("beta", add_special_tokens=False))
+                + [tid]
+                + list(inner.encode(" gamma", add_special_tokens=False))
+            )
+            if list(inner.encode(sample, add_special_tokens=False)) != expected:
+                continue
+            if list(tokenizer.encode(f"{token_str}alpha")) != [*prefix, tid, *probe_a_raw, *suffix]:
+                continue
+            seen.add(token_str)
+            verified.append((token_str, tid))
+    except Exception:
+        return None
+    if not verified:
+        return None
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
+    verified.sort(key=lambda item: len(item[0]), reverse=True)
+    pattern = re.compile("(" + "|".join(re.escape(tok_s) for tok_s, _ in verified) + ")")
+    return (backend, pattern, dict(verified), prefix, suffix)
+
+
+def _encode_prompt_with_plan(tokenizer, prompt: str, plan) -> list[int]:
+    """Encode ``prompt`` via parallel ``encode_batch`` when beneficial, else fallback."""
+    if plan is None or len(prompt) < _PARALLEL_ENCODE_MIN_CHARS:
+        return list(tokenizer.encode(prompt))
+    backend, pattern, special_map, prefix, suffix = plan
+    parts = [part for part in pattern.split(prompt) if part]
+    text_parts = [part for part in parts if part not in special_map]
+    if len(text_parts) < 2:
+        return list(tokenizer.encode(prompt))
+    encodings = backend.encode_batch(text_parts, add_special_tokens=False)
+    enc_iter = iter(encodings)
+    out: list[int] = list(prefix)
+    for part in parts:
+        sid = special_map.get(part)
+        if sid is not None:
+            out.append(sid)
+        else:
+            out.extend(next(enc_iter).ids)
+    if suffix:
+        out.extend(suffix)
+    return out
+_LIBC_MALLOC_TRIM = None
+_LIBC_MALLOC_TRIM_PROBED = False
+
+
+def _trim_glibc_heap() -> bool:
+    """Release free glibc multi-thread arena pages back to the OS on Linux."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED
+    if not _LIBC_MALLOC_TRIM_PROBED:
+        _LIBC_MALLOC_TRIM_PROBED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            trim_fn = getattr(libc, "malloc_trim", None)
+            if trim_fn is not None:
+                trim_fn.argtypes = [ctypes.c_size_t]
+                trim_fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = trim_fn
+        except OSError:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_LIBC_MALLOC_TRIM(0))
+    except Exception:
+        return False
 
 
 def _get_tokenize_executor() -> ThreadPoolExecutor:
@@ -201,8 +349,8 @@ class EngineConfig:
         max_num_batched_tokens_per_partition = runtime.max_num_batched_tokens_per_partition
         max_prefill_tokens_per_request = runtime.max_prefill_tokens_per_request
         if is_deepseek_v41:
-            # Matches deepseek_v41 (4096) / deepseek_v41_a3 w8a8 (8192) without importing torch.
-            v41_capacity = 8192 if self.executor_cls == "PyptoDeepSeekV41A3Executor" else 4096
+            # Matches deepseek_v41 (8192) / deepseek_v41_a3 w8a8 (8192) without importing torch.
+            v41_capacity = 8192
             partitions = (
                 runtime.kv_cache_groups[0].num_partitions
                 if runtime.kv_cache_groups else 1
@@ -438,6 +586,8 @@ class ReplicaEngineCore:
         self._detok_task: asyncio.Task | None = None
         self._detok_registered_req_ids: set[str] = set()
         self._detok_pending_releases: list[str] = []
+        self._completed_since_heap_trim = 0
+        self._last_heap_trim_monotonic = time.monotonic()
         self._detok_pending_batches: int = 0
         # In-process fallback / sync / PD detokenizer sharing the exact same
         # DetokenizerEngine implementation as the child process.
@@ -771,6 +921,7 @@ class ReplicaEngineCore:
         *,
         on_queued: Callable[[], None] | None = None,
         prompt_token_ids: Sequence[int] | None = None,
+        group_block_hashes: dict[str, list[bytes]] | None = None,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
@@ -800,6 +951,7 @@ class ReplicaEngineCore:
                 top_k=config.top_k,
                 seed=config.seed,
                 constraint_spec=constraint_spec,
+                group_block_hashes=group_block_hashes if group_block_hashes is not None else {},
             )
 
             if request_id in self._request_contexts:
@@ -829,6 +981,10 @@ class ReplicaEngineCore:
                 cat="serving",
                 args={"request_id": request_id, "prompt_tokens": len(prompt_token_ids)},
             )
+        # Drop large prompt string and caller token-list reference before waiting on decode.
+        prompt = ""
+        prompt_token_ids = None
+        group_block_hashes = None
 
         async with contextlib.aclosing(self._iterate_request_output(ctx)) as outputs:
             async for output in outputs:
@@ -837,7 +993,7 @@ class ReplicaEngineCore:
     async def _iterate_request_output(self, ctx):
         request = ctx.request
         request_id = request.request_id
-        prompt_token_ids = request.prompt_token_ids
+        prompt_len = request.num_prompt_tokens
         finished_normally = False
         try:
             while True:
@@ -860,11 +1016,12 @@ class ReplicaEngineCore:
                         ) from exc
                     finished_normally = True
                     self._request_contexts.pop(request_id, None)
+                    self._completed_since_heap_trim = getattr(self, "_completed_since_heap_trim", 0) + 1
                     e2e = time.time() - request.arrival_time
                     n_out = len(request.output_token_ids)
                     logger.info(
                         "request %s finished: prompt=%d out=%d reason=%s e2e=%.2fs (%.1f tok/s)",
-                        request_id, len(prompt_token_ids), n_out, output.finish_reason,
+                        request_id, prompt_len, n_out, output.finish_reason,
                         e2e, (n_out / e2e) if e2e > 0 else 0.0,
                     )
                     yield output
@@ -1035,6 +1192,7 @@ class ReplicaEngineCore:
                     dispatched = self._try_dispatch_step()
 
                 self._flush_deferred_publish()
+                self._maybe_trim_host_heap(idle=False)
 
                 if self._batch_queue:
                     # Block on the oldest in-flight step when the queue is full, or
@@ -1056,11 +1214,33 @@ class ReplicaEngineCore:
                     # Nothing in flight and nothing to dispatch: flush any pending
                     # frees (e.g. a just-aborted request) and idle briefly.
                     await self._flush_pending_frees()
+                    self._maybe_trim_host_heap(idle=True)
                     await asyncio.sleep(self.config.engine_loop_interval)
         finally:
             self._flush_deferred_publish()
 
         logger.info("Engine loop stopped")
+
+    def _maybe_trim_host_heap(self, *, idle: bool) -> bool:
+        """Periodically return freed multi-thread glibc arena pages to the OS."""
+        completed = getattr(self, "_completed_since_heap_trim", 0)
+        if completed <= 0:
+            return False
+        now = time.monotonic()
+        last = getattr(self, "_last_heap_trim_monotonic", 0.0)
+        elapsed = now - last
+        if idle:
+            if completed < 4 or elapsed < 10.0:
+                return False
+            gc.collect()
+        else:
+            if completed < 32 or elapsed < 60.0:
+                return False
+            gc.collect(1)
+        _trim_glibc_heap()
+        self._completed_since_heap_trim = 0
+        self._last_heap_trim_monotonic = now
+        return True
 
     def _try_dispatch_step(self) -> bool:
         """Schedule one step and dispatch it to the worker without blocking.
@@ -1268,19 +1448,20 @@ class ReplicaEngineCore:
         delta_groups: dict[str, list[int]] = {}
         for name, block_ids in block_ids_by_group.items():
             prev = req_cache.get(name)
-            if (
+            if prev is not None and block_ids is prev:
+                delta_groups[name] = []
+            elif (
                 prev is not None
                 and len(block_ids) >= len(prev)
                 and block_ids[:len(prev)] == prev
             ):
                 delta = list(block_ids[len(prev):])
                 delta_groups[name] = delta
-                if delta:
-                    prev.extend(delta)
+                req_cache[name] = block_ids
             else:
                 copied = list(block_ids)
                 full_groups[name] = copied
-                req_cache[name] = list(copied)
+                req_cache[name] = block_ids if type(block_ids) is list else copied
         return full_groups, delta_groups
 
     def _build_step_command(
@@ -2313,6 +2494,23 @@ class AsyncLLMEngine:
     def kv_cache_manager(self) -> KvCacheManager:
         return self.single_core().kv_cache_manager
 
+    def _tokenize_prompt_with_hashes(self, prompt: str) -> tuple[list[int], dict[str, list[bytes]] | None]:
+        token_ids = self._tokenize_prompt(prompt)
+        group_hashes = None
+        cores = getattr(self, "_cores", None)
+        if cores:
+            core0 = cores[0]
+            sched = getattr(core0, "scheduler", None)
+            kv_mgr = getattr(core0, "kv_cache_manager", None)
+            if (
+                sched is not None
+                and kv_mgr is not None
+                and sched.config.enable_prefix_cache
+                and kv_mgr.has_groups
+            ):
+                group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+        return token_ids, group_hashes
+
     async def add_request(
         self,
         request_id: str,
@@ -2323,6 +2521,7 @@ class AsyncLLMEngine:
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
+        group_block_hashes: dict[str, list[bytes]] | None = None
         if len(prompt) >= 4096:
             pending = getattr(self, "_pending_tokenization", None)
             aborted_set = getattr(self, "_aborted_during_tokenization", None)
@@ -2330,7 +2529,9 @@ class AsyncLLMEngine:
                 pending.add(request_id)
             aborted = False
             try:
-                prompt_token_ids = await run_in_tokenize_pool(self._tokenize_prompt, prompt)
+                prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
+                    self._tokenize_prompt_with_hashes, prompt,
+                )
             finally:
                 if pending is not None:
                     pending.discard(request_id)
@@ -2368,6 +2569,8 @@ class AsyncLLMEngine:
         try:
             core = self._cores[replica_idx]
             request_options = {}
+            if group_block_hashes is not None:
+                request_options["group_block_hashes"] = group_block_hashes
             if output_parser_spec is not None:
                 request_options["output_parser_spec"] = output_parser_spec
             if constraint_spec is not None:
@@ -2380,6 +2583,9 @@ class AsyncLLMEngine:
                 prompt_token_ids=prompt_token_ids,
                 **request_options,
             )
+            prompt = ""
+            prompt_token_ids = None
+            group_block_hashes = None
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
                     if not self._core_records_metrics[replica_idx]:
@@ -2441,7 +2647,11 @@ class AsyncLLMEngine:
         return self._cores[0]
 
     def _tokenize_prompt(self, prompt: str) -> Sequence[int] | None:
-        prompt_token_ids = self.tokenizer.encode(prompt)
+        plan = getattr(self, "_parallel_encode_plan", _UNSET)
+        if plan is _UNSET:
+            plan = _build_parallel_encode_plan(self.tokenizer)
+            self._parallel_encode_plan = plan
+        prompt_token_ids = _encode_prompt_with_plan(self.tokenizer, prompt, plan)
         if not prompt_token_ids and self.tokenizer.bos_token_id is not None:
             prompt_token_ids = [self.tokenizer.bos_token_id]
         if not prompt_token_ids:

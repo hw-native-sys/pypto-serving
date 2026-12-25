@@ -11,11 +11,14 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -67,7 +70,7 @@ from .topology import (
 )
 
 
-_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 8, 16)
+_DSPARK_DECODE_REQUEST_BUCKETS = (1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64)
 
 
 def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MAX_BATCH_PER_DP) -> int:
@@ -85,6 +88,213 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
     return max_slots
 
 
+def _normalize_v41_calendar_pgo_env(raw: str) -> str | None:
+    """Normalize env string to upstream simpler CalendarPgoMode or None (off)."""
+    val = raw.strip().lower()
+    if not val or val in ("off", "0_off", "none"):
+        return None
+    if val in ("static", "3", "disabled", "2"):
+        # Upstream simpler#3737 uses CalendarPgoMode::Disabled ("disabled")
+        # for static outer + graph plan caching with zero PGO training.
+        return "disabled"
+    if val in ("default", "0"):
+        return "default"
+    if val in ("graph_only", "1"):
+        return "graph_only"
+    return val
+
+
+def _v41_calendar_pgo_mode(role: str) -> str | None:
+    """Return configured A5 HBG calendar_pgo_mode for 'prefill' or 'decode'.
+
+    Defaults to static outer + graph plan caching (CalendarPgoMode::Disabled,
+    wire value ``"disabled"``) for both roles. If prefill shape bucketing is
+    explicitly turned off without overriding ``PYPTO_V41_PREFILL_CALENDAR_PGO_MODE``,
+    prefill falls back to ``None`` (``disable_pgo=True``) to avoid dynamic-shape
+    cache miss overhead.
+    """
+    if role == "prefill":
+        raw = os.environ.get("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "")
+        if raw.strip():
+            return _normalize_v41_calendar_pgo_env(raw)
+        bkt = os.environ.get("PYPTO_V41_PREFILL_SHAPE_BUCKETING", "").strip().lower()
+        if bkt in ("0", "false", "no", "off"):
+            return None
+        return "disabled"
+    if role == "decode":
+        raw = os.environ.get("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "")
+        if raw.strip():
+            return _normalize_v41_calendar_pgo_env(raw)
+        legacy = os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO", "").strip()
+        if legacy == "1":
+            return "default"
+        if legacy == "0":
+            return None
+        return "disabled"
+    return None
+
+
+def _is_calendar_pgo_active(mode: str | None) -> bool:
+    return mode is not None and mode not in ("", "off", "0_off", "none")
+
+
+def _with_calendar_pgo_mode(run_config, role: str):
+    mode = _v41_calendar_pgo_mode(role)
+    if mode is None or run_config is None:
+        return run_config
+    if not hasattr(run_config, "calendar_pgo_mode"):
+        return run_config
+    return replace(run_config, calendar_pgo_mode=mode)
+
+
+def _needs_outer_calendar_hash(run_config) -> bool:
+    if run_config is None or not hasattr(run_config, "outer_calendar_hash"):
+        return False
+    mode = getattr(run_config, "calendar_pgo_mode", 0)
+    return mode in (0, 1, 2, "default", "graph_only", "disabled")
+
+
+def _tensor_content_bytes(value, *, positive_mask: bool = False) -> bytes:
+    if isinstance(value, torch.Tensor):
+        arr = value.numpy() if (value.device.type == "cpu" and value.is_contiguous()) else (
+            value.detach().cpu().contiguous().numpy()
+        )
+        if positive_mask:
+            return (arr > 0).astype(np.uint8, copy=False).tobytes()
+        return arr.tobytes()
+    if isinstance(value, np.ndarray):
+        arr = (value > 0).astype(np.uint8, copy=False) if positive_mask else value
+        return np.ascontiguousarray(arr).tobytes()
+    return repr(value).encode("ascii", errors="ignore")
+
+
+_PREFILL_DYNAMIC_SHAPE_KEYS = (
+    "history_slots",
+    "main_slots",
+    "main_map",
+    "c2a_index_block_table",
+    "c1a_index_block_table",
+    "state_block_table",
+    "query_start_loc",
+    "sampling_temperatures",
+    "dspark_target_hidden",
+    "draft_context_slots",
+)
+
+_DECODE_DYNAMIC_SHAPE_KEYS = (
+    "draft_head_hidden",
+    "target_window_table",
+    "target_c2a_table",
+    "target_c1a_table",
+    "c2a_index_block_table",
+    "c1a_index_block_table",
+    "draft_table",
+)
+
+
+def _compute_prefill_outer_calendar_hash(arguments: dict[str, object]) -> int:
+    """Compute a 64-bit outer Calendar bucket hash matching l3_prefill_fwd's orchestration topology."""
+    hasher = hashlib.blake2b(digest_size=8, person=b"v41pref0")
+    counts = arguments.get("counts")
+    if counts is not None:
+        hasher.update(_tensor_content_bytes(counts))
+    draft_num_tokens = arguments.get("draft_num_tokens")
+    if draft_num_tokens is not None:
+        hasher.update(b"|d|")
+        hasher.update(_tensor_content_bytes(draft_num_tokens, positive_mask=True))
+    for name in _PREFILL_DYNAMIC_SHAPE_KEYS:
+        val = arguments.get(name)
+        shape = getattr(val, "shape", None)
+        if shape is None and isinstance(val, tuple) and val:
+            elem_shapes = getattr(val[0], "shapes", None)
+            if elem_shapes is not None:
+                shape = (len(val), *tuple(int(d) for d in elem_shapes))
+        if shape is not None:
+            hasher.update(b"|")
+            hasher.update(repr(tuple(int(d) for d in shape)).encode("ascii"))
+    return int.from_bytes(hasher.digest(), "little")
+
+
+def _compute_dspark_decode_outer_calendar_hash(
+    bound_args: tuple[object, ...],
+    param_indices: dict[str, int],
+) -> int:
+    """Compute a 64-bit outer Calendar bucket hash matching l3_decode_fwd_dspark's topology."""
+    hasher = hashlib.blake2b(digest_size=8, person=b"v41dec00")
+    for key in ("attention_num_tokens", "moe_num_tokens"):
+        idx = param_indices.get(key)
+        if idx is not None:
+            hasher.update(b"|")
+            hasher.update(_tensor_content_bytes(bound_args[idx]))
+    for key in _DECODE_DYNAMIC_SHAPE_KEYS:
+        idx = param_indices.get(key)
+        if idx is not None:
+            val = bound_args[idx]
+            shape = getattr(val, "shape", None)
+            if shape is None and isinstance(val, tuple) and val:
+                elem_shapes = getattr(val[0], "shapes", None)
+                if elem_shapes is not None:
+                    shape = (len(val), *tuple(int(d) for d in elem_shapes))
+            if shape is not None:
+                hasher.update(b"|")
+                hasher.update(repr(tuple(int(d) for d in shape)).encode("ascii"))
+    return int.from_bytes(hasher.digest(), "little")
+
+
+def _with_outer_calendar_hash(run_config, outer_hash: int | None):
+    if outer_hash is None or not _needs_outer_calendar_hash(run_config):
+        return run_config
+    return replace(run_config, outer_calendar_hash=outer_hash)
+
+
+_PREFILL_SWIMLANE_MATCHES = 0
+_PREFILL_SWIMLANE_CAPTURED = False
+
+
+def _maybe_enable_prefill_swimlane(run_config, arguments: dict[str, object]):
+    """Optionally enable one-shot L2 chip swimlane capture on a matching prefill dispatch."""
+    global _PREFILL_SWIMLANE_MATCHES, _PREFILL_SWIMLANE_CAPTURED
+    if _PREFILL_SWIMLANE_CAPTURED or run_config is None:
+        return run_config, False
+    target_raw = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_STEP", "").strip()
+    if not target_raw:
+        return run_config, False
+    target_step = int(target_raw)
+    if target_step <= 0:
+        return run_config, False
+    min_tokens = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_TOKENS", "0") or "0")
+    min_ranks = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_RANKS", "0") or "0")
+    counts = arguments.get("counts")
+    if counts is not None and (min_tokens > 0 or min_ranks > 0):
+        arr = counts.detach().cpu().numpy() if isinstance(counts, torch.Tensor) else np.asarray(counts)
+        active_tokens = arr[:, 0] if arr.ndim >= 2 and arr.shape[1] >= 1 else arr.reshape(-1)
+        n_active_ranks = int(np.sum(active_tokens > 0))
+        min_rank_tok = int(np.min(active_tokens)) if active_tokens.size else 0
+        if n_active_ranks < min_ranks or min_rank_tok < min_tokens:
+            return run_config, False
+    _PREFILL_SWIMLANE_MATCHES += 1
+    if _PREFILL_SWIMLANE_MATCHES != target_step:
+        return run_config, False
+    _PREFILL_SWIMLANE_CAPTURED = True
+    level = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_LEVEL", "1") or "1")
+    return replace(run_config, enable_chip_swimlane=level), True
+
+
+def _preserve_swimlane_capture(handle) -> None:
+    """Copy a captured swimlane directory out of the transient DFX session if requested."""
+    out_dir = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_OUT", "").strip()
+    capture_dir = getattr(handle, "capture_directory", None)
+    if not out_dir or capture_dir is None:
+        return
+    src = Path(capture_dir)
+    if not src.exists():
+        return
+    dst = Path(out_dir)
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+
+
 def _select_disable_pgo_programs(programs, prefill_program):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
@@ -92,11 +302,20 @@ def _select_disable_pgo_programs(programs, prefill_program):
     phase-placement stalls on large outer phases (simpler#3528, simpler#3592)
     and risks cross-rank PGO ordering divergence (simpler#3567, fix pending in
     simpler#3660). Disable A5 Calendar PGO by default for all programs; allow
-    opting decode PGO back in via PYPTO_V41_ENABLE_DECODE_PGO=1 for A/B runs.
+    enabling online or static Calendar caching per role via
+    PYPTO_V41_PREFILL_CALENDAR_PGO_MODE / PYPTO_V41_DECODE_CALENDAR_PGO_MODE
+    (or legacy PYPTO_V41_ENABLE_DECODE_PGO=1).
     """
-    if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1":
-        return (prefill_program,) if prefill_program is not None else ()
-    return tuple(programs)
+    prefill_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("prefill"))
+    decode_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("decode"))
+    disabled = []
+    for prog in programs:
+        if prefill_program is not None and prog is prefill_program:
+            if not prefill_active:
+                disabled.append(prog)
+        elif not decode_active:
+            disabled.append(prog)
+    return tuple(disabled)
 
 
 def make_segment_worker(
@@ -106,6 +325,7 @@ def make_segment_worker(
     *,
     window_sources=None,
     disable_pgo_programs=(),
+    enable_pgo_programs=(),
     **worker_options,
 ):
     """Retain both programs' communication windows as in the V4 runner.
@@ -123,10 +343,15 @@ def make_segment_worker(
         for program in disable_pgo_programs
         if program is not None
     )
+    enable_pgo_compiled = frozenset(
+        getattr(program, "compiled", program)
+        for program in enable_pgo_programs
+        if program is not None
+    )
 
     class SegmentWorker(DistributedWorker):
         def _register_and_start_worker(self, loaded, config, *extra_args, **extra_kwargs):
-            if not disable_pgo_compiled:
+            if not disable_pgo_compiled and not enable_pgo_compiled:
                 super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             w = self._w
@@ -151,18 +376,35 @@ def make_segment_worker(
                 for name, cc in chip_callables.items()
                 if isinstance(cc, ChipCallable)
             }
-            if not disabled_ccs:
+            enabled_ccs = {
+                id(cc): name
+                for prog, chip_callables, _ in loaded
+                if prog in enable_pgo_compiled and prog not in disable_pgo_compiled
+                for name, cc in chip_callables.items()
+                if isinstance(cc, ChipCallable)
+            }
+            if not disabled_ccs and not enabled_ccs:
                 super()._register_and_start_worker(loaded, config, *extra_args, **extra_kwargs)
                 return
             orig_register = w.register
 
             def _register_with_pgo_policy(target, *args, **kwargs):
-                if id(target) in disabled_ccs and "disable_pgo" not in kwargs:
+                if id(target) in disabled_ccs:
                     _LOG.info(
-                        "V4.1 disabling A5 Calendar PGO for ChipCallable %s",
+                        "V4.1 disabling A5 Calendar caching for ChipCallable %s",
                         disabled_ccs[id(target)],
                     )
-                    return orig_register(target, *args, disable_pgo=True, **kwargs)
+                    kwargs["disable_pgo"] = True
+                    return orig_register(target, *args, **kwargs)
+                if id(target) in enabled_ccs:
+                    # Override pypto#3992's automatic host-tensor opt-out because
+                    # V4.1 supplies host-tensor-aware outer_calendar_hash seeds.
+                    _LOG.info(
+                        "V4.1 enabling A5 Calendar caching for ChipCallable %s",
+                        enabled_ccs[id(target)],
+                    )
+                    kwargs["disable_pgo"] = False
+                    return orig_register(target, *args, **kwargs)
                 return orig_register(target, *args, **kwargs)
 
             w.register = _register_with_pgo_policy
@@ -569,22 +811,25 @@ class FinalOutputWeights:
         world = topology.world
         if any(not tensor.is_shared() for tensor in host.all_host_tensors):
             raise ValueError("final output host buffers must be shared before worker creation")
+        expected_logit_rows = (topology.decode_batch + 15) // 16 * 16
         if (host.norm_weight.dtype != torch.bfloat16 or host.norm_weight.shape != (world, host.head_weight.shape[1])
                 or host.head_weight.dtype != torch.bfloat16 or host.head_weight.shape[0] != world
-                or host.logit_row_indices.dtype != torch.int32 or host.logit_row_indices.shape != (world, 16)
+                or host.logit_row_indices.dtype != torch.int32
+                or host.logit_row_indices.shape != (world, expected_logit_rows)
                 or host.logits.dtype != torch.float32
-                or host.logits.shape != (world, 16, host.head_weight.shape[-1] * topology.lm_head_tp)
-                or host.sampled_ids.dtype != torch.int32 or host.sampled_ids.shape != (world, 16, 8)
+                or host.logits.shape != (world, expected_logit_rows, host.head_weight.shape[-1] * topology.lm_head_tp)
+                or host.sampled_ids.dtype != torch.int32
+                or host.sampled_ids.shape != (world, expected_logit_rows, 8)
                 or host.sampling_temperatures.dtype != torch.float32
-                or host.sampling_temperatures.shape != (world, 16)
+                or host.sampling_temperatures.shape != (world, expected_logit_rows)
                 or host.sampling_top_ks.dtype != torch.int32
-                or host.sampling_top_ks.shape != (world, 16)
+                or host.sampling_top_ks.shape != (world, expected_logit_rows)
                 or host.sampling_top_ps.dtype != torch.float32
-                or host.sampling_top_ps.shape != (world, 16)
+                or host.sampling_top_ps.shape != (world, expected_logit_rows)
                 or host.sampling_seeds.dtype != torch.int64
-                or host.sampling_seeds.shape != (world, 16)
+                or host.sampling_seeds.shape != (world, expected_logit_rows)
                 or host.sampling_positions.dtype != torch.int32
-                or host.sampling_positions.shape != (world, 16)):
+                or host.sampling_positions.shape != (world, expected_logit_rows)):
             raise ValueError("final output host buffers disagree with the lib TP1/DP ABI")
         self.worker, self.host, self.topology = worker, host, topology
         self._resident = []
@@ -627,6 +872,7 @@ class PrefillForwardSegment:
         self.worker, self.program = worker, program
         self.param_names = tuple(param_names)
         self.run_config, self.metadata = run_config, metadata
+        self._dispatch_run_config = _with_calendar_pgo_mode(run_config, "prefill")
         self._uses_device_embedding = (
             "embedding_weight" in self.param_names and embedding_weight is not None
         )
@@ -756,10 +1002,15 @@ class PrefillForwardSegment:
                 arguments = self._build_arguments(
                     metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
                 )
+                dispatch_cfg = getattr(self, "_dispatch_run_config", self.run_config)
+                if _needs_outer_calendar_hash(dispatch_cfg):
+                    dispatch_cfg = _with_outer_calendar_hash(
+                        dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
+                    )
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
-                                    config=self.run_config)
+                                    config=dispatch_cfg)
             except BaseException:
                 self.failed = True
                 raise
@@ -777,10 +1028,19 @@ class PrefillForwardSegment:
                     metadata=metadata, sampling_inputs=sampling_inputs,
                     logits=logits, sampled_ids=sampled_ids,
                 )
+                dispatch_cfg = getattr(self, "_dispatch_run_config", self.run_config)
+                if _needs_outer_calendar_hash(dispatch_cfg):
+                    dispatch_cfg = _with_outer_calendar_hash(
+                        dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
+                    )
+                dispatch_cfg, captured_swimlane = _maybe_enable_prefill_swimlane(dispatch_cfg, arguments)
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
-                    return self.worker.submit(self.program.compiled,
-                                              *(arguments[name] for name in self.param_names),
-                                              config=self.run_config)
+                    handle = self.worker.submit(self.program.compiled,
+                                                *(arguments[name] for name in self.param_names),
+                                                config=dispatch_cfg)
+                if captured_swimlane:
+                    _preserve_swimlane_capture(handle)
+                return handle
             except BaseException:
                 self.failed = True
                 raise
@@ -1018,10 +1278,11 @@ class ResidentDSparkCache:
 
         return DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_WINDOW, 1, WINDOW_CACHE_BYTES
 
-    def __init__(self, worker, world, *, exportable=False):
+    def __init__(self, worker, world, *, max_batch_per_dp: int = DSPARK_MAX_BATCH_PER_DP, exportable=False):
         self.worker = worker
+        self.max_batch_per_dp = max_batch_per_dp
         pages, *row_shape = self.slot_shape()
-        blocks = DSPARK_MAX_BATCH_PER_DP * pages
+        blocks = max_batch_per_dp * pages
         self.window_cache = alloc_device_buffer(
             worker, (world, DSPARK_DRAFT_LAYERS, blocks, *row_shape),
             torch.uint8, stacked=True, exportable=exportable)
@@ -1030,10 +1291,11 @@ class ResidentDSparkCache:
         """Keep unwritten rows clean when PD transfers the whole private slot."""
         slot_bytes = zero.numel() * zero.element_size()
         shard = self.window_cache.shards[rank]
+        max_batch_per_dp = getattr(self, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
         for layer in range(DSPARK_DRAFT_LAYERS):
             self.worker.copy_to(
                 shard.data_ptr, zero.data_ptr(), slot_bytes,
-                dst_offset=(layer * DSPARK_MAX_BATCH_PER_DP + slot) * slot_bytes,
+                dst_offset=(layer * max_batch_per_dp + slot) * slot_bytes,
                 worker_id=self.window_cache.worker_ids[rank],
             )
 
@@ -1054,6 +1316,7 @@ class ResidentDSparkBuffers:
         self.worker = worker
         self.host = host_resources
         self._owned = []
+        self._dirty_slots: set[tuple[int, int]] = set()
         try:
             self.state = DSparkHostState(
                 slot_ids=host_resources.state.slot_ids,
@@ -1130,17 +1393,41 @@ class ResidentDSparkBuffers:
     def initialize_slot(
         self, rank: int, slot: int, *, generation: int, prompt_length: int,
         anchor_token: int, position_limit: int, engram_history=None,
+        defer_device_copy: bool = False,
     ) -> None:
         self.host.state.initialize_slot(
             rank, slot, generation=generation, prompt_length=prompt_length,
             anchor_token=anchor_token, position_limit=position_limit,
             engram_history=engram_history,
         )
-        self._copy_slot_header(rank, slot)
+        if defer_device_copy:
+            self._dirty_slots.add((rank, slot))
+        else:
+            self._dirty_slots.discard((rank, slot))
+            self._copy_slot_header(rank, slot)
 
     def reset_slot(self, rank: int, slot: int, generation: int) -> None:
         self.host.state.reset_slot(rank, slot, generation=generation)
+        self._dirty_slots.discard((rank, slot))
         self._copy_slot_header(rank, slot)
+
+    def reset_slot_host_only(self, rank: int, slot: int, generation: int) -> None:
+        self.host.state.reset_slot(rank, slot, generation=generation)
+        self._dirty_slots.discard((rank, slot))
+
+    def has_dirty_slots(self) -> bool:
+        return bool(self._dirty_slots)
+
+    def flush_dirty_slots(self) -> int:
+        if not self._dirty_slots:
+            return 0
+        pending = sorted(self._dirty_slots)
+        flushed = 0
+        for rank, slot in pending:
+            self._copy_slot_header(rank, slot)
+            self._dirty_slots.discard((rank, slot))
+            flushed += 1
+        return flushed
 
     def close(self):
         for tensor in reversed(self._owned):
@@ -1244,8 +1531,13 @@ class V41ResidentResources:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             if worker_factory is make_segment_worker:
                 disable_pgo_programs = _select_disable_pgo_programs(programs, prefill_program)
+                enable_pgo_programs = tuple(
+                    prog for prog in programs if prog not in disable_pgo_programs
+                )
                 if disable_pgo_programs:
                     worker_kwargs["disable_pgo_programs"] = disable_pgo_programs
+                if enable_pgo_programs:
+                    worker_kwargs["enable_pgo_programs"] = enable_pgo_programs
             self.worker = worker_factory(programs, run_config, inherited, **worker_kwargs)
             self._window_sources = sources.pop_all()
         _LOG.info("V4.1 distributed worker startup %.2fs", time.perf_counter() - worker_started)
@@ -1257,6 +1549,7 @@ class V41ResidentResources:
             pass
         self.run_config = run_config
         self._topology = topology
+        self._decode_run_config = _with_calendar_pgo_mode(run_config, "decode")
         self.host_resources = (decode_input_host, prefill_host, decode_host,
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
@@ -1378,7 +1671,11 @@ class V41ResidentResources:
                                             topology.world)
                 )
                 self.dspark_cache = self._own(
-                    ResidentDSparkCache(self.worker, topology.world, exportable=export_draft)
+                    ResidentDSparkCache(
+                        self.worker, topology.world,
+                        max_batch_per_dp=self.dspark_host_resources.layout.max_batch_per_dp,
+                        exportable=export_draft,
+                    )
                 )
                 self.dspark_buffers = self._own(
                     ResidentDSparkBuffers(self.worker, self.dspark_host_resources)
@@ -1499,9 +1796,10 @@ class V41ResidentResources:
         for value in tables.values():
             value.fill_(-1)
         pages_per_slot = draft_t.shape[-1]
+        max_batch = win_t.shape[1]
         draft_rows = tuple(
             np.arange(slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=np.int32)
-            for slot in range(DSPARK_MAX_BATCH_PER_DP)
+            for slot in range(max_batch)
         )
         entry = {
             "ptrs": ptrs,
@@ -1513,10 +1811,10 @@ class V41ResidentResources:
             "win_cap": win_t.shape[-1],
             "c1a_cap": c1a_t.shape[-1],
             "c2a_cap": c2a_t.shape[-1],
-            "window_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "c1a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "c2a_state": [[() for _ in range(DSPARK_MAX_BATCH_PER_DP)] for _ in range(dp_size)],
-            "draft_state": [[-1] * DSPARK_MAX_BATCH_PER_DP for _ in range(dp_size)],
+            "window_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "c1a_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "c2a_state": [[() for _ in range(max_batch)] for _ in range(dp_size)],
+            "draft_state": [[-1] * max_batch for _ in range(dp_size)],
             "active_counts": [0] * dp_size,
         }
         cache[cache_id] = entry
@@ -1554,9 +1852,10 @@ class V41ResidentResources:
         families = self.cache.plan.family_groups
         window_name, c2a_name, c1a_name = families.window, families.c2a, families.c1a
         new_active = [0] * dp_size
+        max_batch = getattr(resources.layout, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
         try:
             for index, (rank, row) in enumerate(zip(request_ranks, request_rows, strict=True)):
-                if not 0 <= rank < dp_size or not 0 <= row < DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= rank < dp_size or not 0 <= row < max_batch:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
                 if row + 1 > new_active[rank]:
                     new_active[rank] = row + 1
@@ -1624,7 +1923,7 @@ class V41ResidentResources:
                     slot = owner_slots[batch.request_ids[index]]
                 else:
                     slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
-                if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= slot < max_batch:
                     raise ValueError("DSpark draft cache slot exceeds its capacity")
                 if draft_state[rank][row] != slot:
                     np_draft[rank, :, row] = draft_rows[slot]
@@ -1720,9 +2019,10 @@ class V41ResidentResources:
                 seq_limit = self.ledger.max_seq_len if max_seq_len is None else max_seq_len
                 owners = None
                 owner_slots = {rid: state[0] for rid, state in owner_states.items()}
+            max_batch = getattr(resources.layout, "max_batch_per_dp", DSPARK_MAX_BATCH_PER_DP)
             for index, (request_id, rank, row) in enumerate(
                     zip(request_ids, partitions, request_rows, strict=True)):
-                if not 0 <= rank < dp_size or row >= DSPARK_MAX_BATCH_PER_DP:
+                if not 0 <= rank < dp_size or row >= max_batch:
                     raise ValueError("DSpark batch row exceeds the selected DP topology")
                 if owner_states is not None:
                     slot, generation, state_length, state_anchor = owner_states[request_id]
@@ -1771,10 +2071,9 @@ class V41ResidentResources:
                         )
                     history = self.engram_host.host.engram_history_row(request_id, pos)
                     workspace["engram_history"][rank, row] = torch.tensor(history, dtype=torch.int32)
-            default_bucket_mode = (
-                "nonempty" if os.environ.get("PYPTO_V41_ENABLE_DECODE_PGO") == "1" else "0"
-            )
-            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", default_bucket_mode)
+            # pypto-lib#2362 stabilizes DSpark decode Calendar topology across
+            # arbitrary active request counts, so decode bucketing defaults off.
+            bucket_mode = os.environ.get("PYPTO_V41_DECODE_BUCKETING", "0")
             if rows_by_rank and bucket_mode != "0":
                 max_slots = int(slot_buffers.slot_ids.shape[1])
                 bucket_reqs = _bucket_dspark_decode_requests(max(rows_by_rank.values()), max_slots)
@@ -1792,7 +2091,9 @@ class V41ResidentResources:
             )
             return tuple(partitions), tuple(request_rows)
 
-    def initialize_dspark_prefill(self, ledger, request_ids, sampled_token_ids):
+    def initialize_dspark_prefill(
+        self, ledger, request_ids, sampled_token_ids, *, defer_device_copy: bool = False,
+    ):
         """Initialize proposal-first slot state directly after prefill sampling."""
         with profile_span("v41.V41ResidentResources.initialize_dspark_prefill", cat="v41.host", level="verbose"):
             if not self.dspark_programs:
@@ -1825,6 +2126,7 @@ class V41ResidentResources:
                         anchor_token=int(token_id),
                         position_limit=position_limit,
                         engram_history=engram_history,
+                        defer_device_copy=defer_device_copy,
                     )
                 else:
                     self.dspark_host_resources.state.initialize_slot(
@@ -1931,7 +2233,7 @@ class V41ResidentResources:
                 if (self.closed or self._step is not None
                         or step.phase != "prefill" or prefill_slot in active_prefills):
                     raise RuntimeError("V4.1 worker is closed or prefill slot is already active")
-                if any(request.starts_prefill for request in step.requests):
+                if active_prefills and any(request.starts_prefill for request in step.requests):
                     raise ValueError("cannot pipeline an initial prefill chunk")
             elif self.closed or self._step is not None or active_prefills:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
@@ -1968,10 +2270,58 @@ class V41ResidentResources:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
                 if allow_pipelined_prefill:
+                    if self._draft_slot_reset is not None:
+                        try:
+                            for request in step.requests:
+                                if request.starts_prefill:
+                                    self.dspark_cache.clear_slot(
+                                        request.partition, request.state_slot, self._draft_slot_reset,
+                                    )
+                        except Exception as exc:
+                            if not isinstance(exc, ExecutorFatalError):
+                                raise ExecutorFatalError(f"V4.1 draft slot clear failed: {exc}") from exc
+                            raise
                     slot_sampled = host.fields.get("full_sampled_ids")
                     if slot_sampled is not None:
                         slot_sampled.fill_(-1)
                     active_prefills[prefill_slot] = step
+                    active_locs = getattr(self, "_active_prefill_output_locations", None)
+                    if active_locs is None:
+                        active_locs = {}
+                        self._active_prefill_output_locations = active_locs
+                    active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
+                    if active_sampling is None:
+                        active_sampling = {}
+                        self._active_prefill_sampling_inputs = active_sampling
+                    if step.sampling_params:
+                        if self._prefill_fwd is None or not all(
+                            name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS
+                        ):
+                            raise MissingCompositeInterface(
+                                "V4.1 pipelined terminal prefill requires lib sampling inputs"
+                            )
+                        logit_rows_cap = getattr(
+                            host, "_full_logit_rows_cap",
+                            slot_sampled.shape[1] if slot_sampled is not None else 16,
+                        )
+                        per_rank = [0] * host.topology.world
+                        locations = []
+                        for request in step.requests:
+                            rank = request.partition
+                            slot_idx = per_rank[rank]
+                            if slot_idx >= logit_rows_cap:
+                                raise ValueError(
+                                    f"full prefill supports at most {logit_rows_cap} output requests per rank"
+                                )
+                            per_rank[rank] = slot_idx + 1
+                            locations.append((rank, slot_idx))
+                        active_locs[prefill_slot] = tuple(locations)
+                        active_sampling[prefill_slot] = self._stage_slot_output_sampling(
+                            host, step, locations,
+                        )
+                    else:
+                        active_locs.pop(prefill_slot, None)
+                        active_sampling.pop(prefill_slot, None)
                     return state
                 if self._draft_slot_reset is not None:
                     try:
@@ -2036,9 +2386,15 @@ class V41ResidentResources:
         if logits_buffer is None:
             self.final.host.logits.zero_()
         sampled_ids = slot_meta.fields.get("full_sampled_ids") if pipelined else None
+        active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
+        sampling_inputs = (
+            active_sampling.get(buffer_slot)
+            if pipelined and active_sampling is not None
+            else None
+        )
         submit_kwargs = {
             "metadata": slot_meta,
-            "sampling_inputs": None,
+            "sampling_inputs": sampling_inputs,
             "logits": logits_buffer,
         }
         if sampled_ids is not None:
@@ -2050,17 +2406,46 @@ class V41ResidentResources:
             _LOG.debug("Ignoring first-dispatch log error after prefill submit", exc_info=True)
         return handle
 
+    def finish_pipelined_prefill(self, step, *, buffer_slot: int = 0) -> PrefillResult:
+        """Read per-slot sampled token IDs for an async prefill after handle completion."""
+        if not step.sampling_params:
+            return PrefillResult(last_hidden=None, logits=torch.empty((0, 0), dtype=torch.float32))
+        active_locs = getattr(self, "_active_prefill_output_locations", None) or {}
+        locations = active_locs.get(buffer_slot)
+        if locations is None:
+            raise ValueError("pipelined terminal prefill is missing output slot locations")
+        slot_meta = self.prefill_host_slot(buffer_slot)
+        slot_sampled = slot_meta.fields.get("full_sampled_ids")
+        if slot_sampled is None:
+            raise ValueError("pipelined terminal prefill requires per-slot full_sampled_ids")
+        sampled = torch.stack([slot_sampled[rank, row, 0] for rank, row in locations])
+        vocab_size = self.final.host.logits.shape[-1]
+        active = sampled[torch.tensor(step.terminal_prefill)]
+        if bool(((active < 0) | (active >= vocab_size)).any()):
+            raise ValueError("V4.1 prefill returned an invalid sampled token")
+        return PrefillResult(last_hidden=None, logits=None, sampled_token_ids=sampled)
+
     def clear_active_step(self, *, prefill_slot: int | None = None):
         active_prefills = getattr(self, "_active_prefill_steps", None)
+        active_locs = getattr(self, "_active_prefill_output_locations", None)
+        active_sampling = getattr(self, "_active_prefill_sampling_inputs", None)
         if prefill_slot is not None:
             if active_prefills is not None:
                 active_prefills.pop(prefill_slot, None)
+            if active_locs is not None:
+                active_locs.pop(prefill_slot, None)
+            if active_sampling is not None:
+                active_sampling.pop(prefill_slot, None)
             if self._step is not None and getattr(self, "_active_prefill_slot", 0) == prefill_slot:
                 self._step = self._group_counts = self._output_rows = None
             return
         self._step = self._group_counts = self._output_rows = None
         if active_prefills is not None:
             active_prefills.clear()
+        if active_locs is not None:
+            active_locs.clear()
+        if active_sampling is not None:
+            active_sampling.clear()
 
     def _record_first_dispatch(self, phase):
         if phase not in self._first_dispatches:
@@ -2092,6 +2477,22 @@ class V41ResidentResources:
                 else:
                     staged[name] = host_tensor
             return staged
+        return inputs
+
+    def _stage_slot_output_sampling(self, host, step, locations):
+        """Stage sampling controls into pre-fork per-slot buffers for async terminal prefill."""
+        vocab_size = self.final.host.logits.shape[-1]
+        inputs = {name: host.fields["full_" + name] for name in _SAMPLING_INPUTS}
+        inputs["sampling_temperatures"].fill_(SAMPLING_EPS)
+        inputs["sampling_top_ks"].fill_(-1)
+        inputs["sampling_top_ps"].fill_(1.0)
+        inputs["sampling_seeds"].zero_()
+        inputs["sampling_positions"].zero_()
+        for request, (rank, row) in zip(step.requests, locations, strict=True):
+            params = step.sampling_params.get(request.request_id)
+            if params is not None:
+                _stage_sampling(inputs, rank, slice(row, row + 1), request.request_id, params,
+                                position=request.end, width=1, vocab_size=vocab_size)
         return inputs
 
     def bind_decode_fwd(self, program, param_names, run_config, counts_are_tensor):
@@ -2194,10 +2595,18 @@ class V41ResidentResources:
                 bound["draft_rope_table"] = self.dspark_buffers.rope_tables["draft_rope_table"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config) if stage == "decode" else self.run_config
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                bound_tuple = tuple(bound[name] for name in param_names)
+                param_idx = {name: i for i, name in enumerate(param_names)
+                             if name in ("attention_num_tokens", "moe_num_tokens", *_DECODE_DYNAMIC_SHAPE_KEYS)}
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg, _compute_dspark_decode_outer_calendar_hash(bound_tuple, param_idx),
+                )
             bound = _bind_program_array_args(self.worker, program, param_names, bound)
             with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
                 self.worker.run(program.compiled,
-                                *(bound[name] for name in param_names), config=self.run_config)
+                                *(bound[name] for name in param_names), config=dispatch_cfg)
 
     def _dspark_decode_cache_key(self):
         return (
@@ -2303,6 +2712,16 @@ class V41ResidentResources:
             bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
             return ranks, rows, bound_args
 
+    def _dspark_decode_hash_indices(self) -> dict[str, int]:
+        cached = getattr(self, "_dspark_decode_hash_idx_cache", None)
+        param_names = self.dspark_param_names.get("decode")
+        if cached is not None and cached[0] == param_names:
+            return cached[1]
+        keys = frozenset(("attention_num_tokens", "moe_num_tokens", *_DECODE_DYNAMIC_SHAPE_KEYS))
+        idx_map = {name: i for i, name in enumerate(param_names or ()) if name in keys}
+        self._dspark_decode_hash_idx_cache = (param_names, idx_map)
+        return idx_map
+
     def submit_dspark_decode(self, bound_args: tuple[object, ...]):
         """Submit one pre-bound DSpark decode L3 run asynchronously."""
         with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
@@ -2312,7 +2731,15 @@ class V41ResidentResources:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
-            handle = self.worker.submit(program.compiled, *bound_args, config=self.run_config)
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config)
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg,
+                    _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
+                )
+            handle = self.worker.submit(
+                program.compiled, *bound_args, config=dispatch_cfg,
+            )
             try:
                 self._record_first_dispatch("DSpark decode")
             except Exception:
@@ -2324,11 +2751,21 @@ class V41ResidentResources:
         with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
             if self.closed or self.failed:
                 raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
+            if self.dspark_buffers is not None and self.dspark_buffers.has_dirty_slots():
+                self.dspark_buffers.flush_dirty_slots()
             try:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
                 raise MissingCompositeInterface("DSpark stage is not compiled: decode") from exc
-            self.worker.run(program.compiled, *bound_args, config=self.run_config)
+            dispatch_cfg = getattr(self, "_decode_run_config", self.run_config)
+            if _needs_outer_calendar_hash(dispatch_cfg):
+                dispatch_cfg = _with_outer_calendar_hash(
+                    dispatch_cfg,
+                    _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
+                )
+            self.worker.run(
+                program.compiled, *bound_args, config=dispatch_cfg,
+            )
             self._record_first_dispatch("DSpark decode")
 
     def consume_dspark_decode_outputs(
@@ -2727,6 +3164,17 @@ class V41ResidentResources:
                 # Slot-owned pages can be reused after this synchronous reset:
                 # prefill overwrites the visible draft window before decode
                 # activates the new generation, so stale KV rows stay unreachable.
+
+    def reset_request_host_only(self, key, owner):
+        """Reset host-side DSpark slot metadata without issuing device control copies."""
+        if self.dspark_programs and getattr(self, "dspark_host_resources", None) is not None:
+            rank, slot = owner.partition, owner.slot
+            generation = owner.generation
+            if self.dspark_buffers is not None:
+                self.dspark_buffers.reset_slot_host_only(rank, slot, generation)
+            else:
+                self.dspark_host_resources.state.reset_slot(rank, slot, generation=generation)
+        self.release_request(key)
 
     def release_request(self, request_id):
         if self.engram_host is not None:
