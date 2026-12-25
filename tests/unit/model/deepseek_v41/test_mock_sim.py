@@ -464,3 +464,53 @@ def test_pd_extension_matches_drain_and_async_release_semantics(monkeypatch):
         assert dc_ex.supports_async_finished_release is False
     finally:
         dc_ex.close()
+
+
+def test_prefill_ep_weight_splits_max_and_mean_rank_tokens(tmp_path, monkeypatch):
+    bad_cfg = tmp_path / "bad_ep.json"
+    bad_cfg.write_text('{"prefill_ep_weight": 1.5}', encoding="utf-8")
+    monkeypatch.setenv("PYPTO_V41_MOCK_CONFIG", str(bad_cfg))
+    with pytest.raises(ValueError, match="prefill_ep_weight"):
+        V41MockTimingConfig.from_env()
+
+    ep_cfg = tmp_path / "ep_half.json"
+    ep_cfg.write_text(
+        '{"prefill_base_ms": 10.0, "prefill_per_token_ms": 0.04, "prefill_ep_weight": 0.5, "prefill_attn_quad_ms_per_m": 0.0}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYPTO_V41_MOCK_CONFIG", str(ep_cfg))
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=4)
+    model_cfg = SimpleNamespace(model_id="ep", vocab_size=512, max_position_embeddings=4096, hidden_size=64)
+    ex = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3))
+    try:
+        ex.register_model("ep", SimpleNamespace(config=model_cfg, runtime=runtime))
+        runner = ex.runners["ep"]
+        # 1 active rank out of 4 with 1000 tokens -> max_tok=1000, mean_tok=250, eff_tok=625
+        step_one = SimpleNamespace(
+            requests=(SimpleNamespace(partition=0, token_ids=tuple(range(1000)), start=0),),
+            terminal_prefill=(True,),
+        )
+        ms_one, meta_one = runner._estimate_prefill_ms(step_one)
+        assert meta_one["eff_rank_tokens"] == pytest.approx(625.0)
+        assert ms_one == pytest.approx(10.0 + 0.04 * 625.0)
+
+        # All 4 ranks active with 1000 tokens -> max_tok=1000, mean_tok=1000, eff_tok=1000
+        step_all = SimpleNamespace(
+            requests=tuple(
+                SimpleNamespace(partition=r, token_ids=tuple(range(1000)), start=0)
+                for r in range(4)
+            ),
+            terminal_prefill=(True, True, True, True),
+        )
+        ms_all, meta_all = runner._estimate_prefill_ms(step_all)
+        assert meta_all["eff_rank_tokens"] == pytest.approx(1000.0)
+        assert ms_all == pytest.approx(10.0 + 0.04 * 1000.0)
+
+        # Pure max-rank mode (prefill_ep_weight=0.0) ignores idle ranks.
+        runner.timing.prefill_ep_weight = 0.0
+        ms_dense, meta_dense = runner._estimate_prefill_ms(step_one)
+        assert meta_dense["eff_rank_tokens"] == pytest.approx(1000.0)
+        assert ms_dense == pytest.approx(10.0 + 0.04 * 1000.0)
+    finally:
+        ex.close()

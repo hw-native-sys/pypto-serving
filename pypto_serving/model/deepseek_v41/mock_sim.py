@@ -112,6 +112,7 @@ class V41MockTimingConfig:
     # Prefill device model (calibrated to 8xA5 V4.1 DSA: 8K 4K-chunk ~148ms, 128K 4K-chunk ~180ms)
     prefill_base_ms: float = 10.0
     prefill_per_token_ms: float = 0.033
+    prefill_ep_weight: float = 0.5
     prefill_attn_quad_ms_per_m: float = 0.075
     prefill_host_prepare_ms: float = 12.0
     prefill_host_bind_ms: float = 8.0
@@ -160,6 +161,8 @@ class V41MockTimingConfig:
         cfg.time_scale = max(0.0, _env_float("PYPTO_V41_MOCK_TIME_SCALE", cfg.time_scale))
         cfg.prefill_base_ms = _env_float("PYPTO_V41_MOCK_PREFILL_BASE_MS", cfg.prefill_base_ms)
         cfg.prefill_per_token_ms = _env_float("PYPTO_V41_MOCK_PREFILL_PER_TOK_MS", cfg.prefill_per_token_ms)
+        if not 0.0 <= cfg.prefill_ep_weight <= 1.0:
+            raise ValueError(f"prefill_ep_weight must be in [0.0, 1.0], got {cfg.prefill_ep_weight}")
         cfg.prefill_host_prepare_ms = _env_float("PYPTO_V41_MOCK_PREFILL_PREPARE_MS", cfg.prefill_host_prepare_ms)
         cfg.prefill_host_bind_ms = _env_float("PYPTO_V41_MOCK_PREFILL_BIND_MS", cfg.prefill_host_bind_ms)
         cfg.decode_base_ms = _env_float("PYPTO_V41_MOCK_DECODE_BASE_MS", cfg.decode_base_ms)
@@ -544,15 +547,21 @@ class V41TimedMockRunner:
             avg_ctx = req.start + 0.5 * n
             quad_by_rank[req.partition] += (n * avg_ctx) / 1e6
         max_tok = max(tokens_by_rank) if tokens_by_rank else 0
+        mean_tok = (sum(tokens_by_rank) / float(self.dp_size)) if tokens_by_rank else 0.0
+        w = self.timing.prefill_ep_weight
+        # DP+EP MoE prefill splits between DP-replicated attention/MLP (max rank)
+        # and EP-sharded routed MoE + all-to-all (mean tokens across DP ranks).
+        eff_tok = (1.0 - w) * max_tok + w * mean_tok
         max_quad = max(quad_by_rank) if quad_by_rank else 0.0
         device_ms = (
             self.timing.prefill_base_ms
-            + self.timing.prefill_per_token_ms * max_tok
+            + self.timing.prefill_per_token_ms * eff_tok
             + self.timing.prefill_attn_quad_ms_per_m * max_quad
         )
         meta = {
             "num_reqs": len(step.requests),
             "max_rank_tokens": max_tok,
+            "eff_rank_tokens": round(eff_tok, 1),
             "terminal": any(step.terminal_prefill),
             "est_ms": round(device_ms, 2),
         }
@@ -643,7 +652,8 @@ class V41TimedMockRunner:
                         slot = available[partition].pop()
                     predicted_slots[key] = (slot, shared)
             # Simulate Host metadata + Engram staging outside self._lock (just like real runner)
-            prep_scale = min(1.0, max(0.15, total_tokens / float(self.dp_size * 4096)))
+            cap_per_dp = max(1, self.runtime.max_num_batched_tokens_per_partition or 4096)
+            prep_scale = min(1.0, max(0.15, total_tokens / float(self.dp_size * cap_per_dp)))
             _sleep_seconds((self.timing.prefill_host_prepare_ms * prep_scale * self.timing.time_scale) / 1000.0)
             return V41PreparedPrefill(
                 buffer_slot=buffer_slot,

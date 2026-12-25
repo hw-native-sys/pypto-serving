@@ -125,7 +125,12 @@ def _stop_proc(proc: subprocess.Popen | None, timeout_s: float = 15.0) -> None:
         proc.wait()
 
 
-def _parse_aiperf_json(path: Path, *, total_chips: int) -> dict[str, object]:
+def _parse_aiperf_json(
+    path: Path,
+    *,
+    total_chips: int,
+    target_duration_s: int = 0,
+) -> dict[str, object]:
     d = json.loads(path.read_text(encoding="utf-8"))
 
     def g(key: str, stat: str = "p50") -> float:
@@ -137,12 +142,19 @@ def _parse_aiperf_json(path: Path, *, total_chips: int) -> dict[str, object]:
     itl_p50 = g("inter_token_latency", "p50")
     itl_p90 = g("inter_token_latency", "p90")
     out_tps = g("output_token_throughput", "avg")
+    out_tok_sum = g("output_sequence_length", "sum")
+    steady_tps = (
+        (out_tok_sum / float(target_duration_s))
+        if (target_duration_s > 0 and out_tok_sum > 0)
+        else out_tps
+    )
     return {
         "requests": int(g("request_count", "avg")),
         "errors": int(g("error_request_count", "avg")),
         "duration_s": round(g("benchmark_duration", "avg"), 1),
         "out_tok_s": round(out_tps, 1),
         "out_tok_s_per_chip": round(out_tps / float(total_chips), 2),
+        "steady_out_tok_s_per_chip": round(steady_tps / float(total_chips), 2),
         "ttft_p50_ms": round(g("time_to_first_token", "p50"), 1),
         "ttft_p90_ms": round(g("time_to_first_token", "p90"), 1),
         "itl_p50_ms": round(itl_p50, 2),
@@ -170,6 +182,9 @@ def _run_cluster(
     smoke_only: bool,
     decode_concurrency: int | None,
     spec_k: int = 3,
+    lm_head_tp: int = 1,
+    chunk_size: int = 4096,
+    decode_bucketing: str = "",
     mock_config: str = "",
     trust_remote_code: bool = False,
 ) -> dict[str, object]:
@@ -223,6 +238,8 @@ def _run_cluster(
     base_env["PYPTO_V41_MOCK_TIME_SCALE"] = str(time_scale)
     if mock_config:
         base_env["PYPTO_V41_MOCK_CONFIG"] = mock_config
+    if decode_bucketing:
+        base_env["PYPTO_V41_DECODE_BUCKETING"] = decode_bucketing
 
     devices = ",".join(str(i) for i in range(dp_size))
     common_cli = [
@@ -233,11 +250,12 @@ def _run_cluster(
         "--backend", "npu",
         "--devices", devices,
         "--tp", "1", "--dp", str(dp_size), "--ep", str(dp_size),
+        "--lm-head-tp", str(lm_head_tp),
         "--block-size", "128",
         "--max-model-len", "1048576",
         "--enable-chunked-prefill",
-        "--max-num-batched-tokens", "4096",
-        "--long-prefill-token-threshold", "4096",
+        "--max-num-batched-tokens", str(chunk_size),
+        "--long-prefill-token-threshold", str(chunk_size),
         "--enable-prefix-caching",
         "--bounded-decoder-replay",
         "--generate-config", '{"temperature":0}',
@@ -335,11 +353,14 @@ def _run_cluster(
                 if proc.returncode != 0 or not export_json.exists():
                     tail = ai_log.read_text(encoding="utf-8", errors="ignore")[-2000:]
                     raise RuntimeError(f"aiperf c{conc} failed (rc={proc.returncode}):\n{tail}")
-                m = _parse_aiperf_json(export_json, total_chips=total_chips)
+                m = _parse_aiperf_json(
+                    export_json, total_chips=total_chips, target_duration_s=duration_s,
+                )
                 results["runs"][f"c{conc}"] = m
                 print(
                     f"[{label:8s} c{conc:3d}] req={m['requests']:4d} err={m['errors']:2d} | "
-                    f"tok/s={m['out_tok_s']:6.1f} ({m['out_tok_s_per_chip']:6.2f}/chip) | "
+                    f"tok/s={m['out_tok_s']:6.1f} ({m['out_tok_s_per_chip']:6.2f}/chip, "
+                    f"steady={m['steady_out_tok_s_per_chip']:6.2f}/chip) | "
                     f"TTFT p50/p90={m['ttft_p50_ms']:7.1f}/{m['ttft_p90_ms']:7.1f}ms | "
                     f"Int p50/p90={m['interactivity_p50']:5.1f}/{m['interactivity_p90']:5.1f} tok/s | "
                     f"E2E p50/p90={m['e2e_p50_s']:5.2f}/{m['e2e_p90_s']:5.2f}s",
@@ -377,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-num-seqs-decode", type=int, default=16)
     parser.add_argument("--decode-concurrency", type=int, default=None)
     parser.add_argument("--spec-k", type=int, choices=(0, 3, 5, 7), default=3)
+    parser.add_argument("--lm-head-tp", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--chunk-size", type=int, default=4096)
+    parser.add_argument(
+        "--decode-bucketing", default="",
+        help="Optional PYPTO_V41_DECODE_BUCKETING override (e.g. '0' or 'all')",
+    )
     parser.add_argument("--aiperf-bin", default="", help="Path to aiperf binary (required unless --smoke-only)")
     parser.add_argument("--dataset-dir", default="", help="Path to AgentX dataset (required unless --smoke-only)")
     parser.add_argument(
@@ -417,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
             smoke_only=args.smoke_only,
             decode_concurrency=args.decode_concurrency,
             spec_k=args.spec_k,
+            lm_head_tp=args.lm_head_tp,
+            chunk_size=args.chunk_size,
+            decode_bucketing=args.decode_bucketing,
             mock_config=cfg_path,
             trust_remote_code=args.trust_remote_code,
         )

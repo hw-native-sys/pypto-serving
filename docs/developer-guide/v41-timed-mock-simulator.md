@@ -150,8 +150,11 @@ pipelining overlap and exposed host bubbles behave realistically at
 `time_scale=1.0`):
 
 - **Prefill device step (ms)**:
-  - `prefill_base_ms + prefill_per_token_ms * max_rank_tokens + prefill_attn_quad_ms_per_m * max_rank_quad`
-  - Where `max_rank_quad = sum(new_tokens * (start + 0.5 * new_tokens) / 1e6)`
+  - `prefill_base_ms + prefill_per_token_ms * eff_rank_tokens + prefill_attn_quad_ms_per_m * max_rank_quad`
+  - Where `eff_rank_tokens = (1 - prefill_ep_weight) * max_rank_tokens + prefill_ep_weight * mean_rank_tokens`,
+    modeling the split between DP-replicated attention/MLP (`max_rank_tokens`)
+    and EP-sharded routed MoE (`mean_rank_tokens`), and
+    `max_rank_quad = sum(new_tokens * (start + 0.5 * new_tokens) / 1e6)`
     on the busiest DP partition.
 - **Decode device step (ms)**:
   - Uses the active DP max batch `eff_max_reqs` (honoring
@@ -186,7 +189,8 @@ individually via environment variables (env vars take precedence over JSON):
 | --- | --- | ---: | --- |
 | `time_scale` | `PYPTO_V41_MOCK_TIME_SCALE` | `1.0` | Multiplier for simulated sleeps (`1.0` = real-time; smaller values accelerate functional smoke tests only) |
 | `prefill_base_ms` | `PYPTO_V41_MOCK_PREFILL_BASE_MS` | `10.0` | Fixed per-step Prefill device overhead (ms) |
-| `prefill_per_token_ms` | `PYPTO_V41_MOCK_PREFILL_PER_TOK_MS` | `0.033` | Linear Prefill compute cost per token on busiest DP rank (ms) |
+| `prefill_per_token_ms` | `PYPTO_V41_MOCK_PREFILL_PER_TOK_MS` | `0.033` | Linear Prefill compute cost per effective token (ms) |
+| `prefill_ep_weight` | *(JSON only)* | `0.5` | Weight of `mean_rank_tokens` vs `max_rank_tokens` in DP+EP MoE Prefill (`0.0` = pure max-rank, `0.5` = 50/50 DP/EP split) |
 | `prefill_attn_quad_ms_per_m` | *(JSON only)* | `0.075` | DSA sparse attention/indexer scaling per `1e6` `(new_tokens * avg_ctx_len)` |
 | `prefill_host_prepare_ms` | `PYPTO_V41_MOCK_PREFILL_PREPARE_MS` | `12.0` | Simulated host metadata preparation time for Prefill (ms) |
 | `prefill_host_bind_ms` | `PYPTO_V41_MOCK_PREFILL_BIND_MS` | `8.0` | Simulated host tensor/graph bind time for Prefill (ms) |
@@ -211,30 +215,43 @@ individually via environment variables (env vars take precedence over JSON):
 
 ## Calibrating New Configurations
 
-To simulate a new kernel build or speculative width:
+Use the standalone zero-dependency calibration tool `tools/v41_mock_calibrate.py`
+to fit a `PYPTO_V41_MOCK_CONFIG` JSON from real single-node trace/swimlane
+artifacts (`simpler-host-swimlane.json` + `trace.json`) and/or explicit step-time
+anchors:
 
-1. Collect a few real-device step-time anchors (from server timing logs or
-   standalone `prefill_fwd.py` / `decode_fwd_dspark.py` benchmarks):
-   - **Prefill**: step times for 2–3 `(new_tokens, context_len)` pairs (e.g.,
-     4K @ 8K ctx and 4K @ 128K ctx).
-   - **Decode**: step times at 2–3 batch sizes (e.g., `B=4`, `B=8`, `B=16`) and
-     the empirical average accepted tokens per step.
-2. Fit linear intercepts/slopes and write a calibration JSON file. Example for
-   a hypothetical `K=5` Decode build:
+1. **Extract & fit from real trace directories** (prefers `Chip Execution`
+   steady-state plateaus from `simpler-host-swimlane.json` and strips
+   cross-phase waits from `trace.json` host spans):
 
-```json
-{
-  "decode_base_ms": 9.8,
-  "decode_per_req_ms": 1.15,
-  "decode_kv_per_req_k_ms": 0.004,
-  "dspark_accept_probs": [0.06, 0.12, 0.18, 0.24, 0.22, 0.18]
-}
+```bash
+python tools/v41_mock_calibrate.py \
+  --probe /path/to/short_b4:pf_tok=4096,pf_ctx=0,dc_bs=4,dc_ctx=8192 \
+  --probe /path/to/short_b16:pf_tok=4096,pf_ctx=0,dc_bs=16,dc_ctx=8192 \
+  --probe /path/to/long_b8:pf_tok=4096,pf_ctx=65536,dc_bs=8,dc_ctx=65536 \
+  --out calibrated_v41_mock.json
 ```
 
-3. Run with `PYPTO_V41_MOCK_CONFIG=/path/to/k5_cal.json` and compare against a
-   single baseline concurrency point (such as `c64` or `c128`) to confirm TTFT,
-   Interactivity, and `tok/s/chip` align before sweeping higher concurrencies
-   or running what-if experiments.
+2. **Or fit directly from measured step anchors** (e.g., from step logs or
+   standalone `prefill_fwd.py` / `decode_fwd_dspark.py` benchmarks) plus an
+   optional trace directory for Host `prepare`/`bind` extraction:
+
+```bash
+python tools/v41_mock_calibrate.py \
+  --prefill-anchor 4096,32768,166.0 \
+  --prefill-anchor 4096,294912,185.0 \
+  --decode-anchor 1,8192,11.55 \
+  --decode-anchor 4,8192,13.94 \
+  --decode-anchor 8,8192,15.84 \
+  --trace-dir /path/to/trace_dir \
+  --out calibrated_v41_mock.json
+```
+
+3. For speculative widths other than `K=3`, set `dspark_accept_probs` (length
+   `K + 1`) in the resulting JSON to match the measured tokens/step, then run
+   with `PYPTO_V41_MOCK_CONFIG=calibrated_v41_mock.json` (or `--mock-config` in
+   `tools/v41_mock_sim_1p1d.py`, which also reports drain-corrected
+   `steady_out_tok_s_per_chip` for short-duration AgentX comparisons).
 
 ## Telemetry & Limitations
 
