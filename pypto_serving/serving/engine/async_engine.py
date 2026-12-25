@@ -356,6 +356,7 @@ class ReplicaEngineCore:
             max_num_running_reqs=self.config.max_num_running_reqs,
             max_num_scheduled_tokens=max_num_scheduled_tokens,
             max_num_scheduled_tokens_per_partition=runtime.max_num_batched_tokens_per_partition,
+            max_decode_requests_per_partition=runtime.max_decode_requests_per_partition,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,

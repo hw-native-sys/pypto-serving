@@ -33,6 +33,23 @@ PyPTO's persistent JIT cache (`PYPTO_CACHE=1` / `PYPTO_CACHE_DIR`), or you can
 precompile on CPU via `python -m pypto_serving.model.deepseek_v41_a3.precompile`.
 Start the Router with the same PD configuration.
 
+For A3 W8A8 with K5, Prefix Cache and device Engram, use these per-node
+options for a larger D-first reservation window. `--max-num-seqs` counts
+requests across the node. The token budget is per DP partition.
+
+| Node | Parallelism | `--max-num-seqs` | `--max-num-batched-tokens` | Slots per DP |
+| --- | --- | ---: | ---: | ---: |
+| P | `--dp 4 --tp 4 --ep 16` | 64 | 8192 | 16 |
+| D | `--dp 16 --tp 1 --ep 16` | 512 | 256 | 32 |
+
+Set `--long-prefill-token-threshold 8192` on P. Set `capacity` to 512,
+`prefill_inflight_limit` to 64 and `decode_prefix_balance` to true in the
+shared `pd` configuration. For CPU precompilation use `--request-slots 16`
+on P and `--request-slots 32` on D. Rebuild both graphs with the matching Lib.
+KV availability still bounds admission. Each D partition schedules at most
+five requests per step on the 32-row fused graph. The rest retain their
+cache and state and take priority on the next step.
+
 Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
 and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
 C1A at 256-token alignment. On the final chunk, P hands off the rolling window,

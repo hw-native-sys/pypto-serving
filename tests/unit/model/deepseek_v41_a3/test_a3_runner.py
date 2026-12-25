@@ -83,23 +83,26 @@ def _options(
     )
 
 
-def test_pd_prefill_options_require_aligned_k5(caplog):
+@pytest.mark.parametrize("capacity", [32, 64])
+def test_pd_prefill_options_require_aligned_k5(caplog, capacity):
     from dataclasses import replace
     from pypto_serving.model.deepseek_v41_a3.cache_offload import history_regions
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
-    options = _options(pd_role="prefill", max_batch_size=32, max_num_batched_tokens=8192,
+    options = _options(pd_role="prefill", max_batch_size=capacity, max_num_batched_tokens=8192,
                        long_prefill_token_threshold=8192, enable_prefix_caching=True)
     cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
-    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs,
+                          max_num_running_reqs=capacity)
     settings = select_adapter(cfg.executor_cls).prefill_options
     with caplog.at_level("INFO"):
         assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True), {})
     assert "binding_limit=16 prefer_hbm=True short_turns=True" in caplog.text
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].max_blocks_per_seq == 5
-    layout = A3CacheLayout.from_groups(groups, request_slots=8, compact_history=True)
+    assert groups["window"].max_requests_per_partition == capacity // 4
+    layout = A3CacheLayout.from_groups(groups, request_slots=capacity // 4, compact_history=True)
     regions = history_regions(layout)
     assert {name: len(spans) for name, spans in regions.items()} == {"c2a": 4, "c1a": 4}
     for c2a, c1a in zip(regions["c2a"], regions["c1a"], strict=True):
@@ -124,6 +127,63 @@ def test_pd_prefill_options_require_aligned_k5(caplog):
                 replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
                 replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
         assert settings(opt) == ({}, {})
+
+
+def test_pd_decode_residency_and_rotation():
+    from dataclasses import replace
+    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
+    from pypto_serving.pd.adapter import select_adapter
+
+    opt = _options(pd_role="decode", tp=1, dp=16, max_batch_size=512, max_num_batched_tokens=256,
+                   max_seq_len=8192, enable_prefix_caching=True)
+    opt = replace(opt, engram_storage="device", runtime=replace(opt.runtime, num_speculative_tokens=5))
+    cfg = configure(opt)
+    assert cfg.runtime.max_num_batched_tokens == 4096
+    assert configure(replace(opt, max_requests_explicit=False)).runtime.max_batch_size == 256
+    for invalid in (replace(opt, engram_storage="host"), replace(opt, pd_role=None),
+                    replace(opt, runtime=replace(opt.runtime, max_batch_size=513))):
+        with pytest.raises(ValueError):
+            configure(invalid)
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_cls=cfg.executor_cls, executor_kwargs=cfg.executor_kwargs,
+                          max_num_running_reqs=512, max_num_scheduled_tokens=4096, async_scheduling=True)
+    core = ReplicaEngineCore(engine, tokenizer=None)
+    cache, sched = core.kv_cache_manager, core.scheduler
+    cache.init_groups(cfg.runtime.kv_cache_groups, max_batch_size=512)
+    assert select_adapter(cfg.executor_cls).decode_score(cache, {}, engine) is not None
+    assert sched.config.max_decode_requests_per_partition == 5
+    assert cfg.runtime.kv_cache_groups[0].num_blocks == 4 * 32
+    for i in range(33):
+        rid = str(i)
+        cache.reserve_group_cache(rid, rid, 512, prompt_token_count=128, partition=i // 32)
+        cache.authorize_group_cache_write(rid)
+        cache.commit_group_cache(rid)
+        sched.admit_prefilled(reservation_id=rid, request_id=rid, prompt_token_ids=[i] * 128,
+                              first_token=1, max_new_tokens=256)
+    pending = []
+    for step in range(32):
+        out = sched.schedule()
+        assert not out.rejected_requests and not out.preempted_requests
+        ids = [int(s.request.request_id) for s in out.scheduled_requests]
+        assert [i for i in ids if i < 32] == [(step * 5 + j) % 32 for j in range(5)]
+        assert ids.count(32) == 1
+        sched.advance_after_schedule(out)
+        pending.append(out)
+        if len(pending) == 2:
+            old = pending.pop(0)
+            sched.update_from_output(old, {s.request.request_id: [2, 3] for s in old.scheduled_requests})
+    sched.update_from_output(out, {s.request.request_id: [2, 3] for s in out.scheduled_requests})
+    assert all(len(sched.requests[str(i)].output_token_ids) == 11 for i in range(32))
+    sched.hold_request("0")
+    sched.abort_request("1")
+    next_batch = sched.schedule()
+    assert {s.request.request_id for s in next_batch.scheduled_requests} == set("23456") | {"32"}
+    sched.advance_after_schedule(next_batch)
+    sched.update_from_output(next_batch, {s.request.request_id: [4] for s in next_batch.scheduled_requests})
+    for i in range(33):
+        sched.abort_request(str(i))
+        cache.retire_group_cache_reservation(str(i))
+    assert not sched.has_work()
+    assert all(b.ref_cnt == 0 for pool in cache._group_pools.values() for b in pool.blocks)
 
 
 def test_select_model_a3_raises_default_token_budget():
@@ -2681,6 +2741,28 @@ def _make_stub_a3_runner(**overrides):
     for key, val in defaults.items():
         setattr(runner, key, val)
     return runner
+
+
+def test_fused_dspark_fifth_row_and_resident_slot_are_independent():
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.dspark import FUSED_DSPARK_CAPACITY, FUSED_DSPARK_REQUESTS
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot, RequestState
+
+    runner = _make_stub_a3_runner(request_slots=32, decode_capacity=FUSED_DSPARK_CAPACITY,
+                                  fused_dspark_max_reqs=FUSED_DSPARK_REQUESTS)
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+    ids = [str(i) for i in (2, 7, 13, 21, 31)]
+    runner._requests = {i: RequestState(i, 0, int(i), 4, committed=4, device_seeded=True) for i in ids}
+    for count in (5, 1):
+        batch = DecodeBatch(request_ids=ids[:count], token_ids=torch.ones(count, dtype=torch.int64),
+                            hidden_states=None, seq_lens=torch.full((count,), 5), block_ids=[],
+                            block_ids_by_group=[{"window": (0, 1), "c2a": (0,), "c1a": (0,)}] * count,
+                            cache_partitions=[0] * count, allow_device_greedy_sampling=True)
+        assert isinstance(runner.prepare_decode(batch, buffer_slot=0), PreparedFusedDSparkSlot)
+        buf = runner._fused_dspark_host_slots[0]
+        assert buf["slot_ids"][0].tolist() == list(map(int, ids[:count])) + [-1] * (5 - count)
+        assert buf["attention_num_tokens"][0] == 6 * count
+        assert buf["propose_num_tokens"][0] == 5 * count
 
 
 def test_stub_a3_runner_covers_init_attributes():

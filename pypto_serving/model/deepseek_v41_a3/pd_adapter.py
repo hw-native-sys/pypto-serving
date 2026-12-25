@@ -82,7 +82,7 @@ class DeepSeekV41A3(A3Adapter):
             return {}, {}
         scheduling = {}
         if (
-            options.get("dp_size") == 4 and engine_config.max_num_running_reqs == 32
+            options.get("dp_size") == 4 and engine_config.max_num_running_reqs in (32, 64)
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
@@ -102,7 +102,7 @@ class DeepSeekV41A3(A3Adapter):
     @staticmethod
     def decode_score(cache, requests, config):
         if (
-            cache.group_partition_count == 16 and config.max_num_running_reqs == 64
+            cache.group_partition_count == 16 and config.max_num_running_reqs in (64, 512)
             and cache.enable_prefix_cache and not cache.enable_dplb
             and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
         ):

@@ -72,8 +72,12 @@ class SchedulerConfig:
     async_scheduling: bool = False
     # Prefill-only execution retains cache until explicitly finished.
     stop_after_prefill: bool = False
+    max_decode_requests_per_partition: int | None = None
 
     def __post_init__(self) -> None:
+        limit = self.max_decode_requests_per_partition
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("max_decode_requests_per_partition must be a positive integer")
         interval = self.prefix_cache_retention_interval
         if type(interval) is not int or interval < 0:
             raise ValueError("prefix_cache_retention_interval must be a nonnegative integer")
@@ -510,6 +514,8 @@ class Scheduler:
                 for partition in range(self.kv_cache_manager.group_partition_count)
             }
         grouped_phase = self._grouped_cache_phase()
+        width = self.config.max_decode_requests_per_partition
+        remaining = [width] * self.kv_cache_manager.group_partition_count if width is not None else None
 
         # Phase 1: schedule RUNNING requests (decode or resumed prefill)
         scheduled_req_ids: set[str] = set()
@@ -542,6 +548,9 @@ class Scheduler:
                 running_to_keep.append(request)
                 continue
 
+            if remaining is not None and not request.is_prefill and not remaining[request.cache_partition]:
+                running_to_keep.append(request)
+                continue
             effective_budget = token_budget
             if partition_token_budgets is not None and request.cache_partition is not None:
                 effective_budget = min(
@@ -600,8 +609,14 @@ class Scheduler:
             token_budget -= scheduled_tokens
             if partition_token_budgets is not None and request.cache_partition is not None:
                 partition_token_budgets[request.cache_partition] -= scheduled_tokens
-            running_to_keep.append(request)
+            if remaining is not None and not is_prefill:
+                remaining[request.cache_partition] -= 1
+            else:
+                running_to_keep.append(request)
 
+        # Rotate only dispatched requests. Skipped requests retain their places and PD leases.
+        if remaining is not None:
+            running_to_keep.extend(s.request for s in output.scheduled_requests if not s.is_prefill)
         # Victims that appeared earlier in the iteration may already be in
         # running_to_keep. They now live in the waiting queue and must not be
         # retained in both queues.

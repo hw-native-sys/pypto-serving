@@ -40,6 +40,8 @@ from .dspark import (
     DSPARK_DECODE_CONTEXT_ROWS,
     DSPARK_SPEC_TOKENS,
     DSPARK_VERIFY_ROWS,
+    FUSED_DSPARK_CAPACITY,
+    FUSED_DSPARK_REQUESTS,
     accept_verified_tokens,
 )
 from .engram import EngramWindowSources, HostEngram
@@ -613,12 +615,12 @@ class A3ModelRunner:
             self.speculative and "decode" in self.phases and tp_size == 1 and self.device_engram_forward
         )
         if self.fused_dspark:
-            self.decode_capacity = 16 if self.request_slots <= 2 else 32
+            self.decode_capacity = FUSED_DSPARK_CAPACITY
         elif self.speculative:
             self.decode_capacity = 80
         else:
             self.decode_capacity = _select_decode_capacity(self.request_slots)
-        self.fused_dspark_max_reqs = 2 if self.decode_capacity <= 16 else 4
+        self.fused_dspark_max_reqs = FUSED_DSPARK_REQUESTS
         self.prefill_capacity = PREFILL_CAPACITY
         self._prefill_tap_rows = self.request_slots * DSPARK_CONTEXT_ROWS if self.has_draft_cache else 1
         self._decode_tap_slots = min(self.request_slots, MAX_LOGIT_ROWS)
