@@ -471,9 +471,9 @@ class FinalOutputHostResources:
 
 
 def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
-                                     max_logit_rows: int = 16, chunk_rows: int = 64,
+                                     max_logit_rows: int = 16, chunk_rows: int = 1024,
                                      max_host_bytes: int = 16 << 30) -> FinalOutputHostResources:
-    """Load one LM-head TP vocabulary shard at a time before the worker forks."""
+    """Load LM-head TP vocabulary shards before the worker forks."""
     if (not isinstance(topology, SegmentTopology) or topology.tp != 1
             or topology.dp not in (4, 8)):
         raise ValueError("V4.1 final output requires TP1/DP4 or TP1/DP8 placement")
@@ -517,18 +517,36 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
     norm.copy_(norm_value.expand_as(norm))
     from models.deepseek_v4_1_flash.quant import pack_bf16_nz
 
-    for tp_rank in range(lm_head_tp):
+    # Keep each head.weight read inside V41WeightLoader's conservative estimate budget
+    # (total * 12 + 1 MiB) even for larger hidden dimensions.
+    max_budget_rows = max(1, (loader.max_load_bytes - (1 << 20)) // (12 * hidden * 2))
+    effective_chunk_rows = min(chunk_rows, max_budget_rows)
+
+    def _load_tp_shard(tp_rank: int):
         rank_loader = (loader if tp_rank == 0 else V41WeightLoader(
             model_dir, tp_size=lm_head_tp, tp_rank=tp_rank,
             ep_size=topology.world, ep_rank=tp_rank))
         with rank_loader.store.slice_session() as session:
-            for start in range(0, shard_rows, chunk_rows):
-                stop = min(start + chunk_rows, shard_rows)
+            for start in range(0, shard_rows, effective_chunk_rows):
+                stop = min(start + effective_chunk_rows, shard_rows)
                 value = rank_loader.load_rows("head.weight", start, stop, session=session).weight
                 if value.dtype != torch.bfloat16 or tuple(value.shape) != (stop - start, hidden):
                     raise ValueError("checkpoint LM-head shard disagrees with the lib output ABI")
                 head[tp_rank, :, start:stop].copy_(value.t())
         head[tp_rank].copy_(pack_bf16_nz(head[tp_rank]))
+
+    if lm_head_tp > 1:
+        previous_threads = torch.get_num_threads()
+        if previous_threads != 1:
+            torch.set_num_threads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=lm_head_tp) as pool:
+                list(pool.map(_load_tp_shard, range(lm_head_tp)))
+        finally:
+            if previous_threads != 1:
+                torch.set_num_threads(previous_threads)
+    else:
+        _load_tp_shard(0)
     for group in range(1, topology.world // lm_head_tp):
         for tp_rank in range(lm_head_tp):
             head[group * lm_head_tp + tp_rank].copy_(head[tp_rank])

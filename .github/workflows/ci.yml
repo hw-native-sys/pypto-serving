@@ -121,7 +121,7 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a2a3
-          # PyPTO 315c7572 (HOST tensor arrays #4013, descriptor reuse #4038); aligned with A5 pin.
+          # PyPTO 315c7572 (HOST tensor arrays #4013, descriptor reuse #4038).
           pypto-revision: ${{ inputs.pypto-revision || '315c7572a629f06c0c80b16e05ecb0d4c8689f28' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
@@ -301,9 +301,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # PyPTO 315c7572 (HOST tensor arrays #4013, descriptor reuse #4038);
-          # paired with pypto-lib >= fec02a5d.
-          pypto-revision: ${{ inputs.pypto-revision || '315c7572a629f06c0c80b16e05ecb0d4c8689f28' }}
+          # PyPTO eb9914ca (PTOAS v0.85 #3869, Simpler 16dcd924 #4075, A5 HBG
+          # resource deps #4060); paired with pypto-lib >= 8a0d53c1.
+          pypto-revision: ${{ inputs.pypto-revision || 'eb9914cae8db543d005f11f557fe0742255da292' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5
