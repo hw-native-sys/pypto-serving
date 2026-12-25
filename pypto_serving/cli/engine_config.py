@@ -63,6 +63,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         long_prefill_token_threshold=long_prefill_token_threshold,
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
+        enable_dplb=args.enable_dplb,
         max_requests_explicit=args.max_num_seqs is not None,
         engram_storage=getattr(args, "engram_storage", "host"),
         moe_offload_expert_slots=getattr(args, "moe_offload_expert_slots", 0),

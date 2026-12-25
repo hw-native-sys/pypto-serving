@@ -152,6 +152,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             "num_speculative_tokens": spec_tokens,
             "prefill_prefix_cache": bool(options.enable_prefix_caching and options.pd_role in (None, "prefill")),
             "engram_storage": options.engram_storage,
+            "enable_dplb": options.enable_dplb,
             "tp_size": options.tp_size,
             "dp_size": options.dp_size,
             "ep_size": options.ep_size,

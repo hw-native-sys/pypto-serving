@@ -567,6 +567,7 @@ class A3ModelRunner:
         num_speculative_tokens: int = 0,
         capture_prefill_tail: bool = False,
         engram_storage: str = "host",
+        enable_dplb: bool = False,
         tp_size: int = 4,
         dp_size: int = 4,
         ep_size: int = 16,
@@ -596,6 +597,7 @@ class A3ModelRunner:
         if engram_storage not in ("host", "device"):
             raise ValueError("engram_storage must be 'host' or 'device'")
         self.engram_storage = engram_storage
+        self.enable_dplb = enable_dplb
         self.speculative = num_speculative_tokens == DSPARK_SPEC_TOKENS
         self.device_engram_forward = engram_storage == "device"
         self.device_embedding = True
@@ -1433,6 +1435,23 @@ class A3ModelRunner:
 
     # --- Request slot management ---
 
+    def _resolve_request_partition(self, request_id: str, partition: int | None, fallback: int) -> int:
+        state = self._requests.get(request_id)
+        enable_dplb = self.enable_dplb
+        if partition is None:
+            if enable_dplb:
+                raise ValueError(
+                    f"A3 DPLB requires scheduler cache_partition for request {request_id!r}"
+                )
+            partition = state.dp if state is not None else fallback
+        if not isinstance(partition, int) or isinstance(partition, bool) or not 0 <= partition < self.dp_size:
+            raise ValueError(f"A3 request {request_id!r} has invalid cache partition {partition!r}")
+        if enable_dplb and state is not None and state.dp != partition:
+            raise ValueError(
+                f"A3 request {request_id!r} moved from DP partition {state.dp} to {partition}"
+            )
+        return partition
+
     def request_state(self, request_id: str) -> RequestState:
         with self._lock:
             return self._requests[request_id]
@@ -1836,9 +1855,7 @@ class A3ModelRunner:
                     strict=True,
                 )
             ):
-                if dp is None:
-                    state = self._requests.get(rid)
-                    dp = state.dp if state is not None else (row_idx % self.dp_size)
+                dp = self._resolve_request_partition(rid, dp, row_idx % self.dp_size)
                 is_terminal = start + len(chunk) >= prompt_len
                 if prefix_hits:
                     hit = prefix_hits[row_idx]
@@ -2378,8 +2395,7 @@ class A3ModelRunner:
                         requires_host_token=True,
                         host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
                     )
-                if dp is None:
-                    dp = state.dp
+                dp = self._resolve_request_partition(rid, dp, row_idx % self.dp_size)
                 # prefill_first_tokens can persist across decode steps on PD Decode; only treat a
                 # handoff as self-seeding while extension.restore() still has it pending (or already
                 # staged pending_device_seed).
@@ -2494,8 +2510,7 @@ class A3ModelRunner:
             for row_idx, (rid, end_len, tables, dp) in enumerate(
                 zip(batch.request_ids, seq_lens, batch.block_ids_by_group, partitions, strict=True)
             ):
-                if dp is None:
-                    dp = self._requests[rid].dp
+                dp = self._resolve_request_partition(rid, dp, row_idx % self.dp_size)
                 pos = int(end_len) - 1
                 slot_idx = logit_counts[dp]
                 if slot_idx >= MAX_LOGIT_ROWS:
@@ -3154,8 +3169,7 @@ class A3ModelRunner:
                 )
             ):
                 state = self._requests[rid]
-                if dp is None:
-                    dp = state.dp
+                dp = self._resolve_request_partition(rid, dp, row_idx % self.dp_size)
                 anchor_pos_hint = int(end_len) - 1
                 if state.dp != dp:
                     raise ValueError(
