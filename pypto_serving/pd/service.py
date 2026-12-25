@@ -693,7 +693,10 @@ class Service:
             entry.cancelled = True
             if entry.error is not None:
                 return  # A late abort must not hide an earlier failure or uncertain transfer.
-        entry.error = error
+        # The control exception's traceback owns the begin frame and its long prompt.
+        # Only keep the retry status for the HTTP waiter.
+        entry.error = (CapacityExhausted(str(error), stage=error.stage)
+                       if isinstance(error, CapacityExhausted) else error)
         entry.prepared.set()
         entry.transferred.set()
         if isinstance(error, TransferError) and error.uncertain:
@@ -926,6 +929,11 @@ class Service:
                     self.gated = True
                     if self.cache.tiering is not None:
                         self.cache.tiering.wake()
+                if drain is None and isinstance(exc, CapacityExhausted):
+                    # The control future also holds this exception. It must not keep
+                    # the P task and its prompt alive after the rejection is consumed.
+                    exc.__traceback__ = None
+                    return
                 raise
             finally:
                 if request not in self.pins.active:

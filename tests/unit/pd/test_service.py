@@ -12,6 +12,7 @@ import asyncio
 import math
 import socket
 import threading
+import weakref
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -353,8 +354,8 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
-def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk", "decode_full"))
+def test_prefill_stops_on_handoff_timeout_or_rejection(monkeypatch, stage):
     async def run():
         s, p, d = service()
         s.node, s.role, s.adapter = p, "prefill", Mock()
@@ -362,12 +363,15 @@ def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
         entry = s.register_http(Binding.create(p, d, {}), {})
         stopped = asyncio.Event()
         operations = []
+        full = CapacityExhausted("full", stage=DECODE_RESERVATION)
 
         async def rpc(operation, payload):
             operations.append(operation)
             if operation == "begin":
                 if stage == "decode_begin":
                     await asyncio.Event().wait()
+                if stage == "decode_full":
+                    raise full
                 return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
             assert operation == "abort" and payload["stopped"]
             return {}
@@ -383,9 +387,14 @@ def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
         monkeypatch.setattr(s.peers, "use", use)
         s.core.add_request = Mock(side_effect=restore)
         s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
-        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
-        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
-            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        run_prefill = s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        if stage == "decode_full":
+            await run_prefill
+            assert entry.error.stage == DECODE_RESERVATION and full.__traceback__ is None
+        else:
+            expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+            with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+                await run_prefill
         assert operations == ["begin", "abort"]
         assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
         assert stopped.is_set() and not s.pins.active and not s.requests
@@ -431,6 +440,36 @@ def test_active_handoff_capacity_uses_the_retryable_error():
         s.entry(Binding.create(p, d, {}), create=True)
     assert error.value.stage == DECODE_RESERVATION
     assert len(s.requests) == 1
+
+
+def test_full_decode_returns_status_without_retaining_the_prompt():
+    from pypto_serving.pd.integration import Server
+
+    async def run():
+        node, p, d = service()
+        node.adapter = DeepSeekDSpark()
+        node.core.config = SimpleNamespace(max_num_running_reqs=1, runtime_config=SimpleNamespace(max_seq_len=4096))
+        server = Server.__new__(Server)
+        server.service = node
+        busy = node.register_http(Binding.create(p, d, {}), {})
+        busy.reservation = SimpleNamespace(partition=0)
+        binding = Binding.create(p, d, {})
+        req = SimpleNamespace(json=AsyncMock(return_value={}), headers={
+            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=p)).decode()})
+        http = asyncio.create_task(server.handle(req, "completion"))
+        await asyncio.sleep(0)
+        ref = weakref.ref(node.requests[binding.request])
+        payload = msgspec.to_builtins(dict(binding=binding, continuation=Continuation(
+            tuple(range(2048)), {"max_new_tokens": 2}, None, None)))
+        with pytest.raises(CapacityExhausted):
+            await node.control(p, (), "begin", payload)
+        response = await http
+        assert response.status_code == 503 and msgspec.json.decode(response.body)["stage"] == DECODE_RESERVATION
+        await node.cancel_binding(binding)
+        await node.control(p, (), "abort", dict(binding=payload["binding"], stopped=True))
+        assert list(node.requests.values()) == [busy] and ref() is None
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("worker_full", [False, True])

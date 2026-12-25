@@ -216,6 +216,8 @@ class Server(ServingServer):
                 try:
                     await entry.transferred.wait()
                     if entry.error is not None:
+                        if isinstance(entry.error, CapacityExhausted):
+                            return await self.capacity_exhausted(request, entry.error)
                         raise entry.error
                     if entry.task.done():
                         await entry.task
@@ -232,9 +234,12 @@ class Server(ServingServer):
                 if (entry.task is None or entry.task.done()) and binding.request not in self.service.pins.active:
                     self.service.finish(entry)
                 raise
+        accepted = False
         try:
             await asyncio.wait_for(entry.prepared.wait(), self.service.config.handoff_timeout)
             if entry.error is not None:
+                if isinstance(entry.error, CapacityExhausted):
+                    return await self.capacity_exhausted(request, entry.error)
                 raise entry.error
             if entry.cancelled:
                 raise RequestCancelled("request cancelled")
@@ -248,11 +253,12 @@ class Server(ServingServer):
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
                 response.body_iterator = self.stream(response.body_iterator)
+            accepted = True
             return response
-        except BaseException:
-            entry.response_closed = True
-            await self.service.abort(entry)
-            raise
+        finally:
+            if not accepted:
+                entry.response_closed = True
+                await self.service.abort(entry)
 
     @staticmethod
     async def stream(iterator):
