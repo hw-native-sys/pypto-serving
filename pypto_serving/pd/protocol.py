@@ -42,6 +42,13 @@ class CapacityExhausted(RuntimeError):
 
 
 def digest(value):
+    # Plans have only strings, integers, booleans and null. Encode them in
+    # native code without building a Python dict for every copy. Preserve the
+    # established ensure_ascii encoding for non-ASCII and DEL characters.
+    if isinstance(value, Plan):
+        data = msgspec.json.encode(value, order="sorted")
+        if data.isascii() and b"\x7f" not in data:
+            return hashlib.sha256(data).hexdigest()
     return hashlib.sha256(json.dumps(msgspec.to_builtins(value), sort_keys=True,
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 

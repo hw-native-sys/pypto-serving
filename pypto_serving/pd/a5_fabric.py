@@ -16,18 +16,7 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
-from .transfer import TransferError
-
-def acl_function(lib, name, *argtypes):
-    function = getattr(lib, name)
-    function.argtypes = argtypes
-    function.restype = ct.c_int
-    return function
-
-
-def check_acl(status, operation, *, uncertain=False):
-    if status:
-        raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
+from .transfer import TransferError, acl_function, check_acl
 
 
 def device_pid(acl):

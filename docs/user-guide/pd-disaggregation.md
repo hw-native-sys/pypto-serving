@@ -12,6 +12,19 @@ Control protocol version 4 adds source/destination write admission for EPLB main
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
+The PD Router connects directly to configured node endpoints, ignoring ambient
+HTTP proxy variables for its node clients. Health, generation and cancellation
+must all reach the same internal nodes.
+
+Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
+
+On A3, use the same `pd.provider` on the Router, P and D.
+[Mooncake](#mooncake-on-a3) is the default. If P and D share a SuperPoD,
+you can choose [native HCCS](#native-hccs-on-a3) and skip the Mooncake
+installation and RoCE setup below.
+
+### Mooncake on A3
+
 Mooncake model nodes require Linux Python with `os.pidfd_open` and a Mooncake Ascend build that supports `register_memory(address, extent, "npu")`. Startup checks the binding before loading weights. [Mooncake #2191](https://github.com/kvcache-ai/Mooncake/pull/2191)
 
 Each rank has an independent transfer process and ACL context. It imports leased buffers on the same host and registers its own mapped addresses with Mooncake before the first transfer. Shared native buffers (such as V4.1 A3's combined C2A/C1A pools) are exported once per buffer and registered by aligned sub-region offset. The compute Worker retains allocation ownership; registration never exposes its process-local pointer to another process. Adding regions after a peer connection is established is not supported. Mooncake transfers registered native cache regions directly between devices without host bounce copies. Deploy on a trusted network: internal control endpoints are not authenticated.
@@ -26,18 +39,63 @@ export HCCL_NPU_SOCKET_PORT_RANGE=auto
 
 Automatic HCCL ports let the compute communicator coexist with the AscendDirect transfer process on each device. AscendDirect can use a rank-table device port, so check the actual listeners and complete a P-to-D request before sending production traffic. Buffer export and mapping are independent of the network transport.
 
-The PD Router connects directly to configured node endpoints, ignoring ambient
-HTTP proxy variables for its node clients. Health, generation and cancellation
-must all reach the same internal nodes.
+### Native HCCS on A3
 
-Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
+Set `"provider": "hccs"` in the shared `pd` configuration on the Router, P and D.
+Both model nodes need Linux with `pidfd_open`, matching PyPTO and Simpler builds
+that export Fabric V2 buffers, and devices in one SuperPoD. IPC-only allocations
+and cross-pod imports are rejected.
+
+At startup each HCCS node builds a small Host extension once and shares it
+with its local workers. Use a C++17 compiler (`CXX`, default `g++`), Python
+development headers, PyTorch with its bundled pybind11 headers and an
+executable `TMPDIR`. For a prebuilt extension, set `PYPTO_PD_HCCS_LIBRARY`
+to the absolute path of a trusted `_pd_hccs.so` built from the same Serving
+revision for the same Python ABI and architecture.
+
+Set `PYPTO_PD_HCCS_TLS_DIR` on each model node to a private directory containing
+`ca.pem`, `cert.pem` and `key.pem`. Use a dedicated CA and a separate node
+certificate valid for TLS 1.3 client and server authentication, with the exact
+configured host in its DNS or IP SAN. Open both control ports in both
+directions. The Router needs no keys. Keep HTTP endpoints on a trusted network.
+
+Before the first handoff on a control session, P verifies every legal rank pair
+with a 64-byte write into dedicated scratch. P data processes import D allocations
+on demand and reuse the mappings across requests. Each sender waits for its own
+ACL stream before confirming a write. Local DDR copies hold separate leases.
+D may restore its prefix while P writes the remaining pages. Decode waits for both.
+
+Different Decode endpoints can connect concurrently. Reconnecting to the same
+endpoint requires the sender to confirm that the previous mappings are gone
+before Decode can reuse an outstanding probe permit. An interrupted handshake
+alone never frees the permit. Established sessions reuse their mappings.
+
+The transfer plan orders physical page pairs together. Adjacent ranges merge
+only when both addresses advance by the full preceding length. A partial
+page contributes only its valid rows. The `transfer.submit` log reports
+`segments` after merging and before any strided ACL grouping.
+
+Drain requests, then stop Router, P and D. D retains its exports until P confirms
+unmapping, even on a broken control connection. A timeout does not prove completion.
+Do not retry an uncertain write through another provider.
+
+If a probe fails before any uncertain write, P detaches all participating
+ranks before asking D to return the probe permit. If a drained P cannot
+deliver its final unmap acknowledgement, it saves a receipt under
+`$XDG_STATE_HOME/pypto-serving/hccs` (default `~/.local/state/pypto-serving/hccs`).
+Keep this private directory writable and persistent across P restarts.
+On restart P settles this receipt with D before borrowing a new registry.
+If that acknowledgement is lost, the same receipt survives another restart.
+It covers only the recorded pair of boots and registries and contains no
+addresses or Fabric handles.
 
 ## DeepSeek V4.1 Flash on A3
 
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
-Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Both PD nodes
-use TP4, DP4 and EP16 on 16 devices. Configure Mooncake and RoCE on both hosts
-as described above, using a shared PD configuration with one Prefill replica and
+Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). The example uses
+TP4, DP4 and EP16 on 16 devices per node. For TP1 Decode use `--tp 1 --dp 16`
+on D. Configure [Mooncake](#mooncake-on-a3) or [native HCCS](#native-hccs-on-a3)
+on both hosts, using a shared PD configuration with one Prefill replica and
 one Decode replica. On each host, set `PD_ROLE` to its configured role and
 `PD_PORT` to the matching port.
 
@@ -58,8 +116,8 @@ Start the Router with the same PD configuration.
 Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
 and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and
 C1A at 256-token alignment. On the final chunk, P also hands off the rolling
-window, recurrent state (`STATE_CAPACITY=8`), and first token directly from
-`exportable=True` native caches over Mooncake RDMA. Greedy requests read device
+window, recurrent state (`STATE_CAPACITY=8`), and draft KV for K5. The first token travels
+with the handoff metadata. Both providers share the same native cache layout. Greedy requests read device
 `sampled_ids` directly; stochastic requests fall back to host logits. D rebuilds the request's Engram history and continues
 decoding with 2-slot ping-pong pipelining. Use `--no-async-scheduling` on both
 nodes for a synchronous run.
@@ -355,7 +413,7 @@ curl -N http://127.0.0.1:8110/v1/chat/completions \
 
 Completion/chat, streaming, tools and optional constraints reuse Serving's ordinary API. Invalid preparation fails before SSE headers. Later execution failures emit an explicit stream error; clients must inspect events even after HTTP 200.
 
-HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
+HTTP and control (HTTP port + 10000 by default) must be reachable. Mooncake also needs its dynamic RPC/RoCE endpoints. Optional entry fields are `control_port` and `transfer_hostname` for a distinct data-plane address. Optional fields in the top-level `pd` section are `provider` (`mooncake` by default, `hccs` for native A3 Fabric, `fabric_v2` for DeepSeek V4.1 on A5), `policy` (currently `round_robin`), `capacity` (256 per node), `handoff_timeout` (300 seconds), `request_timeout` (3600 seconds), and `run_id`. Timeouts do not authorize reuse of possibly active memory.
 
 `pd.prefill_waiting_window` defaults to 5, including the queue head. For grouped,
 chunked Prefill, assignment uses cache capacity, prefix reuse, and committed
@@ -573,4 +631,11 @@ P also captures the last 128 prompt tokens' target hidden states, without loadin
 
 Terminal output waits for request retirement, including the local state-release acknowledgement, before the Router can admit a replacement. Normal Decode completion reuses Serving's FIFO worker-release ACK without an extra control barrier. Initial-token termination and cancellation without that ACK still explicitly discard reserved state. HTTP cancellation does not cancel the owned retirement task. A confirmed abort for a request that was never admitted consumes no capacity and authorizes no writes.
 
-To shut down normally, stop admitting requests at the Router, let active requests finish, then stop P before D. Confirm sender registrations and pins have retired before freeing receiver memory. Each consumer drains native work, unregisters and disconnects Mooncake, unmaps its VMM imports, and only then releases source export leases. An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.
+To shut down normally, stop admitting requests at the Router, let active requests
+finish, then stop P before D. Confirm sender registrations and pins have retired
+before freeing receiver memory. Each consumer drains native work and unmaps its
+VMM imports before releasing export leases. Mooncake consumers unregister and
+disconnect before unmapping. With [native HCCS](#native-hccs-on-a3), D keeps
+its exports until P confirms unmapping.
+
+An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.

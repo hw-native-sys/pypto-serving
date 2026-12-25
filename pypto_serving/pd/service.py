@@ -10,7 +10,7 @@
 
 import asyncio
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 import logging
 
@@ -24,7 +24,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .load_balancing import decode_partition_load
-from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
+from .planner import (Geometry, SourcePins, inspect_copies, merge_ranges, page_indices, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
                        Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
@@ -79,6 +79,8 @@ class Request:
 
 
 class Service:
+    native = None
+
     def __init__(self, config, endpoint, role, adapter, core, progress):
         self.config, self.endpoint, self.role = config, endpoint, role
         self.adapter, self.core, self.progress = adapter, core, progress
@@ -96,19 +98,25 @@ class Service:
         self.gated = False
         self.closing = False
         self.listener = None
-        self.connections = set()
+        self.connections = {}
         self.preflight = None
+        self.fabric = None
+        if getattr(config, "provider", None) == "hccs":
+            from .hccs_control import FabricPeers
+            from .hccs_native import load
+            self.fabric = FabricPeers(self)
+            self.native = load()
 
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
                   encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("submit", "source_state", "reserve_write", "release_write")
+            independent = operation in ("detach", "submit", "source_state", "reserve_write", "release_write")
             response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
-        if independent:
+        if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
@@ -128,7 +136,9 @@ class Service:
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
             self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
-            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
+        if self.role == "decode" or self.fabric:
+            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port,
+                                                       ssl=self.fabric.server if self.fabric else None)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
 
@@ -332,13 +342,25 @@ class Service:
         raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
     async def connect(self, node):
+        if self.fabric:
+            async with self.fabric.locks[node.node_id]:
+                if self.closing:
+                    raise NodeUnavailable("Prefill is stopping")
+                return await self._connect(node)
+        return await self._connect(node)
+
+    async def _connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
 
         async def exchange():
             nonlocal writer
-            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port)
-            await send(writer, dict(node=self.node, registry=self.registry))
+            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port,
+                                                           ssl=self.fabric.client if self.fabric else None)
+            hello = dict(node=self.node, registry=self.registry)
+            if self.fabric:
+                hello.update(await self.fabric.offer(node))
+            await send(writer, hello)
             return reader, await receive(reader)
 
         try:
@@ -348,33 +370,51 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
-            await self.worker("install", hello["registry"])
+            if self.fabric:
+                await self.fabric.install(peer, hello["registry"], reader, writer)
+            else:
+                await self.worker("install", hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
         except BaseException:
             if writer is not None:
-                writer.transport.abort()  # Setup has not authorized any writes.
+                writer.transport.abort()  # Closing the socket does not retire a Fabric probe.
             raise
 
     async def _accept(self, reader, writer):
-        self.connections.add(writer)
+        self.connections[writer] = asyncio.current_task()
         tasks = set()
         write_lock = asyncio.Lock()
         slots = asyncio.Semaphore(self.config.capacity * 2)
+        connected = False
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
-            self.config.endpoint("prefill", peer.node_id)
             if not peer.compatible(self.node):
-                raise ValueError("incompatible Prefill peer")
+                raise ValueError("incompatible PD peer")
+            if self.fabric:
+                self.fabric.authenticate(peer, writer)
+                if "detach" in hello:
+                    proof = {"retired": hello["retired"]} if "retired" in hello else {}
+                    await self.fabric.detach(peer, hello["detach"], **proof)
+                    await send(writer, dict(detached=hello["detach"], **proof))
+                    return
+            if self.role != "decode" or self.closing:
+                raise NodeUnavailable("Decode is not accepting handoffs")
+            self.config.endpoint("prefill", peer.node_id)
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
                 await self.worker("install", hello["registry"])
-            await send(writer, dict(node=self.node, registry=self.registry))
+            if self.fabric:
+                if not await self.fabric.lend(peer, reader, writer, hello):
+                    return
+            else:
+                await send(writer, dict(node=self.node, registry=self.registry))
+            connected = True
             async def dispatch(message):
                 try:
                     async with slots:
@@ -405,11 +445,14 @@ class Service:
             await asyncio.gather(*tasks, return_exceptions=True)
             # A connection close cannot prove that a remote native write stopped.
             for entry in tuple(self.requests.values()):
-                if 'peer' in locals() and entry.binding.prefill == peer.key and not entry.source_done.is_set():
+                if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
                     self.fail(entry, TransferError("peer control lost", uncertain=True))
             writer.close()
-            await writer.wait_closed()
-            self.connections.discard(writer)
+            try:
+                with suppress(OSError):
+                    await writer.wait_closed()
+            finally:
+                self.connections.pop(writer)
 
     async def control(self, peer, geometry, operation, payload):
         binding = decode(payload["binding"], Binding)
@@ -597,31 +640,19 @@ class Service:
                 raise ValueError("invalid rolling publication floor")
         geo = {g.name: g for g in self.geometry}
         sources = {g.name: g for g in geometry}
-        component_group = {c.name: c.group for c in self.node.contract.components}
         partial = self.adapter.partial_pages
-        occupied, writable_sets = {}, {}
-        for copy in plan.copies:
-            if ((copy.destination_rank, copy.component) not in expected
-                    or not 0 <= copy.source_rank < source_topology.ranks):
+
+        def limits(sr, dr, name):
+            if (dr, name) not in expected or not 0 <= sr < source_topology.ranks:
                 raise ValueError("copy outside rank/component mapping")
-            if (copy.source_rank, copy.destination_rank) not in plan.mapping:
+            if (sr, dr) not in plan.mapping:
                 raise ValueError("copy outside request rank mapping")
-            g, src = geo[copy.component], sources[copy.component]
-            if (g.layout != src.layout or min(copy.source_offset, copy.destination_offset) < 0
-                    or copy.length <= 0 or copy.length % (g.row_bytes if partial else g.page_bytes)
-                    or copy.destination_offset % g.page_bytes or copy.source_offset % src.page_bytes
-                    or copy.destination_offset + copy.length > g.extent
-                    or copy.source_offset + copy.length > src.extent):
+            g, src = geo[name], sources[name]
+            if g.layout != src.layout:
                 raise ValueError("copy outside compatible physical layout")
-            group_name = component_group[copy.component]
-            if group_name not in writable_sets:
-                writable = (entry.reservation.writable_block_ids_by_group[group_name]
-                            if group_name in entry.reservation.writable_block_ids_by_group
-                            else (entry.state_slots[group_name],))
-                writable_sets[group_name] = frozenset(writable)
-            begin = copy.destination_offset
-            end = begin + copy.length
-            occupied.setdefault((copy.destination_rank, copy.component), []).append((begin, end))
+            return src.extent, g.extent, g.page_bytes, g.row_bytes if partial else g.page_bytes
+
+        occupied = inspect_copies(plan.copies, limits, split=False, native=self.native)
         required, local_ranges = {}, {}
         groups = {group.name: group for group in self.cache.group_specs}
         state_ranges = self.adapter.state_ranges(self.cache.group_specs, plan.end) if plan.final else {}
@@ -640,24 +671,20 @@ class Service:
                                 group, component, plan.start, plan.end, plan.final,
                                 table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
                             spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
+                            writable = entry.reservation.writable_block_ids_by_group[component.group]
+                            if spans and not {block for block, _ in spans}.issubset(writable):
+                                raise ValueError("write aliases shared Prefix or another write")
                         else:
-                            spans = [(entry.state_slots[component.group], None)]
-                        blocks = frozenset(block for block, _ in spans)
-                        # Exact coverage below makes authorization of required
-                        # local pages sufficient for every layer and rank.
-                        if not blocks.issubset(writable_sets.get(component.group, ())):
-                            raise ValueError("write aliases shared Prefix or another write")
-                        if partial:
-                            local_ranges[key] = [(block * g.rows, block * g.rows + (rows or g.rows))
-                                                 for block, rows in spans]
-                        else:
-                            local_ranges[key] = [(start * g.rows, end * g.rows)
-                                                 for start, end in page_ranges(blocks)]
+                            spans = [(entry.state_slots[component.group], g.rows)]
+                        # Only the assigned slot or the exact writable page rows may be covered.
+                        local_ranges[key] = merge_ranges(
+                            (block * g.rows, block * g.rows + (rows if partial else g.rows))
+                            for block, rows in spans)
                     required[component.name] = merge_ranges(
                         ((layer * g.blocks * g.rows + start) * g.row_bytes,
                          (layer * g.blocks * g.rows + end) * g.row_bytes)
                         for layer in range(len(g.layers)) for start, end in local_ranges[key])
-                actual = merge_ranges(occupied.get((rank, component.name), ()), reject_overlap=True)
+                actual = occupied.get((rank, component.name), ())
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
 
@@ -813,7 +840,8 @@ class Service:
                                                                    chunk.partition, placement.partition),
                                               entry.normalized_digest,
                                               self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages)
+                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages,
+                                              native=self.native)
                         with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
                             plan_digest = digest(plan)
                     plan_timing.update(construct_ms=construct_timing["duration_ms"],
@@ -1002,14 +1030,23 @@ class Service:
                                        self.config.handoff_timeout)
         if self.requests or self.pins.active or self.gated:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
+        if self.fabric:
+            await self.fabric.close()
         if self.role == "prefill":
-            await self.worker("release")
+            if not self.fabric:
+                await self.worker("release")
             # Session close tells D that every sender owner is unregistered.
             await self.peers.close()
         else:
-            if self.connections:
+            if self.connections and not self.fabric:
                 raise RuntimeError("stop Prefill senders before Decode receivers")
             await self.worker("release")
-            if self.listener is not None:
-                self.listener.close()
-                await self.listener.wait_closed()
+        if self.listener is not None:
+            self.listener.close()
+            if self.fabric and self.connections:
+                # A listener can close before the last accepted handler has
+                # retired. Only close these sessions after confirmed unmap.
+                for writer in self.connections:
+                    writer.close()
+                await asyncio.gather(*self.connections.values())
+            await self.listener.wait_closed()

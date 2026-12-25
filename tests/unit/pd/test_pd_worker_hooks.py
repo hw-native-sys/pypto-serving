@@ -15,11 +15,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+from pypto_serving.pd import hccs_native
 from pypto_serving.pd.adapter import DeepSeekDSpark
 from pypto_serving.pd.planner import Geometry, plan_chunk
-from pypto_serving.pd.protocol import Binding, Component, Contract, Placement
+from pypto_serving.pd.protocol import Binding, Component, Contract, Placement, digest
 from pypto_serving.pd.transfer import Region, TransferWorker
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.serving.server.ipc import PrefillRequest
@@ -32,7 +34,11 @@ def test_deepseek_dspark_adapter_defaults_unchanged():
     assert DeepSeekDSpark.needs_prompt_history is False
 
 
-def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled():
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("src,dst,full,partial", [
+    ((1, 2), (3, 4), 1, 1), ((2, 1), (4, 3), 1, 2), ((1, 2), (4, 3), 2, 2), ((2, 1), (3, 4), 2, 2),
+])
+def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled(native, src, dst, full, partial):
     group = KVCacheGroupSpec(
         name="kv",
         layer_indices=(0,),
@@ -49,31 +55,20 @@ def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled():
     )
     geo = (Geometry("kv", (0,), 8, 128, 64, "torch.uint8"),)
     binding = Binding("req-1", ("p", "b", "r"), ("d", "b", "r"), "request")
-    chunk = Chunk("req-1", 0, 0, 133, True, 7, {"kv": (1, 2)}, 0, {})
-    placement = Placement("req-1", 0, 0, {"kv": (3, 4)}, {})
-
-    full_plan = plan_chunk(
-        binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "dig", {}
-    )
-    assert len(full_plan.copies) == 1
-    assert full_plan.copies[0].length == 2 * 128 * 64
-
-    partial_plan = plan_chunk(
-        binding,
-        chunk,
-        placement,
-        contract,
-        (group,),
-        geo,
-        geo,
-        0,
-        ((0, 0),),
-        "dig",
-        {},
-        partial_pages=True,
-    )
-    assert len(partial_plan.copies) == 1
-    assert partial_plan.copies[0].length == (128 + 5) * 64
+    chunk = Chunk("req-1", 0, 0, 133, True, 7, {"kv": src}, 0, {})
+    placement = Placement("req-1", 0, 0, {"kv": dst}, {})
+    for clip, count in ((False, full), (True, partial)):
+        plan = plan_chunk(binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "dig", {},
+                          partial_pages=clip, native=hccs_native.load() if native else None)
+        assert digest(plan) == digest(msgspec.to_builtins(plan))
+        assert len(plan.copies) == count
+        assert sum(c.length for c in plan.copies) == (133 if clip else 256) * 64
+        # Compare every row pair, including the case where the short tail sorts first.
+        actual = [(c.source_offset + i, c.destination_offset + i)
+                  for c in plan.copies for i in range(0, c.length, 64)]
+        expected = [(s * 8192 + i * 64, d * 8192 + i * 64)
+                    for s, d, n in zip(src, dst, (128, 5 if clip else 128), strict=True) for i in range(n)]
+        assert actual == sorted(expected)
 
 
 def test_transfer_worker_reuses_backing_export_with_byte_offset():
