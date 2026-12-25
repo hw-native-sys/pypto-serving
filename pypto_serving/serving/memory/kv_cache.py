@@ -2531,6 +2531,56 @@ class KvCacheManager:
     def retire_group_cache_reservation(self, reservation_id: str):
         return self.reservations.retire_group_cache_reservation(reservation_id)
 
+    def can_reset_prefix_cache(self) -> bool:
+        """Return whether every KV pool is completely idle and safe to reset."""
+        if self._reservations is not None and self._reservations._group_reservations:
+            return False
+        if self._request_pin_tokens:
+            return False
+        if self._group_pools:
+            if self._group_request_partitions or self._group_request_tokens:
+                return False
+            for pool in self._group_pools.values():
+                if pool.request_blocks:
+                    return False
+                if sum(queue.count for queue in pool.free_queues) != len(pool.blocks):
+                    return False
+                if any(block.ref_cnt != 0 for block in pool.blocks):
+                    return False
+            return True
+        if self.request_blocks:
+            return False
+        if self.free_queue.count != len(self.blocks):
+            return False
+        return all(block.ref_cnt == 0 for block in self.blocks)
+
+    def reset_prefix_cache(self) -> int | None:
+        """Invalidate all cached prefix block hashes when no requests are active.
+
+        Returns the number of cleared hash entries, or ``None`` if any block or
+        reservation is currently in use.
+        """
+        if self.tiering is not None:
+            raise RuntimeError("reset_prefix_cache is not supported while KV cache tiering is enabled")
+        if not self.can_reset_prefix_cache():
+            return None
+        cleared = 0
+        if self._group_pools:
+            for pool in self._group_pools.values():
+                cleared += len(pool.hash_to_block)
+                pool.hash_to_block.clear()
+                for block in pool.blocks:
+                    block.block_hash = None
+            self._group_revisions = [rev + 1 for rev in self._group_revisions]
+            if self._group_checkpoints is not None:
+                self._group_checkpoints = GroupPrefixCheckpoints()
+        else:
+            cleared += len(self.hash_to_block)
+            self.hash_to_block.clear()
+            for block in self.blocks:
+                block.block_hash = None
+        return cleared
+
     def group_num_blocks(self, group_name: str) -> int:
         """Return the rank-local physical block capacity of one cache group."""
         return self._group_pool(group_name).blocks_per_partition

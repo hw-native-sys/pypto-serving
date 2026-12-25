@@ -78,6 +78,7 @@ from .resident_resources import (
 from .topology import (
     LayerState,
     MAX_PREFILL_TOKENS_PER_DP,
+    MAX_SUPPORTED_REQUESTS_PER_DP,
     MissingCompositeInterface,
     SegmentTopology,
     _LOG,
@@ -2165,17 +2166,30 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None, re
             or not isinstance(spec.right, ast.Constant) or spec.right.value != 1):
         raise MissingCompositeInterface("V4.1 serving requires a valid four-row DSpark decode ABI")
     lib_decode_batch = batch.value
+    has_runtime_decode_batch = any(
+        isinstance(statement, ast.FunctionDef) and statement.name == "_apply_runtime_decode_batch"
+        for statement in module.body
+    )
+    max_lib_decode_batch = (
+        max(lib_decode_batch, MAX_SUPPORTED_REQUESTS_PER_DP)
+        if has_runtime_decode_batch
+        else lib_decode_batch
+    )
     if dp_size is None:
         dp_size = int(os.environ.get("PYPTO_DSV41_DP_SIZE", "8"))
     if dp_size not in (4, 8):
         raise ValueError("V4.1 DSpark serving supports DP4/EP4 or DP8/EP8")
     resolved_lm_head_tp = _resolve_lm_head_tp(dp_size, lm_head_tp)
-    if request_slots is not None and int(request_slots) > lib_decode_batch:
+    if request_slots is not None and int(request_slots) > max_lib_decode_batch:
         raise MissingCompositeInterface(
             f"V4.1 serving requested {int(request_slots)} decode slots per DP, "
-            f"which exceeds the selected pypto-lib DECODE_BATCH={lib_decode_batch}"
+            f"which exceeds the selected pypto-lib DECODE_BATCH={max_lib_decode_batch}"
         )
-    decode_batch = lib_decode_batch
+    decode_batch = (
+        max(lib_decode_batch, int(request_slots))
+        if has_runtime_decode_batch and request_slots is not None
+        else lib_decode_batch
+    )
     return SegmentTopology.for_decode(
         tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp, max_requests=decode_batch,
     )

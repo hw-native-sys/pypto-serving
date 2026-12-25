@@ -179,6 +179,33 @@ class Server(ServingServer):
         healthy = self.service.is_ready()
         return JSONResponse(dict(status="ok" if healthy else "unavailable"), status_code=200 if healthy else 503)
 
+    async def _reset_prefix_cache(self):
+        if not self.service.is_ready():
+            return JSONResponse(dict(status="unavailable"), status_code=503)
+        if (
+            self.service.requests
+            or self.service.pins.active
+            or self.service.gated
+            or self.service.chunks
+        ):
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while PD requests are active"),
+                status_code=409,
+            )
+        try:
+            cleared = self.real_engine.reset_prefix_cache()
+        except RuntimeError as exc:
+            return JSONResponse(dict(status="error", error=str(exc)), status_code=400)
+        if cleared is None:
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while engine requests are active"),
+                status_code=409,
+            )
+        logging.getLogger(__name__).info(
+            "PD %s prefix cache reset: cleared %d cached block entries", self.service.role, cleared
+        )
+        return JSONResponse(dict(status="ok", role=self.service.role, cleared_blocks=cleared), status_code=200)
+
     async def descriptor(self):
         node = self.service.node
         headers = {}
