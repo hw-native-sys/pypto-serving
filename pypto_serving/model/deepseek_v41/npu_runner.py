@@ -2110,8 +2110,10 @@ def _prefetch_layer_slices(slices_iterable, *, max_buffered_slices=64):
 def _stream_decode_weight_slices(model_dir, layout, topology):
     started = time.perf_counter()
     previous_threads = torch.get_num_threads()
-    if previous_threads < 8:
-        torch.set_num_threads(8)
+    # Keep per-op PyTorch thread count at 1 while the routed expert thread pool
+    # fans out across ranks/projections, avoiding OpenMP thread oversubscription.
+    if previous_threads != 1:
+        torch.set_num_threads(1)
     try:
         slices = iter_decode_weight_slices(
             model_dir, topology, parallel_experts=True, native_moe=layout.native_moe,
@@ -2124,7 +2126,7 @@ def _stream_decode_weight_slices(model_dir, layout, topology):
                     _LOG.info("V4.1 checkpoint layer %d/%d uploaded", item.slot + 1, layout.layers)
                 del item
     finally:
-        if previous_threads < 8:
+        if previous_threads != 1:
             torch.set_num_threads(previous_threads)
     _LOG.info("V4.1 streamed backbone weight load and upload %.2fs", time.perf_counter() - started)
     peak_rss = peak_rss_bytes()

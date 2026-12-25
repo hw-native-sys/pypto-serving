@@ -15,10 +15,13 @@ pypto-lib is only used for the device Engram kernels and their ABI.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import io
 import math
+import mmap
+import os
 
 import numpy as np
 import torch
@@ -153,6 +156,10 @@ class EngramLayout:
 class _PackedEngramShardStream(io.RawIOBase):
     """Stream each layer's rank-local rows packed as [payload | scale], zero-padded."""
 
+    _MT_MIN_ROWS = 256
+    _PACK_WORKERS = 8
+    _ADVISE_STEP_BYTES = 512 << 20
+
     def __init__(self, payload_spans, scale_spans, *, rank, shard_rows, payload_bytes, scale_bytes):
         super().__init__()
         self._files = ExitStack()
@@ -161,6 +168,16 @@ class _PackedEngramShardStream(io.RawIOBase):
         self._scale_bytes = scale_bytes
         self._row_bytes = payload_bytes + scale_bytes
         self._layer_bytes = shard_rows * self._row_bytes
+        self._active_layer: int | None = None
+        self._active_mms: tuple[mmap.mmap, ...] = ()
+        self._active_p_arr: np.ndarray | None = None
+        self._active_s_arr: np.ndarray | None = None
+        self._active_p_u64: np.ndarray | None = None
+        self._active_s_u64: np.ndarray | None = None
+        self._active_p_mm: mmap.mmap | None = None
+        self._active_s_mm: mmap.mmap | None = None
+        self._active_advised_row = 0
+        self._pool: ThreadPoolExecutor | None = None
         first_row = rank * shard_rows
         try:
             self._layers = []
@@ -170,7 +187,10 @@ class _PackedEngramShardStream(io.RawIOBase):
                 rows = max(0, min(shard_rows, p_shape[0] - first_row))
                 if rows:
                     p_file = self._files.enter_context(open(p_path, "rb", buffering=0))
-                    s_file = self._files.enter_context(open(s_path, "rb", buffering=0))
+                    s_file = (
+                        p_file if s_path == p_path
+                        else self._files.enter_context(open(s_path, "rb", buffering=0))
+                    )
                 else:
                     p_file = s_file = None
                 self._layers.append((
@@ -210,57 +230,222 @@ class _PackedEngramShardStream(io.RawIOBase):
         self._position = offset
         return offset
 
-    @staticmethod
-    def _read_exact(file, offset, nbytes):
-        file.seek(offset)
-        buf = bytearray(nbytes)
-        view = memoryview(buf)
-        done = 0
-        while done < nbytes:
-            count = file.readinto(view[done:])
-            if not count:
-                raise EOFError("truncated Engram checkpoint shard")
-            done += count
-        return buf
+    def _release_active_layer(self):
+        self._active_p_u64 = None
+        self._active_s_u64 = None
+        self._active_p_arr = None
+        self._active_s_arr = None
+        self._active_p_mm = None
+        self._active_s_mm = None
+        mms = self._active_mms
+        self._active_mms = ()
+        self._active_layer = None
+        self._active_advised_row = 0
+        for mm in mms:
+            mm.close()
 
-    def _pack_rows(self, p_file, p_base, s_file, s_base, start_row, row_count):
-        p_raw = np.frombuffer(
-            self._read_exact(p_file, p_base + start_row * self._payload_bytes, row_count * self._payload_bytes),
-            dtype=np.uint8,
-        ).reshape(row_count, self._payload_bytes)
-        s_raw = np.frombuffer(
-            self._read_exact(s_file, s_base + start_row * self._scale_bytes, row_count * self._scale_bytes),
-            dtype=np.uint8,
-        ).reshape(row_count, self._scale_bytes)
-        packed = np.empty((row_count, self._row_bytes), dtype=np.uint8)
-        packed[:, :self._payload_bytes] = p_raw
-        packed[:, self._payload_bytes:] = s_raw
-        return memoryview(packed).cast("B")
+    def _activate_layer(self, layer: int):
+        if self._active_layer == layer:
+            return
+        self._release_active_layer()
+        p_file, p_base, s_file, s_base, live_rows = self._layers[layer]
+        if not live_rows:
+            self._active_layer = layer
+            return
+        p_size = os.fstat(p_file.fileno()).st_size
+        s_size = os.fstat(s_file.fileno()).st_size
+        p_end = p_base + live_rows * self._payload_bytes
+        s_end = s_base + live_rows * self._scale_bytes
+        if p_end > p_size or s_end > s_size:
+            raise EOFError("truncated Engram checkpoint shard")
+        p_mm = mmap.mmap(p_file.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            if s_file is p_file:
+                s_mm = p_mm
+                mms = (p_mm,)
+            else:
+                s_mm = mmap.mmap(s_file.fileno(), 0, access=mmap.ACCESS_READ)
+                mms = (p_mm, s_mm)
+        except BaseException:
+            p_mm.close()
+            raise
+        self._active_mms = mms
+        self._active_p_mm = p_mm
+        self._active_s_mm = s_mm
+        p_arr = np.frombuffer(
+            p_mm, dtype=np.uint8, offset=p_base, count=live_rows * self._payload_bytes,
+        ).reshape(live_rows, self._payload_bytes)
+        s_arr = np.frombuffer(
+            s_mm, dtype=np.uint8, offset=s_base, count=live_rows * self._scale_bytes,
+        ).reshape(live_rows, self._scale_bytes)
+        self._active_p_arr = p_arr
+        self._active_s_arr = s_arr
+        if (
+            self._payload_bytes % 8 == 0
+            and self._scale_bytes % 8 == 0
+            and p_base % 8 == 0
+            and s_base % 8 == 0
+        ):
+            self._active_p_u64 = p_arr.view(np.uint64)
+            self._active_s_u64 = s_arr.view(np.uint64)
+        self._active_layer = layer
+        self._active_advised_row = 0
+
+    def _advise_consumed(self, layer: int, consumed_row: int):
+        if consumed_row <= self._active_advised_row:
+            return
+        advise_rows = max(1, self._ADVISE_STEP_BYTES // self._payload_bytes)
+        if consumed_row - self._active_advised_row < advise_rows:
+            return
+        if not hasattr(mmap, "MADV_DONTNEED"):
+            return
+        _, p_base, _, s_base, _ = self._layers[layer]
+        page = mmap.PAGESIZE
+        p_start = ((p_base + self._active_advised_row * self._payload_bytes + page - 1) // page) * page
+        p_end = ((p_base + consumed_row * self._payload_bytes) // page) * page
+        s_start = ((s_base + self._active_advised_row * self._scale_bytes + page - 1) // page) * page
+        s_end = ((s_base + consumed_row * self._scale_bytes) // page) * page
+        try:
+            if p_end > p_start and self._active_p_mm is not None:
+                self._active_p_mm.madvise(mmap.MADV_DONTNEED, p_start, p_end - p_start)
+            if s_end > s_start and self._active_s_mm is not None:
+                self._active_s_mm.madvise(mmap.MADV_DONTNEED, s_start, s_end - s_start)
+        except (OSError, ValueError):
+            pass
+        self._active_advised_row = consumed_row
+
+    def _pack_partial_row(self, row: int, row_offset: int, take: int, target, dst_pos: int):
+        p_arr = self._active_p_arr
+        s_arr = self._active_s_arr
+        try:
+            p_bytes = self._payload_bytes
+            if row_offset < p_bytes:
+                p_take = min(take, p_bytes - row_offset)
+                target[dst_pos:dst_pos + p_take] = p_arr[row, row_offset:row_offset + p_take]
+                dst_pos += p_take
+                take -= p_take
+                row_offset = 0
+            else:
+                row_offset -= p_bytes
+            if take:
+                target[dst_pos:dst_pos + take] = s_arr[row, row_offset:row_offset + take]
+        finally:
+            p_arr = s_arr = None
+
+    @staticmethod
+    def _copy_chunk(state_box: list, i0: int, i1: int):
+        # Unpack views inside the worker frame so the executor's _WorkItem.args
+        # never retains mmap/target exports after future.set_result().
+        dst = src_p = src_s = None
+        try:
+            dst, src_p, src_s, row, p_cols = state_box[0]
+            dst[i0:i1, :p_cols] = src_p[row + i0:row + i1]
+            dst[i0:i1, p_cols:] = src_s[row + i0:row + i1]
+        finally:
+            dst = src_p = src_s = None
+
+    def _pack_full_rows(self, row: int, full_rows: int, target_slice):
+        p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
+        try:
+            p_arr = self._active_p_arr
+            s_arr = self._active_s_arr
+            p_u64 = self._active_p_u64
+            s_u64 = self._active_s_u64
+            dst_u8 = np.frombuffer(target_slice, dtype=np.uint8)
+            use_u64 = (
+                p_u64 is not None
+                and s_u64 is not None
+                and (dst_u8.ctypes.data % 8 == 0)
+            )
+            if use_u64:
+                p_cols = self._payload_bytes // 8
+                row_cols = self._row_bytes // 8
+                dst = dst_u8.view(np.uint64).reshape(full_rows, row_cols)
+                src_p = p_u64
+                src_s = s_u64
+            else:
+                p_cols = self._payload_bytes
+                dst = dst_u8.reshape(full_rows, self._row_bytes)
+                src_p = p_arr
+                src_s = s_arr
+            if full_rows < self._MT_MIN_ROWS:
+                dst[:, :p_cols] = src_p[row:row + full_rows]
+                dst[:, p_cols:] = src_s[row:row + full_rows]
+            else:
+                if self._pool is None:
+                    self._pool = ThreadPoolExecutor(
+                        max_workers=self._PACK_WORKERS, thread_name_prefix="v41-engram-pack",
+                    )
+                step = (full_rows + self._PACK_WORKERS - 1) // self._PACK_WORKERS
+                state_box = [(dst, src_p, src_s, row, p_cols)]
+                futures = []
+                try:
+                    for i0 in range(0, full_rows, step):
+                        futures.append(
+                            self._pool.submit(self._copy_chunk, state_box, i0, min(i0 + step, full_rows))
+                        )
+                    for future in futures:
+                        future.result()
+                finally:
+                    for future in futures:
+                        future.cancel()
+                    for future in futures:
+                        try:
+                            future.result()
+                        except BaseException:
+                            pass
+                    state_box.clear()
+        finally:
+            p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
 
     def readinto(self, buffer):
         position = self.tell()
         if position >= self._size or not len(buffer):
             return 0
         layer, offset = divmod(position, self._layer_bytes)
-        p_file, p_base, s_file, s_base, live_rows = self._layers[layer]
+        _, _, _, _, live_rows = self._layers[layer]
         data_bytes = live_rows * self._row_bytes
         with memoryview(buffer).cast("B") as target:
             if offset < data_bytes:
+                self._activate_layer(layer)
                 limit = min(len(target), data_bytes - offset)
                 start_row, row_offset = divmod(offset, self._row_bytes)
-                end_row = (offset + limit + self._row_bytes - 1) // self._row_bytes
-                packed = self._pack_rows(p_file, p_base, s_file, s_base, start_row, end_row - start_row)
-                target[:limit] = packed[row_offset:row_offset + limit]
+                pos = 0
+                row = start_row
+                if row_offset:
+                    take = min(self._row_bytes - row_offset, limit)
+                    self._pack_partial_row(row, row_offset, take, target, 0)
+                    pos += take
+                    row += 1
+                full_rows = (limit - pos) // self._row_bytes
+                if full_rows:
+                    end_pos = pos + full_rows * self._row_bytes
+                    with target[pos:end_pos] as inner:
+                        self._pack_full_rows(row, full_rows, inner)
+                    pos = end_pos
+                    row += full_rows
+                rem = limit - pos
+                if rem:
+                    self._pack_partial_row(row, 0, rem, target, pos)
+                self._advise_consumed(layer, row)
                 count = limit
             else:
                 count = min(len(target), self._layer_bytes - offset)
-                target[:count] = bytes(count)
+                with target[:count] as pad_view:
+                    np.frombuffer(pad_view, dtype=np.uint8).fill(0)
         self._position += count
         return count
 
     def close(self):
-        self._files.close()
-        super().close()
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            self._pool = None
+            pool.shutdown(wait=True)
+        try:
+            self._release_active_layer()
+        finally:
+            self._files.close()
+            super().close()
 
 
 class EngramWindowSources:
