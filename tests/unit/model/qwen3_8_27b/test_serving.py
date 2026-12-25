@@ -1034,6 +1034,9 @@ def test_hybrid_models_keep_independent_layouts(tmp_path, monkeypatch, qwen38_co
     save_file({name: torch.empty(0) for name in names}, tmp_path / "model.safetensors")
     single = loader.load("small", str(tmp_path))
     assert single.runtime_model.extra["weight_map"] == dict.fromkeys(names, "model.safetensors")
+    save_file({"adapter.weight": torch.empty(0)}, tmp_path / "adapter.safetensors")
+    with_adapter = loader.load("small", str(tmp_path))
+    assert with_adapter.runtime_model.extra["weight_map"] == single.runtime_model.extra["weight_map"]
     assert loaded.runtime_model.embed_tokens.numel() == 0
     assert detect_model_family(qwen38_config()) == "qwen3_8_27b"
 

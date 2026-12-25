@@ -110,30 +110,30 @@ class SafetensorsDirectoryLoader:
         raise NotImplementedError
 
 
-def _load_safetensors_weight_map(model_dir: Path) -> dict[str, str]:
-    """Return the ``{tensor_name: shard_filename}`` map from a safetensors index.
+def _single_safetensors_weight_map(path: Path) -> dict[str, str]:
+    """Read tensor names from one safetensors file without loading its weights."""
+    try:
+        from safetensors import safe_open
+    except ImportError as exc:
+        raise RuntimeError(
+            "safetensors is required to read weight names from a single-shard checkpoint."
+        ) from exc
 
-    Reads ``model.safetensors.index.json`` when present; otherwise synthesizes a
-    flat map from every ``*.safetensors`` shard in the directory (each shard
-    owning all of its tensors, which is only correct for the single-shard case).
-    Shared by every format loader that needs checkpoint layout without reading
-    tensor payloads.
-    """
+    with safe_open(str(path), framework="pt", device="cpu") as reader:
+        return dict.fromkeys(reader.keys(), path.name)
+
+
+def _load_safetensors_weight_map(model_dir: Path) -> dict[str, str]:
+    """Read the checkpoint index or infer the weight map from a directory with exactly one shard."""
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.exists():
         index_data = json.loads(index_path.read_text())
         return dict(index_data.get("weight_map", {}))
-    shards = sorted(path.name for path in model_dir.glob("*.safetensors"))
+    shards = list(model_dir.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
     if len(shards) == 1:
-        try:
-            from safetensors import safe_open
-
-            with safe_open(str(model_dir / shards[0]), framework="pt", device="cpu") as reader:
-                return {name: shards[0] for name in reader.keys()}
-        except ImportError:
-            raise RuntimeError("safetensors is required to read weight names from a single-shard checkpoint.")
+        return _single_safetensors_weight_map(shards[0])
     raise FileNotFoundError(
         f"{model_dir} has multiple safetensors shards but no model.safetensors.index.json; "
         "the index is required to map tensor names to shards."
@@ -413,12 +413,13 @@ class HybridQwenDirectoryLoader(SafetensorsDirectoryLoader):
         if detect_model_family(config_data) != self.family:
             raise ValueError(f"{model_path} is not a {cfg.name} checkpoint")
         index_path = model_path / self.index_filename
+        single_path = model_path / "model.safetensors"
         if index_path.is_file():
             weight_map = json.loads(index_path.read_text()).get("weight_map")
             if not isinstance(weight_map, dict):
                 raise ValueError(f"{index_path} has no weight_map object")
-        elif self.family == "qwen3_5_0_8b" and (model_path / "model.safetensors").is_file():
-            weight_map = _load_safetensors_weight_map(model_path)
+        elif self.family == "qwen3_5_0_8b" and single_path.is_file():
+            weight_map = _single_safetensors_weight_map(single_path)
         else:
             raise FileNotFoundError(f"Missing {self.index_filename} in {model_path}")
 
