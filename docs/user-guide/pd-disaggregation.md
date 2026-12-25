@@ -12,6 +12,19 @@ Control protocol version 4 adds source/destination write admission for EPLB main
 
 Follow the SDK's normal source-build instructions with its matching runtime pin and required PTOAS version. The native Buffer integration requires PTOAS 0.74 with its matching SDK pin. Keep runtime revision checks enabled; a binary copied from another checkout is not a matching source installation.
 
+The PD Router connects directly to configured node endpoints, ignoring ambient
+HTTP proxy variables for its node clients. Health, generation and cancellation
+must all reach the same internal nodes.
+
+Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
+
+On A3, use the same `pd.provider` on the Router, P and D.
+[Mooncake](#mooncake-on-a3) is the default. If P and D share a SuperPoD,
+you can choose [native HCCS](#native-hccs-on-a3) and skip the Mooncake
+installation and RoCE setup below.
+
+### Mooncake on A3
+
 Mooncake model nodes require Linux Python with `os.pidfd_open` and a Mooncake Ascend build that supports `register_memory(address, extent, "npu")`. Startup checks the binding before loading weights. [Mooncake #2191](https://github.com/kvcache-ai/Mooncake/pull/2191)
 
 Each rank has an independent transfer process and ACL context. It imports leased buffers on the same host and registers its own mapped addresses with Mooncake before the first transfer. Shared native buffers (such as V4.1 A3's combined C2A/C1A pools) are exported once per buffer and registered by aligned sub-region offset. The compute Worker retains allocation ownership; registration never exposes its process-local pointer to another process. Adding regions after a peer connection is established is not supported. Mooncake transfers registered native cache regions directly between devices without host bounce copies. Deploy on a trusted network: internal control endpoints are not authenticated.
@@ -26,18 +39,12 @@ export HCCL_NPU_SOCKET_PORT_RANGE=auto
 
 Automatic HCCL ports let the compute communicator coexist with the AscendDirect transfer process on each device. AscendDirect can use a rank-table device port, so check the actual listeners and complete a P-to-D request before sending production traffic. Buffer export and mapping are independent of the network transport.
 
-The PD Router connects directly to configured node endpoints, ignoring ambient
-HTTP proxy variables for its node clients. Health, generation and cancellation
-must all reach the same internal nodes.
-
-Install `python -m pip install -e '.[pd]'` in each environment. The Router only needs this extra, not PyPTO, model weights, or NPUs. Optional constrained tools use the ordinary [XGrammar deployment requirements](../models/deepseek-v4/tool-constraints.md).
-
-## Native HCCS on A3
+### Native HCCS on A3
 
 Set `"provider": "hccs"` in the shared `pd` configuration on the Router, P and D.
 Both model nodes need Linux with `pidfd_open`, matching PyPTO and Simpler builds
 that export Fabric V2 buffers, and devices in one SuperPoD. IPC-only allocations
-and cross-pod imports are rejected. Mooncake remains the default.
+and cross-pod imports are rejected.
 
 At startup each HCCS node builds a small Host extension once and shares it
 with its local workers. Use a C++17 compiler (`CXX`, default `g++`), Python
@@ -58,6 +65,11 @@ on demand and reuse the mappings across requests. Each sender waits for its own
 ACL stream before confirming a write. Local DDR copies hold separate leases.
 D may restore its prefix while P writes the remaining pages. Decode waits for both.
 
+Different Decode endpoints can connect concurrently. Reconnecting to the same
+endpoint requires the sender to confirm that the previous mappings are gone
+before Decode can reuse an outstanding probe permit. An interrupted handshake
+alone never frees the permit. Established sessions reuse their mappings.
+
 The transfer plan orders physical page pairs together. Adjacent ranges merge
 only when both addresses advance by the full preceding length. A partial
 page contributes only its valid rows. The `transfer.submit` log reports
@@ -72,15 +84,18 @@ ranks before asking D to return the probe permit. If a drained P cannot
 deliver its final unmap acknowledgement, it saves a receipt under
 `$XDG_STATE_HOME/pypto-serving/hccs` (default `~/.local/state/pypto-serving/hccs`).
 Keep this private directory writable and persistent across P restarts.
-The next authenticated connection can confirm only the recorded pair of
-boots and registries. The receipt contains no addresses or Fabric handles.
+On restart P settles this receipt with D before borrowing a new registry.
+If that acknowledgement is lost, the same receipt survives another restart.
+It covers only the recorded pair of boots and registries and contains no
+addresses or Fabric handles.
 
 ## DeepSeek V4.1 Flash on A3
 
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
 Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). The example uses
 TP4, DP4 and EP16 on 16 devices per node. For TP1 Decode use `--tp 1 --dp 16`
-on D. Configure Mooncake or native HCCS on both hosts, using a shared PD configuration with one Prefill replica and
+on D. Configure [Mooncake](#mooncake-on-a3) or [native HCCS](#native-hccs-on-a3)
+on both hosts, using a shared PD configuration with one Prefill replica and
 one Decode replica. On each host, set `PD_ROLE` to its configured role and
 `PD_PORT` to the matching port.
 
@@ -616,4 +631,11 @@ P also captures the last 128 prompt tokens' target hidden states, without loadin
 
 Terminal output waits for request retirement, including the local state-release acknowledgement, before the Router can admit a replacement. Normal Decode completion reuses Serving's FIFO worker-release ACK without an extra control barrier. Initial-token termination and cancellation without that ACK still explicitly discard reserved state. HTTP cancellation does not cancel the owned retirement task. A confirmed abort for a request that was never admitted consumes no capacity and authorizes no writes.
 
-To shut down normally, stop admitting requests at the Router, let active requests finish, then stop P before D. Confirm sender registrations and pins have retired before freeing receiver memory. Each consumer drains native work, unregisters and disconnects Mooncake, unmaps its VMM imports, and only then releases source export leases. An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.
+To shut down normally, stop admitting requests at the Router, let active requests
+finish, then stop P before D. Confirm sender registrations and pins have retired
+before freeing receiver memory. Each consumer drains native work and unmaps its
+VMM imports before releasing export leases. Mooncake consumers unregister and
+disconnect before unmapping. With [native HCCS](#native-hccs-on-a3), D keeps
+its exports until P confirms unmapping.
+
+An unconfirmed export, mapping cleanup, or native completion keeps that lease reachable; process/HTTP completion does not release it. Deterministic errors reclaim normally; uncertain native completion gates the affected node and retains its writable suffix/state and bootstrap slot, not healthy shared prefix. Recovery is manual/external: no automatic restart, transfer replay, or backend fallback. Before write authorization, a cached placement without receive-suffix capacity can be released and retried once through normal cold allocation; this is not a transfer retry. Do not equate a closed HTTP connection with stopped DMA.

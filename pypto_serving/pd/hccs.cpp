@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace py = pybind11;
@@ -47,7 +48,9 @@ struct Runs {
             if (std::max(s, d) >= SIZE_MAX / stride) throw py::value_error("invalid physical block");
             rows.push_back({s * stride, d * stride, n});
         }
-        std::sort(rows.begin(), rows.end(), [](Range a, Range b) { return a.src < b.src; });
+        std::sort(rows.begin(), rows.end(), [](const Range &a, const Range &b) {
+            return std::tie(a.src, a.dst, a.length) < std::tie(b.src, b.dst, b.length);
+        });
         Size used = 0;
         for (auto r : rows) {
             if (used && rows[used - 1].src + rows[used - 1].length == r.src &&

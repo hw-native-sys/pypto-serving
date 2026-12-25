@@ -9,24 +9,25 @@
 """Native A3 Fabric V2 writes from the existing per-rank transfer process."""
 
 import ctypes as ct
-import os
-from dataclasses import asdict
 
 import msgspec
 
-from .fabric import acl_function, check_acl
 from .hccs_native import load
-from .transfer import ExportOwner, Region, TransferError
+from .transfer import ExportOwner, Region, TransferError, acl_function, check_acl
 
 PROBE = "link_probe"
 PROBE_WIDTH = 64
+PROBE_RANKS = 16  # Each A3 Prefill endpoint can have either 8 or 16 senders.
 
 
-def probe_regions(runtime, owners, peer_capacity):
+def probe_regions(runtime, owners, settings):
     """Keep link checks disjoint from KV pages and from other Prefill nodes."""
     import torch
 
-    zeros = torch.zeros(PROBE_WIDTH * len(owners) * peer_capacity, dtype=torch.uint8)
+    if len(owners) > PROBE_RANKS:
+        raise ValueError("HCCS topology exceeds the A3 probe stride")
+    slots = 1 if settings.role == "prefill" else PROBE_RANKS * settings.peer_capacity
+    zeros = torch.zeros(PROBE_WIDTH * slots, dtype=torch.uint8)
     return tuple(owner.register(runtime, runtime.alloc_tensor(
         zeros.shape, zeros.dtype, init=zeros, worker_id=owner.rank, exportable=True), PROBE)
         for owner in owners)
@@ -42,13 +43,6 @@ def _validate(export, offset=0, size=None):
         raise ValueError("Fabric view outside logical allocation")
 
 
-def fabric_region(boot, rank, name, exported, device, offset, extent):
-    if exported.device_id != device:
-        raise ValueError("Fabric export belongs to a different device")
-    _validate(exported, offset, extent)
-    return Region(boot, rank, name, extent, dict(fabric=msgspec.msgpack.encode(asdict(exported)), offset=offset))
-
-
 class FabricReceiver(ExportOwner):
     """D lends its buffers. Only P needs an independent ACL context and stream."""
 
@@ -57,8 +51,12 @@ class FabricReceiver(ExportOwner):
 
     def register(self, runtime, tensor, name):
         _, exported, _ = self._export(runtime, tensor)
-        return fabric_region(self.boot, self.rank, name, exported, self.device_id,
-                             int(getattr(tensor, "byte_offset", 0)), tensor.nbytes)
+        if exported.device_id != self.device_id:
+            raise ValueError("Fabric export belongs to a different device")
+        offset = int(getattr(tensor, "byte_offset", 0))
+        _validate(exported, offset, tensor.nbytes)
+        handle = dict(fabric=msgspec.msgpack.encode(exported), offset=offset)
+        return Region(self.boot, self.rank, name, tensor.nbytes, handle)
 
     def call(self, operation, **payload):
         if operation != "profile":
@@ -97,8 +95,6 @@ class HCCS:
     def check_available():
         from simpler.buffer_export import BufferExport
 
-        if not hasattr(os, "pidfd_open"):
-            raise ValueError("HCCS transfer processes require Linux Python with pidfd support")
         if not hasattr(BufferExport, "handle_type") or not hasattr(BufferExport, "fabric_handle"):
             raise ValueError("HCCS requires Simpler Fabric V2 BufferExport support")
         load()  # Compile once here, before the worker and all rank processes spawn.
@@ -118,7 +114,7 @@ class HCCS:
         if name in self.local or self.rank not in (None, rank) or self.superpod_id is None:
             raise ValueError("duplicate or mismatched Fabric source")
         self.rank = rank
-        self.local[name] = Region(boot, rank, name, extent, dict(fabric=address, offset=0))
+        self.local[name] = address, extent
         return Region(boot, rank, name, extent, {})  # Source addresses and handles stay on P.
 
     def install(self, regions):
@@ -161,9 +157,10 @@ class HCCS:
         def resolve(sr, dr, name):
             if sr != self.rank:
                 raise ValueError("Fabric source rank differs from data process")
-            src, dst = self.local[name], self.remote[peer, dr, name]
+            address, extent = self.local[name]
+            dst = self.remote[peer, dr, name]
             base = self._address(peer, dst.handle["fabric"])
-            return src.handle["fabric"], base + dst.handle["offset"], src.extent, dst.extent
+            return address, base + dst.handle["offset"], extent, dst.extent
 
         # Resolve and validate the whole batch before any DMA becomes possible.
         batch = load().Batch(copies, resolve)
@@ -195,10 +192,14 @@ class HCCS:
         self.remote = {k: r for k, r in self.remote.items() if r.boot != peer}
 
     def release(self):
+        if self.uncertain:
+            raise TransferError("HCCS completion unknown", uncertain=True)
         for peer in tuple(self.targets):
             self.detach(peer)
         if self.stream is not None:
+            self.uncertain = True
             self.stream.close()
             self.stream = None
+            self.uncertain = False
         self.local.clear()
         self.remote.clear()

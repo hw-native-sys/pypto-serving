@@ -111,17 +111,6 @@ def physical(group, table, logical):
     return table[slot]
 
 
-def page_ranges(pages):
-    """Canonical half-open intervals for a set of physical page IDs."""
-    ranges = []
-    for page in sorted(set(pages)):
-        if ranges and ranges[-1][1] == page:
-            ranges[-1] = (ranges[-1][0], page + 1)
-        else:
-            ranges.append((page, page + 1))
-    return tuple(ranges)
-
-
 def merge_ranges(ranges, *, reject_overlap=False):
     """Normalize coverage, rejecting repeated writes before merging adjacency."""
     result = []

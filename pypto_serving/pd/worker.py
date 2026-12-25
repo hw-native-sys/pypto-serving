@@ -124,7 +124,7 @@ class WorkerRuntime:
                             for name, tensor in tensors.items())
             if self.settings.provider == "hccs":
                 from .hccs import probe_regions
-                regions += probe_regions(self.model.worker(), self.owners, self.settings.peer_capacity)
+                regions += probe_regions(self.model.worker(), self.owners, self.settings)
             if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
                     owner.call("prepare")
@@ -181,8 +181,23 @@ class WorkerRuntime:
         if ({(r.rank, r.name) for r in regions} != {(i, n) for i in range(topology.ranks) for n in names}
                 or len(regions) != len(names) * topology.ranks):
             raise ValueError("peer registry has missing or duplicate rank/region")
-        for owner in self.owners:
-            owner.call("install", regions=regions)
+        try:
+            for index, owner in enumerate(self.owners):
+                owner.call("install", regions=regions)
+        except Exception as exc:
+            if self.settings.provider != "hccs":
+                raise
+            # No peer has been published. Retire every rank that accepted it.
+            self.uncertain |= isinstance(exc, TransferError) and exc.uncertain
+            for installed in self.owners[:index]:
+                try:
+                    installed.call("detach", peer=peer)
+                except Exception:
+                    self.uncertain = True
+                    logger.exception("failed to roll back Fabric rank %s", installed.rank)
+            if self.uncertain:
+                raise TransferError("Fabric install rollback unconfirmed", uncertain=True) from exc
+            raise
         self.peers[peer] = regions
         self.peer_fingerprints[peer] = fingerprint
         self.peer_regions[peer] = {(r.rank, r.name): r for r in regions}
@@ -287,7 +302,14 @@ class WorkerRuntime:
         if operation == "registry":
             result = self.prepare()
         elif operation == "install":
-            result = self.install(value)
+            try:
+                result = self.install(value)
+            except (TransferError, ValueError, KeyError) as exc:
+                if self.settings.provider != "hccs":
+                    raise
+                # The generic command channel otherwise flattens these errors
+                # to RuntimeError, indistinguishable from a lost worker reply.
+                result = dict(error=str(exc), uncertain=isinstance(exc, TransferError) and exc.uncertain)
         elif operation == "release":
             with self.lock:
                 self.accepting = False

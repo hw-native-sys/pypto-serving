@@ -37,6 +37,8 @@ def load():
         if result.returncode:
             raise RuntimeError(f"cannot build HCCS helper: {result.stderr.strip()}")
     spec = spec_from_file_location("_pd_hccs", path)
+    if spec is None or spec.loader is None or not Path(path).is_file():
+        raise ImportError(f"invalid PYPTO_PD_HCCS_LIBRARY path: {path}")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     if directory:

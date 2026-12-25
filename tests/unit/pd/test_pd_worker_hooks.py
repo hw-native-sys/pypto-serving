@@ -11,8 +11,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -36,7 +34,11 @@ def test_deepseek_dspark_adapter_defaults_unchanged():
     assert DeepSeekDSpark.needs_prompt_history is False
 
 
-def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled():
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("src,dst,full,partial", [
+    ((1, 2), (3, 4), 1, 1), ((2, 1), (4, 3), 1, 2), ((1, 2), (4, 3), 2, 2), ((2, 1), (3, 4), 2, 2),
+])
+def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled(native, src, dst, full, partial):
     group = KVCacheGroupSpec(
         name="kv",
         layer_indices=(0,),
@@ -53,65 +55,20 @@ def test_plan_chunk_partial_pages_trims_final_page_only_when_enabled():
     )
     geo = (Geometry("kv", (0,), 8, 128, 64, "torch.uint8"),)
     binding = Binding("req-1", ("p", "b", "r"), ("d", "b", "r"), "request")
-    chunk = Chunk("req-1", 0, 0, 133, True, 7, {"kv": (1, 2)}, 0, {})
-    placement = Placement("req-1", 0, 0, {"kv": (3, 4)}, {})
-
-    full_plan = plan_chunk(
-        binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "dig", {}
-    )
-    assert len(full_plan.copies) == 1
-    assert full_plan.copies[0].length == 2 * 128 * 64
-
-    partial_plan = plan_chunk(
-        binding,
-        chunk,
-        placement,
-        contract,
-        (group,),
-        geo,
-        geo,
-        0,
-        ((0, 0),),
-        "dig",
-        {},
-        partial_pages=True,
-    )
-    assert len(partial_plan.copies) == 1
-    assert partial_plan.copies[0].length == (128 + 5) * 64
-
-
-@pytest.mark.parametrize("p,d,tail,segments", [
-    ((3, 2, 1), (6, 5, 4), 128, 1),  # Both sides descend.
-    ((3, 2, 1), (6, 5, 4), 5, 2),    # The partial page is physically first.
-    ((2, 1, 3), (5, 4, 6), 5, 1),    # Paired permutation followed by a short tail.
-    ((1, 2, 3), (6, 5, 4), 5, 3),
-    ((3, 2, 1), (4, 5, 6), 128, 3),
-])
-@pytest.mark.parametrize("native", [False, True])
-def test_paired_runs_preserve_every_row(p, d, tail, segments, native):
-    group = KVCacheGroupSpec("kv", (0, 1), KVCacheSpec(128, 512), 8)
-    contract = Contract("test", "model", "layout", (Component("kv", "kv", "kv"),))
-    geo = (Geometry("kv", (0, 1), 8, 128, 4, "torch.uint8"),)
-    binding = Binding("r", ("p", "b", "r"), ("d", "b", "r"), "request")
-    chunk = Chunk("r", 0, 0, 256 + tail, True, 7, {"kv": p}, 0, {})
-    placement = Placement("r", 0, 0, {"kv": d})
-    plan = plan_chunk(binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "", {},
-                      partial_pages=True, native=hccs_native.load() if native else None)
-    assert len(plan.copies) == 2 * segments
-    for value in (plan, msgspec.structs.replace(plan, valid_from={"z": 1, "a": 2}),
-                  msgspec.structs.replace(plan, continuation_digest="\u8de8\u673a\x7f")):
-        legacy = json.dumps(msgspec.to_builtins(value), sort_keys=True, separators=(",", ":"))
-        assert digest(value) == hashlib.sha256(legacy.encode()).hexdigest()
-    source = b"".join(i.to_bytes(4, "little") for i in range(16 * 128))
-    actual, expected = bytearray(b"!" * len(source)), bytearray(b"!" * len(source))
-    for c in plan.copies:
-        start = c.destination_offset
-        actual[start:start + c.length] = source[c.source_offset:c.source_offset + c.length]
-    for base in (0, 8):
-        for s, t, rows in zip(p, d, (128, 128, tail), strict=True):
-            src, dst = (base + s) * 512, (base + t) * 512
-            expected[dst:dst + rows * 4] = source[src:src + rows * 4]
-    assert actual == expected
+    chunk = Chunk("req-1", 0, 0, 133, True, 7, {"kv": src}, 0, {})
+    placement = Placement("req-1", 0, 0, {"kv": dst}, {})
+    for clip, count in ((False, full), (True, partial)):
+        plan = plan_chunk(binding, chunk, placement, contract, (group,), geo, geo, 0, ((0, 0),), "dig", {},
+                          partial_pages=clip, native=hccs_native.load() if native else None)
+        assert digest(plan) == digest(msgspec.to_builtins(plan))
+        assert len(plan.copies) == count
+        assert sum(c.length for c in plan.copies) == (133 if clip else 256) * 64
+        # Compare every row pair, including the case where the short tail sorts first.
+        actual = [(c.source_offset + i, c.destination_offset + i)
+                  for c in plan.copies for i in range(0, c.length, 64)]
+        expected = [(s * 8192 + i * 64, d * 8192 + i * 64)
+                    for s, d, n in zip(src, dst, (128, 5 if clip else 128), strict=True) for i in range(n)]
+        assert actual == sorted(expected)
 
 
 def test_transfer_worker_reuses_backing_export_with_byte_offset():

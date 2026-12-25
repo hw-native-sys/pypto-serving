@@ -10,7 +10,7 @@
 
 import asyncio
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 import logging
 
@@ -24,7 +24,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .load_balancing import decode_partition_load
-from .planner import (Geometry, SourcePins, inspect_copies, merge_ranges, page_indices, page_ranges, physical,
+from .planner import (Geometry, SourcePins, inspect_copies, merge_ranges, page_indices, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
                        Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
@@ -98,7 +98,7 @@ class Service:
         self.gated = False
         self.closing = False
         self.listener = None
-        self.connections = set()
+        self.connections = {}
         self.preflight = None
         self.fabric = None
         if getattr(config, "provider", None) == "hccs":
@@ -116,7 +116,7 @@ class Service:
             response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
-        if independent:
+        if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
@@ -343,7 +343,7 @@ class Service:
 
     async def connect(self, node):
         if self.fabric:
-            async with self.fabric.lock:
+            async with self.fabric.locks[node.node_id]:
                 if self.closing:
                     raise NodeUnavailable("Prefill is stopping")
                 return await self._connect(node)
@@ -359,7 +359,7 @@ class Service:
                                                            ssl=self.fabric.client if self.fabric else None)
             hello = dict(node=self.node, registry=self.registry)
             if self.fabric:
-                hello["unmapped"] = self.fabric.receipt(node.key)
+                hello.update(await self.fabric.offer(node))
             await send(writer, hello)
             return reader, await receive(reader)
 
@@ -383,7 +383,7 @@ class Service:
             raise
 
     async def _accept(self, reader, writer):
-        self.connections.add(writer)
+        self.connections[writer] = asyncio.current_task()
         tasks = set()
         write_lock = asyncio.Lock()
         slots = asyncio.Semaphore(self.config.capacity * 2)
@@ -396,8 +396,9 @@ class Service:
             if self.fabric:
                 self.fabric.authenticate(peer, writer)
                 if "detach" in hello:
-                    await self.fabric.detach(peer, hello["detach"])
-                    await send(writer, dict(detached=hello["detach"]))
+                    proof = {"retired": hello["retired"]} if "retired" in hello else {}
+                    await self.fabric.detach(peer, hello["detach"], **proof)
+                    await send(writer, dict(detached=hello["detach"], **proof))
                     return
             if self.role != "decode" or self.closing:
                 raise NodeUnavailable("Decode is not accepting handoffs")
@@ -409,7 +410,7 @@ class Service:
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
                 await self.worker("install", hello["registry"])
             if self.fabric:
-                if not await self.fabric.lend(peer, reader, writer, hello.get("unmapped")):
+                if not await self.fabric.lend(peer, reader, writer, hello):
                     return
             else:
                 await send(writer, dict(node=self.node, registry=self.registry))
@@ -448,9 +449,10 @@ class Service:
                     self.fail(entry, TransferError("peer control lost", uncertain=True))
             writer.close()
             try:
-                await writer.wait_closed()
+                with suppress(OSError):
+                    await writer.wait_closed()
             finally:
-                self.connections.discard(writer)
+                self.connections.pop(writer)
 
     async def control(self, peer, geometry, operation, payload):
         binding = decode(payload["binding"], Binding)
@@ -638,9 +640,7 @@ class Service:
                 raise ValueError("invalid rolling publication floor")
         geo = {g.name: g for g in self.geometry}
         sources = {g.name: g for g in geometry}
-        component_group = {c.name: c.group for c in self.node.contract.components}
         partial = self.adapter.partial_pages
-        writable_sets = {}
 
         def limits(sr, dr, name):
             if (dr, name) not in expected or not 0 <= sr < source_topology.ranks:
@@ -650,12 +650,6 @@ class Service:
             g, src = geo[name], sources[name]
             if g.layout != src.layout:
                 raise ValueError("copy outside compatible physical layout")
-            group_name = component_group[name]
-            if group_name not in writable_sets:
-                writable = (entry.reservation.writable_block_ids_by_group[group_name]
-                            if group_name in entry.reservation.writable_block_ids_by_group
-                            else (entry.state_slots[group_name],))
-                writable_sets[group_name] = frozenset(writable)
             return src.extent, g.extent, g.page_bytes, g.row_bytes if partial else g.page_bytes
 
         occupied = inspect_copies(plan.copies, limits, split=False, native=self.native)
@@ -677,19 +671,15 @@ class Service:
                                 group, component, plan.start, plan.end, plan.final,
                                 table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
                             spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
+                            writable = entry.reservation.writable_block_ids_by_group[component.group]
+                            if spans and not {block for block, _ in spans}.issubset(writable):
+                                raise ValueError("write aliases shared Prefix or another write")
                         else:
-                            spans = [(entry.state_slots[component.group], None)]
-                        blocks = frozenset(block for block, _ in spans)
-                        # Exact coverage below makes authorization of required
-                        # local pages sufficient for every layer and rank.
-                        if not blocks.issubset(writable_sets.get(component.group, ())):
-                            raise ValueError("write aliases shared Prefix or another write")
-                        if partial:
-                            local_ranges[key] = merge_ranges(
-                                (block * g.rows, block * g.rows + (rows or g.rows)) for block, rows in spans)
-                        else:
-                            local_ranges[key] = [(start * g.rows, end * g.rows)
-                                                 for start, end in page_ranges(blocks)]
+                            spans = [(entry.state_slots[component.group], g.rows)]
+                        # Only the assigned slot or the exact writable page rows may be covered.
+                        local_ranges[key] = merge_ranges(
+                            (block * g.rows, block * g.rows + (rows if partial else g.rows))
+                            for block, rows in spans)
                     required[component.name] = merge_ranges(
                         ((layer * g.blocks * g.rows + start) * g.row_bytes,
                          (layer * g.blocks * g.rows + end) * g.row_bytes)
@@ -1053,4 +1043,10 @@ class Service:
             await self.worker("release")
         if self.listener is not None:
             self.listener.close()
+            if self.fabric and self.connections:
+                # A listener can close before the last accepted handler has
+                # retired. Only close these sessions after confirmed unmap.
+                for writer in self.connections:
+                    writer.close()
+                await asyncio.gather(*self.connections.values())
             await self.listener.wait_closed()

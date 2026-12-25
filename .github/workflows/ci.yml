@@ -286,6 +286,15 @@ jobs:
             printf 'CANN_ROOT=%s\n' "$parent" >> "$GITHUB_ENV"
           fi
 
+      # The pinned Simpler expects AscendC::ccu. Remove once PyPTO includes simpler#3956.
+      - name: Select the compatible CANN 9.3 build on 238DT
+        if: ${{ startsWith(runner.name, '238DT-npu-a5-') && inputs.pypto-revision == '' }}
+        run: |
+          root=/usr/local/Ascend/cann-9.3.0
+          if [ -r "$root/set_env.sh" ]; then
+            echo "CANN_ROOT=$root" >> "$GITHUB_ENV"
+          fi
+
       - name: Setup CI job
         uses: ./serving-ci/.github/actions/setup-ci-job
         with:

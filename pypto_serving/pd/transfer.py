@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """VMM imports in independent transfer processes; HTTP does not establish DMA completion."""
 
+import ctypes as ct
 from dataclasses import asdict
 import importlib
 import logging
@@ -41,6 +42,18 @@ class TransferError(RuntimeError):
     def __init__(self, message, *, uncertain=False):
         super().__init__(message)
         self.uncertain = uncertain
+
+
+def acl_function(lib, name, *argtypes):
+    function = getattr(lib, name)
+    function.argtypes = argtypes
+    function.restype = ct.c_int
+    return function
+
+
+def check_acl(status, operation, *, uncertain=False):
+    if status:
+        raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
 
 
 class Region(msgspec.Struct, frozen=True):

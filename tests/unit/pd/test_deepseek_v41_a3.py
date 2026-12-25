@@ -157,6 +157,9 @@ def test_a3_partial_handoff(length, dp, native):
                     service.validate_plan(entry, msgspec.structs.replace(plan, valid_from=old.valid_from),
                                           geometry, 0, topology)
             copy = next(c for c in slices if c.component == "c1a_payload")
+            with pytest.raises(ValueError, match="overlap|aliases"):
+                duplicate = msgspec.structs.replace(plan, copies=(*plan.copies, copy))
+                service.validate_plan(entry, duplicate, geometry, 0, topology)
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(
                 plan, copies=tuple(oversized if c == copy else c for c in plan.copies)
