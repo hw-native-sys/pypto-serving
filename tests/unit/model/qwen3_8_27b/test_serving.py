@@ -756,6 +756,19 @@ def test_prefill_batches_unequal_tails_without_mixing_cache_owners():
     assert runner._logit_requests[-2:] == [([0, 1], True), ([0], True)]
 
 
+def test_prefill_batches_all_active_rows_when_packed_prefill_is_disabled():
+    layout = Qwen38Layout(max_seq_len=4096, max_batch_size=2,
+                          prefill_tokens=2048, num_kv_pages=64, packed_prefill=False)
+    runner, calls = _recording_runner(layout)
+    result = runner.run_prefill(SimpleNamespace(), _batch([2, 3], starts=[256, 255]))
+    assert calls == [
+        ("decode", [0, 10000], [257, 256], [0, 32], [0, 1]),
+        ("decode", [1, 10001], [258, 257], [0, 32], [0, 1]),
+        ("decode", [10002], [258], [32], [1]),
+    ]
+    assert result.logits.tolist() == [[1.0], [10002.0]]
+
+
 def test_prefill_keeps_aligned_owner_while_other_reaches_boundary():
     layout = Qwen38Layout(max_seq_len=4096, max_batch_size=2,
                           prefill_tokens=2048, num_kv_pages=64)

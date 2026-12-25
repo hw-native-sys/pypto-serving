@@ -754,7 +754,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                     consumed[row] += length
                 continue
 
-            decode_rows = unaligned or active
+            decode_rows = unaligned if self._layout.packed_prefill and unaligned else active
             if decode_rows:
                 tokens = torch.stack([
                     token_ids[offsets[row] + consumed[row]] for row in decode_rows
