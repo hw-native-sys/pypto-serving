@@ -71,6 +71,7 @@ class Request:
     normalized_digest: str = ""
     state_task: object = None
     completing: bool = False
+    validating: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -112,12 +113,25 @@ class Service:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
         with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
                   encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("detach", "submit", "source_state", "reserve_write", "release_write")
+            state_ops = (
+                getattr(self.adapter, "independent_state_operations", ())
+                if self.progress is not None and operation in ("reserve_state", "commit_state")
+                else ()
+            )
+            independent_state = (
+                isinstance(state_ops, (tuple, list, set, frozenset))
+                and operation in state_ops
+            )
+            independent = independent_state or operation in (
+                "detach", "submit", "source_state", "reserve_write", "release_write",
+            )
             response = (await self.progress.call(operation, payload) if independent
                         else await self.core.call_worker(operation, payload))
             result = msgspec.msgpack.decode(response)
         if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
+                if independent_state:
+                    raise RuntimeError(result["error"])
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
             return result["job"]
@@ -520,17 +534,42 @@ class Service:
                 raise NodeUnavailable("PD node is unavailable")
             if entry.cancelled:
                 raise RequestCancelled("cancelled request cannot authorize new writes")
-            plan = decode(payload["plan"], Plan)
+            if entry.validating or entry.pending is not None:
+                raise ValueError("invalid chunk sequence or final boundary")
+            raw_plan = payload["plan"]
             p_hit = payload["p_hit"]
-            if (type(p_hit) is not int or not 0 <= p_hit <= plan.end
-                    or p_hit % entry.prefix.alignment or (entry.chunk and p_hit != entry.p_hit)):
-                raise ValueError("invalid source Prefix boundary")
-            with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
-                      request=request, chunk=plan.chunk) as timing:
-                with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
-                    self.validate_plan(entry, plan, geometry, p_hit, peer.topology)
-                with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
-                    plan_digest = digest(plan)
+            expected_chunk = entry.chunk
+            expected_end = entry.end
+            expected_reservation = entry.reservation
+            peer_topology = peer.topology
+
+            def _validate_and_digest():
+                with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
+                          request=request, chunk=expected_chunk) as timing:
+                    plan_obj = decode(raw_plan, Plan)
+                    if (type(p_hit) is not int or not 0 <= p_hit <= plan_obj.end
+                            or p_hit % entry.prefix.alignment or (expected_chunk and p_hit != entry.p_hit)):
+                        raise ValueError("invalid source Prefix boundary")
+                    with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
+                        self.validate_plan(entry, plan_obj, geometry, p_hit, peer_topology)
+                    with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
+                        plan_dig = digest(plan_obj)
+                return plan_obj, plan_dig, timing, check_timing, digest_timing
+
+            entry.validating = True
+            try:
+                plan, plan_digest, timing, check_timing, digest_timing = await asyncio.to_thread(
+                    _validate_and_digest,
+                )
+            finally:
+                entry.validating = False
+            if entry.cancelled:
+                raise RequestCancelled("cancelled request cannot authorize new writes")
+            if not self.is_ready():
+                raise NodeUnavailable("PD node is unavailable")
+            if (entry.pending is not None or entry.chunk != expected_chunk
+                    or entry.end != expected_end or entry.reservation is not expected_reservation):
+                raise ValueError("invalid chunk sequence or final boundary")
             if plan.copies:
                 key = "in:" + plan_digest
                 decision = await self.worker("reserve_write", dict(key=key))
@@ -700,7 +739,8 @@ class Service:
                                 table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
                             spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
                             writable = entry.reservation.writable_block_ids_by_group[component.group]
-                            if spans and not {block for block, _ in spans}.issubset(writable):
+                            writable_set = writable if isinstance(writable, (set, frozenset)) else frozenset(writable)
+                            if spans and any(block not in writable_set for block, _ in spans):
                                 raise ValueError("write aliases shared Prefix or another write")
                         else:
                             spans = [(entry.state_slots[component.group], g.rows)]
@@ -708,10 +748,35 @@ class Service:
                         local_ranges[key] = merge_ranges(
                             (block * g.rows, block * g.rows + (rows if partial else g.rows))
                             for block, rows in spans)
-                    required[component.name] = merge_ranges(
-                        ((layer * g.blocks * g.rows + start) * g.row_bytes,
-                         (layer * g.blocks * g.rows + end) * g.row_bytes)
-                        for layer in range(len(g.layers)) for start, end in local_ranges[key])
+                    lr = local_ranges[key]
+                    num_layers = len(g.layers)
+                    if not lr or num_layers == 0:
+                        required[component.name] = ()
+                    else:
+                        row_bytes = g.row_bytes
+                        layer_bytes = g.blocks * g.rows * row_bytes
+                        byte_ranges = [(s * row_bytes, e * row_bytes) for s, e in lr]
+                        if byte_ranges[0][0] == 0 and byte_ranges[-1][1] == layer_bytes:
+                            if len(byte_ranges) == 1:
+                                required[component.name] = ((0, num_layers * layer_bytes),)
+                            else:
+                                expanded = []
+                                for layer in range(num_layers):
+                                    base = layer * layer_bytes
+                                    for s, e in byte_ranges:
+                                        start_b, end_b = base + s, base + e
+                                        if expanded and start_b == expanded[-1][1]:
+                                            expanded[-1] = (expanded[-1][0], end_b)
+                                        else:
+                                            expanded.append((start_b, end_b))
+                                required[component.name] = tuple(expanded)
+                        else:
+                            required[component.name] = tuple(
+                                (base + s, base + e)
+                                for layer in range(num_layers)
+                                for base in (layer * layer_bytes,)
+                                for s, e in byte_ranges
+                            )
                 actual = occupied.get((rank, component.name), ())
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
@@ -859,22 +924,34 @@ class Service:
                         raise RequestCancelled("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
-                    with span(logger, "pd.plan.build", log=False, thread_cpu=True,
-                              request=request, chunk=chunk.chunk) as plan_timing:
-                        with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
-                            plan = plan_chunk(entry.binding, chunk, placement, self.node.contract,
-                                              self.cache.group_specs, self.geometry, peer_geometry, p_hit,
-                                              self.adapter.mapping(self.node.topology, peer.topology,
-                                                                   chunk.partition, placement.partition),
-                                              entry.normalized_digest,
-                                              self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages,
-                                              native=self.native)
-                        with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
-                            plan_digest = digest(plan)
-                    plan_timing.update(construct_ms=construct_timing["duration_ms"],
-                        construct_thread_cpu_ms=construct_timing["thread_cpu_ms"],
-                        digest_ms=digest_timing["duration_ms"], digest_thread_cpu_ms=digest_timing["thread_cpu_ms"])
+                    mapping = self.adapter.mapping(self.node.topology, peer.topology,
+                                                   chunk.partition, placement.partition)
+                    state_ranges = (self.adapter.state_ranges(self.cache.group_specs, chunk.end)
+                                    if chunk.final else {})
+
+                    def _build_and_digest():
+                        with span(logger, "pd.plan.build", log=False, thread_cpu=True,
+                                  request=request, chunk=chunk.chunk) as p_timing:
+                            with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as c_timing:
+                                plan_obj = plan_chunk(
+                                    entry.binding, chunk, placement, self.node.contract,
+                                    self.cache.group_specs, self.geometry, peer_geometry, p_hit,
+                                    mapping, entry.normalized_digest, state_ranges,
+                                    partial_pages=self.adapter.partial_pages, native=self.native,
+                                )
+                            with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as d_timing:
+                                plan_dig = digest(plan_obj)
+                        p_timing.update(
+                            construct_ms=c_timing["duration_ms"],
+                            construct_thread_cpu_ms=c_timing["thread_cpu_ms"],
+                            digest_ms=d_timing["duration_ms"],
+                            digest_thread_cpu_ms=d_timing["thread_cpu_ms"],
+                        )
+                        return plan_obj, plan_dig, p_timing
+
+                    plan, plan_digest, plan_timing = await asyncio.to_thread(_build_and_digest)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled")
                     entry.pending = plan
                     entry.pending_digest = plan_digest
                     submitted = False

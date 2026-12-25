@@ -74,6 +74,7 @@ DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, Tru
 class V41Adapter(ModelAdapter):
     commit_received_state = True
     commit_state_tail_tokens = 16
+    independent_state_operations = ("reserve_state", "commit_state")
     prefix_spec = staticmethod(cache_prefix)
 
     def prefill_options(self, engine_config):
