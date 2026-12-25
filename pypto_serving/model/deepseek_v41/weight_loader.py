@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import logging
@@ -94,7 +95,7 @@ def _pread_into_array(fd: int, buf: np.ndarray, offset: int, nbytes: int, name: 
             got = _LIBC_PREAD(fd, base_ptr + done, nbytes - done, offset + done)
             if got < 0:
                 err = ctypes.get_errno()
-                if err == os.errno.EINTR if hasattr(os, "errno") else err == 4:
+                if err == errno.EINTR:
                     continue
                 raise OSError(err, os.strerror(err))
             if got == 0:
@@ -932,10 +933,19 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
     """Pre-resolve safetensors spans and preallocate per-rank routed expert outputs."""
     out_weights = {}
     out_scales = {}
-    held_by_proj = {}
     tasks = []
     open_fds: dict[Path, int] = {}
     routed_retained_bytes = 0
+    for rank, loader in ranked_loaders:
+        for name in ("w1", "w2", "w3"):
+            reservation = _routed_projection_reservation(loader, layer_id, rank, ep_size, name)
+            if reservation > max_bundle_bytes:
+                raise ValueError(
+                    f"routed projection requires {reservation} bytes; budget={max_bundle_bytes}"
+                )
+            routed_retained_bytes += reservation // 3
+    if routed_retained_bytes > max_bundle_bytes:
+        raise ValueError("stacked layer weight budget exceeded")
     # Use a single session to resolve headers from cache (or parse once).
     first_loader = ranked_loaders[0][1]
     try:
@@ -946,12 +956,6 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
                 count = loader.text["n_routed_experts"] // ep_size
                 first_expert = rank * count
                 for name in ("w1", "w2", "w3"):
-                    reservation = _routed_projection_reservation(loader, layer_id, rank, ep_size, name)
-                    if reservation > max_bundle_bytes:
-                        raise ValueError(
-                            f"routed projection requires {reservation} bytes; budget={max_bundle_bytes}"
-                        )
-                    routed_retained_bytes += reservation // 3
                     is_w2 = name == "w2"
                     w0 = f"layers.{layer_id}.ffn.experts.{first_expert}.{name}.weight"
                     spec0 = loader.specs[w0]
@@ -965,7 +969,6 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
                     out_s = torch.empty((count, k // 32, n), dtype=torch.float8_e8m0fnu)
                     out_weights[(rank, name)] = out_w
                     out_scales[(rank, name)] = out_s
-                    held_by_proj[(rank, name)] = out_w.nbytes + out_s.nbytes
                     out_w_np = out_w.numpy()
                     out_s_np = out_s.view(torch.uint8).numpy()
                     step = (count + per_proj_splits - 1) // per_proj_splits
@@ -981,10 +984,12 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
                             s_spec = loader.specs[s_name]
                             if w_spec.dtype != "I8" or w_spec.shape != (n, half_k):
                                 raise ValueError(f"checkpoint shape/dtype mismatch: {w_name}")
+                            if s_spec.dtype != "F8_E8M0" or s_spec.shape != (n, k // 32):
+                                raise ValueError(f"checkpoint shape/dtype mismatch: {s_name}")
                             s_ranges = (w_ranges[0], slice(w_ranges[1].start // 16, w_ranges[1].stop // 16))
                             loader._estimate([(w_name, w_ranges), (s_name, s_ranges)])
-                            w_path = loader.store.path_for(w_name)
-                            s_path = loader.store.path_for(s_name)
+                            w_path = loader.store._slice_path(w_name, w_ranges, w_spec.shape)
+                            s_path = loader.store._slice_path(s_name, s_ranges, s_spec.shape)
                             _, w_off, _, _ = session.tensor_span(
                                 w_name, w_path, shape=w_spec.shape, dtype=w_spec.dtype,
                             )
@@ -1008,7 +1013,7 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
         for fd in open_fds.values():
             os.close(fd)
         raise
-    return out_weights, out_scales, held_by_proj, tasks, open_fds, routed_retained_bytes
+    return out_weights, out_scales, tasks, open_fds, routed_retained_bytes
 
 
 def _run_direct_routed_task(task):
@@ -1079,7 +1084,7 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
             if use_direct_routed:
                 target_workers = min(24, len(ranked_loaders) * 6)
                 (
-                    direct_out_weights, direct_out_scales, _held_by_proj,
+                    direct_out_weights, direct_out_scales,
                     direct_tasks, direct_routed_fds, routed_retained_bytes,
                 ) = _prepare_direct_routed_jobs(
                     ranked_loaders, layer_id, topology.world, max_bundle_bytes,

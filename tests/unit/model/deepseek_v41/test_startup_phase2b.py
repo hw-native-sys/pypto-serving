@@ -47,6 +47,7 @@ def _write_minimal_safetensors(path, tensors: dict[str, torch.Tensor]):
         torch.float32: "F32",
         torch.uint8: "U8",
         torch.int8: "I8",
+        torch.float8_e8m0fnu: "F8_E8M0",
     }
     for name, tensor in tensors.items():
         raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
@@ -567,3 +568,154 @@ def test_packed_engram_shard_stream_releases_mmap_views_even_if_pool_retains_arg
         assert len(pool.retained) > 0
     assert bytes(buf0) == np.concatenate([p0, s0], axis=1).tobytes()
     assert bytes(buf1) == np.concatenate([p1, s1], axis=1).tobytes()
+
+
+def test_packed_engram_shard_stream_exception_unwind_preserves_original_error(tmp_path):
+    from concurrent.futures import Future
+    import numpy as np
+    from pypto_serving.model.deepseek_v41.engram import _PackedEngramShardStream
+
+    class _FailingPool:
+        def submit(self, fn, *args, **kwargs):
+            fut = Future()
+            fut.set_exception(RuntimeError("boom"))
+            return fut
+
+        def shutdown(self, wait=True):
+            pass
+
+    payload_bytes, scale_bytes = 256, 8
+    row_bytes = payload_bytes + scale_bytes
+    shard_rows = 300
+    f0 = tmp_path / "layer0.bin"
+    f0.write_bytes(np.zeros((shard_rows, row_bytes), dtype=np.uint8).tobytes())
+
+    stream = _PackedEngramShardStream(
+        [(f0, 0, (shard_rows, payload_bytes), torch.float8_e4m3fn)],
+        [(f0, shard_rows * payload_bytes, (shard_rows, scale_bytes), torch.float8_e8m0fnu)],
+        rank=0, shard_rows=shard_rows, payload_bytes=payload_bytes, scale_bytes=scale_bytes,
+    )
+    stream._pool = _FailingPool()
+    with pytest.raises(RuntimeError, match="boom"):
+        with stream:
+            stream.readinto(bytearray(shard_rows * row_bytes))
+    assert stream.closed
+    assert stream._active_mms == ()
+
+
+def test_direct_routed_loader_bit_exact_and_guards(tmp_path):
+    import os
+    from pypto_serving.model.deepseek_v41.weight_loader import (
+        V41WeightLoader,
+        _load_routed_projection,
+        _prepare_direct_routed_jobs,
+        _run_direct_routed_task,
+    )
+
+    ep_size = 4
+    experts_per_rank = 2
+    n_experts = ep_size * experts_per_rank
+    n, half_k = 256, 128  # k = 256 (minimum complete 256x256 FP4 tile)
+    shard = tmp_path / "routed.safetensors"
+    tensors = {}
+    weight_map = {}
+    specs = {}
+    rng = torch.Generator().manual_seed(123)
+    for expert in range(n_experts):
+        for proj in ("w1", "w2", "w3"):
+            w_name = f"layers.0.ffn.experts.{expert}.{proj}.weight"
+            s_name = f"layers.0.ffn.experts.{expert}.{proj}.scale"
+            tensors[w_name] = torch.randint(-128, 128, (n, half_k), dtype=torch.int8, generator=rng)
+            tensors[s_name] = torch.randint(
+                0, 240, (n, half_k // 16), dtype=torch.uint8, generator=rng,
+            ).view(torch.float8_e8m0fnu)
+            weight_map[w_name] = shard.name
+            weight_map[s_name] = shard.name
+            specs[w_name] = SimpleNamespace(shape=(n, half_k), dtype="I8", conversion=())
+            specs[s_name] = SimpleNamespace(shape=(n, half_k // 16), dtype="F8_E8M0", conversion=())
+    _write_minimal_safetensors(shard, tensors)
+
+    def _make_loaders(custom_specs=None, custom_weight_map=None):
+        s_map = specs if custom_specs is None else custom_specs
+        w_map = weight_map if custom_weight_map is None else custom_weight_map
+        result = []
+        for rank in range(ep_size):
+            ld = object.__new__(V41WeightLoader)
+            ld.model_dir = tmp_path
+            ld.tp_size = 1
+            ld.tp_rank = 0
+            ld.ep_size = ep_size
+            ld.ep_rank = rank
+            ld.native_moe = True
+            ld.max_load_bytes = 64 << 20
+            ld.text = {"n_routed_experts": n_experts}
+            ld.specs = s_map
+            ld.store = _V41SafetensorsStore(model_dir=tmp_path, weight_map=w_map)
+            result.append((rank, ld))
+        return tuple(result)
+
+    ranked_loaders = _make_loaders()
+    out_w, out_s, tasks, open_fds, retained = _prepare_direct_routed_jobs(
+        ranked_loaders, 0, ep_size, 64 << 20, target_workers=24,
+    )
+    try:
+        assert retained > 0
+        for task in tasks:
+            _run_direct_routed_task(task)
+    finally:
+        for fd in open_fds.values():
+            os.close(fd)
+
+    # Verify bit-exact parity with fallback _load_routed_projection on every rank & projection.
+    for rank, ld in ranked_loaders:
+        for proj in ("w1", "w2", "w3"):
+            _, _, ref_w, ref_s, _ = _load_routed_projection(ld, 0, rank, ep_size, proj)
+            assert torch.equal(out_w[(rank, proj)], ref_w)
+            assert torch.equal(
+                out_s[(rank, proj)].flatten(0, 1).view(torch.uint8),
+                ref_s.view(torch.uint8),
+            )
+
+    # 1. Fail-fast aggregate budget check: fits one projection (3x single proj) but fails total retained.
+    single_proj_bytes = experts_per_rank * (n * half_k + n * (half_k // 16))
+    with pytest.raises(ValueError, match="stacked layer weight budget exceeded"):
+        _prepare_direct_routed_jobs(
+            ranked_loaders, 0, ep_size, 3 * single_proj_bytes + 1, target_workers=12,
+        )
+
+    # 2. Scale spec mismatch check.
+    bad_specs = dict(specs)
+    bad_specs["layers.0.ffn.experts.0.w1.scale"] = SimpleNamespace(
+        shape=(n, half_k // 16 + 1), dtype="F8_E8M0", conversion=(),
+    )
+    with pytest.raises(ValueError, match="checkpoint shape/dtype mismatch: layers.0.ffn.experts.0.w1.scale"):
+        _prepare_direct_routed_jobs(
+            _make_loaders(custom_specs=bad_specs), 0, ep_size, 64 << 20, target_workers=12,
+        )
+
+    # 3. Missing shard preserves LazySafetensorsStore diagnostic.
+    missing_map = dict(weight_map)
+    missing_map["layers.0.ffn.experts.0.w1.weight"] = "missing-shard.safetensors"
+    with pytest.raises(FileNotFoundError, match="missing-shard.safetensors"):
+        _prepare_direct_routed_jobs(
+            _make_loaders(custom_weight_map=missing_map), 0, ep_size, 64 << 20, target_workers=12,
+        )
+
+    # 4. Non-finite E8M0 scale (255) is rejected during direct pread task.
+    nonfinite_shard = tmp_path / "routed-nonfinite.safetensors"
+    bad_tensors = dict(tensors)
+    bad_scale = tensors["layers.0.ffn.experts.0.w1.scale"].view(torch.uint8).clone()
+    bad_scale[0, 0] = 255
+    bad_tensors["layers.0.ffn.experts.0.w1.scale"] = bad_scale.view(torch.float8_e8m0fnu)
+    _write_minimal_safetensors(nonfinite_shard, bad_tensors)
+    nf_map = {k: nonfinite_shard.name for k in weight_map}
+    _, _, nf_tasks, nf_fds, _ = _prepare_direct_routed_jobs(
+        _make_loaders(custom_weight_map=nf_map), 0, ep_size, 64 << 20, target_workers=12,
+    )
+    try:
+        with pytest.raises(ValueError, match="non-finite E8M0 scale: layers.0.ffn.experts.0.w1.scale"):
+            for task in nf_tasks:
+                _run_direct_routed_task(task)
+    finally:
+        for fd in nf_fds.values():
+            os.close(fd)

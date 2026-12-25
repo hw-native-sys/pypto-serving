@@ -317,76 +317,86 @@ class _PackedEngramShardStream(io.RawIOBase):
     def _pack_partial_row(self, row: int, row_offset: int, take: int, target, dst_pos: int):
         p_arr = self._active_p_arr
         s_arr = self._active_s_arr
-        p_bytes = self._payload_bytes
-        if row_offset < p_bytes:
-            p_take = min(take, p_bytes - row_offset)
-            target[dst_pos:dst_pos + p_take] = p_arr[row, row_offset:row_offset + p_take]
-            dst_pos += p_take
-            take -= p_take
-            row_offset = 0
-        else:
-            row_offset -= p_bytes
-        if take:
-            target[dst_pos:dst_pos + take] = s_arr[row, row_offset:row_offset + take]
+        try:
+            p_bytes = self._payload_bytes
+            if row_offset < p_bytes:
+                p_take = min(take, p_bytes - row_offset)
+                target[dst_pos:dst_pos + p_take] = p_arr[row, row_offset:row_offset + p_take]
+                dst_pos += p_take
+                take -= p_take
+                row_offset = 0
+            else:
+                row_offset -= p_bytes
+            if take:
+                target[dst_pos:dst_pos + take] = s_arr[row, row_offset:row_offset + take]
+        finally:
+            p_arr = s_arr = None
 
     @staticmethod
     def _copy_chunk(state_box: list, i0: int, i1: int):
         # Unpack views inside the worker frame so the executor's _WorkItem.args
         # never retains mmap/target exports after future.set_result().
-        dst, src_p, src_s, row, p_cols = state_box[0]
-        dst[i0:i1, :p_cols] = src_p[row + i0:row + i1]
-        dst[i0:i1, p_cols:] = src_s[row + i0:row + i1]
+        dst = src_p = src_s = None
+        try:
+            dst, src_p, src_s, row, p_cols = state_box[0]
+            dst[i0:i1, :p_cols] = src_p[row + i0:row + i1]
+            dst[i0:i1, p_cols:] = src_s[row + i0:row + i1]
+        finally:
+            dst = src_p = src_s = None
 
-    def _pack_full_rows(self, row: int, full_rows: int, target_slice, pos: int):
-        p_arr = self._active_p_arr
-        s_arr = self._active_s_arr
-        p_u64 = self._active_p_u64
-        s_u64 = self._active_s_u64
-        dst_u8 = np.frombuffer(target_slice, dtype=np.uint8)
-        use_u64 = (
-            p_u64 is not None
-            and s_u64 is not None
-            and (dst_u8.ctypes.data % 8 == 0)
-        )
-        if use_u64:
-            p_cols = self._payload_bytes // 8
-            row_cols = self._row_bytes // 8
-            dst = dst_u8.view(np.uint64).reshape(full_rows, row_cols)
-            src_p = p_u64
-            src_s = s_u64
-        else:
-            p_cols = self._payload_bytes
-            dst = dst_u8.reshape(full_rows, self._row_bytes)
-            src_p = p_arr
-            src_s = s_arr
-        if full_rows < self._MT_MIN_ROWS:
-            dst[:, :p_cols] = src_p[row:row + full_rows]
-            dst[:, p_cols:] = src_s[row:row + full_rows]
-        else:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(
-                    max_workers=self._PACK_WORKERS, thread_name_prefix="v41-engram-pack",
-                )
-            step = (full_rows + self._PACK_WORKERS - 1) // self._PACK_WORKERS
-            state_box = [(dst, src_p, src_s, row, p_cols)]
-            futures = []
-            try:
-                for i0 in range(0, full_rows, step):
-                    futures.append(
-                        self._pool.submit(self._copy_chunk, state_box, i0, min(i0 + step, full_rows))
+    def _pack_full_rows(self, row: int, full_rows: int, target_slice):
+        p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
+        try:
+            p_arr = self._active_p_arr
+            s_arr = self._active_s_arr
+            p_u64 = self._active_p_u64
+            s_u64 = self._active_s_u64
+            dst_u8 = np.frombuffer(target_slice, dtype=np.uint8)
+            use_u64 = (
+                p_u64 is not None
+                and s_u64 is not None
+                and (dst_u8.ctypes.data % 8 == 0)
+            )
+            if use_u64:
+                p_cols = self._payload_bytes // 8
+                row_cols = self._row_bytes // 8
+                dst = dst_u8.view(np.uint64).reshape(full_rows, row_cols)
+                src_p = p_u64
+                src_s = s_u64
+            else:
+                p_cols = self._payload_bytes
+                dst = dst_u8.reshape(full_rows, self._row_bytes)
+                src_p = p_arr
+                src_s = s_arr
+            if full_rows < self._MT_MIN_ROWS:
+                dst[:, :p_cols] = src_p[row:row + full_rows]
+                dst[:, p_cols:] = src_s[row:row + full_rows]
+            else:
+                if self._pool is None:
+                    self._pool = ThreadPoolExecutor(
+                        max_workers=self._PACK_WORKERS, thread_name_prefix="v41-engram-pack",
                     )
-                for future in futures:
-                    future.result()
-            finally:
-                for future in futures:
-                    future.cancel()
-                for future in futures:
-                    try:
+                step = (full_rows + self._PACK_WORKERS - 1) // self._PACK_WORKERS
+                state_box = [(dst, src_p, src_s, row, p_cols)]
+                futures = []
+                try:
+                    for i0 in range(0, full_rows, step):
+                        futures.append(
+                            self._pool.submit(self._copy_chunk, state_box, i0, min(i0 + step, full_rows))
+                        )
+                    for future in futures:
                         future.result()
-                    except BaseException:
-                        pass
-                state_box.clear()
-        del dst, dst_u8
+                finally:
+                    for future in futures:
+                        future.cancel()
+                    for future in futures:
+                        try:
+                            future.result()
+                        except BaseException:
+                            pass
+                    state_box.clear()
+        finally:
+            p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
 
     def readinto(self, buffer):
         position = self.tell()
@@ -411,7 +421,7 @@ class _PackedEngramShardStream(io.RawIOBase):
                 if full_rows:
                     end_pos = pos + full_rows * self._row_bytes
                     with target[pos:end_pos] as inner:
-                        self._pack_full_rows(row, full_rows, inner, pos)
+                        self._pack_full_rows(row, full_rows, inner)
                     pos = end_pos
                     row += full_rows
                 rem = limit - pos
@@ -431,9 +441,11 @@ class _PackedEngramShardStream(io.RawIOBase):
         if pool is not None:
             self._pool = None
             pool.shutdown(wait=True)
-        self._release_active_layer()
-        self._files.close()
-        super().close()
+        try:
+            self._release_active_layer()
+        finally:
+            self._files.close()
+            super().close()
 
 
 class EngramWindowSources:

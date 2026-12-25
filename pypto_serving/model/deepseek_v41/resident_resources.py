@@ -473,7 +473,7 @@ class FinalOutputHostResources:
 def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
                                      max_logit_rows: int = 16, chunk_rows: int = 1024,
                                      max_host_bytes: int = 16 << 30) -> FinalOutputHostResources:
-    """Load one LM-head TP vocabulary shard at a time before the worker forks."""
+    """Load LM-head TP vocabulary shards before the worker forks."""
     if (not isinstance(topology, SegmentTopology) or topology.tp != 1
             or topology.dp not in (4, 8)):
         raise ValueError("V4.1 final output requires TP1/DP4 or TP1/DP8 placement")
@@ -536,8 +536,15 @@ def load_final_output_host_resources(model_dir, topology: SegmentTopology, *,
         head[tp_rank].copy_(pack_bf16_nz(head[tp_rank]))
 
     if lm_head_tp > 1:
-        with ThreadPoolExecutor(max_workers=lm_head_tp) as pool:
-            list(pool.map(_load_tp_shard, range(lm_head_tp)))
+        previous_threads = torch.get_num_threads()
+        if previous_threads != 1:
+            torch.set_num_threads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=lm_head_tp) as pool:
+                list(pool.map(_load_tp_shard, range(lm_head_tp)))
+        finally:
+            if previous_threads != 1:
+                torch.set_num_threads(previous_threads)
     else:
         _load_tp_shard(0)
     for group in range(1, topology.world // lm_head_tp):
