@@ -69,8 +69,8 @@ def prefill_task_args(layout: Qwen38Layout, source: ArgSource, rows: int = 1) ->
     logit_rows = ((rows + 15) // 16) * 16
     slots = {
         "input_ids": (torch.int32, (tokens,)),
-        "rope_cos": (torch.float32, (tokens, 64)),
-        "rope_sin": (torch.float32, (tokens, 64)),
+        "rope_cos": (torch.float32, (tokens, layout.config.rotary_dim)),
+        "rope_sin": (torch.float32, (tokens, layout.config.rotary_dim)),
         "row_base": (torch.int32, (tokens,)),
         "row_owner": (torch.int32, (tokens,)),
         "row_ends": (torch.int32, (rows,)),
@@ -88,8 +88,8 @@ def decode_task_args(layout: Qwen38Layout, source: ArgSource) -> TaskArgs:
     """One decoder stack with separate metadata for every layer and padded row."""
     batch = layout.decode_batch_pad
     slots = {
-        "rope_cos": (torch.float32, (batch, 64)),
-        "rope_sin": (torch.float32, (batch, 64)),
+        "rope_cos": (torch.float32, (batch, layout.config.rotary_dim)),
+        "rope_sin": (torch.float32, (batch, layout.config.rotary_dim)),
         "state_rows": (torch.int32, (layout.config.num_linear_layers * batch,)),
         "block_tables": (torch.int32, (layout.config.num_full_attention_layers * batch, layout.max_blocks_per_seq)),
         "seq_lens": (torch.int32, (batch,)),

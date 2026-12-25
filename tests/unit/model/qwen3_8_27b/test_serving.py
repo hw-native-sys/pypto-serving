@@ -10,6 +10,7 @@
 import ast
 import json
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -384,6 +385,25 @@ def test_cache_row_geometry_and_task_arg_order():
     assert layout.decode_scratch_state_row(0) == (16 + 1) * 48
     assert prefill_task_args(layout, lambda name: name).names == _PREFILL_ORDER
     assert decode_task_args(layout, lambda name: name).names == _DECODE_ORDER
+
+
+def test_partial_rotary_tables_and_slots_follow_model_config():
+    config = replace(runner_module.QWEN3_8_27B, head_dim=8, partial_rotary_factor=0.5, vocab_size=16)
+    layout = Qwen38Layout(4096, 2, 2048, 64, config=config)
+    for build, rows in (
+        (prefill_task_args, layout.prefill_tokens),
+        (decode_task_args, layout.decode_batch_pad),
+    ):
+        task = build(layout, lambda name: name)
+        task.allocate_host_shared(layout)
+        assert task.tensors["rope_cos"].shape == (rows, 4)
+        assert task.tensors["rope_sin"].shape == (rows, 4)
+
+    # Four rotary dimensions give two frequencies, 1 and 1 / sqrt(theta), repeated twice.
+    cos, sin = runner_module._rotary_tables(torch.tensor([2]), theta=16.0, rotary_dim=config.rotary_dim)
+    angles = torch.tensor([[2.0, 0.5, 2.0, 0.5]])
+    torch.testing.assert_close(cos, angles.cos())
+    torch.testing.assert_close(sin, angles.sin())
 
 
 @pytest.fixture(params=[128, 256])

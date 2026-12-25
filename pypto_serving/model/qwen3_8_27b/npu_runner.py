@@ -234,9 +234,11 @@ class _HybridCache:
     final_state: DeviceTensor
 
 
-def _rotary_tables(positions: torch.Tensor, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
+def _rotary_tables(
+    positions: torch.Tensor, theta: float, rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Match the text-only partial RoPE table in pypto-lib's reference."""
-    exponent = torch.arange(0, 64, 2, dtype=torch.float64) / 64
+    exponent = torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim
     inv_freq = 1.0 / (theta ** exponent)
     angles = positions.to(torch.float64)[:, None] * inv_freq[None, :]
     angles = torch.cat((angles, angles), dim=-1)
@@ -528,7 +530,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
         buffers["input_ids"].copy_(torch.cat([span.reshape(-1) for span in tokens]).to(torch.int32))
         positions = torch.cat([torch.arange(start, start + length)
                                for start, length in zip(starts, lengths, strict=True)])
-        cos, sin = _rotary_tables(positions, model.config.rope_theta)
+        cos, sin = _rotary_tables(positions, model.config.rope_theta, layout.config.rotary_dim)
         buffers["rope_cos"].copy_(cos)
         buffers["rope_sin"].copy_(sin)
         buffers["block_table"].fill_(0)
@@ -625,7 +627,7 @@ class Qwen38ModelRunner(L3DispatchMixin, ModelRunner):
                 positions[row] = length - 1
             else:
                 request_pages[row, 0] = layout.decode_scratch_kv_page(row)
-        cos, sin = _rotary_tables(positions, model.config.rope_theta)
+        cos, sin = _rotary_tables(positions, model.config.rope_theta, layout.config.rotary_dim)
         attn["rope_cos"].copy_(cos)
         attn["rope_sin"].copy_(sin)
 
