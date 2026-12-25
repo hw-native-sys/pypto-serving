@@ -65,16 +65,20 @@ def qwen38_text_config(config_data: dict[str, object]) -> dict[str, object]:
     return text if isinstance(text, dict) else config_data
 
 
+def _has_qwen_name(config_data: dict[str, object], text: dict[str, object], family: str) -> bool:
+    """Match dotted or underscored Qwen names in checkpoint metadata."""
+    names = [config_data.get("model_type"), text.get("model_type")]
+    architectures = config_data.get("architectures")
+    if isinstance(architectures, (list, tuple)):
+        names.extend(architectures)
+    return any(family in name.lower().replace(".", "_") for name in names if isinstance(name, str))
+
+
 def is_qwen38_config(config_data: dict[str, object]) -> bool:
     """Recognise the hybrid Qwen3.8 family before the Qwen3-14B fallback."""
     text = qwen38_text_config(config_data)
-    model_type = str(config_data.get("model_type") or text.get("model_type") or "").lower()
-    architectures = config_data.get("architectures") or ()
-    names = {model_type}
-    if isinstance(architectures, (list, tuple)):
-        names.update(str(name).lower() for name in architectures)
     hybrid = "linear_num_value_heads" in text or "full_attention_interval" in text
-    named = any("qwen3_8" in name or "qwen3.8" in name for name in names)
+    named = _has_qwen_name(config_data, text, "qwen3_8")
     # Some multimodal configs expose only the text dimensions. Keep those on
     # this family so validation can reject a malformed checkpoint explicitly.
     identified_dimensions = (
@@ -95,8 +99,11 @@ def detect_model_family(config_data: dict[str, object]) -> ModelFamily:
         return "deepseek_v4"
     # Both hybrid checkpoints can advertise Qwen3_5ForConditionalGeneration.
     text = qwen38_text_config(config_data)
-    if (config_data.get("model_type") == "qwen3_5"
-            and text.get("hidden_size") == 1024 and text.get("num_hidden_layers") == 24):
+    if (
+        text.get("hidden_size") == 1024
+        and text.get("num_hidden_layers") == 24
+        and _has_qwen_name(config_data, text, "qwen3_5")
+    ):
         return "qwen3_5_0_8b"
     if is_qwen38_config(config_data):
         return "qwen3_8_27b"

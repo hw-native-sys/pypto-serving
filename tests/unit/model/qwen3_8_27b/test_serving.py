@@ -250,6 +250,29 @@ def test_hybrid_config_routes_away_from_qwen14b(qwen38_config):
     assert detect_model_family({"model_type": "deepseek_v4"}) == "deepseek_v4"
 
 
+@pytest.mark.parametrize("config", [
+    {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 24},
+    {"model_type": "QWEN3_5", "text_config": {"hidden_size": 1024, "num_hidden_layers": 24}},
+    {"text_config": {"model_type": "Qwen3_5_Text", "hidden_size": 1024, "num_hidden_layers": 24}},
+    {"model_type": "wrapper",
+     "text_config": {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 24}},
+    {"architectures": ["Qwen3_5ForConditionalGeneration"],
+     "text_config": {"hidden_size": 1024, "num_hidden_layers": 24}},
+    {"architectures": ["Qwen3.5ForCausalLM"], "hidden_size": 1024, "num_hidden_layers": 24},
+])
+def test_qwen35_detects_flat_and_multimodal_checkpoints(config):
+    assert detect_model_family(config) == "qwen3_5_0_8b"
+
+
+@pytest.mark.parametrize("config", [
+    {"model_type": "qwen3", "hidden_size": 1024, "num_hidden_layers": 24},
+    {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 32},
+    {"model_type": "qwen3_5_text", "hidden_size": 2048, "num_hidden_layers": 24},
+])
+def test_qwen35_requires_matching_name_and_dimensions(config):
+    assert detect_model_family(config) == "qwen"
+
+
 def test_loader_claims_quantized_index_and_keeps_weights_lazy(tmp_path, monkeypatch, qwen38_config):
     config = qwen38_config()
     config["text_config"]["rope_parameters"] = {"rope_type": "default", "rope_theta": 1_000_000.0}
