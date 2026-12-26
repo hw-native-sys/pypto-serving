@@ -25,6 +25,7 @@ from pypto_serving.model.qwen3_8_27b.npu_runner import (
     QWEN38_KV_WIDTH,
     Qwen38Layout,
     Qwen38ModelRunner,
+    _static_tables,
     resident_view,
 )
 from pypto_serving.model.qwen3_8_27b.task_args import (
@@ -35,6 +36,7 @@ from pypto_serving.model.qwen3_8_27b.task_args import (
     decode_task_args,
     embedding_task_args,
     final_head_task_args,
+    prefill_order,
     prefill_task_args,
 )
 from pypto_serving.model.qwen3_8_27b.weight_spec import (
@@ -94,6 +96,8 @@ def qwen38_tiny_tensor():
             return torch.full((2, 1, 3), value, dtype=torch.bfloat16)
         if suffix.endswith("in_proj_a.weight") or suffix.endswith("in_proj_b.weight"):
             return torch.full((1, 2), value, dtype=torch.bfloat16)
+        if suffix == "linear_attn.out_proj.weight":
+            return torch.full((2, 2), value, dtype=torch.bfloat16)
         if suffix.endswith("weight_scale"):
             return torch.full((2, 1), float(value))
         if suffix.endswith("layernorm.weight") or suffix.endswith("norm.weight"):
@@ -180,7 +184,19 @@ def test_rule_names_and_task_signatures_match_pypto_lib():
             if isinstance(node, ast.FunctionDef) and node.name in (kernel_entry, host_entry)
         }
         assert found[kernel_entry] == found[host_entry]
+        if host_entry == "l3_prefill_fwd":
+            task_names = prefill_order(found[host_entry])
         assert sorted(found[host_entry]) == sorted(task_names)
+
+
+def test_prefill_solver_tables_follow_host_signature():
+    legacy = {"eye", "m_diag", "m_low"}
+    assert legacy <= _static_tables(set(prefill_order(()))).keys()
+    order = prefill_order(("neg_eye_block",))
+    assert set(order) == (set(_PREFILL_ORDER) - legacy) | {"neg_eye_block"}
+    tables = _static_tables(set(order))
+    assert legacy.isdisjoint(tables)
+    torch.testing.assert_close(tables["neg_eye_block"], -torch.eye(128, dtype=torch.float16))
 
 
 def test_kernel_capabilities_match_dispatch_geometry():
@@ -884,3 +900,37 @@ def test_type_local_stacks_and_decode_projection_fusion(workers, qwen38_tiny_ten
         by_layer = slabs[rule.name].reshape(64, -1)
         expected = torch.arange(1, 65, dtype=by_layer.dtype)[:, None].expand_as(by_layer)
         assert torch.equal(by_layer, expected), rule.name
+
+
+def test_linear_attention_int8_projections_dequantize_to_bfloat16(qwen38_tiny_tensor):
+    projections = {
+        "in_proj_a": (torch.tensor([[-128, 127]], dtype=torch.int8), torch.tensor([[0.5]])),
+        "in_proj_b": (torch.tensor([[42, -1]], dtype=torch.int8), torch.tensor([[0.25]])),
+        "out_proj": (torch.tensor([[-7, 0], [1, 96]], dtype=torch.int8), torch.tensor([[2.0], [0.125]])),
+    }
+
+    class TinyStore:
+        def load_many(self, names):
+            layer = int(names[0].split("layers.")[1].split(".")[0])
+            raw = {name: qwen38_tiny_tensor(name, layer) for name in names}
+            for projection, (weight, scale) in projections.items():
+                key = f"{qwen38_layer_prefix(layer)}.linear_attn.{projection}.weight"
+                if key in raw:
+                    raw[key] = weight
+                if key + "_scale" in raw:
+                    raw[key + "_scale"] = scale
+            return raw
+
+    slabs = stage_qwen38_weights(TinyStore())
+    expected_ab = torch.tensor([[-64, 63.5], [10.5, -0.25]])
+    expected_out = torch.tensor([[-14, 0], [0.125, 12]])
+    for name, expected in (("w_ab", expected_ab), ("w_out", expected_out)):
+        torch.testing.assert_close(slabs[name], expected.bfloat16().repeat(48, 1), rtol=0, atol=0)
+
+
+def test_int8_projection_requires_scale(qwen38_tiny_tensor):
+    raw = {name: qwen38_tiny_tensor(name, 0) for name in qwen38_layer_weight_names(0)}
+    key = f"{qwen38_layer_prefix(0)}.linear_attn.out_proj.weight"
+    raw[key] = raw[key].to(torch.int8)
+    with pytest.raises(KeyError, match="out_proj.weight_scale"):
+        pack_qwen38_layer(0, raw)

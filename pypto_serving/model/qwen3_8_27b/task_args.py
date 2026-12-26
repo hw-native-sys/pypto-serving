@@ -63,7 +63,17 @@ def _task_args(order: tuple[str, ...], slots: SlotSpecs, source: ArgSource) -> T
     return args
 
 
-def prefill_task_args(layout: Qwen38Layout, source: ArgSource, rows: int = 1) -> TaskArgs:
+def prefill_order(param_names: tuple[str, ...]) -> tuple[str, ...]:
+    """The cube-only triangular solver replaces three legacy masks with one identity."""
+    if "neg_eye_block" not in param_names:
+        return _PREFILL_ORDER
+    start = _PREFILL_ORDER.index("eye")
+    return (*_PREFILL_ORDER[:start], "neg_eye_block", *_PREFILL_ORDER[start + 3:])
+
+
+def prefill_task_args(
+    layout: Qwen38Layout, source: ArgSource, rows: int = 1, *, order: tuple[str, ...] = _PREFILL_ORDER,
+) -> TaskArgs:
     """Packed text prefill, with device-resident states and K/V pools."""
     tokens = layout.prefill_tokens
     logit_rows = ((rows + 15) // 16) * 16
@@ -81,7 +91,7 @@ def prefill_task_args(layout: Qwen38Layout, source: ArgSource, rows: int = 1) ->
         "logit_ids": (torch.int32, (logit_rows,)),
         "logits": (torch.float32, (logit_rows, QWEN38_VOCAB_SIZE)),
     }
-    return _task_args(_PREFILL_ORDER, slots, source)
+    return _task_args(order, slots, source)
 
 
 def decode_task_args(layout: Qwen38Layout, source: ArgSource) -> TaskArgs:
