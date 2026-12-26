@@ -758,7 +758,7 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
     torch.testing.assert_close(uploads.staging_view(0, rows), uploads.staging_view(1, rows))
 
 
-def test_prefill_activation_slot_retires_until_fresh_upload() -> None:
+def test_prefill_activation_slot_retires_until_fresh_upload(monkeypatch) -> None:
     # A timed-out upload leaves completion unknown (the owner endpoint is
     # quarantined), so the slot must stay unavailable until the owners are
     # retired, and dispatch must require a successful fresh upload.
@@ -785,9 +785,23 @@ def test_prefill_activation_slot_retires_until_fresh_upload() -> None:
     with pytest.raises(RuntimeError, match="retired after a failed upload"):
         uploads.device_tensor(0)
 
-    # Condition 2: after owner retirement, dispatch still requires a
-    # successful fresh upload for the slot's current content.
-    uploads.failed[0] = False  # reset() bookkeeping, without live owners
+    # reset() refuses to reuse the buffers while an owner survives.
+    uploads.worker = SimpleNamespace(dc=SimpleNamespace(device_ids=[0, 1]))
+    uploads.exports = ["e0", "e1", "e2", "e3"]
+    survivor = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None,
+                               terminate=lambda: None)
+    endpoint = SimpleNamespace(stop=lambda: None, parent=SimpleNamespace(close=lambda: None))
+    uploads.owners = [(endpoint, survivor)]
+    with pytest.raises(RuntimeError, match="did not retire"):
+        uploads.reset()
+    assert uploads.failed[0]
+
+    # A confirmed retirement reopens staging, but dispatch still requires a
+    # successful fresh upload for the slot's current content (condition 2).
+    uploads.owners = []
+    monkeypatch.setattr(uploads, "_spawn_owners", lambda: None)
+    uploads.reset()
+    assert uploads.failed == [False, False]
     with pytest.raises(RuntimeError, match="fresh upload"):
         uploads.device_tensor(0)
 
@@ -795,6 +809,11 @@ def test_prefill_activation_slot_retires_until_fresh_upload() -> None:
     uploads.pending[0].append(receipt)
     receipt.set_result("receipt")
     assert uploads.device_tensor(0) == "device0"
+
+    # Staging new content invalidates readiness until the next upload.
+    uploads.staging_view(0, 1)
+    with pytest.raises(RuntimeError, match="fresh upload"):
+        uploads.device_tensor(0)
 
     # The untouched slot stays fully usable throughout.
     assert uploads.staging_view(1, 1).shape == (2, 1, 8)

@@ -76,6 +76,22 @@ class PrefillActivationUploads:
                 endpoint.call("register", (str(slot), asdict(exported)))
         self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
 
+    def _spawn_owners(self):
+        context = mp.get_context("spawn")
+        rank_endpoints = endpoints(context, self.shape[0])
+        for rank, (device, endpoint) in enumerate(zip(self.worker.dc.device_ids, rank_endpoints, strict=True)):
+            process = context.Process(target=serve_copy, name=f"prefill-upload-{rank}",
+                                      args=(device, endpoint.child, self._wire, endpoint.stopped))
+            process.start()
+            self.owners.append((endpoint, process))
+            endpoint.child.close()
+        slots = len(self.devices)
+        for rank, (endpoint, _) in enumerate(self.owners):
+            endpoint.call("ready")
+            for slot in range(slots):
+                endpoint.call("register", (str(slot), asdict(self.exports[rank * slots + slot])))
+        self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
+
     def stage(self, slot, inputs):
         if self.failed[slot]:
             # The owner behind this slot is quarantined; retire it and start
@@ -94,6 +110,9 @@ class PrefillActivationUploads:
         self.wait(slot)
         if self.failed[slot]:
             raise RuntimeError("prefill upload slot retired after a failed upload; call reset() before reuse")
+        # Handing out writable staging memory invalidates the uploaded copy:
+        # dispatch must wait for a fresh upload of the new content.
+        self.ready[slot] = False
         ranks, maximum, *tail = self.shape
         if not 0 < rows <= maximum:
             raise ValueError("activation upload rows exceed staging capacity")
@@ -165,24 +184,16 @@ class PrefillActivationUploads:
             if process.is_alive():
                 process.terminate()
                 process.join(10)
+            if process.is_alive():
+                # Retirement is not confirmed: the owner may still DMA into
+                # the shared buffers, so they stay quarantined.
+                raise RuntimeError("prefill upload owner did not retire; buffers stay quarantined")
             endpoint.parent.close()
         self.owners.clear()
         slots = len(self.devices)
         if len(self.exports) != len(self.worker.dc.device_ids) * slots:
             raise RuntimeError("prefill upload exports are incomplete; cannot retire owners safely")
-        context = mp.get_context("spawn")
-        rank_endpoints = endpoints(context, self.shape[0])
-        for rank, (device, endpoint) in enumerate(zip(self.worker.dc.device_ids, rank_endpoints, strict=True)):
-            process = context.Process(target=serve_copy, name=f"prefill-upload-{rank}",
-                                      args=(device, endpoint.child, self._wire, endpoint.stopped))
-            process.start()
-            self.owners.append((endpoint, process))
-            endpoint.child.close()
-        for rank, (endpoint, _) in enumerate(self.owners):
-            endpoint.call("ready")
-            for slot in range(slots):
-                endpoint.call("register", (str(slot), asdict(self.exports[rank * slots + slot])))
-        self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
+        self._spawn_owners()
         self.pending = [[], []]
         for slot in range(len(self.failed)):
             if self.failed[slot]:
