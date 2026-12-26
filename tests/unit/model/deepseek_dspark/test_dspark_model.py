@@ -818,6 +818,21 @@ def test_prefill_activation_slot_retires_until_fresh_upload(monkeypatch) -> None
     monkeypatch.setattr(uploads, "_spawn_owners", lambda: None)
     uploads.reset()
     assert uploads.failed == [False, False]
+
+    # A failed replacement startup quarantines both slots until a complete
+    # reset succeeds.
+    def failed_spawn():
+        raise RuntimeError("register failed")
+
+    monkeypatch.setattr(uploads, "_spawn_owners", failed_spawn)
+    with pytest.raises(RuntimeError, match="register failed"):
+        uploads.reset()
+    assert uploads.failed == [True, True]
+    with pytest.raises(RuntimeError, match="retired after a failed upload"):
+        uploads.staging_view(1, 1)
+    monkeypatch.setattr(uploads, "_spawn_owners", lambda: None)
+    uploads.reset()
+    assert uploads.failed == [False, False]
     with pytest.raises(RuntimeError, match="fresh upload"):
         uploads.device_tensor(0)
 
