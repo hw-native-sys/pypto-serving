@@ -3669,3 +3669,250 @@ def test_serving_worker_routes_a3_stochastic_sampling_to_device():
     worker._constraint_states["r1"] = object()
     assert worker._allow_device_sampled_ids([prefill_req], phase="prefill") is False
     assert worker._allow_device_sampled_ids([decode_req], phase="decode") is False
+
+
+def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypatch):
+    from dataclasses import replace
+
+    from pypto_serving.model.deepseek_v41_a3 import precompile as precompile_mod
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import (
+        fused_dspark_max_reqs,
+        select_fused_dspark_capacity,
+    )
+
+    base_opts = _options(
+        pd_role="decode",
+        tp=2,
+        dp=8,
+        max_seq_len=1048576,
+        max_batch_size=64,
+        enable_prefix_caching=True,
+    )
+    opts_tp2 = replace(
+        base_opts,
+        engram_storage="device",
+        runtime=replace(base_opts.runtime, num_speculative_tokens=5),
+    )
+    res_tp2 = configure(opts_tp2)
+    assert res_tp2.supports_async_scheduling is True
+    assert res_tp2.runtime.num_speculative_tokens == 5
+    groups_tp2 = {g.name: g for g in res_tp2.runtime.kv_cache_groups}
+    # TP=2 / DP=8 scales per-DP history budget to min(slots=8, 4) = 4 full max_seq_len equivalents
+    # so 8 DP partitions hold the same 32M total cluster history tokens as TP=1 / DP=16 (16 * 2).
+    assert groups_tp2["c2a"].num_blocks == 4 * (1048576 // 256)
+    assert groups_tp2["c1a"].num_blocks == 4 * (1048576 // 128)
+
+    # Capacity selection across TP=1 vs TP=2 and FusedDeepMoE 64-owned-row bound.
+    assert select_fused_dspark_capacity(2, tp_size=2, fused_moe=True) == 16
+    assert select_fused_dspark_capacity(4, tp_size=2, fused_moe=True) == 32
+    assert select_fused_dspark_capacity(8, tp_size=2, fused_moe=True) == 80
+    assert select_fused_dspark_capacity(12, tp_size=2, fused_moe=True) == 80
+    assert select_fused_dspark_capacity(8, tp_size=1, fused_moe=True) == 32
+    assert select_fused_dspark_capacity(8, tp_size=1, fused_moe=False) == 80
+    assert fused_dspark_max_reqs(16) == 2
+    assert fused_dspark_max_reqs(32) == 4
+    assert fused_dspark_max_reqs(80) == 12
+
+    executor_tp2 = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        num_speculative_tokens=5,
+        engram_storage="device",
+    )
+    assert executor_tp2.supports_async_decode_prepare is True
+    assert executor_tp2.supports_async_decode_reclaim is True
+    assert executor_tp2.supports_async_finished_release is True
+
+    # Verify precompile wires include_fused_dspark=True and decode_capacity=80 for TP=2, slots=8.
+    captured: dict[str, object] = {}
+
+    def fake_load_modules(**kwargs):
+        captured["load"] = kwargs
+        return {"fake": True}
+
+    def fake_compile_programs(modules, **kwargs):
+        captured["compile"] = kwargs
+        return {"decode_dspark": object()}
+
+    monkeypatch.setattr(precompile_mod, "load_w8a8_modules", fake_load_modules)
+    monkeypatch.setattr(precompile_mod, "build_a3_run_config", lambda **kw: kw)
+    monkeypatch.setattr(precompile_mod, "compile_a3_programs", fake_compile_programs)
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "1")
+
+    precompile_mod.precompile_v41_a3_programs(
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        request_slots=8,
+        phases=("decode",),
+        dspark=True,
+        engram_storage="device",
+    )
+    assert captured["load"]["include_fused_dspark"] is True
+    assert captured["load"]["decode_capacity"] == 80
+    assert captured["compile"]["include_fused_dspark"] is True
+    assert captured["compile"]["tp_size"] == 2
+
+
+def test_a3_tp2_dp8_fused_dspark_peer_staging_and_c64_eight_reqs_per_dp():
+    import ctypes
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41.topology import _encode_sampling_seed
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
+
+    copy_log: list[tuple[int, int, int]] = []
+    reset_log: list[tuple[int, int, int]] = []
+    submitted: list[tuple[object, ...]] = []
+
+    meta_backing = [torch.full((8, 16), -99, dtype=torch.int32) for _ in range(16)]
+    toks_backing = [torch.full((8, 8), -99, dtype=torch.int64) for _ in range(16)]
+
+    class _FakeWorker:
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            copy_log.append((worker_id, dst_offset, nbytes))
+            ctypes.memmove(dst_ptr + dst_offset, src_ptr, nbytes)
+
+        def submit(self, _compiled, *args, config=None):
+            submitted.append(args)
+            slot_buf = runner._fused_dspark_host_slots[0]
+            # Hardware writes accepted outputs on each DP group's TP0 owner (rank = dp * 2).
+            for rank in range(16):
+                if rank == 6:  # dp=3 owner (8 active requests)
+                    for i in range(8):
+                        slot_buf["active_widths"][rank, i] = 6
+                        slot_buf["accepted_counts"][rank, i] = 2
+                        slot_buf["accepted_ids"][rank, i, :2] = torch.tensor(
+                            [100 + i, 200 + i], dtype=torch.int32
+                        )
+                elif rank == 10:  # dp=5 owner (1 active request)
+                    slot_buf["active_widths"][rank, 0] = 6
+                    slot_buf["accepted_counts"][rank, 0] = 3
+                    slot_buf["accepted_ids"][rank, 0, :3] = torch.tensor(
+                        [301, 302, 303], dtype=torch.int32
+                    )
+            return SimpleNamespace(result=lambda: None)
+
+    runner = _make_stub_a3_runner(
+        phases=("decode",),
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        request_slots=8,
+        decode_capacity=80,
+        fused_dspark=True,
+        fused_dspark_max_reqs=12,
+        speculative=True,
+        vocab_size=129280,
+        window_table_pages=16,
+        c2a_table_pages=8,
+        c1a_table_pages=8,
+        _free_slots=[list(range(8)) for _ in range(8)],
+        _slot_generations=[[1] * 8 for _ in range(8)],
+        _state_meta_shards=[SimpleNamespace(data_ptr=t.data_ptr()) for t in meta_backing],
+        _state_tokens_shards=[SimpleNamespace(data_ptr=t.data_ptr()) for t in toks_backing],
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, *, tp_size: reset_log.append((dp, slot, tp_size)),
+            reset_draft_slot=lambda dp, slot, *, tp_size: reset_log.append((dp, slot, tp_size)),
+        ),
+        worker=_FakeWorker(),
+        programs={"decode_dspark": SimpleNamespace(compiled="fused_tp2_prog")},
+        _fused_dspark_bound_args=[("slot0",)],
+    )
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+
+    # 1. Verify out-of-band _seed_device_slot and _reset_slot_hardware copy to BOTH TP peers.
+    st_oob = runner.reserve_request("req_oob", 3, 12)
+    assert st_oob is not None and st_oob.state_slot == 0
+    runner._seed_device_slot(st_oob, 55, 12, (12, 11, 10))
+    assert torch.equal(meta_backing[6][0], meta_backing[7][0])
+    assert int(meta_backing[6][0, 0]) == 1
+    assert int(meta_backing[6][0, 2]) == 12
+    assert int(meta_backing[7][0, 6]) == 12
+    assert int(toks_backing[6][0, 0]) == 55 and int(toks_backing[7][0, 0]) == 55
+
+    runner.release(["req_oob"])
+    assert reset_log == [(3, 0, 2), (3, 0, 2)]
+    assert torch.equal(meta_backing[6][0], torch.zeros(16, dtype=torch.int32))
+    assert torch.equal(meta_backing[7][0], torch.zeros(16, dtype=torch.int32))
+
+    # 2. Reserve 8 concurrent requests in DP=3 (exceeds TP1's 4-req cap!) + 1 request in DP=5.
+    req_ids: list[str] = []
+    partitions: list[int] = []
+    for idx in range(8):
+        rid = f"dp3_r{idx}"
+        st = runner.reserve_request(rid, 3, 16)
+        assert st is not None
+        runner.seed_handoff_request(rid, list(range(10, 26)), first_token=40 + idx)
+        req_ids.append(rid)
+        partitions.append(3)
+
+    st5 = runner.reserve_request("dp5_r0", 5, 20)
+    assert st5 is not None
+    runner.seed_handoff_request("dp5_r0", list(range(30, 50)), first_token=90)
+    st5.mark_seeded(90, (49, 48, 47))
+    req_ids.append("dp5_r0")
+    partitions.append(5)
+
+    tables = {"window": [0, 1], "c2a": [2], "c1a": [3, 4]}
+    sampling = [
+        SamplingParams(temperature=0.7, top_p=0.9, top_k=64, seed=10 + i)
+        for i in range(len(req_ids))
+    ]
+    batch = DecodeBatch(
+        request_ids=req_ids,
+        token_ids=torch.tensor([[40 + i] for i in range(8)] + [[90]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([17] * 8 + [21], dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        sampling_params=sampling,
+        block_ids=[[0]] * 9,
+        block_ids_by_group=[tables] * 9,
+        cache_partitions=partitions,
+    )
+
+    prepared = runner.prepare_decode(batch, buffer_slot=0)
+    assert isinstance(prepared, PreparedFusedDSparkSlot), (
+        "TP=2/DP=8 with 8 requests in one DP partition must stay on fused_dspark (cap=80, max_reqs=12)"
+    )
+    pending = runner.dispatch_prepared_decode(batch, prepared)
+    assert submitted == [("slot0",)]
+
+    buf = runner._fused_dspark_host_slots[0]
+    # DP=3 -> TP peers 6 and 7 must hold identical DP-group counts (40 draft, 48 verify) and metadata.
+    for key in (
+        "slot_ids",
+        "generations",
+        "can_speculate",
+        "window_ring_lens",
+        "window_table",
+        "c2a_index_block_table",
+        "c1a_index_block_table",
+        "seed_payload",
+        "sampling_temperatures",
+        "sampling_top_ks",
+        "sampling_top_ps",
+        "sampling_seeds",
+    ):
+        assert torch.equal(buf[key][6], buf[key][7]), f"TP peer mismatch on DP=3 for {key}"
+        assert torch.equal(buf[key][10], buf[key][11]), f"TP peer mismatch on DP=5 for {key}"
+
+    assert int(buf["propose_num_tokens"][6]) == int(buf["propose_num_tokens"][7]) == 8 * 5
+    assert int(buf["moe_num_tokens"][6]) == int(buf["moe_num_tokens"][7]) == 8 * 6
+    assert int(buf["attention_num_tokens"][6]) == int(buf["attention_num_tokens"][7]) == 8 * 6
+    assert int(buf["propose_num_tokens"][10]) == int(buf["propose_num_tokens"][11]) == 5
+    assert int(buf["moe_num_tokens"][10]) == int(buf["moe_num_tokens"][11]) == 6
+    assert int(buf["sampling_seeds"][7, 0]) == _encode_sampling_seed("dp3_r0", 10)
+    assert int(buf["seed_payload"][7, 0, 0]) == 1 and int(buf["seed_payload"][7, 0, 1]) == 40
+    # Idle DP=0 -> TP peers 0 and 1 must be zeroed.
+    assert int(buf["moe_num_tokens"][0]) == int(buf["moe_num_tokens"][1]) == 0
+    assert buf["slot_ids"][0].eq(-1).all() and buf["slot_ids"][1].eq(-1).all()
+
+    result = runner.reclaim_prepared_decode(pending)
+    assert result.accepted_token_ids == [[100 + i, 200 + i] for i in range(8)] + [[301, 302, 303]]
+    assert runner._requests["dp3_r0"].committed == 18
+    assert runner._requests["dp5_r0"].committed == 23
+

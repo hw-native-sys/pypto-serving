@@ -102,7 +102,10 @@ class DeepSeekV41A3(A3Adapter):
     @staticmethod
     def decode_score(cache, requests, config):
         if (
-            cache.group_partition_count == 16 and config.max_num_running_reqs == 64
+            (
+                (cache.group_partition_count == 16 and config.max_num_running_reqs == 64)
+                or (cache.group_partition_count == 8 and config.max_num_running_reqs in (64, 96, 128))
+            )
             and cache.enable_prefix_cache and not cache.enable_dplb
             and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
         ):
