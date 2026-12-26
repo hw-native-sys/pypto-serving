@@ -758,6 +758,48 @@ def test_packed_prefill_keeps_request_boundaries_and_reuses_compact_buffers(monk
     torch.testing.assert_close(uploads.staging_view(0, rows), uploads.staging_view(1, rows))
 
 
+def test_prefill_activation_slot_retires_until_fresh_upload() -> None:
+    # A timed-out upload leaves completion unknown (the owner endpoint is
+    # quarantined), so the slot must stay unavailable until the owners are
+    # retired, and dispatch must require a successful fresh upload.
+    from concurrent.futures import Future  # noqa: PLC0415
+
+    from pypto_serving.model.deepseek_dspark.prefill_activation import (  # noqa: PLC0415
+        PrefillActivationUploads,
+    )
+
+    uploads = PrefillActivationUploads((2, 4, 8))
+    uploads.host = torch.zeros(2, *uploads.shape, dtype=torch.bfloat16)
+    uploads.devices = ["device0", "device1"]
+
+    failing = Future()
+    uploads.pending[0].append(failing)
+    failing.set_exception(RuntimeError("cache owner completion unknown: response timeout"))
+    with pytest.raises(RuntimeError, match="completion unknown"):
+        uploads.wait(0)
+    assert uploads.pending[0] == []
+
+    # Condition 1: the failed slot is unavailable for staging and dispatch.
+    with pytest.raises(RuntimeError, match="retired after a failed upload"):
+        uploads.staging_view(0, 1)
+    with pytest.raises(RuntimeError, match="retired after a failed upload"):
+        uploads.device_tensor(0)
+
+    # Condition 2: after owner retirement, dispatch still requires a
+    # successful fresh upload for the slot's current content.
+    uploads.failed[0] = False  # reset() bookkeeping, without live owners
+    with pytest.raises(RuntimeError, match="fresh upload"):
+        uploads.device_tensor(0)
+
+    receipt = Future()
+    uploads.pending[0].append(receipt)
+    receipt.set_result("receipt")
+    assert uploads.device_tensor(0) == "device0"
+
+    # The untouched slot stays fully usable throughout.
+    assert uploads.staging_view(1, 1).shape == (2, 1, 8)
+
+
 def test_packed_prefill_reads_each_requests_sampled_slot(monkeypatch):
     runner = _runner()
     runner._compiled.prefill = object()
