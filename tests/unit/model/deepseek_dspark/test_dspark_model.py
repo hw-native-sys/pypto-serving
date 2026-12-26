@@ -788,17 +788,33 @@ def test_prefill_activation_slot_retires_until_fresh_upload(monkeypatch) -> None
     # reset() refuses to reuse the buffers while an owner survives.
     uploads.worker = SimpleNamespace(dc=SimpleNamespace(device_ids=[0, 1]))
     uploads.exports = ["e0", "e1", "e2", "e3"]
+    endpoint = SimpleNamespace(stop=lambda: None,
+                               stopped=SimpleNamespace(value=False),
+                               parent=SimpleNamespace(close=lambda: None))
     survivor = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None,
-                               terminate=lambda: None)
-    endpoint = SimpleNamespace(stop=lambda: None, parent=SimpleNamespace(close=lambda: None))
+                               terminate=lambda: None, exitcode=None)
     uploads.owners = [(endpoint, survivor)]
-    with pytest.raises(RuntimeError, match="did not retire"):
+    with pytest.raises(RuntimeError, match="did not confirm retirement"):
         uploads.reset()
     assert uploads.failed[0]
 
-    # A confirmed retirement reopens staging, but dispatch still requires a
-    # successful fresh upload for the slot's current content (condition 2).
-    uploads.owners = []
+    # An owner that exited without confirming retirement also keeps the
+    # buffers quarantined.
+    unconfirmed = SimpleNamespace(is_alive=lambda: False, join=lambda timeout: None,
+                                  terminate=lambda: None, exitcode=0)
+    uploads.owners = [(endpoint, unconfirmed)]
+    with pytest.raises(RuntimeError, match="did not confirm retirement"):
+        uploads.reset()
+    assert uploads.failed[0]
+
+    # A confirmed retirement (stop acknowledged, clean exit) reopens staging,
+    # but dispatch still requires a successful fresh upload (condition 2).
+    retired_process = SimpleNamespace(is_alive=lambda: False, join=lambda timeout: None,
+                                      terminate=lambda: None, exitcode=0)
+    retired_endpoint = SimpleNamespace(stop=lambda: None,
+                                       stopped=SimpleNamespace(value=True),
+                                       parent=SimpleNamespace(close=lambda: None))
+    uploads.owners = [(retired_endpoint, retired_process)]
     monkeypatch.setattr(uploads, "_spawn_owners", lambda: None)
     uploads.reset()
     assert uploads.failed == [False, False]

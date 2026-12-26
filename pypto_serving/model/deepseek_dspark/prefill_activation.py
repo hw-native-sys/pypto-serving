@@ -184,10 +184,13 @@ class PrefillActivationUploads:
             if process.is_alive():
                 process.terminate()
                 process.join(10)
-            if process.is_alive():
-                # Retirement is not confirmed: the owner may still DMA into
-                # the shared buffers, so they stay quarantined.
-                raise RuntimeError("prefill upload owner did not retire; buffers stay quarantined")
+            if process.is_alive() or not endpoint.stopped.value or process.exitcode != 0:
+                # Retirement is only confirmed when the owner acknowledged the
+                # stop and exited cleanly; a killed or unresponsive owner may
+                # still have DMA outstanding into the shared buffers, so they
+                # stay quarantined. serve_copy likewise refuses to exit when
+                # it cannot confirm retirement.
+                raise RuntimeError("prefill upload owner did not confirm retirement; buffers stay quarantined")
             endpoint.parent.close()
         self.owners.clear()
         slots = len(self.devices)
