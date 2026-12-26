@@ -37,6 +37,7 @@ from .npu_runner import (
     BuildOptions,
     MissingCompositeInterface,
     V41ModelRunner,
+    V41PreparedDecode,
     load_composite_bindings,
 )
 from .task_args import build_cache_groups, validate_cache_groups
@@ -365,7 +366,7 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
 
     @property
     def supports_async_finished_release(self) -> bool:
-        return self.supports_async_decode_reclaim and not self._pd_extensions
+        return self.supports_async_decode_reclaim
 
     def can_defer_finished_release(self, finished_request_ids, batch: DecodeBatch) -> bool:
         if not self.supports_async_finished_release:
@@ -374,6 +375,47 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             runner.can_defer_finished_release(finished_request_ids, batch)
             for runner in self.runners.values()
         )
+
+    def can_overlap_decode_join(self, prepared, batch, registrations) -> bool:
+        """Allow dedicated PD Decode to keep imported-seed joins on the split path."""
+        if len(self.runners) != 1 or len(self._pd_extensions) != 1:
+            return False
+        (model_id, runner), = self.runners.items()
+        extension = self._pd_extensions.get(model_id)
+        settings = getattr(getattr(extension, "transfer", None), "settings", None)
+        if settings is None or settings.role != "decode":
+            return False
+        if (
+            not isinstance(prepared, V41PreparedDecode)
+            or runner.prepared_decode_requires_token(prepared)
+            or batch.constraint_states
+            or batch.stop_token_masks
+        ):
+            return False
+        ledger = runner.ledger
+        if ledger is None:
+            return False
+        handoffs = dict(batch.prefill_first_tokens)
+        batch_ids = set(batch.request_ids)
+        with runner._lock:
+            for item in registrations:
+                expected_token = handoffs.get(item.request_id)
+                if not (
+                    item.initialize_from_cache
+                    and item.constraint_spec is None
+                    and not item.min_tokens
+                    and item.initial_output_token_ids == (expected_token,)
+                    and item.request_id in batch_ids
+                ):
+                    return False
+                owner = ledger.owners.get(item.request_id)
+                if (
+                    owner is None
+                    or owner.length < owner.prompt_length
+                    or owner.anchor_token != expected_token
+                ):
+                    return False
+        return True
 
     def prepared_decode_requires_token(self, prepared) -> bool:
         if not self.runners:

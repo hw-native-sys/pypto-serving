@@ -676,6 +676,8 @@ class WorkerProcess:
                 if not defer_finished_release:
                     self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
                     self._apply_command_lifecycle(cmd, release_cache_entries)
+                elif cmd.new_requests:
+                    self._register_new_requests(cmd.new_requests)
                 split_prefill = self._can_split_prefill_output(cmd, prepared)
                 if cmd.prefill_requests and wait_for_scratch is not None:
                     # The previous ticket knows the last device reader. Its Host
@@ -784,7 +786,11 @@ class WorkerProcess:
                         try:
                             self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                             self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                            self._apply_command_lifecycle(cmd, release_cache_entries)
+                            released = self._release_finished_request_state(
+                                cmd.finished_request_ids,
+                                expected_cache_entries=release_cache_entries,
+                            )
+                            self._publish_release(released, cmd.step_id)
                         except ExecutorFatalError as cleanup_exc:
                             logger.exception(
                                 "Worker deferred release cleanup after decode dispatch failure failed"
@@ -1118,12 +1124,40 @@ class WorkerProcess:
             and (not cmd.new_requests or self._can_overlap_decode_join(cmd, prepared))
         )
 
-    def _can_overlap_decode_join(self, cmd, prepared):
-        # Keep release+register on the original FIFO lifecycle. A pure join
-        # consumes the imported seed and cannot alias an older registration.
-        allow = getattr(self.executor, "can_overlap_decode_join", None)
-        if cmd.finished_request_ids or not callable(allow):
+    def _can_defer_finished_release_for_batch(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> bool:
+        if not (
+            cmd.finished_request_ids
+            and prepared is not None
+            and prepared.batch is not None
+            and bool(getattr(self.executor, "supports_async_finished_release", False))
+        ):
             return False
+        active_decode_ids = {request.request_id for request in cmd.decode_requests}
+        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
+            return False
+        can_defer = getattr(self.executor, "can_defer_finished_release", None)
+        if callable(can_defer):
+            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
+        return True
+
+    def _can_overlap_decode_join(self, cmd, prepared):
+        # A pure join consumes the imported seed and cannot alias an older
+        # registration. When finished_request_ids are also present, allow
+        # overlap only if the IDs are disjoint and finished release can also be
+        # deferred to the FIFO output lane.
+        allow = getattr(self.executor, "can_overlap_decode_join", None)
+        if not callable(allow):
+            return False
+        if cmd.finished_request_ids:
+            new_ids = {item.request_id for item in cmd.new_requests}
+            if any(rid in new_ids for rid in cmd.finished_request_ids):
+                return False
+            if not self._can_defer_finished_release_for_batch(cmd, prepared):
+                return False
         with self._pending_decode_condition:
             if any(item.request_id in self._pending_decode_request_counts for item in cmd.new_requests):
                 return False
@@ -1135,20 +1169,10 @@ class WorkerProcess:
         prepared: _PreparedDecodeWork | None,
     ) -> bool:
         """Return whether finished-request release can run on the FIFO output lane."""
-        if not (
-            cmd.finished_request_ids
-            and self._can_split_decode_output(cmd, prepared)
-            and bool(getattr(self.executor, "supports_async_finished_release", False))
-        ):
-            return False
-        active_decode_ids = {request.request_id for request in cmd.decode_requests}
-        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
-            return False
-        assert prepared is not None and prepared.batch is not None
-        can_defer = getattr(self.executor, "can_defer_finished_release", None)
-        if callable(can_defer):
-            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
-        return True
+        return bool(
+            self._can_split_decode_output(cmd, prepared)
+            and self._can_defer_finished_release_for_batch(cmd, prepared)
+        )
 
     def _step_failure(self, error: Exception, step_id: int) -> StepResult:
         """Publish permanent executor failures through the engine readiness contract."""
@@ -1315,22 +1339,13 @@ class WorkerProcess:
             logger.error(f"Worker step failed: {e}", exc_info=True)
             return self._step_failure(e, cmd.step_id)
 
-    def _apply_command_lifecycle(
-        self,
-        cmd: StepCommand,
-        expected_cache_entries: dict[str, object] | None = None,
-    ) -> None:
-        """Apply request release and registration on the FIFO device lane."""
+    def _register_new_requests(self, new_requests: list[NewRequestData]) -> None:
+        """Apply new-request registrations on the FIFO device lane."""
         if not hasattr(self, "_constraint_states"):
             self._constraint_states = {}
         if not hasattr(self, "_accepted_output_lengths"):
             self._accepted_output_lengths = {}
-        released = self._release_finished_request_state(
-            cmd.finished_request_ids,
-            expected_cache_entries=expected_cache_entries,
-        )
-        self._publish_release(released, cmd.step_id)
-        for new_request in cmd.new_requests:
+        for new_request in new_requests:
             self._last_tokens.pop(new_request.request_id, None)
             release_sampler = getattr(getattr(self, "sampler", None), "release_requests", None)
             if new_request.initial_output_tokens == 0 and callable(release_sampler):
@@ -1357,6 +1372,23 @@ class WorkerProcess:
                     raise
                 self._constraint_states[new_request.request_id] = state
             self._req_cache[new_request.request_id] = new_request
+
+    def _apply_command_lifecycle(
+        self,
+        cmd: StepCommand,
+        expected_cache_entries: dict[str, object] | None = None,
+    ) -> None:
+        """Apply request release and registration on the FIFO device lane."""
+        if not hasattr(self, "_constraint_states"):
+            self._constraint_states = {}
+        if not hasattr(self, "_accepted_output_lengths"):
+            self._accepted_output_lengths = {}
+        released = self._release_finished_request_state(
+            cmd.finished_request_ids,
+            expected_cache_entries=expected_cache_entries,
+        )
+        self._publish_release(released, cmd.step_id)
+        self._register_new_requests(cmd.new_requests)
 
     def _release_finished_request_state(
         self,
