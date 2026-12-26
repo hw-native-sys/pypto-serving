@@ -3702,13 +3702,13 @@ def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypa
     assert groups_tp2["c2a"].num_blocks == 4 * (1048576 // 256)
     assert groups_tp2["c1a"].num_blocks == 4 * (1048576 // 128)
 
-    # Capacity selection across TP=1 vs TP=2 and FusedDeepMoE 64-owned-row bound.
+    # Capacity selection across TP=1 vs TP=2 and single-rank 64-row MoE bound.
     assert select_fused_dspark_capacity(2, tp_size=2, fused_moe=True) == 16
     assert select_fused_dspark_capacity(4, tp_size=2, fused_moe=True) == 32
     assert select_fused_dspark_capacity(8, tp_size=2, fused_moe=True) == 80
     assert select_fused_dspark_capacity(12, tp_size=2, fused_moe=True) == 80
     assert select_fused_dspark_capacity(8, tp_size=1, fused_moe=True) == 32
-    assert select_fused_dspark_capacity(8, tp_size=1, fused_moe=False) == 80
+    assert select_fused_dspark_capacity(8, tp_size=1, fused_moe=False) == 32
     assert fused_dspark_max_reqs(16) == 2
     assert fused_dspark_max_reqs(32) == 4
     assert fused_dspark_max_reqs(80) == 12
@@ -3739,19 +3739,24 @@ def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypa
     monkeypatch.setattr(precompile_mod, "load_w8a8_modules", fake_load_modules)
     monkeypatch.setattr(precompile_mod, "build_a3_run_config", lambda **kw: kw)
     monkeypatch.setattr(precompile_mod, "compile_a3_programs", fake_compile_programs)
-    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "1")
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "invalid")
+    with pytest.raises(ValueError, match="PYPTO_V41_A3_FUSED_MOE"):
+        select_fused_dspark_capacity(8, tp_size=2, phases=("decode",))
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "0")
 
-    precompile_mod.precompile_v41_a3_programs(
-        tp_size=2,
-        dp_size=8,
-        ep_size=16,
-        request_slots=8,
-        phases=("decode",),
-        dspark=True,
-        engram_storage="device",
-    )
+    precompile_mod.main([
+        "--tp", "2",
+        "--dp", "8",
+        "--ep", "16",
+        "--request-slots", "8",
+        "--phase", "decode",
+        "--dspark",
+        "--engram-storage", "device",
+        "--fused-moe",
+    ])
     assert captured["load"]["include_fused_dspark"] is True
     assert captured["load"]["decode_capacity"] == 80
+    assert captured["load"]["fused_moe"] is True
     assert captured["compile"]["include_fused_dspark"] is True
     assert captured["compile"]["tp_size"] == 2
 
@@ -3849,6 +3854,8 @@ def test_a3_tp2_dp8_fused_dspark_peer_staging_and_c64_eight_reqs_per_dp():
         runner.seed_handoff_request(rid, list(range(10, 26)), first_token=40 + idx)
         req_ids.append(rid)
         partitions.append(3)
+    # Exercise in-graph partial-page reset fields (seed_payload[8..13]) replicated across both TP peers.
+    runner._requests["dp3_r0"].pending_partial_reset = (130, {"window": 7, "c2a": 5, "c1a": 9})
 
     st5 = runner.reserve_request("dp5_r0", 5, 20)
     assert st5 is not None
@@ -3907,6 +3914,8 @@ def test_a3_tp2_dp8_fused_dspark_peer_staging_and_c64_eight_reqs_per_dp():
     assert int(buf["moe_num_tokens"][10]) == int(buf["moe_num_tokens"][11]) == 6
     assert int(buf["sampling_seeds"][7, 0]) == _encode_sampling_seed("dp3_r0", 10)
     assert int(buf["seed_payload"][7, 0, 0]) == 1 and int(buf["seed_payload"][7, 0, 1]) == 40
+    assert buf["seed_payload"][6, 0, 8:14].tolist() == [7, 2, 5, 65, 9, 2]
+    assert buf["seed_payload"][7, 0, 8:14].tolist() == [7, 2, 5, 65, 9, 2]
     # Idle DP=0 -> TP peers 0 and 1 must be zeroed.
     assert int(buf["moe_num_tokens"][0]) == int(buf["moe_num_tokens"][1]) == 0
     assert buf["slot_ids"][0].eq(-1).all() and buf["slot_ids"][1].eq(-1).all()

@@ -29,6 +29,30 @@ DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
 
 
+def _resolve_fused_moe(
+    phases: tuple[str, ...],
+    *,
+    fused_moe: bool | None = None,
+    warn: bool = True,
+) -> bool:
+    """Resolve and validate the A3 Decode FusedDeepMoE toggle from explicit arg or env."""
+    if fused_moe is None:
+        raw = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
+        if raw not in ("0", "1"):
+            raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
+        requested = raw == "1"
+    else:
+        requested = bool(fused_moe)
+    if requested and phases != ("decode",):
+        if warn:
+            logging.getLogger(__name__).warning(
+                "Ignoring PYPTO_V41_A3_FUSED_MOE=1 for phases=%s. Use --phase decode for precompilation.",
+                phases,
+            )
+        return False
+    return requested
+
+
 def select_fused_dspark_capacity(
     request_slots: int,
     *,
@@ -36,12 +60,11 @@ def select_fused_dspark_capacity(
     phases: tuple[str, ...] = ("decode",),
     fused_moe: bool | None = None,
 ) -> int:
-    """Select fused DSpark decode capacity (16, 32, or 80) respecting FusedDeepMoE's 64-row limit."""
+    """Select fused DSpark decode capacity (16, 32, or 80) respecting single-rank 64-row MoE limits."""
+    _resolve_fused_moe(phases, fused_moe=fused_moe, warn=False)
     if request_slots <= 2:
         return 16
-    if fused_moe is None:
-        fused_moe = phases == ("decode",) and os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0") == "1"
-    if request_slots <= 4 or (tp_size == 1 and fused_moe):
+    if request_slots <= 4 or tp_size == 1:
         return 32
     return 80
 
@@ -81,6 +104,7 @@ def load_w8a8_modules(
     include_dspark_drafter: bool = False,
     include_fused_dspark: bool = False,
     engram_storage: str = "host",
+    fused_moe: bool | None = None,
     lib_root: str | Path | None = None,
 ) -> dict[str, ModuleType]:
     """Configure w8a8/config.py before importing the flat kernel modules."""
@@ -91,13 +115,7 @@ def load_w8a8_modules(
             sys.path.insert(0, entry)
 
     # Precompilation and the service must bind the same graph and routed weight layout.
-    fused_moe = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
-    if fused_moe not in ("0", "1"):
-        raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
-    if fused_moe == "1" and phases != ("decode",):
-        logging.getLogger(__name__).warning(
-            "Ignoring PYPTO_V41_A3_FUSED_MOE=1 for phases=%s. Use --phase decode for precompilation.", phases
-        )
+    resolved_fused_moe = _resolve_fused_moe(phases, fused_moe=fused_moe, warn=True)
     cfg = importlib.import_module("config")
     cfg.configure(
         input_dtype=attention_format.input_dtype,
@@ -109,7 +127,7 @@ def load_w8a8_modules(
         decode_capacity=decode_capacity,
         capture_decode_taps=capture_decode_taps,
         engram_storage=engram_storage,
-        fused_moe=phases == ("decode",) and fused_moe == "1",
+        fused_moe=resolved_fused_moe,
     )
     loaded: dict[str, ModuleType] = {
         "config": cfg,
@@ -195,7 +213,11 @@ def compile_a3_programs(
         )
         compiled["prefill"] = compiler.compile(prefill_name, modules["prefill_fwd"].l3_prefill_fwd)
     if "decode" in phases:
-        compiled["decode"] = compiler.compile("v41_a3_decode_fwd", modules["decode_fwd"].l3_decode_fwd)
+        cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
+        compiled["decode"] = compiler.compile(
+            f"v41_a3_decode_fwd{tp_tag}_cap{cap}", modules["decode_fwd"].l3_decode_fwd
+        )
         if "input_pack" in modules:
             compiled["input_pack"] = compiler.compile("v41_a3_input_pack", modules["input_pack"].l3_input_pack)
     if "engram_device" in modules:

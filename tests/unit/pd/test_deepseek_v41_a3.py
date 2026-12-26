@@ -608,12 +608,21 @@ def test_a3_decode_score_supports_tp2_dp8_and_tp1_dp16():
         )
 
     # TP=1 / DP=16 with C64
-    assert adapter.decode_score(_cache(16), {}, _cfg(64)) is not None
-    # TP=2 / DP=8 with C64, C96, C128
+    tp1_scorer = adapter.decode_score(_cache(16), {}, _cfg(64))
+    assert tp1_scorer is not None and tp1_scorer.soft_cap is None
+    # TP=2 / DP=8 with C64, C96, C128 applies soft_cap=12 to avoid >12-req sync fallback.
     for max_reqs in (64, 96, 128):
         scorer = adapter.decode_score(_cache(8), {}, _cfg(max_reqs))
         assert scorer is not None
         assert len(scorer.loads) == 8
+        assert scorer.soft_cap == 12
+    # Hot-prefix overflow: a DP partition at >=12 assigned requests must lose to a <12 partition.
+    congested = _cache(8)
+    congested.iter_group_load = lambda: [(f"r{i}", 0, 1024) for i in range(12)]
+    congested._group_request_partitions = {f"r{i}": 0 for i in range(12)}
+    c128_scorer = adapter.decode_score(congested, {}, _cfg(128))
+    assert c128_scorer is not None
+    assert c128_scorer(1, 0) < c128_scorer(0, 65536)
     # Unsupported DP partition count or concurrency returns None.
     assert adapter.decode_score(_cache(4), {}, _cfg(64)) is None
     assert adapter.decode_score(_cache(16), {}, _cfg(128)) is None

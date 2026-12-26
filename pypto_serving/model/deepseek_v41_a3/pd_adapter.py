@@ -23,6 +23,7 @@ from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, HISTORY_FIELDS, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
+from .lib_loader import fused_dspark_max_reqs
 from .serving_config import A3_MAX_PREFILL_TOKENS
 
 # Native w8a8 buffers: window_cache/window_scales hold all 40 layers; compressed/index
@@ -109,7 +110,10 @@ class DeepSeekV41A3(A3Adapter):
             and cache.enable_prefix_cache and not cache.enable_dplb
             and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
         ):
-            return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS)
+            # Cap TP2/DP8 prefix affinity at fused_dspark_max_reqs(80)=12 per partition
+            # so hot prefixes spill before pushing the whole node into synchronous fallback.
+            soft_cap = fused_dspark_max_reqs(80) if cache.group_partition_count == 8 else None
+            return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS, soft_cap=soft_cap)
         return None
 
     def contract(self, model, geometry):
