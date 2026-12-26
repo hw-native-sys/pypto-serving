@@ -32,11 +32,7 @@ from pypto_serving.model.common.weights.spec import (
 )
 from pypto_serving.model.common.weights.stacker import StackGroup, stack_layers
 from pypto_serving.model.common.weights.store import LazySafetensorsStore
-from pypto_serving.model.qwen3_8_27b.cache import (
-    QWEN38_ATTENTION_LAYERS,
-    QWEN38_GDN_LAYERS,
-    QWEN38_NUM_LAYERS,
-)
+from pypto_serving.model.qwen3_8_27b.kernel_api import load_module, model_config
 
 
 class Qwen38WeightStore(LazySafetensorsStore):
@@ -112,15 +108,18 @@ _SYNTHETIC_SOURCES = {
 
 def qwen38_layer_prefix(layer_id: int) -> str:
     """Return the checkpoint's text-layer prefix for a global layer index."""
-    if not 0 <= layer_id < QWEN38_NUM_LAYERS:
-        raise IndexError(f"Qwen3.8 layer {layer_id} outside [0, {QWEN38_NUM_LAYERS})")
+    num_layers = model_config("qwen3_8_27b").num_hidden_layers
+    if not 0 <= layer_id < num_layers:
+        raise IndexError(f"Qwen3.8 layer {layer_id} outside [0, {num_layers})")
     return f"model.language_model.layers.{layer_id}"
 
 
 def qwen38_layer_rules(layer_id: int):
     """Return the common and type-specific rules for one layer."""
     qwen38_layer_prefix(layer_id)
-    mixer = QWEN38_ATTENTION_RULES if layer_id in QWEN38_ATTENTION_LAYERS else QWEN38_GDN_RULES
+    kernel = load_module("config")
+    attention = kernel.QWEN3_8_27B.layer_types[layer_id] == kernel.FULL_ATTENTION
+    mixer = QWEN38_ATTENTION_RULES if attention else QWEN38_GDN_RULES
     return QWEN38_COMMON_RULES + mixer
 
 
@@ -138,18 +137,32 @@ def qwen38_layer_weight_names(layer_id: int) -> tuple[str, ...]:
 
 def qwen38_stack_groups() -> tuple[StackGroup, ...]:
     """Pack mixer slabs by type-local layer index, shared slabs by global index."""
+    kernel = load_module("config")
+    cfg = kernel.QWEN3_8_27B
     return (
-        StackGroup("gdn", tuple(rule.name for rule in QWEN38_GDN_RULES), QWEN38_GDN_LAYERS),
+        StackGroup("gdn", tuple(rule.name for rule in QWEN38_GDN_RULES),
+                   cfg.layers_of_type(kernel.LINEAR_ATTENTION)),
         StackGroup("attention", tuple(rule.name for rule in QWEN38_ATTENTION_RULES),
-                   QWEN38_ATTENTION_LAYERS),
-        StackGroup("shared", None, tuple(range(QWEN38_NUM_LAYERS))),
+                   cfg.layers_of_type(kernel.FULL_ATTENTION)),
+        StackGroup("shared", None, tuple(range(cfg.num_hidden_layers))),
     )
 
 
 def qwen38_staging_policy(workers: int) -> StagingPolicy:
     """Overlap small independent layer reads, with one torch thread per worker."""
-    return StagingPolicy(workers=max(1, min(int(workers), QWEN38_NUM_LAYERS)),
+    num_layers = model_config("qwen3_8_27b").num_hidden_layers
+    return StagingPolicy(workers=max(1, min(int(workers), num_layers)),
                          pin_torch_threads=True)
+
+
+def _int8_bf16_projections(layer_id: int, raw: Mapping[str, torch.Tensor]) -> tuple[str, ...]:
+    """Identify GDN projections that need symmetric W8A8 dequantization."""
+    kernel = load_module("config")
+    if kernel.QWEN3_8_27B.layer_types[layer_id] != kernel.LINEAR_ATTENTION:
+        return ()
+    prefix = qwen38_layer_prefix(layer_id)
+    names = (f"{prefix}.linear_attn.{proj}.weight" for proj in ("in_proj_a", "in_proj_b", "out_proj"))
+    return tuple(name for name in names if name in raw and raw[name].dtype == torch.int8)
 
 
 def pack_qwen38_layer(
@@ -160,6 +173,17 @@ def pack_qwen38_layer(
 ) -> dict[str, torch.Tensor]:
     """Pack one layer directly into its type-local and shared slab slices."""
     prefix = qwen38_layer_prefix(layer_id)
+
+    # Apply each output channel's scale before pairing A/B or copying to BF16.
+    projections = _int8_bf16_projections(layer_id, raw)
+    if projections:
+        raw = dict(raw)
+        for name in projections:
+            weight = raw[name]
+            scale = raw[name + "_scale"]
+            if scale.shape != (weight.shape[0], 1):
+                raise ValueError(f"{name}_scale expected shape ({weight.shape[0]}, 1), got {scale.shape}")
+            raw[name] = weight * scale.float()
 
     def paired_ab() -> torch.Tensor:
         return torch.cat((raw[f"{prefix}.linear_attn.in_proj_a.weight"],
@@ -195,7 +219,11 @@ def stage_qwen38_weights(
 ) -> dict[str, torch.Tensor]:
     """Stage 64 layers into the three type-local/global slab groups."""
     def read(layer_id: int) -> dict[str, torch.Tensor]:
-        return store.load_many(qwen38_layer_weight_names(layer_id))
+        raw = store.load_many(qwen38_layer_weight_names(layer_id))
+        scales = tuple(name + "_scale" for name in _int8_bf16_projections(layer_id, raw))
+        if scales:
+            raw.update(store.load_many(scales))
+        return raw
 
     # The template is copied into layer 0, so its shared norm/MLP values must
     # come from layer 0. Layer 3 supplies only the attention-specific shapes.
@@ -204,9 +232,10 @@ def stage_qwen38_weights(
     def pack_into(layer_id: int, destinations: Mapping[str, torch.Tensor]) -> None:
         pack_qwen38_layer(layer_id, read(layer_id), destinations=destinations)
 
+    num_layers = model_config("qwen3_8_27b").num_hidden_layers
     return stack_layers(
         qwen38_stack_groups(), template,
-        layer_ids=range(QWEN38_NUM_LAYERS), pack_into=pack_into,
+        layer_ids=range(num_layers), pack_into=pack_into,
         template_layer_id=0, stack_axis=0,
         allocate=allocate, policy=qwen38_staging_policy(workers),
     )
