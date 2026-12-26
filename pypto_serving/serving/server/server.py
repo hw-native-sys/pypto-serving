@@ -915,7 +915,7 @@ class ServingServer:
                     }
                     if chunk_times is not None and delta:
                         chunk_times.append(time.perf_counter_ns())
-                    yield f"data: {_SSE_JSON_ENCODER.encode(chunk_payload).decode('utf-8')}\n\n"
+                    yield b"data: " + _SSE_JSON_ENCODER.encode(chunk_payload) + b"\n\n"
 
                     if output.finished:
                         if chunk_times is not None:
@@ -935,14 +935,14 @@ class ServingServer:
                                     "total_tokens": output.prompt_tokens + output.completion_tokens,
                                 },
                             }
-                            yield f"data: {_SSE_JSON_ENCODER.encode(usage_payload).decode('utf-8')}\n\n"
+                            yield b"data: " + _SSE_JSON_ENCODER.encode(usage_payload) + b"\n\n"
 
                         profile_instant(
                             "http.stream_completion.finished",
                             cat="request",
                             args={"request_id": request_id, "finish_reason": finish_reason},
                         )
-                        yield "data: [DONE]\n\n"
+                        yield b"data: [DONE]\n\n"
                         break
 
     async def _stream_chat_completion(
@@ -972,8 +972,8 @@ class ServingServer:
                     yield chunk
         except ValueError as exc:
             error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
-            yield f"data: {_SSE_JSON_ENCODER.encode(error).decode('utf-8')}\n\n"
-            yield "data: [DONE]\n\n"
+            yield b"data: " + _SSE_JSON_ENCODER.encode(error) + b"\n\n"
+            yield b"data: [DONE]\n\n"
 
     async def _stream_chat_chunks(
         self,
@@ -1042,7 +1042,7 @@ class ServingServer:
                         }],
                         "usage": None,
                     }
-                    yield f"data: {_SSE_JSON_ENCODER.encode(chunk_payload).decode('utf-8')}\n\n"
+                    yield b"data: " + _SSE_JSON_ENCODER.encode(chunk_payload) + b"\n\n"
 
                     if output.finished:
                         if include_usage:
@@ -1058,13 +1058,13 @@ class ServingServer:
                                     "total_tokens": output.prompt_tokens + output.completion_tokens,
                                 },
                             }
-                            yield f"data: {_SSE_JSON_ENCODER.encode(usage_payload).decode('utf-8')}\n\n"
+                            yield b"data: " + _SSE_JSON_ENCODER.encode(usage_payload) + b"\n\n"
                         profile_instant(
                             "http.stream_chat.finished",
                             cat="request",
                             args={"request_id": request_id, "finish_reason": finish_reason},
                         )
-                        yield "data: [DONE]\n\n"
+                        yield b"data: [DONE]\n\n"
                         break
 
     @staticmethod

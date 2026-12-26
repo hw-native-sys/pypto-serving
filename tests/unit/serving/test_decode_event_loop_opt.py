@@ -170,10 +170,10 @@ def test_stream_chat_chunks_emits_bytes_compatible_with_sse():
         ]
 
     frames = asyncio.run(collect())
-    assert all(isinstance(frame, str) for frame in frames)
-    assert frames[-1] == "data: [DONE]\n\n"
+    assert all(isinstance(frame, bytes) for frame in frames)
+    assert frames[-1] == b"data: [DONE]\n\n"
     parsed = [
-        json.loads(frame[len("data: "):].strip())
+        json.loads(frame[len(b"data: "):].strip())
         for frame in frames[:-1]
     ]
     assert parsed[0]["choices"][0]["delta"]["content"] == "Hi"
@@ -236,3 +236,60 @@ def test_pd_large_continuation_and_body_offload_matches_canonical_digest():
         await svc.abort(entry, stopped=True)
 
     asyncio.run(run())
+
+
+def test_freeze_startup_gc_respects_threshold_and_env(monkeypatch):
+    import gc
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core.kv_cache_manager = SimpleNamespace(has_groups=False, blocks=[None] * 100)
+    assert core._freeze_startup_gc() is False
+
+    called = []
+    monkeypatch.setattr(gc, "collect", lambda *a, **kw: called.append("collect"))
+    monkeypatch.setattr(gc, "freeze", lambda: called.append("freeze"))
+    set_calls = []
+    monkeypatch.setattr(gc, "set_threshold", lambda *t: set_calls.append(t))
+    monkeypatch.setattr(gc, "get_threshold", lambda: (700, 10, 10))
+    core.kv_cache_manager = SimpleNamespace(has_groups=False, blocks=[None] * 20_000)
+
+    monkeypatch.setenv("PYPTO_SERVING_GC_FREEZE", "0")
+    assert core._freeze_startup_gc() is False
+    assert called == []
+
+    monkeypatch.setenv("PYPTO_SERVING_GC_FREEZE", "1")
+    assert core._freeze_startup_gc() is True
+    assert called == ["collect", "freeze"]
+    assert set_calls == [(5_000, 10, 2_000)]
+
+
+def test_decode_bounded_skew_score_balances_hot_partitions():
+    from pypto_serving.model.deepseek_v41.pd import V41Adapter
+    from pypto_serving.pd.load_balancing import decode_bounded_skew_score
+
+    # Partition 0 has 10 active reqs, partition 1 has 4 active reqs (skew = 6 > max_skew=4).
+    # Partition 2 has 7 active reqs (within min+4 = 8).
+    loads = (
+        [("r0_" + str(i), 0, 1024) for i in range(10)]
+        + [("r1_" + str(i), 1, 1024) for i in range(4)]
+        + [("r2_" + str(i), 2, 1024) for i in range(7)]
+    )
+    cache = SimpleNamespace(
+        group_partition_count=3,
+        enable_prefix_cache=True,
+        enable_dplb=False,
+        _next_group_partition=0,
+        _group_request_partitions={rid: p for rid, p, _ in loads},
+        reservations=SimpleNamespace(_group_reservations={}),
+        iter_group_load=lambda: iter(loads),
+    )
+    score = V41Adapter.decode_score(cache, {}, SimpleNamespace())
+    assert score is not None
+    # Within balanced band (<= min+4), prefix hit on p2 beats cold p1.
+    assert score(2, 65536) < score(1, 0)
+    # Congested p0 (10 > 4+4=8) loses even with a huge 100k hit against balanced p1/p2.
+    assert score(1, 0) < score(0, 100_000)
+    assert score(2, 0) < score(0, 100_000)
+    direct = decode_bounded_skew_score(cache, {}, max_skew=4)
+    assert direct(1, 0) == score(1, 0)

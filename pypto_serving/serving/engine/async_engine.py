@@ -18,6 +18,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -716,6 +717,7 @@ class ReplicaEngineCore:
                         reported_num_blocks,
                         self._runtime.page_size,
                     )
+                self._freeze_startup_gc()
             except BaseException:
                 if detok_client is not None:
                     await asyncio.to_thread(detok_client.close)
@@ -818,6 +820,41 @@ class ReplicaEngineCore:
             and not self._request_contexts
             and self.kv_cache_manager.can_reset_prefix_cache()
         )
+
+    def _freeze_startup_gc(self) -> bool:
+        """Freeze long-lived KV block pools to prevent cyclic GC STW pauses.
+
+        Grouped 1M-context deployments pre-allocate millions of doubly-linked
+        ``KVCacheBlock`` objects. On CPython < 3.14, default generation-2 scans
+        traverse those permanent objects while holding the GIL (400-500 ms per
+        pause under high concurrency). Freezing startup objects moves them to
+        the permanent generation, matching vLLM's EngineCore pattern.
+        """
+        raw = os.environ.get("PYPTO_SERVING_GC_FREEZE", "1").strip().lower()
+        if raw in ("0", "false", "off", "no"):
+            return False
+        if not gc.isenabled() or sys.version_info >= (3, 14):
+            return False
+        kv = self.kv_cache_manager
+        if kv.has_groups:
+            total_blocks = sum(len(pool.blocks) for pool in kv._group_pools.values())
+        else:
+            total_blocks = len(kv.blocks)
+        if total_blocks < 10_000:
+            return False
+        thresholds = gc.get_threshold()
+        gc.collect()
+        gc.freeze()
+        if thresholds[0] and thresholds[1] and thresholds[2]:
+            new_gen0 = max(thresholds[0], 5_000)
+            new_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2_000))
+            gc.set_threshold(new_gen0, thresholds[1], new_gen2)
+        logger.info(
+            "Froze startup KV cache objects for GC (blocks=%d, thresholds=%s)",
+            total_blocks,
+            gc.get_threshold(),
+        )
+        return True
 
     def reset_prefix_cache(self) -> int | None:
         """Clear all prefix-cache hash entries when this replica core is idle."""
