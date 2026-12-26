@@ -671,6 +671,7 @@ class V41ModelRunner:
         self._prefill_failed_from_seq: int | None = None
         self._committed_upper_bounds: dict[str, int] = {}
         self._deferred_resets: list[tuple[object, object]] = []
+        self._pd_decode_role = False
         self._plans = None
 
     def preflight(self):
@@ -846,6 +847,31 @@ class V41ModelRunner:
                 preview_tails.pop(key, None)
             try:
                 self.resources.reset_request_host_only(key, owner, mark_dirty=True)
+            except TypeError:
+                self.resources.reset_request_host_only(key, owner)
+
+    def _supports_host_only_pd_decode_reset(self) -> bool:
+        if not getattr(self, "_pd_decode_role", False):
+            return False
+        return (
+            self.resources is not None
+            and callable(getattr(self.resources, "reset_request_host_only", None))
+        )
+
+    def _reset_request_host_only_for_pd_decode(self, key, owner):
+        """Release a finished PD Decode slot without synchronous device copies.
+
+        On a dedicated PD Decode node, any subsequently reserved slot receives
+        a full compressor state and draft window via fabric transfer before
+        ``commit_state``, and ``finalize_prefill(defer_device_copy=True)``
+        stages and flushes the DSpark header before the slot's first decode.
+        """
+        with profile_span("v41.V41ModelRunner._reset_request_host_only", cat="v41.host", level="verbose"):
+            preview_tails = getattr(self, "_engram_preview_tails", None)
+            if preview_tails is not None:
+                preview_tails.pop(key, None)
+            try:
+                self.resources.reset_request_host_only(key, owner, mark_dirty=False)
             except TypeError:
                 self.resources.reset_request_host_only(key, owner)
 
@@ -1668,6 +1694,15 @@ class V41ModelRunner:
             if not live_targets:
                 if self._in_flight_decodes == 0:
                     self._flush_deferred_resets_locked()
+                return
+            if self._supports_host_only_pd_decode_reset():
+                self.ledger.release(
+                    live_targets,
+                    self._reset_request_host_only_for_pd_decode,
+                )
+                if bounds is not None:
+                    for rid in live_targets:
+                        bounds.pop(rid, None)
                 return
             if self._in_flight_decodes > 0:
                 # Unrelated decode steps are still in flight: detach KV page ownership and

@@ -142,6 +142,8 @@ class V41Extension:
         # via non-deferred control copies; drain lazily only when a partition's
         # free list is exhausted while deferred resets are pending.
         self.reserve_state_requires_drain = False
+        if getattr(settings, "role", "") == "decode":
+            runner._pd_decode_role = True
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)

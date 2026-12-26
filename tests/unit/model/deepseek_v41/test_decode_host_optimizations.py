@@ -971,3 +971,140 @@ def test_hbm_budget_history_kv_sizing_decouples_from_max_num_seqs(monkeypatch):
         request_slots=16, abi=abi, kv_memory_budget_bytes=budget_pf,
     )
     assert plan_legacy.group_blocks["c2a"] == 16 * 8192
+
+
+def test_a5_pd_decode_async_release_and_join_overlap():
+    """A5 PD Decode supports async finished release, host-only slot release, and split join overlap."""
+    from queue import Queue
+    from threading import Condition, RLock
+    from types import MappingProxyType, SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.serving.server.ipc import DecodeRequest, NewRequestData, StepCommand
+    from pypto_serving.serving.server.serving_worker import WorkerProcess, _PreparedDecodeWork
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = {0}
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._committed_upper_bounds = {"fin": 10}
+    runner._deferred_resets = []
+    runner._pd_decode_role = True
+    runner._draft_tokens = 5
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5)
+
+    host_resets = []
+    device_resets = []
+    wait_calls = []
+    runner.bindings = SimpleNamespace(
+        wait=lambda _res: wait_calls.append("wait"),
+        reset_request=lambda _res, key, owner: device_resets.append((key, owner.slot)),
+    )
+    runner.resources = SimpleNamespace(
+        failed=False,
+        supports_async_dspark_reclaim=True,
+        reset_request_host_only=lambda key, owner, *, mark_dirty=False: host_resets.append(
+            (key, owner.slot, mark_dirty)
+        ),
+        release_request=lambda _key: None,
+    )
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    runner.ledger = ledger
+    owner_fin = ledger.reserve_import("fin", 0, 4)
+    ledger.commit_import("fin", 4, {"window": (0,), "c2a": (0,), "c1a": (0,)}, 0)
+    owner_fin.anchor_token = 11
+    owner_join = ledger.reserve_import("join", 0, 4)
+    ledger.commit_import("join", 4, {"window": (1,), "c2a": (1,), "c1a": (1,)}, 0)
+    owner_join.anchor_token = 42
+    assert ledger.free[0] == []
+
+    executor = DeepSeekV41PyptoExecutor.__new__(DeepSeekV41PyptoExecutor)
+    executor.runners = {"m": runner}
+    decode_ext = SimpleNamespace(
+        transfer=SimpleNamespace(settings=SimpleNamespace(role="decode")),
+        retire=lambda _ids: None,
+    )
+    executor._pd_extensions = {"m": decode_ext}
+    assert executor.supports_async_decode_reclaim is True
+    assert executor.supports_async_finished_release is True
+
+    prepared = V41PreparedDecode(
+        buffer_slot=1,
+        request_ids=("join",),
+        requests=(),
+        planned_drafts=MappingProxyType({}),
+        request_ranks=(0,),
+        request_rows=(0,),
+        bound_args=(),
+    )
+    batch = SimpleNamespace(
+        request_ids=["join"],
+        cache_partitions=[0],
+        block_ids_by_group=[{"window": (1,), "c2a": (1,), "c1a": (1,)}],
+        prefill_first_tokens=(("join", 42),),
+        constraint_states={},
+        stop_token_masks={},
+    )
+    reg = NewRequestData(
+        "join", [1, 2, 3, 4], 0.0, 1.0, None,
+        initialize_from_cache=True, initial_output_token_ids=(42,),
+    )
+    assert executor.can_overlap_decode_join(prepared, batch, [reg]) is True
+    # Reject mismatched handoff token or non-decode PD role.
+    bad_batch = SimpleNamespace(**{**batch.__dict__, "prefill_first_tokens": (("join", 99),)})
+    assert executor.can_overlap_decode_join(prepared, bad_batch, [reg]) is False
+    executor._pd_extensions = {
+        "m": SimpleNamespace(transfer=SimpleNamespace(settings=SimpleNamespace(role="prefill")))
+    }
+    assert executor.can_overlap_decode_join(prepared, batch, [reg]) is False
+    executor._pd_extensions = {"m": decode_ext}
+
+    # Worker allows simultaneous disjoint join + deferred finish on the split path.
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = executor
+    worker._pending_decode_condition = Condition()
+    worker._pending_decode_request_counts = {}
+    worker._pending_prefill_request_counts = {}
+    worker.output_queue = Queue()
+    work = _PreparedDecodeWork(prepared=prepared, buffer_slot=1, batch=batch)
+    cmd_both = StepCommand(
+        new_requests=[reg],
+        prefill_requests=[],
+        decode_requests=[
+            DecodeRequest("join", -1, 5, [], block_ids_by_group=batch.block_ids_by_group[0], cache_partition=0)
+        ],
+        finished_request_ids=["fin"],
+        step_id=2,
+    )
+    assert worker._can_split_decode_output(cmd_both, work) is True
+    assert worker._can_defer_finished_release(cmd_both, work) is True
+
+    # Overlapping join + finished ID must NOT take the split path.
+    cmd_overlap = StepCommand(
+        new_requests=[reg],
+        prefill_requests=[],
+        decode_requests=cmd_both.decode_requests,
+        finished_request_ids=["join"],
+        step_id=3,
+    )
+    assert worker._can_split_decode_output(cmd_overlap, work) is False
+
+    # Host-only PD Decode release frees "fin" without draining, without device copy,
+    # and returns its slot directly to ledger.free.
+    runner.release_finished_requests(["fin"])
+    assert wait_calls == []
+    assert device_resets == []
+    assert host_resets == [("fin", owner_fin.slot, False)]
+    assert "fin" not in ledger.owners
+    assert "fin" not in runner._committed_upper_bounds
+    assert runner._deferred_resets == []
+    assert ledger.free[0] == [owner_fin.slot]
