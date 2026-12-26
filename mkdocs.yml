@@ -131,3 +131,4 @@ nav:
       - V4.1 Engram and Decode Optimization: developer-guide/v41-engram-decode-optimization.md
       - JIT Cache: developer-guide/jit-cache.md
       - PD Expert Load Balancing: developer-guide/pd-eplb.md
+      - V4.1 Timed Mock Simulator: developer-guide/v41-timed-mock-simulator.md
