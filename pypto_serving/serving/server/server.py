@@ -22,6 +22,8 @@ import time
 import uuid
 from typing import Any, Literal
 
+import msgspec
+
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.model.deepseek_v41.encoding import (
     parse_thinking_option,
@@ -47,6 +49,7 @@ from pypto_serving.tools.profile import (
 )
 
 logger = logging.getLogger(__name__)
+_SSE_JSON_ENCODER = msgspec.json.Encoder()
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -888,6 +891,7 @@ class ServingServer:
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
+            created = int(time.time())
             chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
             outputs = self.engine.add_request(request_id, prompt, config)
             prompt = ""
@@ -897,15 +901,21 @@ class ServingServer:
                     prev_text = output.text or prev_text
                     finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
 
-                    chunk = CompletionResponse(
-                        id=request_id,
-                        created=int(time.time()),
-                        model=model,
-                        choices=[CompletionChoice(text=delta, finish_reason=finish_reason)],
-                    )
+                    chunk_payload = {
+                        "id": request_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "text": delta,
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": None,
+                    }
                     if chunk_times is not None and delta:
                         chunk_times.append(time.perf_counter_ns())
-                    yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+                    yield f"data: {_SSE_JSON_ENCODER.encode(chunk_payload).decode('utf-8')}\n\n"
 
                     if output.finished:
                         if chunk_times is not None:
@@ -913,18 +923,19 @@ class ServingServer:
                         if include_usage:
                             # Terminal usage chunk (OpenAI stream_options.include_usage
                             # shape): empty choices, authoritative counts from the engine.
-                            usage_chunk = CompletionResponse(
-                                id=request_id,
-                                created=int(time.time()),
-                                model=model,
-                                choices=[],
-                                usage=ResponseUsage(
-                                    prompt_tokens=output.prompt_tokens,
-                                    completion_tokens=output.completion_tokens,
-                                    total_tokens=output.prompt_tokens + output.completion_tokens,
-                                ),
-                            )
-                            yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
+                            usage_payload = {
+                                "id": request_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": output.prompt_tokens,
+                                    "completion_tokens": output.completion_tokens,
+                                    "total_tokens": output.prompt_tokens + output.completion_tokens,
+                                },
+                            }
+                            yield f"data: {_SSE_JSON_ENCODER.encode(usage_payload).decode('utf-8')}\n\n"
 
                         profile_instant(
                             "http.stream_completion.finished",
@@ -961,7 +972,7 @@ class ServingServer:
                     yield chunk
         except ValueError as exc:
             error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
-            yield f"data: {json.dumps(error)}\n\n"
+            yield f"data: {_SSE_JSON_ENCODER.encode(error).decode('utf-8')}\n\n"
             yield "data: [DONE]\n\n"
 
     async def _stream_chat_chunks(
@@ -979,6 +990,7 @@ class ServingServer:
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             prev_reasoning = ""
+            created = int(time.time())
             outputs = self.engine.add_request(
                 request_id,
                 prompt,
@@ -998,11 +1010,15 @@ class ServingServer:
                         reasoning_delta = output.reasoning[len(prev_reasoning):] if output.reasoning else ""
                         prev_reasoning = output.reasoning or prev_reasoning
                     finish_reason = self._chat_finish_reason(output) if output.finished else None
-                    tool_deltas = [
-                        self._tool_delta(item).model_dump()
-                        for item in output.tool_call_deltas
-                        if parallel_tool_calls or item.index == 0
-                    ]
+                    tool_deltas = (
+                        [
+                            self._tool_delta(item).model_dump()
+                            for item in output.tool_call_deltas
+                            if parallel_tool_calls or item.index == 0
+                        ]
+                        if output.tool_call_deltas
+                        else None
+                    )
                     reasoning_value = reasoning_delta or None
 
                     delta_payload = {
@@ -1016,7 +1032,7 @@ class ServingServer:
                     chunk_payload = {
                         "id": request_id,
                         "object": "chat.completion.chunk",
-                        "created": int(time.time()),
+                        "created": created,
                         "model": model,
                         "choices": [{
                             "index": 0,
@@ -1026,23 +1042,23 @@ class ServingServer:
                         }],
                         "usage": None,
                     }
-                    yield f"data: {json.dumps(chunk_payload)}\n\n"
+                    yield f"data: {_SSE_JSON_ENCODER.encode(chunk_payload).decode('utf-8')}\n\n"
 
                     if output.finished:
                         if include_usage:
-                            usage_chunk = ChatCompletionResponse(
-                                id=request_id,
-                                object="chat.completion.chunk",
-                                created=int(time.time()),
-                                model=model,
-                                choices=[],
-                                usage=ResponseUsage(
-                                    prompt_tokens=output.prompt_tokens,
-                                    completion_tokens=output.completion_tokens,
-                                    total_tokens=output.prompt_tokens + output.completion_tokens,
-                                ),
-                            )
-                            yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
+                            usage_payload = {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": output.prompt_tokens,
+                                    "completion_tokens": output.completion_tokens,
+                                    "total_tokens": output.prompt_tokens + output.completion_tokens,
+                                },
+                            }
+                            yield f"data: {_SSE_JSON_ENCODER.encode(usage_payload).decode('utf-8')}\n\n"
                         profile_instant(
                             "http.stream_chat.finished",
                             cat="request",

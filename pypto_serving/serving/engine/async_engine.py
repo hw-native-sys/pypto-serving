@@ -1141,15 +1141,27 @@ class ReplicaEngineCore:
             eos_token_id=eos_token_id,
             constraint_spec=constraint_spec,
         )
+        detok = self._detok_external_ready()
+        use_external = detok is not None
         ctx = _RequestContext(
             request=request,
             stream=stream,
             output_parser_spec=output_parser_spec,
-            use_external_detokenizer=False,
+            use_external_detokenizer=use_external,
             worker_release_ack=worker_release_ack,
         )
         self._request_contexts[request_id] = ctx
-        self._publish_outputs([first_output], release_worker=False)
+        if use_external:
+            batch, _ = self._build_detok_batch(
+                [first_output],
+                registered=self._detok_registered_req_ids,
+                pre_freed_ids={request_id},
+            )
+            if batch.items:
+                detok.submit_batch(batch)
+                self._detok_pending_batches += 1
+        else:
+            self._publish_outputs([first_output], release_worker=False)
         if first_output.finished or ctx.terminal_output_queued:
             # Publication can also finish the first token through a stop
             # string. No Decode execution was scheduled; externally reserved
@@ -1609,7 +1621,7 @@ class ReplicaEngineCore:
                     # kernel's positions (observed as duplicated/misplaced tokens
                     # with chunked prefill at pipeline depth 2).
                     seq_len=sr.num_computed_tokens + sr.num_new_tokens,
-                    block_ids=list(sr.block_ids),
+                    block_ids=list(sr.block_ids) if sr.block_ids else [],
                     block_ids_by_group=full_groups,
                     block_ids_delta_by_group=delta_groups,
                     cache_partition=sr.cache_partition,
@@ -2090,6 +2102,14 @@ class ReplicaEngineCore:
                     registered.discard(item.request_id)
                 if release_worker and item.request_id not in pre_freed_ids:
                     self._schedule_worker_free(item.request_id)
+                elif (
+                    item.request_id in pre_freed_ids
+                    and getattr(ctx, "worker_release_step", None) is None
+                    and item.request_id not in self._worker_known_req_ids
+                ):
+                    # First-token completion (e.g. prefilled max_new_tokens=1 or
+                    # stop string) never entered the Decode worker.
+                    ctx.worker_release_done.set()
                 if stat_logger is not None:
                     stat_logger.finish_request(
                         engine_index, item.request_id, item.finish_reason

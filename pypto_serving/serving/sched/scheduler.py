@@ -38,13 +38,16 @@ class RequestStatus(Enum):
 
     @property
     def is_finished(self) -> bool:
-        return self in (
-            RequestStatus.FINISHED_EOS,
-            RequestStatus.FINISHED_LENGTH,
-            RequestStatus.FINISHED_STOP,
-            RequestStatus.FINISHED_ABORTED,
-            RequestStatus.FINISHED_PREFILL,
-        )
+        return self in _FINISHED_STATUSES
+
+
+_FINISHED_STATUSES = frozenset((
+    RequestStatus.FINISHED_EOS,
+    RequestStatus.FINISHED_LENGTH,
+    RequestStatus.FINISHED_STOP,
+    RequestStatus.FINISHED_ABORTED,
+    RequestStatus.FINISHED_PREFILL,
+))
 
 
 @dataclass
@@ -636,8 +639,10 @@ class Scheduler:
 
             if is_prefill and not self._prepare_checkpoint(scheduled, num_new, output):
                 continue
-            all_block_ids = request.cached_block_ids + request.allocated_block_ids
-            scheduled.block_ids = list(all_block_ids)
+            if request.cached_block_ids or request.allocated_block_ids:
+                scheduled.block_ids = request.cached_block_ids + request.allocated_block_ids
+            else:
+                scheduled.block_ids = []
             scheduled.block_ids_by_group = dict(request.allocated_group_block_ids)
             scheduled.cache_partition = request.cache_partition
             output.scheduled_requests.append(scheduled)
@@ -1630,24 +1635,26 @@ class Scheduler:
             if self.kv_cache_manager.has_groups:
                 if scheduled.cache_partition is None:
                     raise RuntimeError("Grouped async step has no cache partition")
-                request.num_group_blocks_cached = (
-                    self.kv_cache_manager.cache_group_blocks_from_snapshot(
-                        request.group_block_hashes,
-                        confirmed_tokens,
-                        request.num_group_blocks_cached,
-                        scheduled.block_ids_by_group,
-                        scheduled.cache_partition,
-                        request_id=request.request_id,
-                        valid_from=request.group_cache_valid_from,
-                        checkpoint_boundary=request.group_checkpoint_boundary,
-                        allocated_tokens=(
-                            confirmed_tokens + self._speculative_tokens_for(request, scheduled)
-                        ),
+                if self.config.enable_prefix_cache and request.group_block_hashes:
+                    request.num_group_blocks_cached = (
+                        self.kv_cache_manager.cache_group_blocks_from_snapshot(
+                            request.group_block_hashes,
+                            confirmed_tokens,
+                            request.num_group_blocks_cached,
+                            scheduled.block_ids_by_group,
+                            scheduled.cache_partition,
+                            request_id=request.request_id,
+                            valid_from=request.group_cache_valid_from,
+                            checkpoint_boundary=request.group_checkpoint_boundary,
+                            allocated_tokens=(
+                                confirmed_tokens + self._speculative_tokens_for(request, scheduled)
+                            ),
+                        )
                     )
-                )
-                self.kv_cache_manager.checkpoint_writer.complete(
-                    request.request_id, request.group_block_hashes, confirmed_tokens, scheduled.checkpoint_plan,
-                )
+                if scheduled.checkpoint_plan is not None:
+                    self.kv_cache_manager.checkpoint_writer.complete(
+                        request.request_id, request.group_block_hashes, confirmed_tokens, scheduled.checkpoint_plan,
+                    )
             else:
                 self._cache_completed_blocks(request, confirmed_tokens)
         finally:
@@ -1723,15 +1730,17 @@ class Scheduler:
         return True
 
     def _check_finish(self, request: Request) -> RequestStatus | None:
-        if not request.output_token_ids:
+        output_ids = request.output_token_ids
+        if not output_ids:
             return None
-        last_token = request.output_token_ids[-1]
-        if not request.ignore_eos and (
-            last_token in request.eos_token_ids
-            or (request.eos_token_id is not None and last_token == request.eos_token_id)
-        ):
-            return RequestStatus.FINISHED_EOS
-        if len(request.output_token_ids) >= request.max_new_tokens:
+        if not request.ignore_eos:
+            last_token = output_ids[-1]
+            eos = request.eos_token_id
+            if (eos is not None and last_token == eos) or (
+                request.eos_token_ids and last_token in request.eos_token_ids
+            ):
+                return RequestStatus.FINISHED_EOS
+        if len(output_ids) >= request.max_new_tokens:
             return RequestStatus.FINISHED_LENGTH
         return None
 

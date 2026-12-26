@@ -914,3 +914,101 @@ def test_progress_pipelines_fast_rpcs_without_blocking_behind_slow_submit():
             server.close()
 
     asyncio.run(run())
+
+
+def test_fabric_v2_peer_hot_swap_detaches_retired_boot_beyond_peer_capacity():
+    from pypto_serving.pd.a5_owner import A5Owner
+
+    model = SimpleNamespace(ranks=1, tp=1, regions=lambda: {"kv": None})
+    settings = WorkerSettings("p-boot", "host", "fabric_v2", capacity=4, peer_capacity=2, role="prefill")
+    runtime = WorkerRuntime(settings, model)
+    owner = A5Owner(settings, 0, 0, native_export=True)
+    evicted = []
+    owner.data = SimpleNamespace(
+        channel=SimpleNamespace(
+            call=lambda op, **kw: evicted.append(kw["peer"]) if op == "evict" else None
+        )
+    )
+    runtime.owners = (owner,)
+
+    s, p, d = service()
+    s.node, s.role = p, "prefill"
+    s.config = replace(s.config, provider="fabric_v2")
+
+    async def worker(op, value=None):
+        if op == "install":
+            runtime.install(value)
+            return None
+        if op == "detach":
+            raw = runtime.handle_progress("detach", msgspec.msgpack.encode(value))
+            res = msgspec.msgpack.decode(raw)
+            if isinstance(res, dict) and "error" in res:
+                raise TransferError(res["error"], uncertain=res["uncertain"])
+            return res
+        raise AssertionError(f"unexpected op {op}")
+
+    s.worker = worker
+
+    async def run():
+        with runtime.pool:
+            for idx in range(1, 5):
+                boot = f"d-boot-{idx}"
+                reg = dict(
+                    geometry=[],
+                    regions=[msgspec.to_builtins(Region(boot, 0, "kv", 4096, {"fabric": b"\x00" * 144, "offset": 0}))],
+                    topology=msgspec.to_builtins(Topology.for_tp(1, 1)),
+                )
+                peer = msgspec.structs.replace(d, boot=boot, registry=digest(reg))
+                # Simulate an active write during boot-2 -> boot-3 swap to confirm
+                # deferred detach works while peer_capacity=2 has one spare slot.
+                if idx == 3:
+                    fake_plan = SimpleNamespace(binding=SimpleNamespace(decode=("d", "d-boot-2", "")))
+                    runtime.jobs["active-job"] = (fake_plan, ())
+                await s._install_peer_registry(peer, reg)
+                if idx == 3:
+                    assert "d-boot-2" in runtime.peers and "d-boot-3" in runtime.peers
+                    runtime.jobs.clear()
+            assert list(runtime.peers) == ["d-boot-4"]
+            assert len(evicted) == 3 and set(evicted) == {"d-boot-1", "d-boot-2", "d-boot-3"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("write_authorized", [False, True])
+def test_peer_control_loss_only_gates_decode_after_write_authorization(write_authorized):
+    async def run():
+        decoder, p, d = service()
+        registry = dict(geometry=[], topology=msgspec.to_builtins(d.topology))
+        decoder.registry = registry
+        decoder.node = msgspec.structs.replace(d, registry=digest(registry))
+        p_node = msgspec.structs.replace(p, registry=digest(registry))
+        binding = Binding.create(p_node, decoder.node, {})
+        entry = decoder.register_http(binding, {})
+        if write_authorized:
+            entry.reservation = decoder.cache.reserve_group_cache(
+                binding.request, binding.request, 256, prompt_token_count=128
+            )
+            decoder.cache.authorize_group_cache_write(binding.request)
+
+        async with await asyncio.start_server(decoder._accept, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            from pypto_serving.pd.protocol import receive, send
+
+            await send(writer, dict(node=p_node, registry=registry))
+            _hello = await receive(reader)
+            # Drop the control connection before any plan/complete arrives.
+            writer.close()
+            await writer.wait_closed()
+            for _ in range(50):
+                if entry.error is not None:
+                    break
+                await asyncio.sleep(0.01)
+
+        assert isinstance(entry.error, TransferError)
+        assert entry.error.uncertain is write_authorized
+        assert decoder.gated is write_authorized
+        assert decoder.is_ready() is (not write_authorized)
+
+    asyncio.run(run())
+

@@ -146,6 +146,10 @@ class A5Owner:
                 if not self.native_export:
                     self.authorize(pids)
             return None
+        if operation == "detach":
+            if self.data is not None:
+                self.data.channel.call("evict", peer=payload["peer"])
+            return None
         if operation == "write":
             observation = payload["observation"]
             copies = payload["copies"]

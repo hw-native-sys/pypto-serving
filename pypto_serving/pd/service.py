@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+_SLOW_WORKER_RPC_MS = 50.0
 
 
 class ExecutionError(RuntimeError):
@@ -100,6 +101,9 @@ class Service:
         self.closing = False
         self.listener = None
         self.connections = {}
+        self._installed_peers = {}
+        self._retired_peers = set()
+        self._install_locks = {}
         self.preflight = None
         self.fabric = None
         if getattr(config, "provider", None) == "hccs":
@@ -111,23 +115,37 @@ class Service:
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
-        with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
-                  encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            state_ops = (
-                getattr(self.adapter, "independent_state_operations", ())
-                if self.progress is not None and operation in ("reserve_state", "commit_state")
-                else ()
-            )
-            independent_state = (
-                isinstance(state_ops, (tuple, list, set, frozenset))
-                and operation in state_ops
-            )
-            independent = independent_state or operation in (
-                "detach", "submit", "source_state", "reserve_write", "release_write",
-            )
-            response = (await self.progress.call(operation, payload) if independent
-                        else await self.core.call_worker(operation, payload))
-            result = msgspec.msgpack.decode(response)
+        outcome = "completed"
+        op_timing = {}
+        try:
+            with span(logger, "pd.worker." + operation, log=False, encode_ms=timing["duration_ms"],
+                      encode_thread_cpu_ms=timing["thread_cpu_ms"]) as op_timing:
+                state_ops = (
+                    getattr(self.adapter, "independent_state_operations", ())
+                    if self.progress is not None and operation in ("reserve_state", "commit_state")
+                    else ()
+                )
+                independent_state = (
+                    isinstance(state_ops, (tuple, list, set, frozenset))
+                    and operation in state_ops
+                )
+                independent = independent_state or operation in (
+                    "detach", "submit", "source_state", "reserve_write", "release_write",
+                )
+                response = (await self.progress.call(operation, payload) if independent
+                            else await self.core.call_worker(operation, payload))
+                result = msgspec.msgpack.decode(response)
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            if (
+                outcome != "completed"
+                or op_timing.get("duration_ms", 0.0) >= _SLOW_WORKER_RPC_MS
+                or logger.isEnabledFor(logging.DEBUG)
+            ):
+                record(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
+                       encode_thread_cpu_ms=timing["thread_cpu_ms"], **op_timing, outcome=outcome)
         if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
                 if independent_state:
@@ -217,8 +235,9 @@ class Service:
             raise ValueError("request binding changed")
         return entry
 
-    def register_http(self, binding, payload):
-        if digest(payload) != binding.input_digest:
+    def register_http(self, binding, payload, *, input_digest=None):
+        actual_digest = digest(payload) if input_digest is None else input_digest
+        if actual_digest != binding.input_digest:
             raise ValueError("HTTP input differs from routed request")
         entry = self.entry(binding, create=True)
         if entry.cancelled:
@@ -374,6 +393,25 @@ class Service:
                 return await self._connect(node)
         return await self._connect(node)
 
+    async def _install_peer_registry(self, peer, registry):
+        lock = self._install_locks.setdefault(peer.node_id, asyncio.Lock())
+        async with lock:
+            previous = self._installed_peers.get(peer.node_id)
+            if previous is not None and previous != peer.key:
+                self._retired_peers.add(previous)
+            for old in tuple(self._retired_peers):
+                try:
+                    await self.worker("detach", old)
+                except TransferError as exc:
+                    if not exc.uncertain and "active writes" in str(exc):
+                        continue
+                    raise
+                self._retired_peers.discard(old)
+                if self._installed_peers.get(old[0]) == old:
+                    self._installed_peers.pop(old[0], None)
+            await self.worker("install", registry)
+            self._installed_peers[peer.node_id] = peer.key
+
     async def _connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
@@ -398,7 +436,7 @@ class Service:
             if self.fabric:
                 await self.fabric.install(peer, hello["registry"], reader, writer)
             else:
-                await self.worker("install", hello["registry"])
+                await self._install_peer_registry(peer, hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
@@ -433,7 +471,10 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
-                await self.worker("install", hello["registry"])
+                if self.fabric:
+                    await self.worker("install", hello["registry"])
+                else:
+                    await self._install_peer_registry(peer, hello["registry"])
             if self.fabric:
                 if not await self.fabric.lend(peer, reader, writer, hello):
                     return
@@ -468,10 +509,19 @@ class Service:
             logger.exception("PD control connection failed")
         finally:
             await asyncio.gather(*tasks, return_exceptions=True)
-            # A connection close cannot prove that a remote native write stopped.
+            # A connection close cannot prove that a remote native write stopped,
+            # but a request that never authorized a write cannot have one in flight.
             for entry in tuple(self.requests.values()):
                 if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
-                    self.fail(entry, TransferError("peer control lost", uncertain=True))
+                    reservation = self.cache.group_cache_reservation(entry.binding.request)
+                    write_authorized = (
+                        (reservation is not None and reservation.write_authorized)
+                        or entry.pending is not None
+                        or entry.transfer_permit is not None
+                    )
+                    self.fail(entry, TransferError("peer control lost", uncertain=write_authorized))
+                    if not write_authorized and not entry.http.is_set():
+                        await self.abort(entry, stopped=True)
             writer.close()
             try:
                 with suppress(OSError):
@@ -510,7 +560,18 @@ class Service:
                 await asyncio.gather(http, stopped, return_exceptions=True)
             if entry.cancelled:
                 raise RequestCancelled("request cancelled before resource reservation")
-            continuation = decode(payload["continuation"], Continuation)
+            raw_continuation = payload["continuation"]
+            raw_tokens = raw_continuation.get("tokens") if isinstance(raw_continuation, dict) else None
+            if isinstance(raw_tokens, (list, tuple)) and len(raw_tokens) >= 4096:
+                def _decode_and_digest_continuation():
+                    cont = decode(raw_continuation, Continuation)
+                    return cont, digest(cont)
+                continuation, normalized_digest = await asyncio.to_thread(_decode_and_digest_continuation)
+                if entry.cancelled:
+                    raise RequestCancelled("request cancelled before resource reservation")
+            else:
+                continuation = decode(raw_continuation, Continuation)
+                normalized_digest = digest(continuation)
             config = GenerateConfig(**continuation.config)
             self.adapter.validate(config)
             if not continuation.tokens or config.max_new_tokens <= 0:
@@ -520,7 +581,7 @@ class Service:
             entry.continuation = continuation
             try:
                 reservation = await self._reserve_decode(entry, len(continuation.tokens), config.max_new_tokens)
-                entry.normalized_digest = digest(continuation)
+                entry.normalized_digest = normalized_digest
                 entry.prepared.set()
                 self.observe("reservation", entry, state=reservation.state.value,
                              partition=reservation.partition, d_hit=reservation.prefix_hit_tokens)
