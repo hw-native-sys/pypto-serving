@@ -16,6 +16,7 @@ from threading import Lock
 from pypto_serving.pd.a5_fabric import native_fabric_export_available, overlay_fabric_available
 from pypto_serving.pd.a5_owner import A5Owner
 from pypto_serving.pd.adapter import ModelAdapter, cache_prefix
+from pypto_serving.pd.load_balancing import decode_soft_skew_score
 from pypto_serving.pd.planner import Geometry
 from pypto_serving.pd.protocol import Component, Contract, digest
 from pypto_serving.pd.worker import WorkerRuntime
@@ -81,6 +82,12 @@ class V41Adapter(ModelAdapter):
         if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
             return dict(prefer_hbm=True), {}
         return {}, {}
+
+    @staticmethod
+    def decode_score(cache, requests, config):
+        if cache.group_partition_count > 1 and cache.enable_prefix_cache and not cache.enable_dplb:
+            return decode_soft_skew_score(cache, requests, max_skew=4, penalty_tokens_per_excess=8192)
+        return None
 
     @staticmethod
     def state_slot_capacity(geometry):

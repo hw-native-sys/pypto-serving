@@ -862,7 +862,10 @@ class ReplicaEngineCore:
             raise RuntimeError("Serving engine is not ready")
         if not self.can_reset_prefix_cache():
             return None
-        return self.kv_cache_manager.reset_prefix_cache()
+        cleared = self.kv_cache_manager.reset_prefix_cache()
+        if cleared:
+            gc.collect()
+        return cleared
 
     async def stop_profile(self) -> None:
         """Flush and stop SA profiling in this replica's worker."""
