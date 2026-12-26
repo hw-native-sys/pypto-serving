@@ -105,6 +105,7 @@ class _PendingPrefillOutput:
     scheduled: tuple[PrefillRequest, ...]
     pending: object
     buffer_slot: int
+    batch: PrefillBatch | None = None
 
 
 @dataclass(frozen=True)
@@ -594,6 +595,7 @@ class WorkerProcess:
     ) -> None:
         """Dispatch FIFO device work without reclaiming host outputs."""
         wait_for_scratch = None
+        pending_terminal_prefill_ids: tuple[str, ...] = ()
         while True:
             cmd, prepared, release_cache_entries = work_queue.get()
             if isinstance(cmd, ShutdownCommand):
@@ -659,9 +661,23 @@ class WorkerProcess:
                              ))
                     ]
                 )
+                if pending_terminal_prefill_ids and (
+                    cmd.prefill_requests or cmd.decode_requests or cmd.finished_request_ids
+                ):
+                    # When finalize_prefill may issue eager device copies, wait for
+                    # terminal prefill reclaim before submitting the next device run
+                    # while keeping prepare_prefill / prepare_decode overlapped.
+                    self._wait_for_pending_prefill_reclaims(pending_terminal_prefill_ids)
+                    pending_terminal_prefill_ids = ()
+                if cmd.decode_requests:
+                    self._wait_for_pending_prefill_reclaims(
+                        [request.request_id for request in cmd.decode_requests]
+                    )
                 if not defer_finished_release:
                     self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
                     self._apply_command_lifecycle(cmd, release_cache_entries)
+                elif cmd.new_requests:
+                    self._register_new_requests(cmd.new_requests)
                 split_prefill = self._can_split_prefill_output(cmd, prepared)
                 if cmd.prefill_requests and wait_for_scratch is not None:
                     # The previous ticket knows the last device reader. Its Host
@@ -695,10 +711,18 @@ class WorkerProcess:
                             prepared.prefill_prepared,
                         )
                     wait_for_scratch = getattr(pending, "wait_for_scratch", None)
+                    if (
+                        prepared.prefill_batch.has_terminal_chunk
+                        and not getattr(self.executor, "supports_deferred_prefill_finalize", False)
+                    ):
+                        pending_terminal_prefill_ids = tuple(
+                            pr.request_id for pr in cmd.prefill_requests
+                        )
                     self._track_pending_prefill_requests(cmd.prefill_requests)
                     output_work_queue.put(_PendingPrefillOutput(
                         cmd=cmd, scheduled=tuple(cmd.prefill_requests),
                         pending=pending, buffer_slot=prepared.buffer_slot,
+                        batch=prepared.prefill_batch,
                     ))
                 except Exception as exc:
                     logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
@@ -762,7 +786,11 @@ class WorkerProcess:
                         try:
                             self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
                             self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
-                            self._apply_command_lifecycle(cmd, release_cache_entries)
+                            released = self._release_finished_request_state(
+                                cmd.finished_request_ids,
+                                expected_cache_entries=release_cache_entries,
+                            )
+                            self._publish_release(released, cmd.step_id)
                         except ExecutorFatalError as cleanup_exc:
                             logger.exception(
                                 "Worker deferred release cleanup after decode dispatch failure failed"
@@ -1035,20 +1063,46 @@ class WorkerProcess:
             )
 
     def _can_split_prefill_output(self, cmd: StepCommand, prepared: _PreparedDecodeWork | None) -> bool:
-        return bool(
+        if not (
             prepared is not None and prepared.error is None
             and prepared.prefill_prepared is not None and prepared.prefill_batch is not None
-            and not prepared.prefill_batch.has_terminal_chunk
             and cmd.prefill_requests and not cmd.decode_requests
             and bool(getattr(self.executor, "supports_async_prefill_reclaim", False))
+        ):
+            return False
+        batch = prepared.prefill_batch
+        if not batch.has_terminal_chunk:
+            return True
+        if not bool(getattr(self.executor, "supports_async_terminal_prefill", False)):
+            return False
+        self._bind_prefill_sampling(batch, cmd.prefill_requests)
+        return bool(
+            batch.sampling_params
+            and not batch.constraint_states
+            and not batch.stop_token_masks
         )
 
     def _reclaim_pending_prefill(self, work: _PendingPrefillOutput) -> StepResult:
         try:
             with profile_span("WorkerProcess.reclaim_prefill", cat="worker",
                               args={"step_id": work.cmd.step_id}):
-                self.executor.reclaim_prepared_prefill(work.pending)
-            return StepResult(new_tokens={}, step_id=work.cmd.step_id)
+                prefill_result = self.executor.reclaim_prepared_prefill(work.pending)
+                new_tokens: dict[str, list[int]] = {}
+                if work.batch is not None and work.batch.has_terminal_chunk:
+                    self._consume_prefill_result(
+                        work.scheduled,
+                        prefill_result,
+                        work.batch,
+                        self.model_record.runtime_model,
+                        new_tokens,
+                        defer_finalize_copy=bool(
+                            getattr(self.executor, "supports_deferred_prefill_finalize", False)
+                        ),
+                    )
+                    for req_id, tokens in new_tokens.items():
+                        if tokens:
+                            self._record_last_tokens(req_id, tokens)
+            return StepResult(new_tokens=new_tokens, step_id=work.cmd.step_id)
         except Exception as exc:
             logger.error("Worker prefill reclaim failed: %s", exc, exc_info=True)
             return self._step_failure(exc, work.cmd.step_id)
@@ -1070,12 +1124,40 @@ class WorkerProcess:
             and (not cmd.new_requests or self._can_overlap_decode_join(cmd, prepared))
         )
 
-    def _can_overlap_decode_join(self, cmd, prepared):
-        # Keep release+register on the original FIFO lifecycle. A pure join
-        # consumes the imported seed and cannot alias an older registration.
-        allow = getattr(self.executor, "can_overlap_decode_join", None)
-        if cmd.finished_request_ids or not callable(allow):
+    def _can_defer_finished_release_for_batch(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> bool:
+        if not (
+            cmd.finished_request_ids
+            and prepared is not None
+            and prepared.batch is not None
+            and bool(getattr(self.executor, "supports_async_finished_release", False))
+        ):
             return False
+        active_decode_ids = {request.request_id for request in cmd.decode_requests}
+        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
+            return False
+        can_defer = getattr(self.executor, "can_defer_finished_release", None)
+        if callable(can_defer):
+            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
+        return True
+
+    def _can_overlap_decode_join(self, cmd, prepared):
+        # A pure join consumes the imported seed and cannot alias an older
+        # registration. When finished_request_ids are also present, allow
+        # overlap only if the IDs are disjoint and finished release can also be
+        # deferred to the FIFO output lane.
+        allow = getattr(self.executor, "can_overlap_decode_join", None)
+        if not callable(allow):
+            return False
+        if cmd.finished_request_ids:
+            new_ids = {item.request_id for item in cmd.new_requests}
+            if any(rid in new_ids for rid in cmd.finished_request_ids):
+                return False
+            if not self._can_defer_finished_release_for_batch(cmd, prepared):
+                return False
         with self._pending_decode_condition:
             if any(item.request_id in self._pending_decode_request_counts for item in cmd.new_requests):
                 return False
@@ -1087,20 +1169,10 @@ class WorkerProcess:
         prepared: _PreparedDecodeWork | None,
     ) -> bool:
         """Return whether finished-request release can run on the FIFO output lane."""
-        if not (
-            cmd.finished_request_ids
-            and self._can_split_decode_output(cmd, prepared)
-            and bool(getattr(self.executor, "supports_async_finished_release", False))
-        ):
-            return False
-        active_decode_ids = {request.request_id for request in cmd.decode_requests}
-        if any(request_id in active_decode_ids for request_id in cmd.finished_request_ids):
-            return False
-        assert prepared is not None and prepared.batch is not None
-        can_defer = getattr(self.executor, "can_defer_finished_release", None)
-        if callable(can_defer):
-            return bool(can_defer(cmd.finished_request_ids, prepared.batch))
-        return True
+        return bool(
+            self._can_split_decode_output(cmd, prepared)
+            and self._can_defer_finished_release_for_batch(cmd, prepared)
+        )
 
     def _step_failure(self, error: Exception, step_id: int) -> StepResult:
         """Publish permanent executor failures through the engine readiness contract."""
@@ -1267,22 +1339,13 @@ class WorkerProcess:
             logger.error(f"Worker step failed: {e}", exc_info=True)
             return self._step_failure(e, cmd.step_id)
 
-    def _apply_command_lifecycle(
-        self,
-        cmd: StepCommand,
-        expected_cache_entries: dict[str, object] | None = None,
-    ) -> None:
-        """Apply request release and registration on the FIFO device lane."""
+    def _register_new_requests(self, new_requests: list[NewRequestData]) -> None:
+        """Apply new-request registrations on the FIFO device lane."""
         if not hasattr(self, "_constraint_states"):
             self._constraint_states = {}
         if not hasattr(self, "_accepted_output_lengths"):
             self._accepted_output_lengths = {}
-        released = self._release_finished_request_state(
-            cmd.finished_request_ids,
-            expected_cache_entries=expected_cache_entries,
-        )
-        self._publish_release(released, cmd.step_id)
-        for new_request in cmd.new_requests:
+        for new_request in new_requests:
             self._last_tokens.pop(new_request.request_id, None)
             release_sampler = getattr(getattr(self, "sampler", None), "release_requests", None)
             if new_request.initial_output_tokens == 0 and callable(release_sampler):
@@ -1310,6 +1373,23 @@ class WorkerProcess:
                 self._constraint_states[new_request.request_id] = state
             self._req_cache[new_request.request_id] = new_request
 
+    def _apply_command_lifecycle(
+        self,
+        cmd: StepCommand,
+        expected_cache_entries: dict[str, object] | None = None,
+    ) -> None:
+        """Apply request release and registration on the FIFO device lane."""
+        if not hasattr(self, "_constraint_states"):
+            self._constraint_states = {}
+        if not hasattr(self, "_accepted_output_lengths"):
+            self._accepted_output_lengths = {}
+        released = self._release_finished_request_state(
+            cmd.finished_request_ids,
+            expected_cache_entries=expected_cache_entries,
+        )
+        self._publish_release(released, cmd.step_id)
+        self._register_new_requests(cmd.new_requests)
+
     def _release_finished_request_state(
         self,
         request_ids: list[str],
@@ -1330,6 +1410,7 @@ class WorkerProcess:
                 if current is not expected:
                     continue
             self._req_cache.pop(req_id, None)
+            getattr(self, "_req_sampling_params", {}).pop(req_id, None)
             self._last_tokens.pop(req_id, None)
             constraint_state = getattr(self, "_constraint_states", {}).pop(req_id, None)
             if constraint_state is not None:
@@ -1579,47 +1660,70 @@ class WorkerProcess:
             else:
                 prefill_result = self.executor.run_prefill(runtime_model, batch)
 
-            # Sample only for requests whose prefill chunk completes the prompt.
-            completed_request_ids: list[str] = []
-            completed_token_ids: list[int] = []
-            completed_sampling_params: list[SamplingParams] = []
-            for i, pr in enumerate(scheduled):
-                cached = self._req_cache[pr.request_id]
-                # prompt_length is the authoritative prefill length cached on registration.
-                will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
-                if will_be_computed >= self._cached_prompt_length(cached):
-                    logits = (
-                        prefill_result.logits[i]
-                        if prefill_result.logits is not None and prefill_result.logits.dim() > 1
-                        else prefill_result.logits
-                    )
-                    params = self._sampling_params(pr.request_id)
-                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
-                    allowed_bitmask = self._host_constraint_bitmask(
-                        constraint_state, prefill_result, allow_device_greedy_sampling,
-                    )
-                    token_id = self._sample_result_row(
-                        prefill_result,
-                        logits,
-                        params,
-                        pr.request_id,
-                        i,
-                        allow_device_greedy_sampling,
-                        allow_device_topk_sampling=allow_device_topk_sampling,
-                        allowed_token_bitmask=allowed_bitmask,
-                    )
-                    new_tokens[pr.request_id] = [token_id]
-                    if constraint_state is not None:
-                        constraint_state.accept((token_id,))
-                    self._accept_output_tokens(pr.request_id, 1)
-                    completed_request_ids.append(pr.request_id)
-                    completed_token_ids.append(token_id)
-                    completed_sampling_params.append(params)
+            self._consume_prefill_result(scheduled, prefill_result, batch, runtime_model, new_tokens)
 
-            # MTP and V4.1 DSpark prefill need the first sampled output token
-            # to seed decode state without blocking first-token delivery on a
-            # separate draft proposal pass.
-            if completed_request_ids:
+    def _consume_prefill_result(
+        self,
+        scheduled: list[PrefillRequest] | tuple[PrefillRequest, ...],
+        prefill_result,
+        batch: PrefillBatch,
+        runtime_model,
+        new_tokens: dict[str, list[int]],
+        *,
+        defer_finalize_copy: bool = False,
+    ) -> None:
+        allow_device_greedy_sampling = batch.allow_device_greedy_sampling
+        allow_device_topk_sampling = batch.allow_device_topk_sampling
+        # Sample only for requests whose prefill chunk completes the prompt.
+        completed_request_ids: list[str] = []
+        completed_token_ids: list[int] = []
+        completed_sampling_params: list[SamplingParams] = []
+        for i, pr in enumerate(scheduled):
+            cached = self._req_cache[pr.request_id]
+            # prompt_length is the authoritative prefill length cached on registration.
+            will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
+            if will_be_computed >= self._cached_prompt_length(cached):
+                logits = (
+                    prefill_result.logits[i]
+                    if prefill_result.logits is not None and prefill_result.logits.dim() > 1
+                    else prefill_result.logits
+                )
+                params = self._sampling_params(pr.request_id)
+                constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
+                allowed_bitmask = self._host_constraint_bitmask(
+                    constraint_state, prefill_result, allow_device_greedy_sampling,
+                )
+                token_id = self._sample_result_row(
+                    prefill_result,
+                    logits,
+                    params,
+                    pr.request_id,
+                    i,
+                    allow_device_greedy_sampling,
+                    allow_device_topk_sampling=allow_device_topk_sampling,
+                    allowed_token_bitmask=allowed_bitmask,
+                )
+                new_tokens[pr.request_id] = [token_id]
+                if constraint_state is not None:
+                    constraint_state.accept((token_id,))
+                self._accept_output_tokens(pr.request_id, 1)
+                completed_request_ids.append(pr.request_id)
+                completed_token_ids.append(token_id)
+                completed_sampling_params.append(params)
+
+        # MTP and V4.1 DSpark prefill need the first sampled output token
+        # to seed decode state without blocking first-token delivery on a
+        # separate draft proposal pass.
+        if completed_request_ids:
+            if defer_finalize_copy:
+                self.executor.finalize_prefill(
+                    runtime_model,
+                    completed_request_ids,
+                    completed_token_ids,
+                    completed_sampling_params,
+                    defer_device_copy=True,
+                )
+            else:
                 self.executor.finalize_prefill(
                     runtime_model,
                     completed_request_ids,
@@ -1717,6 +1821,24 @@ class WorkerProcess:
             )
         return _PreparedDecodeWork(prepared=prepared, buffer_slot=buffer_slot, batch=batch)
 
+    def _sampling_params_for(self, request_id: str, cached) -> SamplingParams:
+        """Return a cached SamplingParams for the active NewRequestData registration."""
+        cache = getattr(self, "_req_sampling_params", None)
+        if cache is None:
+            cache = {}
+            self._req_sampling_params = cache
+        entry = cache.get(request_id)
+        if entry is not None and entry[0] is cached:
+            return entry[1]
+        params = SamplingParams(
+            temperature=cached.temperature,
+            top_p=cached.top_p,
+            top_k=cached.top_k,
+            seed=cached.seed,
+        )
+        cache[request_id] = (cached, params)
+        return params
+
     def _make_decode_batch(
         self,
         scheduled: list[DecodeRequest],
@@ -1739,9 +1861,11 @@ class WorkerProcess:
             decode_embeddings = None
         else:
             decode_embeddings = self.executor.lookup_embeddings(runtime_model, decode_token_tensor)
+        req_cache = self._req_cache
+        cached_reqs = tuple(req_cache[dr.request_id] for dr in scheduled)
         return DecodeBatch(
             request_ids=[dr.request_id for dr in scheduled],
-            request_generations=tuple(self._req_cache[dr.request_id] for dr in scheduled),
+            request_generations=cached_reqs,
             token_ids=decode_token_tensor.unsqueeze(1),
             hidden_states=decode_embeddings,
             seq_lens=torch.tensor(
@@ -1750,13 +1874,8 @@ class WorkerProcess:
             allow_device_greedy_sampling=allow_device_greedy_sampling,
             allow_device_topk_sampling=allow_device_topk_sampling,
             sampling_params=[
-                SamplingParams(
-                    temperature=self._req_cache[dr.request_id].temperature,
-                    top_p=self._req_cache[dr.request_id].top_p,
-                    top_k=self._req_cache[dr.request_id].top_k,
-                    seed=self._req_cache[dr.request_id].seed,
-                )
-                for dr in scheduled
+                self._sampling_params_for(dr.request_id, cached)
+                for dr, cached in zip(scheduled, cached_reqs)
             ],
             block_ids=[dr.block_ids for dr in scheduled],
             block_ids_by_group=[dr.block_ids_by_group for dr in scheduled],

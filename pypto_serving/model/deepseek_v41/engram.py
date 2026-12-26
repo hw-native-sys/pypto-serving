@@ -579,12 +579,25 @@ class HostEngram:
         self.raw_history[request_id] = []
         self.history_offsets[request_id] = start_pos
 
-    def seed_continuation(self, request_id, prompt_token_ids) -> None:
+    def seed_continuation(
+        self, request_id, prompt_token_ids, *, prompt_length: int | None = None
+    ) -> None:
         """Restore the Engram tail at its original absolute positions."""
         if request_id in self.history or request_id in self.raw_history or not prompt_token_ids:
             raise ValueError("Engram continuation requires a fresh request with a prompt")
-        start = max(0, len(prompt_token_ids) - (self.layout.max_ngram_size - 1))
-        ids = torch.as_tensor(prompt_token_ids[start:], dtype=torch.int64, device="cpu")
+        width = self.layout.max_ngram_size - 1
+        if prompt_length is None:
+            total_length = len(prompt_token_ids)
+        else:
+            if type(prompt_length) is not int or prompt_length < len(prompt_token_ids):
+                raise ValueError("Engram continuation prompt_length must cover provided tail tokens")
+            if len(prompt_token_ids) < min(prompt_length, width):
+                raise ValueError("Engram continuation tail is shorter than the required n-gram history")
+            total_length = prompt_length
+        take = min(len(prompt_token_ids), width)
+        tail = prompt_token_ids[-take:] if take > 0 else ()
+        start = total_length - len(tail)
+        ids = torch.as_tensor(tail, dtype=torch.int64, device="cpu")
         if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
             raise ValueError("Engram continuation requires valid token IDs")
         seeded = self.token_map[ids]
@@ -684,25 +697,39 @@ class HostEngram:
                     (len(self.layout.layer_ids), 0, self.layout.hash_columns),
                     dtype=torch.int64,
                 )
-            max_ngram = self.layout.max_ngram_size
-            lookback = []
-            for shift in range(max_ngram):
+            return self._compute_ngram_hashes(buf.numpy(), local_start, count)
+
+    def _compute_ngram_hashes(self, buf_np: np.ndarray, local_start: int, count: int) -> torch.Tensor:
+        """Compute n-gram hash table rows in NumPy to avoid PyTorch OpenMP wakeups."""
+        max_ngram = self.layout.max_ngram_size
+        mult_np = self.multipliers.numpy()
+        primes_np = self.primes.numpy()
+        offsets_np = self.offsets.numpy()
+        n_layers = mult_np.shape[0]
+        new_len = local_start + count
+        heads_per_shift = primes_np.shape[2]
+        out = np.empty((n_layers, count, (max_ngram - 1) * heads_per_shift), dtype=np.int64)
+        with np.errstate(over="ignore"):
+            col0 = buf_np[local_start:new_len]
+            rolling = col0[None, :] * mult_np[:, 0:1]
+            for shift in range(1, max_ngram):
                 if local_start >= shift:
-                    lookback.append(buf[local_start - shift : new_len - shift])
+                    col = buf_np[local_start - shift : new_len - shift]
                 else:
                     pad_count = min(count, shift - local_start)
-                    col = torch.empty(count, dtype=torch.int64)
-                    col[:pad_count].fill_(self.pad_id)
+                    col = np.empty(count, dtype=np.int64)
+                    col[:pad_count] = self.pad_id
                     if pad_count < count:
-                        col[pad_count:].copy_(buf[: count - pad_count])
-                    lookback.append(col)
-            tokens = torch.stack(lookback, dim=-1)
-            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-            rolling, hashes = products[..., 0], []
-            for shift in range(1, max_ngram):
-                rolling = torch.bitwise_xor(rolling, products[..., shift])
-                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
-            return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
+                        col[pad_count:] = buf_np[: count - pad_count]
+                rolling = np.bitwise_xor(rolling, col[None, :] * mult_np[:, shift : shift + 1])
+                col_off = (shift - 1) * heads_per_shift
+                np.remainder(
+                    rolling[:, :, None],
+                    primes_np[:, shift - 1, None, :],
+                    out=out[:, :, col_off : col_off + heads_per_shift],
+                )
+            out += offsets_np[:, None, :]
+        return torch.from_numpy(out)
 
     def lookup(self, token_ids, capacity: int | None = None, start_pos: int = 0, *, request_id=0) -> torch.Tensor:
         with profile_span("v41.HostEngram.lookup", cat="v41.engram", level="verbose"):
@@ -757,30 +784,12 @@ class HostEngram:
             max_ngram = self.layout.max_ngram_size
             if tail_compressed is not None and tail_compressed.numel() > 0:
                 tail = tail_compressed[-(max_ngram - 1):]
-                window = torch.cat((tail, compressed_chunk))
+                window_np = np.concatenate((tail.numpy(), compressed_chunk.numpy()))
                 local_start = tail.numel()
             else:
-                window = compressed_chunk
+                window_np = compressed_chunk.numpy()
                 local_start = 0
-            new_len = local_start + count
-            lookback = []
-            for shift in range(max_ngram):
-                if local_start >= shift:
-                    lookback.append(window[local_start - shift : new_len - shift])
-                else:
-                    pad_count = min(count, shift - local_start)
-                    col = torch.empty(count, dtype=torch.int64)
-                    col[:pad_count].fill_(self.pad_id)
-                    if pad_count < count:
-                        col[pad_count:].copy_(window[: count - pad_count])
-                    lookback.append(col)
-            tokens = torch.stack(lookback, dim=-1)
-            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-            rolling, hashes = products[..., 0], []
-            for shift in range(1, max_ngram):
-                rolling = torch.bitwise_xor(rolling, products[..., shift])
-                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
-            return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1), compressed_chunk
+            return self._compute_ngram_hashes(window_np, local_start, count), compressed_chunk
 
     def commit_pre_hashed(
         self,

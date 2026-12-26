@@ -21,8 +21,24 @@ _DEFAULT_WORKER_STEP_TIMEOUT_SECONDS = 1200.0
 _DEFAULT_GRACEFUL_SHUTDOWN_SECONDS = 300.0
 
 
+def sanitize_pythonpath() -> None:
+    """Remove empty segments (e.g. trailing ':' from CANN set_env.sh) from PYTHONPATH.
+
+    An empty PYTHONPATH entry causes Python subprocesses (including PyPTO's
+    ptoas build-identity probe) to prepend os.getcwd() to sys.path, making the
+    JIT cache key depend on the current working directory.
+    """
+    raw = os.environ.get("PYTHONPATH")
+    if not raw:
+        return
+    cleaned = ":".join(part for part in raw.split(":") if part)
+    if cleaned != raw:
+        os.environ["PYTHONPATH"] = cleaned
+
+
 def configure_runtime_logging() -> None:
     """Apply runtime log thresholds in both the CLI and spawned worker."""
+    sanitize_pythonpath()
     for name in ("simpler_setup", "pypto", "simpler"):
         logging.getLogger(name).setLevel(logging.WARNING)
     # Worker.init() snapshots this threshold for device-side diagnostics.

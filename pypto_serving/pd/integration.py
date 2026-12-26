@@ -26,15 +26,19 @@ from fastapi import Request as HTTPRequest
 from fastapi.responses import JSONResponse, StreamingResponse
 import msgspec
 
-from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, ReplicaEngineCore
+from pypto_serving.serving.engine.async_engine import (
+    _TOKENIZE_POOL_MAX_WORKERS,
+    AsyncLLMEngine,
+    ReplicaEngineCore,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
 from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+                       NodeUnavailable, RequestCancelled, decode, digest)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
@@ -104,7 +108,8 @@ class Server(ServingServer):
             chat_default_max_new_tokens=chat_default_max_new_tokens,
         )
         service.preflight = self._preflight_constraint
-        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
+        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=_TOKENIZE_POOL_MAX_WORKERS,
+                                                   thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
     async def close_inputs(self):
@@ -174,13 +179,47 @@ class Server(ServingServer):
         healthy = self.service.is_ready()
         return JSONResponse(dict(status="ok" if healthy else "unavailable"), status_code=200 if healthy else 503)
 
+    async def _reset_prefix_cache(self):
+        if not self.service.is_ready():
+            return JSONResponse(dict(status="unavailable"), status_code=503)
+        if (
+            self.service.requests
+            or self.service.pins.active
+            or self.service.gated
+            or self.service.chunks
+        ):
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while PD requests are active"),
+                status_code=409,
+            )
+        try:
+            cleared = self.real_engine.reset_prefix_cache()
+        except RuntimeError as exc:
+            return JSONResponse(dict(status="error", error=str(exc)), status_code=400)
+        if cleared is None:
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while engine requests are active"),
+                status_code=409,
+            )
+        logging.getLogger(__name__).info(
+            "PD %s prefix cache reset: cleared %d cached block entries", self.service.role, cleared
+        )
+        return JSONResponse(dict(status="ok", role=self.service.role, cleared_blocks=cleared), status_code=200)
+
     async def descriptor(self):
         node = self.service.node
-        headers = {CLOSING_HEADER: "1"} if self.service.closing else None
+        headers = {}
+        if self.service.closing:
+            headers[CLOSING_HEADER] = "1"
+        if self.service.role == "decode":
+            max_running = getattr(getattr(self.service.core, "config", None), "max_num_running_reqs", None)
+            if type(max_running) is int and max_running > 0:
+                headers[MAX_RUNNING_HEADER] = str(max_running)
+        response_headers = headers or None
         if node is None:
-            return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
+            return JSONResponse(dict(error="node initializing"), status_code=503, headers=response_headers)
         return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(
-            node, healthy=self.service.is_ready())), headers=headers)
+            node, healthy=self.service.is_ready())), headers=response_headers)
 
     async def abort(self, request: HTTPRequest):
         binding = decode(await request.json(), Binding)
@@ -196,15 +235,24 @@ class Server(ServingServer):
     async def handle(self, request, kind):
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
-        raw = await request.json()
         context = json.loads(request.headers.get("x-pd-context", "{}"))
         if set(context) != {"binding", "peer"}:
             raise ValueError("generation requires Router PD context")
         binding, peer = decode(context["binding"], Binding), decode(context["peer"], Node)
         if not peer.compatible(self.service.node) or getattr(binding, peer.role) != peer.key:
             raise ValueError("HTTP peer differs from route binding")
-        public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
-        entry = self.service.register_http(binding, raw)
+        body = await request.body()
+        model_cls = CompletionRequest if kind == "completion" else ChatCompletionRequest
+        if len(body) >= 32768:
+            def _parse_and_digest():
+                parsed = json.loads(body)
+                return parsed, model_cls.model_validate(parsed), digest(parsed)
+            raw, public, input_digest = await asyncio.to_thread(_parse_and_digest)
+        else:
+            raw = json.loads(body)
+            public = model_cls.model_validate(raw)
+            input_digest = digest(raw)
+        entry = self.service.register_http(binding, raw, input_digest=input_digest)
         if self.service.role == "prefill":
             try:
                 entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
@@ -263,7 +311,7 @@ class Server(ServingServer):
                     yield chunk
         except Exception as exc:
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
+            yield "data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}).decode("utf-8") + "\n\n"
             yield "data: [DONE]\n\n"
 
 
@@ -417,4 +465,5 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
         generate,
         chat_default_max_new_tokens=chat_default_max_new_tokens,
     )
-    uvicorn.run(application.app, host=args.host, port=args.port)
+    access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
+    uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -119,8 +120,114 @@ def packed_source_span(plan, spec, sources):
     return sum(math.prod(item) for item in shapes[:first]) * item_bytes, shape, item_bytes
 
 
+_DEFAULT_A5_HBM_BYTES = 96 << 30
+# V4.1 checkpoint weights (excl. Host Engram): ~12 GiB replicated/runtime headroom
+# plus ~304 GiB total routed MoE sharded across EP (50 GiB/chip at EP8, 88 GiB/chip at EP4).
+_DEFAULT_REPLICATED_AND_RUNTIME_RESERVE_BYTES = 12 << 30
+_DEFAULT_ROUTED_WEIGHTS_TOTAL_BYTES = 304 << 30
+_DEFAULT_NON_KV_RESERVE_BYTES = (
+    _DEFAULT_REPLICATED_AND_RUNTIME_RESERVE_BYTES + _DEFAULT_ROUTED_WEIGHTS_TOTAL_BYTES // 8
+)
+
+
+def _default_non_kv_reserve_bytes(ep_size: int = 8) -> int:
+    ep = max(1, int(ep_size))
+    return _DEFAULT_REPLICATED_AND_RUNTIME_RESERVE_BYTES + _DEFAULT_ROUTED_WEIGHTS_TOTAL_BYTES // ep
+
+
+def _hbm_kv_sizing_enabled() -> bool:
+    raw = os.environ.get("PYPTO_V41_KV_HBM_SIZING", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def estimate_kv_memory_budget_bytes(
+    *,
+    npu_memory_utilization: float = 0.90,
+    ring_heap_bytes: int = 0,
+    total_hbm_bytes: int | None = None,
+    weight_and_runtime_reserve_bytes: int | None = None,
+    ep_size: int = 8,
+) -> int | None:
+    """Estimate per-chip HBM bytes available for V4.1 KV cache pools.
+
+    Honors ``PYPTO_V41_KV_CACHE_HBM_BUDGET_GB`` when explicitly configured;
+    otherwise derives the budget from ``npu_memory_utilization`` and chip HBM
+    capacity minus EP-scaled weights, ring heap, and runtime activation headroom.
+    Returns ``None`` when automatic estimation has no positive headroom (e.g.
+    EP4 on a 96 GiB fallback) so callers fall back to slot-based sizing.
+    """
+    raw_gb = os.environ.get("PYPTO_V41_KV_CACHE_HBM_BUDGET_GB", "").strip()
+    if raw_gb:
+        return max(0, int(float(raw_gb) * (1 << 30)))
+    if total_hbm_bytes is None:
+        total_hbm_bytes = _DEFAULT_A5_HBM_BYTES
+        try:
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                _, total = torch.npu.mem_get_info()
+                if int(total) > 0:
+                    total_hbm_bytes = int(total)
+        except Exception:
+            pass
+    if weight_and_runtime_reserve_bytes is None:
+        weight_and_runtime_reserve_bytes = _default_non_kv_reserve_bytes(ep_size)
+    util = max(0.1, min(0.98, float(npu_memory_utilization)))
+    target = int(total_hbm_bytes * util)
+    budget = target - int(weight_and_runtime_reserve_bytes) - max(0, int(ring_heap_bytes))
+    if budget <= 0:
+        return None
+    return budget
+
+
+def resolve_history_cache_blocks(
+    *,
+    slots: int,
+    history_max_seq_blocks: int,
+    c2a_sources: int,
+    c1a_sources: int,
+    compressed_cache_bytes: int,
+    index_dim: int,
+    index_cache_group: int,
+    kv_memory_budget_bytes: int | None = None,
+    fixed_overhead_bytes: int = 0,
+    block_alignment: int = 128,
+) -> int:
+    """Compute per-DP history (C2A/C1A) block capacity from HBM budget or request slots.
+
+    Decouples prefix-cacheable history capacity from ``--max-num-seqs`` while
+    respecting Simpler's uint32 contiguous tensor-descriptor stride ceiling
+    ``(blocks + 1) * 64 * compressed_cache_bytes <= 2^32 - 1``.
+    """
+    compressed_row_bytes = 64 * compressed_cache_bytes
+    max_compressed_blocks = ((1 << 32) - 1) // compressed_row_bytes - 1
+    legacy_slots = min(slots, max(1, max_compressed_blocks // history_max_seq_blocks))
+    legacy_blocks = legacy_slots * history_max_seq_blocks
+    if kv_memory_budget_bytes is None or not _hbm_kv_sizing_enabled():
+        return legacy_blocks
+    bytes_per_block = (c2a_sources + 2 * c1a_sources) * 64 * (
+        compressed_cache_bytes + index_dim // 2 + index_dim // index_cache_group
+    )
+    if bytes_per_block <= 0:
+        return legacy_blocks
+    usable = max(0, int(kv_memory_budget_bytes) - max(0, int(fixed_overhead_bytes)))
+    raw_blocks = usable // bytes_per_block - 1
+    min_one_req = min(max_compressed_blocks, history_max_seq_blocks)
+    if raw_blocks < min_one_req:
+        required = (min_one_req + 1) * bytes_per_block + max(0, int(fixed_overhead_bytes))
+        raise ValueError(
+            f"V4.1 KV cache HBM budget ({int(kv_memory_budget_bytes)} bytes) cannot fit one "
+            f"max-length sequence ({required} bytes required)"
+        )
+    capped = min(raw_blocks, max_compressed_blocks)
+    if block_alignment > 1 and capped >= block_alignment:
+        aligned = (capped // block_alignment) * block_alignment
+        if aligned >= min_one_req:
+            capped = aligned
+    return capped
+
+
 def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
-                            request_slots, abi, max_prefill_tokens=MAX_PREFILL_TOKENS_PER_DP) -> DecodeCachePlan:
+                            request_slots, abi, max_prefill_tokens=MAX_PREFILL_TOKENS_PER_DP,
+                            kv_memory_budget_bytes: int | None = None) -> DecodeCachePlan:
     """Match scheduler page capacities to decode_fwd's source-sliced pools.
 
     ``abi`` is the imported decode_fwd module from the selected lib revision.
@@ -148,16 +255,6 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
     if type(request_slots) is not int or request_slots <= 0:
         raise ValueError("request slot capacity must be positive")
     slots = primary_num_blocks // window.max_blocks_per_seq
-    group_blocks = {}
-    for group in groups:
-        blocks = slots * group.max_blocks_per_seq
-        if group.num_blocks is not None and group.num_blocks != blocks:
-            raise ValueError(f"{group.name} cache capacity conflicts with the scheduler")
-        group_blocks[group.name] = blocks
-    physical_group_blocks = {name: blocks + 1 for name, blocks in group_blocks.items()}
-    if type(max_prefill_tokens) is not int or not 0 < max_prefill_tokens <= MAX_PREFILL_TOKENS_PER_DP:
-        raise ValueError("invalid prefill scratch capacity")
-
     kv_sources = sum(layer.kv_source == layer.layer_id for layer in layers)
     c2a_sources = sum(layer.mode == "c2a_full" for layer in layers)
     index_sources = sum(layer.index_source == layer.layer_id for layer in layers)
@@ -165,6 +262,35 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
             abi.INDEX_SOURCE_COUNT, abi.BLOCK_SIZE) != (
                 len(layers), kv_sources, c2a_sources, index_sources, 128):
         raise ValueError("decode cache source axes disagree with the layer schedule")
+    c1a_sources = kv_sources - c2a_sources
+    history_max_seq_blocks = max(
+        by_name[resolved.c2a].max_blocks_per_seq,
+        by_name[resolved.c1a].max_blocks_per_seq,
+    )
+    window_overhead_bytes = (
+        len(layers) * (primary_num_blocks + 1) * abi.BLOCK_SIZE * abi.WINDOW_CACHE_BYTES
+        + c2a_sources * (request_slots + 1) * abi.STATE_CAPACITY * abi.STATE_WIDTH * 4
+    )
+    history_blocks = resolve_history_cache_blocks(
+        slots=slots,
+        history_max_seq_blocks=history_max_seq_blocks,
+        c2a_sources=c2a_sources,
+        c1a_sources=c1a_sources,
+        compressed_cache_bytes=abi.COMPRESSED_CACHE_BYTES,
+        index_dim=abi.INDEX_DIM,
+        index_cache_group=abi.INDEX_CACHE_GROUP,
+        kv_memory_budget_bytes=kv_memory_budget_bytes,
+        fixed_overhead_bytes=window_overhead_bytes,
+    )
+    group_blocks = {}
+    for group in groups:
+        blocks = primary_num_blocks if group.name == resolved.window else history_blocks
+        if group.num_blocks is not None and group.num_blocks != blocks:
+            raise ValueError(f"{group.name} cache capacity conflicts with the scheduler")
+        group_blocks[group.name] = blocks
+    physical_group_blocks = {name: blocks + 1 for name, blocks in group_blocks.items()}
+    if type(max_prefill_tokens) is not int or not 0 < max_prefill_tokens <= MAX_PREFILL_TOKENS_PER_DP:
+        raise ValueError("invalid prefill scratch capacity")
     kv_layers = tuple(layer for layer in layers if layer.kv_source == layer.layer_id)
     # Reindex layers own query weights and selections, but read their KV producer's keys.
     group_sources = {

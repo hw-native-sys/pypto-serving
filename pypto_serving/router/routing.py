@@ -130,6 +130,12 @@ class SessionDirectory:
     def forget(self, session_id: str) -> None:
         self._pins.pop(session_id, None)
 
+    def clear(self) -> int:
+        """Drop every pinned session and return how many were cleared."""
+        count = len(self._pins)
+        self._pins.clear()
+        return count
+
     def forget_replica(self, replica_name: str) -> int:
         """Drop every pin to one replica, returning how many were dropped.
 

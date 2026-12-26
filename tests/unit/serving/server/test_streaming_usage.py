@@ -151,7 +151,7 @@ def test_stream_completion_terminal_usage_chunk():
             chunks.append(data)
         return chunks
 
-    raw = b"".join(c.encode() for c in asyncio.run(collect()))
+    raw = b"".join(c if isinstance(c, bytes) else c.encode() for c in asyncio.run(collect()))
     parsed = _parse_sse(raw)
 
     # At least 3 delta chunks + 1 usage chunk
@@ -289,7 +289,7 @@ def test_chat_stream_emits_independent_reasoning_and_content_deltas() -> None:
             )
         ]
 
-    parsed = _parse_sse(b"".join(chunk.encode() for chunk in asyncio.run(collect())))
+    parsed = _parse_sse(b"".join(chunk if isinstance(chunk, bytes) else chunk.encode() for chunk in asyncio.run(collect())))
     deltas = [chunk["choices"][0]["delta"] for chunk in parsed if chunk["choices"]]
     assert [delta["reasoning"] for delta in deltas] == ["先", "分析", None]
     assert [delta["content"] for delta in deltas] == ["", "", "答案"]

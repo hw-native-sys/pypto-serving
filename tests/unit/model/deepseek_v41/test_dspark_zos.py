@@ -1060,7 +1060,8 @@ def test_full_prefill_rejects_invalid_embeddings_before_staging(tp, invalid):
         host.stage_full(step, embeddings)
 
 
-def test_v41_prefill_stage_full_history_and_main_plans():
+def test_v41_prefill_stage_full_history_and_main_plans(monkeypatch):
+    monkeypatch.setenv("PYPTO_V41_PREFILL_SHAPE_BUCKETING", "0")
     from pypto_serving.model.deepseek_v41.npu_runner import PrefillMetadataResources, SegmentTopology
 
     topo = SegmentTopology(dp=4, tp=1, local_capacity=256)

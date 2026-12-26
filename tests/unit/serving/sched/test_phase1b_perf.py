@@ -225,3 +225,237 @@ def test_admit_prefilled_removes_request_when_finished_on_first_token():
     assert req.status.is_finished
     assert "pd-done-1" not in sched.requests
     assert req not in sched.running
+
+
+def _make_tight_window_manager(
+    *,
+    num_partitions: int = 2,
+    window_blocks_per_partition: int = 6,
+    prefix_blocks_per_partition: int = 64,
+    prefix_max_blocks_per_seq: int = 64,
+) -> KvCacheManager:
+    groups = (
+        KVCacheGroupSpec(
+            name="window",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=num_partitions,
+            sliding_window=256,
+            max_blocks_per_seq=3,
+            prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=(1,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=num_partitions,
+            max_blocks_per_seq=prefix_max_blocks_per_seq,
+            prefix_cacheable=True,
+        ),
+        KVCacheGroupSpec(
+            name="c1a",
+            layer_indices=(2,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=num_partitions,
+            max_blocks_per_seq=prefix_max_blocks_per_seq,
+            prefix_cacheable=True,
+        ),
+    )
+    mgr = KvCacheManager(enable_prefix_cache=True)
+    rt = RuntimeConfig(kv_cache_groups=groups)
+    mgr.initialize(
+        rt,
+        num_blocks=window_blocks_per_partition,
+        group_num_blocks={
+            "window": window_blocks_per_partition,
+            "c2a": prefix_blocks_per_partition,
+            "c1a": prefix_blocks_per_partition,
+        },
+    )
+    return mgr
+
+
+def test_prefix_affinity_waits_on_sliding_window_slot_saturation_and_recovers():
+    mgr = _make_tight_window_manager(
+        num_partitions=2,
+        window_blocks_per_partition=6,
+        prefix_blocks_per_partition=64,
+    )
+    # Seed a 512-token prefix on partition 0.
+    prompt = list(range(100, 100 + 640))
+    hashes = mgr.compute_group_block_hashes(prompt)
+    mgr.ensure_group_blocks("seed", 512, partition=0)
+    mgr.cache_group_blocks("seed", hashes, 512, {})
+    mgr.release_all_group_requests("seed")
+
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=512,
+            max_num_scheduled_tokens_per_partition=256,
+            long_prefill_token_threshold=256,
+            max_prefill_tokens_per_request=256,
+            max_seq_len=2048,
+            enable_prefix_cache=True,
+            requires_homogeneous_prefill_decode=True,
+            grouped_decode_burst=1,
+            grouped_prefill_burst=1,
+            prefix_cache_affinity_max_wait_steps=8,
+        ),
+        mgr,
+    )
+    # Fill all 6 sliding-window blocks on partition 0 with 2 active decoding requests
+    # (3 window blocks each = 6/6 used), leaving partition 1 completely empty.
+    for idx in range(2):
+        rid = f"dec-{idx}"
+        allocated = mgr.ensure_group_blocks(rid, 300, partition=0)
+        dec = Request(
+            request_id=rid,
+            prompt_token_ids=list(range(2000 + idx * 500, 2000 + idx * 500 + 300)),
+            max_new_tokens=10,
+            num_computed_tokens=300,
+            output_token_ids=[99],
+            status=RequestStatus.RUNNING,
+            cache_partition=0,
+            allocated_group_block_ids=allocated,
+        )
+        sched.running.append(dec)
+        sched.requests[rid] = dec
+
+    assert mgr._group_pools["window"].num_free_blocks_in(0) == 0
+    assert mgr.can_ensure_prefix_cacheable_blocks("warm-p0", 640, partition=0) is True
+
+    # Add warm request hitting 512 tokens on partition 0.
+    warm_req = Request(request_id="warm-p0", prompt_token_ids=prompt, max_new_tokens=4)
+    sched.add_request(warm_req)
+
+    # Prefill turn: warm-p0 waits rather than falling back cold to partition 1.
+    sched._next_grouped_cache_phase = "prefill"
+    sched._grouped_cache_phase_streak = 0
+    out0 = sched.schedule()
+    assert out0.is_empty
+    assert warm_req.prefix_cache_wait_steps == 1
+    assert warm_req in sched.waiting
+
+    # Next step rotates to decode and progresses the busy partition.
+    out_dec = sched.schedule()
+    assert {s.request.request_id for s in out_dec.scheduled_requests} == {"dec-0", "dec-1"}
+    assert all(not s.is_prefill for s in out_dec.scheduled_requests)
+    sched.update_from_output(out_dec, {"dec-0": [1], "dec-1": [2]})
+
+    # Finish dec-0 so 3 sliding-window blocks open up on partition 0.
+    sched.finish_request("dec-0", RequestStatus.FINISHED_STOP)
+    assert mgr._group_pools["window"].num_free_blocks_in(0) == 3
+
+    # Next prefill turn admits warm-p0 on partition 0 with its full 512-token prefix hit.
+    sched._next_grouped_cache_phase = "prefill"
+    sched._grouped_cache_phase_streak = 0
+    out1 = sched.schedule()
+    warm_sched = [s for s in out1.scheduled_requests if s.request.request_id == "warm-p0"]
+    assert len(warm_sched) == 1
+    assert warm_sched[0].cache_partition == 0
+    assert warm_sched[0].num_computed_tokens == 512
+    assert warm_req.prefix_cache_wait_steps == 0
+
+
+def test_prefix_affinity_falls_back_when_prefix_cacheable_kv_genuinely_full():
+    # Prefix-cacheable pools have only 5 blocks per partition (640 tokens total).
+    mgr = _make_tight_window_manager(
+        num_partitions=2,
+        window_blocks_per_partition=16,
+        prefix_blocks_per_partition=5,
+        prefix_max_blocks_per_seq=5,
+    )
+    prompt = list(range(100, 100 + 640))
+    hashes = mgr.compute_group_block_hashes(prompt)
+    mgr.ensure_group_blocks("seed", 512, partition=0)
+    mgr.cache_group_blocks("seed", hashes, 512, {})
+    mgr.release_all_group_requests("seed")
+
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=512,
+            max_num_scheduled_tokens_per_partition=256,
+            long_prefill_token_threshold=256,
+            max_prefill_tokens_per_request=256,
+            max_seq_len=2048,
+            enable_prefix_cache=True,
+            prefix_cache_affinity_max_wait_steps=8,
+        ),
+        mgr,
+    )
+    # Pin an unrelated 128-token request on partition 0 so c2a/c1a has 4 cached + 1 pinned = 5/5 used.
+    # Claiming the 4 cached blocks plus 1 suffix block needs 1 free block, which is unavailable.
+    allocated = mgr.ensure_group_blocks("pin-0", 128, partition=0)
+    pin = Request(
+        request_id="pin-0",
+        prompt_token_ids=list(range(9000, 9128)),
+        max_new_tokens=10,
+        num_computed_tokens=128,
+        output_token_ids=[7],
+        status=RequestStatus.RUNNING,
+        cache_partition=0,
+        allocated_group_block_ids=allocated,
+    )
+    sched.running.append(pin)
+    sched.requests["pin-0"] = pin
+
+    # Evictable zero-ref prefix pages already count toward num_free_blocks_in, so 4 evictable
+    # pages + 0 extra free pages must NOT report enough capacity for a 5-page (640-token) target.
+    matched_blocks, matched_hit, _ = mgr.select_group_prefix_blocks(
+        hashes, max_cache_hit_tokens=512, partition=0,
+    )
+    assert matched_hit == 512
+    assert mgr.can_ensure_prefix_cacheable_blocks(
+        "warm-oom", 640, partition=0, prefix_blocks=matched_blocks,
+    ) is False
+
+    warm_req = Request(request_id="warm-oom", prompt_token_ids=prompt, max_new_tokens=4)
+    sched.add_request(warm_req)
+
+    out = sched.schedule()
+    warm_sched = [s for s in out.scheduled_requests if s.request.request_id == "warm-oom"]
+    assert len(warm_sched) == 1
+    assert warm_sched[0].cache_partition == 1
+    assert warm_sched[0].num_computed_tokens == 0
+
+
+def test_finish_request_clears_block_hash_buffers():
+    mgr = _make_grouped_manager(num_partitions=1)
+    sched = Scheduler(
+        SchedulerConfig(max_num_running_reqs=4, max_num_scheduled_tokens=512, enable_prefix_cache=True),
+        mgr,
+    )
+    req = Request(request_id="h1", prompt_token_ids=list(range(256)), max_new_tokens=4)
+    sched.add_request(req)
+    assert req.group_block_hashes
+    req.block_hashes.append(b"dummy")
+    sched.finish_request("h1", RequestStatus.FINISHED_STOP)
+    assert req.group_block_hashes == {}
+    assert req.block_hashes == []
+    assert req not in sched.waiting
+    out = sched.schedule()
+    assert out.is_empty
+
+
+def test_ensure_group_blocks_cow_readonly_fast_path():
+    mgr = _make_grouped_manager()
+    snap1 = mgr.ensure_group_blocks("req-cow", 200, partition=0, copy_result=False)
+    snap2 = mgr.ensure_group_blocks("req-cow", 256, partition=0, copy_result=False)
+    assert snap2["c2a"] is snap1["c2a"]
+    assert snap2["window"] is snap1["window"]
+    saved_c2a = list(snap1["c2a"])
+
+    # Growing to a new block must copy-on-write so earlier snapshots are never mutated.
+    snap3 = mgr.ensure_group_blocks("req-cow", 257, partition=0, copy_result=False)
+    assert snap1["c2a"] == saved_c2a
+    assert snap3["c2a"] is not snap1["c2a"]
+    assert len(snap3["c2a"]) == len(saved_c2a) + 1
+    assert snap3["c2a"][: len(saved_c2a)] == saved_c2a
+
+    # Default copy_result=True still returns an independent list.
+    snap3_copy = mgr.ensure_group_blocks("req-cow", 260, partition=0)
+    assert snap3_copy["c2a"] == snap3["c2a"]
+    assert snap3_copy["c2a"] is not snap3["c2a"]
+

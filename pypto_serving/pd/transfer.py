@@ -143,6 +143,12 @@ else:
                 raise ValueError("registration changed within the same boot identity")
         self.remote.update((r.key, r) for r in regions)
 
+    def detach(self, peer):
+        self._check()
+        for key in tuple(self.remote):
+            if key[0] == peer:
+                del self.remote[key]
+
     def write(self, peer, copies):
         self._check()
         with span(logger, "pd.provider.lower", log=False, thread_cpu=True,
@@ -431,7 +437,7 @@ def _serve(channel, boot, rank, device_id, hostname, provider_name, factory, pro
                                                         mapping.base + byte_offset, extent)
                 elif op == "install":
                     provider.install(tuple(decode(r, Region) for r in request["regions"]))
-                elif op == "detach" and provider_name == "hccs":
+                elif op == "detach" and provider_name in ("hccs", "mooncake"):
                     if provider is not None:
                         provider.detach(request["peer"])
                 elif op == "write":

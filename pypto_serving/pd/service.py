@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+_SLOW_WORKER_RPC_MS = 50.0
 
 
 class ExecutionError(RuntimeError):
@@ -71,6 +72,7 @@ class Request:
     normalized_digest: str = ""
     state_task: object = None
     completing: bool = False
+    validating: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -99,6 +101,9 @@ class Service:
         self.closing = False
         self.listener = None
         self.connections = {}
+        self._installed_peers = {}
+        self._retired_peers = set()
+        self._install_locks = {}
         self.preflight = None
         self.fabric = None
         if getattr(config, "provider", None) == "hccs":
@@ -110,14 +115,41 @@ class Service:
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
-        with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
-                  encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("detach", "submit", "source_state", "reserve_write", "release_write")
-            response = (await self.progress.call(operation, payload) if independent
-                        else await self.core.call_worker(operation, payload))
-            result = msgspec.msgpack.decode(response)
+        outcome = "completed"
+        op_timing = {}
+        try:
+            with span(logger, "pd.worker." + operation, log=False, encode_ms=timing["duration_ms"],
+                      encode_thread_cpu_ms=timing["thread_cpu_ms"]) as op_timing:
+                state_ops = (
+                    getattr(self.adapter, "independent_state_operations", ())
+                    if self.progress is not None and operation in ("reserve_state", "commit_state")
+                    else ()
+                )
+                independent_state = (
+                    isinstance(state_ops, (tuple, list, set, frozenset))
+                    and operation in state_ops
+                )
+                independent = independent_state or operation in (
+                    "detach", "submit", "source_state", "reserve_write", "release_write",
+                )
+                response = (await self.progress.call(operation, payload) if independent
+                            else await self.core.call_worker(operation, payload))
+                result = msgspec.msgpack.decode(response)
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            if (
+                outcome != "completed"
+                or op_timing.get("duration_ms", 0.0) >= _SLOW_WORKER_RPC_MS
+                or logger.isEnabledFor(logging.DEBUG)
+            ):
+                record(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
+                       encode_thread_cpu_ms=timing["thread_cpu_ms"], **op_timing, outcome=outcome)
         if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
+                if independent_state:
+                    raise RuntimeError(result["error"])
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
             return result["job"]
@@ -203,8 +235,9 @@ class Service:
             raise ValueError("request binding changed")
         return entry
 
-    def register_http(self, binding, payload):
-        if digest(payload) != binding.input_digest:
+    def register_http(self, binding, payload, *, input_digest=None):
+        actual_digest = digest(payload) if input_digest is None else input_digest
+        if actual_digest != binding.input_digest:
             raise ValueError("HTTP input differs from routed request")
         entry = self.entry(binding, create=True)
         if entry.cancelled:
@@ -267,7 +300,18 @@ class Service:
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if requirements is None:
-                entry.prefix = self.adapter.prefix_spec(entry.continuation.tokens, self.cache)
+                tokens = entry.continuation.tokens
+                if len(tokens) >= 4096:
+                    entry.prefix = await asyncio.to_thread(self.adapter.prefix_spec, tokens, self.cache)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled during prefix hashing")
+                    if not self.is_ready():
+                        raise NodeUnavailable("PD node is unavailable")
+                    partitions = self._decode_partitions(excluded)
+                    if not partitions:
+                        break
+                else:
+                    entry.prefix = self.adapter.prefix_spec(tokens, self.cache)
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
             score = (getattr(self.adapter, "decode_score", None)
                      if getattr(self.config, "decode_prefix_balance", False) else None)
@@ -349,6 +393,25 @@ class Service:
                 return await self._connect(node)
         return await self._connect(node)
 
+    async def _install_peer_registry(self, peer, registry):
+        lock = self._install_locks.setdefault(peer.node_id, asyncio.Lock())
+        async with lock:
+            previous = self._installed_peers.get(peer.node_id)
+            if previous is not None and previous != peer.key:
+                self._retired_peers.add(previous)
+            for old in tuple(self._retired_peers):
+                try:
+                    await self.worker("detach", old)
+                except TransferError as exc:
+                    if not exc.uncertain and "active writes" in str(exc):
+                        continue
+                    raise
+                self._retired_peers.discard(old)
+                if self._installed_peers.get(old[0]) == old:
+                    self._installed_peers.pop(old[0], None)
+            await self.worker("install", registry)
+            self._installed_peers[peer.node_id] = peer.key
+
     async def _connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
@@ -373,7 +436,7 @@ class Service:
             if self.fabric:
                 await self.fabric.install(peer, hello["registry"], reader, writer)
             else:
-                await self.worker("install", hello["registry"])
+                await self._install_peer_registry(peer, hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
@@ -408,7 +471,10 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
-                await self.worker("install", hello["registry"])
+                if self.fabric:
+                    await self.worker("install", hello["registry"])
+                else:
+                    await self._install_peer_registry(peer, hello["registry"])
             if self.fabric:
                 if not await self.fabric.lend(peer, reader, writer, hello):
                     return
@@ -443,10 +509,19 @@ class Service:
             logger.exception("PD control connection failed")
         finally:
             await asyncio.gather(*tasks, return_exceptions=True)
-            # A connection close cannot prove that a remote native write stopped.
+            # A connection close cannot prove that a remote native write stopped,
+            # but a request that never authorized a write cannot have one in flight.
             for entry in tuple(self.requests.values()):
                 if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
-                    self.fail(entry, TransferError("peer control lost", uncertain=True))
+                    reservation = self.cache.group_cache_reservation(entry.binding.request)
+                    write_authorized = (
+                        (reservation is not None and reservation.write_authorized)
+                        or entry.pending is not None
+                        or entry.transfer_permit is not None
+                    )
+                    self.fail(entry, TransferError("peer control lost", uncertain=write_authorized))
+                    if not write_authorized and not entry.http.is_set():
+                        await self.abort(entry, stopped=True)
             writer.close()
             try:
                 with suppress(OSError):
@@ -485,7 +560,18 @@ class Service:
                 await asyncio.gather(http, stopped, return_exceptions=True)
             if entry.cancelled:
                 raise RequestCancelled("request cancelled before resource reservation")
-            continuation = decode(payload["continuation"], Continuation)
+            raw_continuation = payload["continuation"]
+            raw_tokens = raw_continuation.get("tokens") if isinstance(raw_continuation, dict) else None
+            if isinstance(raw_tokens, (list, tuple)) and len(raw_tokens) >= 4096:
+                def _decode_and_digest_continuation():
+                    cont = decode(raw_continuation, Continuation)
+                    return cont, digest(cont)
+                continuation, normalized_digest = await asyncio.to_thread(_decode_and_digest_continuation)
+                if entry.cancelled:
+                    raise RequestCancelled("request cancelled before resource reservation")
+            else:
+                continuation = decode(raw_continuation, Continuation)
+                normalized_digest = digest(continuation)
             config = GenerateConfig(**continuation.config)
             self.adapter.validate(config)
             if not continuation.tokens or config.max_new_tokens <= 0:
@@ -495,7 +581,7 @@ class Service:
             entry.continuation = continuation
             try:
                 reservation = await self._reserve_decode(entry, len(continuation.tokens), config.max_new_tokens)
-                entry.normalized_digest = digest(continuation)
+                entry.normalized_digest = normalized_digest
                 entry.prepared.set()
                 self.observe("reservation", entry, state=reservation.state.value,
                              partition=reservation.partition, d_hit=reservation.prefix_hit_tokens)
@@ -509,17 +595,42 @@ class Service:
                 raise NodeUnavailable("PD node is unavailable")
             if entry.cancelled:
                 raise RequestCancelled("cancelled request cannot authorize new writes")
-            plan = decode(payload["plan"], Plan)
+            if entry.validating or entry.pending is not None:
+                raise ValueError("invalid chunk sequence or final boundary")
+            raw_plan = payload["plan"]
             p_hit = payload["p_hit"]
-            if (type(p_hit) is not int or not 0 <= p_hit <= plan.end
-                    or p_hit % entry.prefix.alignment or (entry.chunk and p_hit != entry.p_hit)):
-                raise ValueError("invalid source Prefix boundary")
-            with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
-                      request=request, chunk=plan.chunk) as timing:
-                with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
-                    self.validate_plan(entry, plan, geometry, p_hit, peer.topology)
-                with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
-                    plan_digest = digest(plan)
+            expected_chunk = entry.chunk
+            expected_end = entry.end
+            expected_reservation = entry.reservation
+            peer_topology = peer.topology
+
+            def _validate_and_digest():
+                with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
+                          request=request, chunk=expected_chunk) as timing:
+                    plan_obj = decode(raw_plan, Plan)
+                    if (type(p_hit) is not int or not 0 <= p_hit <= plan_obj.end
+                            or p_hit % entry.prefix.alignment or (expected_chunk and p_hit != entry.p_hit)):
+                        raise ValueError("invalid source Prefix boundary")
+                    with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
+                        self.validate_plan(entry, plan_obj, geometry, p_hit, peer_topology)
+                    with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
+                        plan_dig = digest(plan_obj)
+                return plan_obj, plan_dig, timing, check_timing, digest_timing
+
+            entry.validating = True
+            try:
+                plan, plan_digest, timing, check_timing, digest_timing = await asyncio.to_thread(
+                    _validate_and_digest,
+                )
+            finally:
+                entry.validating = False
+            if entry.cancelled:
+                raise RequestCancelled("cancelled request cannot authorize new writes")
+            if not self.is_ready():
+                raise NodeUnavailable("PD node is unavailable")
+            if (entry.pending is not None or entry.chunk != expected_chunk
+                    or entry.end != expected_end or entry.reservation is not expected_reservation):
+                raise ValueError("invalid chunk sequence or final boundary")
             if plan.copies:
                 key = "in:" + plan_digest
                 decision = await self.worker("reserve_write", dict(key=key))
@@ -555,9 +666,26 @@ class Service:
                 await self.release_transfer_permit(entry)
                 if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
                     try:
-                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
-                            request=request, tokens=entry.continuation.tokens, first_token=plan.first_token,
-                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        tail_limit = getattr(self.adapter, "commit_state_tail_tokens", None)
+                        prompt_tokens = entry.continuation.tokens
+                        if tail_limit is not None and len(prompt_tokens) > tail_limit:
+                            commit_payload = dict(
+                                request=request,
+                                prompt_len=len(prompt_tokens),
+                                tokens=prompt_tokens[-tail_limit:],
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        else:
+                            commit_payload = dict(
+                                request=request,
+                                tokens=prompt_tokens,
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", commit_payload))
                         await asyncio.shield(entry.state_task)
                     except Exception as exc:
                         self.fail(entry, exc)
@@ -672,7 +800,8 @@ class Service:
                                 table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
                             spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
                             writable = entry.reservation.writable_block_ids_by_group[component.group]
-                            if spans and not {block for block, _ in spans}.issubset(writable):
+                            writable_set = writable if isinstance(writable, (set, frozenset)) else frozenset(writable)
+                            if spans and any(block not in writable_set for block, _ in spans):
                                 raise ValueError("write aliases shared Prefix or another write")
                         else:
                             spans = [(entry.state_slots[component.group], g.rows)]
@@ -680,10 +809,35 @@ class Service:
                         local_ranges[key] = merge_ranges(
                             (block * g.rows, block * g.rows + (rows if partial else g.rows))
                             for block, rows in spans)
-                    required[component.name] = merge_ranges(
-                        ((layer * g.blocks * g.rows + start) * g.row_bytes,
-                         (layer * g.blocks * g.rows + end) * g.row_bytes)
-                        for layer in range(len(g.layers)) for start, end in local_ranges[key])
+                    lr = local_ranges[key]
+                    num_layers = len(g.layers)
+                    if not lr or num_layers == 0:
+                        required[component.name] = ()
+                    else:
+                        row_bytes = g.row_bytes
+                        layer_bytes = g.blocks * g.rows * row_bytes
+                        byte_ranges = [(s * row_bytes, e * row_bytes) for s, e in lr]
+                        if byte_ranges[0][0] == 0 and byte_ranges[-1][1] == layer_bytes:
+                            if len(byte_ranges) == 1:
+                                required[component.name] = ((0, num_layers * layer_bytes),)
+                            else:
+                                expanded = []
+                                for layer in range(num_layers):
+                                    base = layer * layer_bytes
+                                    for s, e in byte_ranges:
+                                        start_b, end_b = base + s, base + e
+                                        if expanded and start_b == expanded[-1][1]:
+                                            expanded[-1] = (expanded[-1][0], end_b)
+                                        else:
+                                            expanded.append((start_b, end_b))
+                                required[component.name] = tuple(expanded)
+                        else:
+                            required[component.name] = tuple(
+                                (base + s, base + e)
+                                for layer in range(num_layers)
+                                for base in (layer * layer_bytes,)
+                                for s, e in byte_ranges
+                            )
                 actual = occupied.get((rank, component.name), ())
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
@@ -831,22 +985,34 @@ class Service:
                         raise RequestCancelled("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
-                    with span(logger, "pd.plan.build", log=False, thread_cpu=True,
-                              request=request, chunk=chunk.chunk) as plan_timing:
-                        with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
-                            plan = plan_chunk(entry.binding, chunk, placement, self.node.contract,
-                                              self.cache.group_specs, self.geometry, peer_geometry, p_hit,
-                                              self.adapter.mapping(self.node.topology, peer.topology,
-                                                                   chunk.partition, placement.partition),
-                                              entry.normalized_digest,
-                                              self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages,
-                                              native=self.native)
-                        with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
-                            plan_digest = digest(plan)
-                    plan_timing.update(construct_ms=construct_timing["duration_ms"],
-                        construct_thread_cpu_ms=construct_timing["thread_cpu_ms"],
-                        digest_ms=digest_timing["duration_ms"], digest_thread_cpu_ms=digest_timing["thread_cpu_ms"])
+                    mapping = self.adapter.mapping(self.node.topology, peer.topology,
+                                                   chunk.partition, placement.partition)
+                    state_ranges = (self.adapter.state_ranges(self.cache.group_specs, chunk.end)
+                                    if chunk.final else {})
+
+                    def _build_and_digest():
+                        with span(logger, "pd.plan.build", log=False, thread_cpu=True,
+                                  request=request, chunk=chunk.chunk) as p_timing:
+                            with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as c_timing:
+                                plan_obj = plan_chunk(
+                                    entry.binding, chunk, placement, self.node.contract,
+                                    self.cache.group_specs, self.geometry, peer_geometry, p_hit,
+                                    mapping, entry.normalized_digest, state_ranges,
+                                    partial_pages=self.adapter.partial_pages, native=self.native,
+                                )
+                            with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as d_timing:
+                                plan_dig = digest(plan_obj)
+                        p_timing.update(
+                            construct_ms=c_timing["duration_ms"],
+                            construct_thread_cpu_ms=c_timing["thread_cpu_ms"],
+                            digest_ms=d_timing["duration_ms"],
+                            digest_thread_cpu_ms=d_timing["thread_cpu_ms"],
+                        )
+                        return plan_obj, plan_dig, p_timing
+
+                    plan, plan_digest, plan_timing = await asyncio.to_thread(_build_and_digest)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled")
                     entry.pending = plan
                     entry.pending_digest = plan_digest
                     submitted = False

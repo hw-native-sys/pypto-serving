@@ -17,6 +17,7 @@ from typing import Mapping
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, SamplingParams
 
+from .topology import MAX_SUPPORTED_REQUESTS_PER_DP
 from .weight_loader import LayerPlan
 
 
@@ -37,8 +38,10 @@ def build_cache_groups(layers: tuple[LayerPlan, ...], max_seq_len: int, *,
         raise ValueError("V4.1 cache groups require a positive context length")
     if type(dp_size) is not int or dp_size <= 0:
         raise ValueError("V4.1 cache groups require a positive DP size")
-    if type(request_slots) is not int or not 1 <= request_slots <= 16:
-        raise ValueError("V4.1 requires 1 to 16 request slots per DP partition")
+    if type(request_slots) is not int or not 1 <= request_slots <= MAX_SUPPORTED_REQUESTS_PER_DP:
+        raise ValueError(
+            f"V4.1 requires 1 to {MAX_SUPPORTED_REQUESTS_PER_DP} request slots per DP partition"
+        )
     producers = {
         "window": tuple(range(40)),
         "c2a": tuple(layer.layer_id for layer in layers
@@ -94,7 +97,7 @@ def validate_cache_groups(
                 or group.sliding_window != (128 if family == "window" else None)
                 or group.prefix_cacheable != (family != "window") or group.is_eagle_group
                 or type(group.max_requests_per_partition) is not int
-                or not 1 <= group.max_requests_per_partition <= 16
+                or not 1 <= group.max_requests_per_partition <= MAX_SUPPORTED_REQUESTS_PER_DP
                 or group.max_requests_per_partition != groups[0].max_requests_per_partition):
             raise ValueError(f"V4.1 {family} cache page layout disagrees with the lib ABI")
         required = (max_seq_len + block_size - 1) // block_size
@@ -290,7 +293,7 @@ class RequestLedger:
 
     def reserve_import(self, request, partition, prompt_length) -> RequestProgress | None:
         """Reserve a compressor slot or return None for a full partition without taking a lease."""
-        if self.poisoned or self.pending is not None:
+        if self.poisoned:
             raise RuntimeError("cannot reserve state on an unavailable V4.1 ledger")
         if (not isinstance(request, str) or not request or request in self.owners
                 or type(partition) is not int or not 0 <= partition < len(self.free)
@@ -307,9 +310,10 @@ class RequestLedger:
     def commit_import(self, request, tokens, pages, prefix_hit):
         """Adopt confirmed pages and state without local Prefill or a slot reset."""
         owner = self.owners[request]
-        if self.poisoned or self.pending is not None:
+        if self.poisoned:
             raise RuntimeError("cannot commit state on an unavailable V4.1 ledger")
-        if (not owner.awaiting_import or len(tokens) != owner.prompt_length
+        token_count = tokens if type(tokens) is int else len(tokens)
+        if (not owner.awaiting_import or token_count != owner.prompt_length
                 or type(prefix_hit) is not int or not 0 <= prefix_hit <= owner.prompt_length or prefix_hit % 128
                 or not self.sliding_groups <= pages.keys()
                 or any(not ids or any(type(page) is not int or page < 0 for page in ids)
@@ -497,11 +501,35 @@ class RequestLedger:
         reassign a retired page within the same batch. Validate sliding-window
         ownership against the new tables for scheduled requests.
         """
-        scheduled = {request.request_id for request in slices}
+        owners = self.owners
+        # O(batch) fast path: when every scheduled request reuses its exact
+        # committed page table object (and any in-flight step for those requests
+        # also kept that exact table), every sliding and non-sliding page is
+        # already validated and exclusively owned in the committed index.
+        all_committed_unchanged = True
+        for request in slices:
+            owner = owners.get(request.request_id)
+            if owner is None or request.pages is not owner.pages:
+                all_committed_unchanged = False
+                break
+        if all_committed_unchanged:
+            scheduled = {request.request_id for request in slices}
+            in_flight_ok = True
+            for step in self._in_flight:
+                for in_flight_req in step.requests:
+                    req_id = in_flight_req.request_id
+                    if req_id in scheduled and in_flight_req.pages is not owners[req_id].pages:
+                        in_flight_ok = False
+                        break
+                if not in_flight_ok:
+                    break
+            if in_flight_ok:
+                return
+        else:
+            scheduled = {request.request_id for request in slices}
         sliding_groups = self.sliding_groups
         non_sliding_index = self._non_sliding_index
         sliding_index = self._sliding_index
-        owners = self.owners
 
         # Build compact maps from in-flight steps (at most max_in_flight - 1, typically 0 or 1).
         in_flight_latest: dict[str, Mapping[str, tuple[int, ...]]] = {}
@@ -529,6 +557,8 @@ class RequestLedger:
                                 holders.add(req_id)
                     else:
                         committed = owner_pages.get(group, ()) if owner_pages is not None else ()
+                        if pages is committed:
+                            continue
                         committed_len = len(committed)
                         start_idx = committed_len if (committed_len and pages[:committed_len] == committed) else 0
                         for idx in range(start_idx, len(pages)):
@@ -560,7 +590,8 @@ class RequestLedger:
             imm_bound = max(request.shared_prefix_tokens, request.start) // 128
             for group, pages in request.pages.items():
                 if group in sliding_groups:
-                    if len(pages) > 1 and len(set(pages)) != len(pages):
+                    prev_sliding = () if latest_pages is None else latest_pages.get(group, ())
+                    if pages is not prev_sliding and len(pages) > 1 and len(set(pages)) != len(pages):
                         raise ValueError("request must not alias its own cache pages")
                     for page in pages:
                         addr = (part, group, page)
@@ -580,6 +611,8 @@ class RequestLedger:
                         batch_sliding[addr] = req_id
                 else:
                     previous = () if latest_pages is None else latest_pages.get(group, ())
+                    if pages is previous:
+                        continue
                     prev_len = len(previous)
                     # Unchanged prefix pages [0:prev_len] were already validated for
                     # self-uniqueness and ownership when first admitted; only check
@@ -616,7 +649,8 @@ class RequestLedger:
                         batch_non_sliding.setdefault(addr, []).append((req_id, immutable, idx))
 
     def begin_prefill(
-        self, requests, *, prefix_cache_hits=None, sampling_params=None, max_in_flight: int = 1,
+        self, requests, *, prefix_cache_hits=None, sampling_params=None,
+        max_in_flight: int = 1, allow_new_in_flight: bool = False,
     ):
         """Validate the complete batch before taking ownership of any new slot.
 
@@ -660,7 +694,7 @@ class RequestLedger:
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
             if owner is None:
-                if self._in_flight:
+                if self._in_flight and not allow_new_in_flight:
                     raise RuntimeError("cannot admit a new prefill request while another prefill is in flight")
                 if start != prefill_replay_start(shared):
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
@@ -679,9 +713,17 @@ class RequestLedger:
                 raise ValueError("request partition, committed position or prompt length changed")
             if expected_start == owner.prompt_length:
                 raise ValueError("prefill already completed")
-            immutable_pages = MappingProxyType({
-                name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
-            })
+            owner_pages = owner.pages
+            if pages is owner_pages or (
+                isinstance(owner_pages, MappingProxyType)
+                and len(pages) == len(owner_pages)
+                and all(pages.get(name) is owner_pages[name] for name in owner_pages)
+            ):
+                immutable_pages = owner_pages
+            else:
+                immutable_pages = MappingProxyType({
+                    name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
+                })
             slices.append(RequestSlice(key, partition, owner.slot, start, tuple(tokens),
                                        prompt_length, immutable_pages, shared, read_pages))
         self._validate_page_ownership(slices)
@@ -724,9 +766,17 @@ class RequestLedger:
                     raise ValueError("decode exceeds sequence capacity")
             elif start + len(tokens) > self.max_seq_len:
                 raise ValueError("decode exceeds sequence capacity")
-            immutable_pages = MappingProxyType({
-                name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
-            })
+            owner_pages = owner.pages
+            if pages is owner_pages or (
+                isinstance(owner_pages, MappingProxyType)
+                and len(pages) == len(owner_pages)
+                and all(pages.get(name) is owner_pages[name] for name in owner_pages)
+            ):
+                immutable_pages = owner_pages
+            else:
+                immutable_pages = MappingProxyType({
+                    name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
+                })
             slices.append(RequestSlice(key, partition, owner.slot, start, tokens, owner.prompt_length,
                                        immutable_pages, owner.shared_prefix_tokens))
         self._validate_page_ownership(slices)
@@ -771,7 +821,7 @@ class RequestLedger:
         self._pop_in_flight_step(step)
         self.epoch += 1
 
-    def release(self, request_ids, reset):
+    def release(self, request_ids, reset, *, insert_front: bool = False):
         """reset is synchronous; failed reset retains ownership and poisons reuse."""
         in_flight_ids = self._in_flight_request_ids()
         ordered_ids = tuple(dict.fromkeys(request_ids))
@@ -789,7 +839,10 @@ class RequestLedger:
             self._index_remove_owner(key, owner)
             self._generations[owner.partition][owner.slot] = owner.generation + 1
             del self.owners[key]
-            self.free[owner.partition].append(owner.slot)
+            if insert_front:
+                self.free[owner.partition].insert(0, owner.slot)
+            else:
+                self.free[owner.partition].append(owner.slot)
 
     def detach_for_deferred_reset(self, request_ids):
         """Detach finished requests from ownership/page indices while quarantining their slots.
