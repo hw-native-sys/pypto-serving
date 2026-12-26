@@ -36,6 +36,7 @@ def precompile_v41_a3_programs(
     dspark: bool = False,
     capture_prefill_tail: bool = False,
     engram_storage: str = "host",
+    fused_moe: bool | None = None,
     lib_root: str | Path | None = None,
     pypto_build_dir: str | None = None,
 ) -> dict[str, object]:
@@ -50,7 +51,7 @@ def precompile_v41_a3_programs(
     include_fused_dspark = bool(include_drafter and tp_size in (1, 2) and engram_storage == "device")
     if include_fused_dspark:
         effective_decode_cap = select_fused_dspark_capacity(
-            request_slots, tp_size=tp_size, phases=phases
+            request_slots, tp_size=tp_size, phases=phases, fused_moe=fused_moe
         )
     else:
         effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
@@ -67,6 +68,7 @@ def precompile_v41_a3_programs(
         include_dspark_drafter=include_drafter,
         include_fused_dspark=include_fused_dspark,
         engram_storage=engram_storage,
+        fused_moe=fused_moe,
         lib_root=lib_root,
     )
     run_config = build_a3_run_config(
@@ -109,6 +111,12 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Compile DSpark context stage for PD Prefill tail capture",
     )
+    parser.add_argument(
+        "--fused-moe",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable FusedDeepMoE for decode-only precompilation (default: PYPTO_V41_A3_FUSED_MOE).",
+    )
     parser.add_argument("--lib-root", type=Path, default=None)
     parser.add_argument("--build-dir", type=str, default=None)
     args = parser.parse_args(argv)
@@ -126,6 +134,7 @@ def main(argv: list[str] | None = None) -> None:
         dspark=args.dspark,
         capture_prefill_tail=args.capture_prefill_tail,
         engram_storage=args.engram_storage,
+        fused_moe=args.fused_moe,
         lib_root=args.lib_root,
         pypto_build_dir=args.build_dir,
     )
