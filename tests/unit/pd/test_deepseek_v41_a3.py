@@ -493,3 +493,128 @@ def test_a3_dspark_12_component_pd_contract_and_draft_kv_handoff():
     assert draft_copies[0].length == DSPARK_DRAFT_KV_ROWS * 1024
     assert draft_copies[0].source_offset == 3 * DSPARK_DRAFT_KV_ROWS * 1024
     assert draft_copies[0].destination_offset == 7 * DSPARK_DRAFT_KV_ROWS * 1024
+
+
+def test_asymmetric_pd_mapping_tp4_prefill_to_tp2_decode_and_dspark_handoff():
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import DSPARK_COMPONENTS, DSPARK_DRAFT_KV_ROWS
+
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    p_topo = Topology.for_tp(16, 4)
+    d_topo = Topology.for_tp(16, 2)
+    for p_part in range(4):
+        for d_part in range(8):
+            mapping = adapter.mapping(p_topo, d_topo, p_part, d_part)
+            d0, d1 = d_part * 2, d_part * 2 + 1
+            assert mapping == (
+                (p_part * 4 + (d0 % 4), d0),
+                (p_part * 4 + (d1 % 4), d1),
+            )
+            adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
+
+    groups = (
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
+        KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
+    )
+    rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8, "draft_kv": DSPARK_DRAFT_KV_ROWS}
+    dtypes = {
+        c.name: ("torch.bfloat16" if c.group == "draft_kv" else "torch.uint8")
+        for c in DSPARK_COMPONENTS
+    }
+    row_bytes = {c.name: (1024 if c.group == "draft_kv" else 4) for c in DSPARK_COMPONENTS}
+    p_geom = tuple(
+        Geometry(c.name, (0,), 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    d_geom = tuple(
+        Geometry(c.name, (0,), 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    p_contract = adapter.contract("1017", p_geom)
+    d_contract = adapter.contract("1017", d_geom)
+    assert p_contract == d_contract
+
+    p_node = Node("p", "prefill", "p", p_contract, "prefill", p_topo)
+    d_node = Node("d", "decode", "d", d_contract, "decode", d_topo)
+    binding = Binding.create(p_node, d_node, {})
+    rid = binding.request
+    dst = {"window": (1, 2), "c2a": (1,), "c1a": (1, 2)}
+    src = {"window": (3, 4), "c2a": (3,), "c1a": (3, 4)}
+    placement = Placement(rid, 0, 5, dst, {"state": 6, "draft_kv": 6})
+    continuation = Continuation(tuple(range(200)), {}, None, None)
+    entry = Request(
+        binding,
+        continuation=continuation,
+        normalized_digest=digest(continuation),
+        state_slots=placement.state_slots,
+        reservation=SimpleNamespace(
+            partition=5,
+            block_ids_by_group=dst,
+            writable_block_ids_by_group=dst,
+            prefix_hit_tokens=0,
+        ),
+    )
+    service = object.__new__(Service)
+    service.node, service.geometry, service.adapter = d_node, d_geom, adapter
+    service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
+    mapping = adapter.mapping(p_topo, d_topo, 2, 5)
+    chunk = Chunk(rid, 0, 0, 200, True, 42, src, 2, {"state": 3, "draft_kv": 3})
+    plan = plan_chunk(
+        binding,
+        chunk,
+        placement,
+        p_contract,
+        groups,
+        p_geom,
+        d_geom,
+        0,
+        mapping,
+        entry.normalized_digest,
+        {},
+        partial_pages=True,
+    )
+    service.validate_plan(entry, plan, d_geom, 0, p_topo)
+    # Both TP peers in DP partition 5 (ranks 10 and 11) must receive draft_kv and state copies.
+    draft_copies = sorted(
+        (c for c in plan.copies if c.component == "draft_kv"),
+        key=lambda c: c.destination_rank,
+    )
+    assert [c.destination_rank for c in draft_copies] == [10, 11]
+    assert [c.source_rank for c in draft_copies] == [10, 11]
+    for copy in draft_copies:
+        assert copy.length == DSPARK_DRAFT_KV_ROWS * 1024
+        assert copy.source_offset == 3 * DSPARK_DRAFT_KV_ROWS * 1024
+        assert copy.destination_offset == 6 * DSPARK_DRAFT_KV_ROWS * 1024
+
+
+def test_a3_decode_score_supports_tp2_dp8_and_tp1_dp16():
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+
+    def _cache(partitions: int):
+        return SimpleNamespace(
+            group_partition_count=partitions,
+            enable_prefix_cache=True,
+            enable_dplb=False,
+            _next_group_partition=0,
+            _group_request_partitions={},
+            reservations=SimpleNamespace(_group_reservations={}),
+            iter_group_load=lambda: (),
+        )
+
+    def _cfg(max_reqs: int):
+        return SimpleNamespace(
+            max_num_running_reqs=max_reqs,
+            runtime_config=SimpleNamespace(num_speculative_tokens=5),
+        )
+
+    # TP=1 / DP=16 with C64
+    assert adapter.decode_score(_cache(16), {}, _cfg(64)) is not None
+    # TP=2 / DP=8 with C64, C96, C128
+    for max_reqs in (64, 96, 128):
+        scorer = adapter.decode_score(_cache(8), {}, _cfg(max_reqs))
+        assert scorer is not None
+        assert len(scorer.loads) == 8
+    # Unsupported DP partition count or concurrency returns None.
+    assert adapter.decode_score(_cache(4), {}, _cfg(64)) is None
+    assert adapter.decode_score(_cache(16), {}, _cfg(128)) is None
+

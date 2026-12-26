@@ -29,6 +29,28 @@ DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
 
 
+def select_fused_dspark_capacity(
+    request_slots: int,
+    *,
+    tp_size: int = 1,
+    phases: tuple[str, ...] = ("decode",),
+    fused_moe: bool | None = None,
+) -> int:
+    """Select fused DSpark decode capacity (16, 32, or 80) respecting FusedDeepMoE's 64-row limit."""
+    if request_slots <= 2:
+        return 16
+    if fused_moe is None:
+        fused_moe = phases == ("decode",) and os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0") == "1"
+    if request_slots <= 4 or (tp_size == 1 and fused_moe):
+        return 32
+    return 80
+
+
+def fused_dspark_max_reqs(decode_capacity: int) -> int:
+    """Return per-DP request capacity matching decode_metadata.DSPARK_MAX_REQS."""
+    return 2 if decode_capacity <= 16 else (4 if decode_capacity <= 32 else 12)
+
+
 def resolve_w8a8_dir(explicit_lib_root: str | Path | None = None) -> Path:
     """Locate pypto-lib/models/deepseek_v4_1_flash_w8a8 without external forks."""
     if explicit_lib_root is not None:
@@ -182,8 +204,9 @@ def compile_a3_programs(
         )
     if include_fused_dspark and "decode_fwd_dspark" in modules:
         cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
         compiled["decode_dspark"] = compiler.compile(
-            f"v41_a3_decode_fwd_dspark_cap{cap}", modules["decode_fwd_dspark"].l3_decode_fwd_dspark
+            f"v41_a3_decode_fwd_dspark{tp_tag}_cap{cap}", modules["decode_fwd_dspark"].l3_decode_fwd_dspark
         )
     if include_dspark_context or include_dspark_drafter:
         from .dspark import build_l3_context_tp

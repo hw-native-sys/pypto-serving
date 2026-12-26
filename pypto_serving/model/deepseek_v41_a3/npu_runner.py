@@ -43,7 +43,13 @@ from .dspark import (
     accept_verified_tokens,
 )
 from .engram import EngramWindowSources, HostEngram
-from .lib_loader import build_a3_run_config, compile_a3_programs, load_w8a8_modules
+from .lib_loader import (
+    build_a3_run_config,
+    compile_a3_programs,
+    fused_dspark_max_reqs,
+    load_w8a8_modules,
+    select_fused_dspark_capacity,
+)
 from .timing import A3StepTimingTracker
 from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
 
@@ -610,15 +616,17 @@ class A3ModelRunner:
             ("prefill", "decode") if execution_role == "mixed" else (execution_role,)
         )
         self.fused_dspark = bool(
-            self.speculative and "decode" in self.phases and tp_size == 1 and self.device_engram_forward
+            self.speculative and "decode" in self.phases and tp_size in (1, 2) and self.device_engram_forward
         )
         if self.fused_dspark:
-            self.decode_capacity = 16 if self.request_slots <= 2 else 32
+            self.decode_capacity = select_fused_dspark_capacity(
+                self.request_slots, tp_size=tp_size, phases=self.phases
+            )
         elif self.speculative:
             self.decode_capacity = 80
         else:
             self.decode_capacity = _select_decode_capacity(self.request_slots)
-        self.fused_dspark_max_reqs = 2 if self.decode_capacity <= 16 else 4
+        self.fused_dspark_max_reqs = fused_dspark_max_reqs(self.decode_capacity)
         self.prefill_capacity = PREFILL_CAPACITY
         self._prefill_tap_rows = self.request_slots * DSPARK_CONTEXT_ROWS if self.has_draft_cache else 1
         self._decode_tap_slots = min(self.request_slots, MAX_LOGIT_ROWS)
@@ -1507,7 +1515,7 @@ class A3ModelRunner:
         """Seed one request's persistent device state_tokens and state_meta header (128 bytes)."""
         if not getattr(self, "fused_dspark", False) or not getattr(self, "_state_tokens_shards", None):
             return
-        rank = state.dp * self.tp_size
+        owner = state.dp * self.tp_size
         tok_row = torch.zeros((8,), dtype=torch.int64)
         tok_row[0] = int(anchor_token)
         meta_row = torch.zeros((16,), dtype=torch.int32)
@@ -1520,20 +1528,21 @@ class A3ModelRunner:
         for idx in range(3):
             meta_row[6 + idx] = int(engram_tail[idx]) if idx < len(engram_tail) else -1
         with self.device_control():
-            self.worker.copy_to(
-                self._state_tokens_shards[rank].data_ptr,
-                tok_row.data_ptr(),
-                tok_row.nbytes,
-                worker_id=rank,
-                dst_offset=state.state_slot * tok_row.nbytes,
-            )
-            self.worker.copy_to(
-                self._state_meta_shards[rank].data_ptr,
-                meta_row.data_ptr(),
-                meta_row.nbytes,
-                worker_id=rank,
-                dst_offset=state.state_slot * meta_row.nbytes,
-            )
+            for rank in range(owner, owner + self.tp_size):
+                self.worker.copy_to(
+                    self._state_tokens_shards[rank].data_ptr,
+                    tok_row.data_ptr(),
+                    tok_row.nbytes,
+                    worker_id=rank,
+                    dst_offset=state.state_slot * tok_row.nbytes,
+                )
+                self.worker.copy_to(
+                    self._state_meta_shards[rank].data_ptr,
+                    meta_row.data_ptr(),
+                    meta_row.nbytes,
+                    worker_id=rank,
+                    dst_offset=state.state_slot * meta_row.nbytes,
+                )
         state.mark_seeded(anchor_token, engram_tail)
 
     def record_pending_partial_reset(
@@ -1584,14 +1593,15 @@ class A3ModelRunner:
         if getattr(self, "has_draft_cache", False):
             self.cache_pools.reset_draft_slot(dp, slot, tp_size=self.tp_size)
         if getattr(self, "fused_dspark", False) and getattr(self, "_state_meta_shards", None):
-            rank = dp * self.tp_size
-            self.worker.copy_to(
-                self._state_meta_shards[rank].data_ptr,
-                zero_meta.data_ptr(),
-                zero_meta.nbytes,
-                worker_id=rank,
-                dst_offset=slot * zero_meta.nbytes,
-            )
+            owner = dp * self.tp_size
+            for rank in range(owner, owner + self.tp_size):
+                self.worker.copy_to(
+                    self._state_meta_shards[rank].data_ptr,
+                    zero_meta.data_ptr(),
+                    zero_meta.nbytes,
+                    worker_id=rank,
+                    dst_offset=slot * zero_meta.nbytes,
+                )
 
     def _flush_quarantined_slots(
         self, *, drain_if_needed: bool = False, raise_on_error: bool = True
@@ -2416,56 +2426,64 @@ class A3ModelRunner:
         row_map: list[tuple[int, str, int, int, bool]] = []
         max_reqs = self.fused_dspark_max_reqs
         for dp in range(self.dp_size):
+            owner = dp * self.tp_size
+            peers = slice(owner, owner + self.tp_size)
             group = dp_groups[dp]
             if not group:
-                bufs["slot_ids"][dp].fill_(-1)
-                bufs["generations"][dp].zero_()
-                bufs["can_speculate"][dp].zero_()
-                bufs["window_ring_lens"][dp].zero_()
-                bufs["propose_num_tokens"][dp] = 0
-                bufs["moe_num_tokens"][dp] = 0
-                bufs["attention_num_tokens"][dp] = 0
+                bufs["slot_ids"][peers].fill_(-1)
+                bufs["generations"][peers].zero_()
+                bufs["can_speculate"][peers].zero_()
+                bufs["window_ring_lens"][peers].zero_()
+                bufs["propose_num_tokens"][peers] = 0
+                bufs["moe_num_tokens"][peers] = 0
+                bufs["attention_num_tokens"][peers] = 0
                 continue
 
-            bufs["slot_ids"][dp].fill_(-1)
-            bufs["generations"][dp].zero_()
-            bufs["can_speculate"][dp].zero_()
-            bufs["window_ring_lens"][dp].zero_()
-            bufs["window_table"][dp].fill_(-1)
-            bufs["c2a_index_block_table"][dp].fill_(-1)
-            bufs["c1a_index_block_table"][dp].fill_(-1)
+            bufs["slot_ids"][peers].fill_(-1)
+            bufs["generations"][peers].zero_()
+            bufs["can_speculate"][peers].zero_()
+            bufs["window_ring_lens"][peers].zero_()
+            bufs["window_table"][peers].fill_(-1)
+            bufs["c2a_index_block_table"][peers].fill_(-1)
+            bufs["c1a_index_block_table"][peers].fill_(-1)
 
             last_spec_idx = -1
             for req_idx, (row_idx, rid, state, tables) in enumerate(group):
-                bufs["slot_ids"][dp, req_idx] = state.state_slot
-                bufs["generations"][dp, req_idx] = state.generation
+                bufs["slot_ids"][peers, req_idx] = state.state_slot
+                bufs["generations"][peers, req_idx] = state.generation
                 # Optimistically validate block coverage at upper-bound committed position
                 # (including seq_len - 1 so PD handoff requests validate before restore()).
                 est_pos = max(state.committed, state.optimistic_committed, max(0, int(seq_lens[row_idx]) - 1))
                 spec_ok = self._can_speculate(est_pos, tables)
-                bufs["can_speculate"][dp, req_idx] = 1 if spec_ok else 0
+                bufs["can_speculate"][peers, req_idx] = 1 if spec_ok else 0
                 if spec_ok:
                     last_spec_idx = req_idx
                 win_t = tables["window"]
                 c2a_t = tables["c2a"]
                 c1a_t = tables["c1a"]
-                bufs["window_ring_lens"][dp, req_idx] = len(win_t)
+                bufs["window_ring_lens"][peers, req_idx] = len(win_t)
                 if win_t:
-                    bufs["window_table"][dp, req_idx, : len(win_t)] = torch.tensor(win_t, dtype=torch.int32)
+                    bufs["window_table"][peers, req_idx, : len(win_t)] = torch.tensor(win_t, dtype=torch.int32)
                 if c2a_t:
-                    bufs["c2a_index_block_table"][dp, req_idx, : len(c2a_t)] = torch.tensor(c2a_t, dtype=torch.int32)
+                    bufs["c2a_index_block_table"][peers, req_idx, : len(c2a_t)] = torch.tensor(
+                        c2a_t, dtype=torch.int32
+                    )
                 if c1a_t:
-                    bufs["c1a_index_block_table"][dp, req_idx, : len(c1a_t)] = torch.tensor(c1a_t, dtype=torch.int32)
+                    bufs["c1a_index_block_table"][peers, req_idx, : len(c1a_t)] = torch.tensor(
+                        c1a_t, dtype=torch.int32
+                    )
                 row_map.append((row_idx, rid, dp, req_idx, spec_ok))
 
-            bufs["propose_num_tokens"][dp] = (last_spec_idx + 1) * DSPARK_SPEC_TOKENS if last_spec_idx >= 0 else 0
+            bufs["propose_num_tokens"][peers] = (
+                (last_spec_idx + 1) * DSPARK_SPEC_TOKENS if last_spec_idx >= 0 else 0
+            )
             # Verify rows use fixed stride VERIFY_ROWS (6) per request slot.
             if len(group) == 1 and last_spec_idx < 0:
                 verify_rows = 1
             else:
                 verify_rows = len(group) * DSPARK_VERIFY_ROWS
-            bufs["moe_num_tokens"][dp] = verify_rows
-            bufs["attention_num_tokens"][dp] = verify_rows
+            bufs["moe_num_tokens"][peers] = verify_rows
+            bufs["attention_num_tokens"][peers] = verify_rows
 
         return PreparedFusedDSparkSlot(
             buffer_slot=buffer_slot,
@@ -2659,7 +2677,8 @@ class A3ModelRunner:
             for dp, req_idx, state, seed_info in seeds_to_stage:
                 anchor_tok, anchor_pos, engram_tail = seed_info
                 if seed_buf is not None:
-                    row = seed_buf[dp, req_idx]
+                    owner = dp * self.tp_size
+                    row = seed_buf[owner, req_idx]
                     row[0] = 1
                     row[1] = int(anchor_tok)
                     row[2] = int(state.generation)
@@ -2688,6 +2707,8 @@ class A3ModelRunner:
                         if c1a_tail and "c1a" in tail_blocks:
                             row[12] = int(tail_blocks["c1a"])
                             row[13] = int(c1a_tail)
+                    for rank in range(owner + 1, owner + self.tp_size):
+                        seed_buf[rank, req_idx].copy_(row)
                     in_graph_seeded.append((state, int(anchor_tok), tuple(int(t) for t in engram_tail[:3])))
                 else:
                     self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
@@ -2696,15 +2717,17 @@ class A3ModelRunner:
             params_by_rid = _sampling_params_by_request(batch)
             if params_by_rid:
                 for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
-                    _stage_sampling_row(
-                        bufs,
-                        dp,
-                        req_idx,
-                        request_id=rid,
-                        params=params_by_rid.get(rid),
-                        position=0,
-                        vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
-                    )
+                    owner = dp * self.tp_size
+                    for rank in range(owner, owner + self.tp_size):
+                        _stage_sampling_row(
+                            bufs,
+                            rank,
+                            req_idx,
+                            request_id=rid,
+                            params=params_by_rid.get(rid),
+                            position=0,
+                            vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                        )
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
@@ -2993,9 +3016,10 @@ class A3ModelRunner:
             total_drafts = 0
 
             for row_idx, rid, dp, req_idx, spec_requested in pending.prepared.row_map:
-                acc_count = int(bufs["accepted_counts"][dp, req_idx].item())
-                width = int(bufs["active_widths"][dp, req_idx].item())
-                emitted = [int(bufs["accepted_ids"][dp, req_idx, i].item()) for i in range(acc_count)]
+                owner = dp * self.tp_size
+                acc_count = int(bufs["accepted_counts"][owner, req_idx].item())
+                width = int(bufs["active_widths"][owner, req_idx].item())
+                emitted = [int(bufs["accepted_ids"][owner, req_idx, i].item()) for i in range(acc_count)]
                 draft_cnt = max(0, width - 1)
                 accepted_by_row[row_idx] = emitted
                 draft_counts_by_row[row_idx] = draft_cnt

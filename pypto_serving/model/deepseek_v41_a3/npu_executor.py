@@ -240,7 +240,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             return False
         if self.num_speculative_tokens == 0:
             return True
-        return self.tp_size == 1 and self.engram_storage == "device"
+        return self.tp_size in (1, 2) and self.engram_storage == "device"
 
     @property
     def supports_async_decode_reclaim(self) -> bool:
