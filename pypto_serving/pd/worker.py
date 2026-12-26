@@ -483,7 +483,7 @@ def _set_future_exception(future, exc):
 
 
 class ProgressServer:
-    def __init__(self, channel, handle, timeout=300.0, *, max_workers=4):
+    def __init__(self, channel, handle, timeout=300.0, *, max_workers=16):
         self.channel, self.handle, self.timeout = channel, handle, timeout
         self.stop = threading.Event()
         self._send_lock = threading.Lock()
