@@ -65,39 +65,6 @@ def decode_prefix_score(cache, requests, chunk):
     return _DecodePrefixScore(_decode_loads(cache, requests), cache._next_group_partition, chunk)
 
 
-def decode_bounded_skew_score(cache, requests, *, max_skew: int = 4):
-    """Preserve Decode prefix locality while bounding active DP request skew."""
-    loads = _decode_loads(cache, requests)
-    min_assigned = min((row[2] for row in loads), default=0)
-    return _DecodeBoundedSkewScore(loads, cache._next_group_partition, min_assigned, max_skew)
-
-
-@dataclass(frozen=True)
-class _DecodeBoundedSkewScore:
-    loads: list
-    first: int
-    min_assigned: int
-    max_skew: int
-
-    def __call__(self, partition, hit, restore_bytes=0):
-        return self.with_restore(partition, hit, restore_bytes, restore_bytes)
-
-    def with_restore(self, partition, hit, restore_bytes, fresh_bytes):
-        imminent, active_tokens, assigned, tokens = self.loads[partition]
-        overflow = max(0, assigned - (self.min_assigned + self.max_skew))
-        return (
-            overflow,
-            -hit if overflow == 0 else 0,
-            assigned,
-            imminent,
-            restore_bytes,
-            fresh_bytes,
-            active_tokens,
-            tokens,
-            (partition - self.first) % len(self.loads),
-        )
-
-
 @dataclass(frozen=True)
 class _DecodePrefixScore:
     loads: list
