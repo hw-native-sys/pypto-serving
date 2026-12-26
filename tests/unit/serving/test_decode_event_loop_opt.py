@@ -263,3 +263,37 @@ def test_freeze_startup_gc_respects_threshold_and_env(monkeypatch):
     assert called == ["collect", "freeze"]
     assert set_calls == [(5_000, 10, 2_000)]
 
+
+def test_decode_soft_skew_score_preserves_long_prefixes_and_sheds_short_turns():
+    from pypto_serving.model.deepseek_v41.pd import V41Adapter
+    from pypto_serving.pd.load_balancing import decode_soft_skew_score
+
+    # Partition 0 has 10 reqs (min=4, excess=2 -> penalty=16,384 tokens).
+    # Partition 1 has 4 reqs (excess=0 -> penalty=0).
+    # Partition 2 has 7 reqs (excess=0 -> penalty=0).
+    loads = (
+        [("r0_" + str(i), 0, 1024) for i in range(10)]
+        + [("r1_" + str(i), 1, 1024) for i in range(4)]
+        + [("r2_" + str(i), 2, 1024) for i in range(7)]
+    )
+    cache = SimpleNamespace(
+        group_partition_count=3,
+        enable_prefix_cache=True,
+        enable_dplb=False,
+        _next_group_partition=0,
+        _group_request_partitions={rid: p for rid, p, _ in loads},
+        reservations=SimpleNamespace(_group_reservations={}),
+        iter_group_load=lambda: iter(loads),
+    )
+    score = V41Adapter.decode_score(cache, {}, SimpleNamespace())
+    assert score is not None
+    # Short prefix (<= 16k) on hot p0 sheds to cool p1.
+    assert score(1, 0) < score(0, 12_288)
+    # Long prefix (100k >> 16k) stays pinned on p0 instead of triggering a cold RDMA storm.
+    assert score(0, 100_000) < score(1, 0)
+    # Within balanced band (<= min+4), any prefix hit wins.
+    assert score(2, 4_096) < score(1, 0)
+    direct = decode_soft_skew_score(cache, {}, max_skew=4, penalty_tokens_per_excess=8192)
+    assert direct(0, 12_288) == score(0, 12_288)
+
+
