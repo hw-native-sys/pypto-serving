@@ -600,19 +600,13 @@ class V41TimedMockRunner:
         if cal_miss:
             self._device_queue.record_stat("decode_calendar_misses", 1)
         max_reqs = max(eff_reqs) if eff_reqs else 0
-        avg_ctx_k = (
-            max(
-                (ctx_sum_by_rank[r] / reqs_by_rank[r]) / 1000.0
-                for r in range(self.dp_size)
-                if reqs_by_rank[r] > 0
-            )
-            if any(reqs_by_rank)
-            else 0.0
-        )
+        # Use the busiest rank's total KV tokens rather than multiplying max_reqs
+        # across ranks by a separate rank's mean context length.
+        max_kv_k = (max(ctx_sum_by_rank) / 1000.0) if ctx_sum_by_rank else 0.0
         device_ms = (
             self.timing.decode_base_ms
             + self.timing.decode_per_req_ms * max_reqs
-            + self.timing.decode_kv_per_req_k_ms * max_reqs * avg_ctx_k
+            + self.timing.decode_kv_per_req_k_ms * max_kv_k
             + (0.0 if is_uniform else self.timing.decode_non_uniform_skew_ms)
             + (self.timing.decode_lm_head_tp8_ms if self.lm_head_tp > 1 else 0.0)
             + (self.timing.decode_calendar_miss_ms if cal_miss else 0.0)
@@ -1157,8 +1151,8 @@ class V41MockPDExtension:
                     Geometry(
                         DSPARK_DRAFT_WINDOW,
                         tuple(range(_DSPARK_DRAFT_LAYERS)),
-                        (self.runner.request_slots + 1) * DSPARK_DRAFT_PAGES_PER_SLOT,
-                        _DSPARK_DRAFT_WINDOW_ROWS,
+                        self.runner.request_slots + 1,
+                        _DSPARK_DRAFT_WINDOW_ROWS * DSPARK_DRAFT_PAGES_PER_SLOT,
                         _WINDOW_CACHE_BYTES,
                         str(torch.uint8),
                     ),
@@ -1206,11 +1200,12 @@ class V41MockPDExtension:
             partition = value["partition"]
             prompt_len = value["prompt_len"]
             # Drain any in-flight work before calling ledger.reserve_import, which requires no pending step.
-            runner._wait_for_in_flight_prefills()
-            runner._wait_for_in_flight_decodes()
-            with runner._decode_cond:
+            with runner._lock:
                 while runner._in_flight_prefills > 0 or runner._in_flight_decodes > 0:
-                    runner._decode_cond.wait()
+                    if runner._in_flight_prefills > 0:
+                        runner._prefill_cond.wait()
+                    else:
+                        runner._decode_cond.wait()
                 owner = runner.ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
@@ -1219,9 +1214,12 @@ class V41MockPDExtension:
             request, tokens = value["request"], value["tokens"]
             if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                 raise ValueError("imported V4.1 pages must match all cache groups")
-            runner._wait_for_in_flight_prefills()
-            runner._wait_for_in_flight_decodes()
             with runner._lock:
+                while runner._in_flight_prefills > 0 or runner._in_flight_decodes > 0:
+                    if runner._in_flight_prefills > 0:
+                        runner._prefill_cond.wait()
+                    else:
+                        runner._decode_cond.wait()
                 runner.ledger.commit_import(
                     request,
                     tokens,

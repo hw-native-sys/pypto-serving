@@ -210,6 +210,47 @@ def test_timed_mock_timing_model_reflects_bucketing_and_lm_head_tp(monkeypatch):
         ex.close()
 
 
+def test_decode_kv_term_uses_per_rank_sum_not_cross_rank_product(monkeypatch):
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    monkeypatch.setenv("PYPTO_V41_DECODE_BUCKETING", "0")
+    monkeypatch.setenv("PYPTO_V41_MOCK_DECODE_BASE_MS", "10.0")
+    monkeypatch.setenv("PYPTO_V41_MOCK_DECODE_PER_REQ_MS", "0.5")
+    monkeypatch.setenv("PYPTO_V41_MOCK_DECODE_KV_MS", "0.01")
+    monkeypatch.setenv("PYPTO_V41_MOCK_DECODE_SKEW_MS", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=8)
+    model_cfg = SimpleNamespace(model_id="m", vocab_size=1024, max_position_embeddings=524288, hidden_size=64)
+    record = SimpleNamespace(config=model_cfg, runtime=runtime)
+
+    ex = DeepSeekV41TimedMockExecutor(device_ids=(0, 1, 2, 3), lm_head_tp_size=1)
+    try:
+        ex.register_model("m", record)
+        runner = ex.runners["m"]
+
+        from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestSlice
+
+        # Rank 0 has 4 short requests (4 * 10K = 40K total KV);
+        # Rank 1 has 1 long request (200K total KV).
+        # Busiest rank by KV sum is Rank 1 (200K), NOT max_reqs(4) * max_mean(200K) = 800K.
+        step = ForwardStep(
+            "decode",
+            (
+                RequestSlice("r0", 0, 0, 10_000, (1, 0, 0, 0), 10_000, {}),
+                RequestSlice("r1", 0, 1, 10_000, (1, 0, 0, 0), 10_000, {}),
+                RequestSlice("r2", 0, 2, 10_000, (1, 0, 0, 0), 10_000, {}),
+                RequestSlice("r3", 0, 3, 10_000, (1, 0, 0, 0), 10_000, {}),
+                RequestSlice("r4", 1, 0, 200_000, (1, 0, 0, 0), 200_000, {}),
+            ),
+            1,
+        )
+        # Warm calendar key, then measure steady-state estimate
+        runner._estimate_decode_ms(step)
+        ms, _ = runner._estimate_decode_ms(step)
+        expected = 10.0 + 0.5 * 4 + 0.01 * 200.0
+        assert ms == pytest.approx(expected, abs=1e-6)
+    finally:
+        ex.close()
+
+
 def test_mock_timing_config_env_overrides(monkeypatch):
     monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.25")
     monkeypatch.setenv("PYPTO_V41_MOCK_DECODE_BASE_MS", "9.5")
@@ -514,3 +555,77 @@ def test_prefill_ep_weight_splits_max_and_mean_rank_tokens(tmp_path, monkeypatch
         assert ms_dense == pytest.approx(10.0 + 0.04 * 1000.0)
     finally:
         ex.close()
+
+
+def test_pd_extension_draft_window_geometry_matches_real_contract(monkeypatch):
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSPARK_DRAFT_PAGES_PER_SLOT,
+        DSPARK_DRAFT_WINDOW,
+    )
+    from pypto_serving.model.deepseek_v41.mock_sim import _DSPARK_DRAFT_WINDOW_ROWS
+    from pypto_serving.model.deepseek_v41.pd import STATE, V41Adapter
+    from pypto_serving.pd.worker import WorkerSettings
+
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=6)
+    model_cfg = SimpleNamespace(model_id="dsv41", vocab_size=4096, max_position_embeddings=4096, hidden_size=64)
+    dc_settings = WorkerSettings("boot-d", "127.0.0.1", "fabric_v2", 64, 4, role="decode")
+    dc_ex = DeepSeekV41TimedMockExecutor(
+        device_ids=(0, 1, 2, 3),
+        runner_extension_factory=lambda runner: V41Adapter.worker_factory(settings=dc_settings, runner=runner),
+    )
+    try:
+        dc_ex.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
+        (dc_ext,) = dc_ex.runtime_extensions()
+        geom = {g.name: g for g in dc_ext.geometry()}
+        assert geom[DSPARK_DRAFT_WINDOW].blocks == geom[STATE].blocks == 7
+        assert geom[DSPARK_DRAFT_WINDOW].rows == _DSPARK_DRAFT_WINDOW_ROWS * DSPARK_DRAFT_PAGES_PER_SLOT
+        contract = V41Adapter.contract("dsv41", dc_ext.geometry())
+        assert contract.model == "dsv41"
+    finally:
+        dc_ex.close()
+
+
+def test_pd_extension_reserve_state_wakes_on_prefill_reclaim(monkeypatch):
+    import threading
+
+    from pypto_serving.model.deepseek_v41.pd import STATE, V41Adapter
+    from pypto_serving.pd.worker import WorkerSettings
+
+    monkeypatch.setenv("PYPTO_V41_MOCK_TIME_SCALE", "0.0")
+    runtime = _make_runtime(dp=4, max_requests=4)
+    model_cfg = SimpleNamespace(model_id="dsv41", vocab_size=4096, max_position_embeddings=4096, hidden_size=64)
+    dc_settings = WorkerSettings("boot-d", "127.0.0.1", "fabric_v2", 64, 4, role="decode")
+    dc_ex = DeepSeekV41TimedMockExecutor(
+        device_ids=(0, 1, 2, 3),
+        runner_extension_factory=lambda runner: V41Adapter.worker_factory(settings=dc_settings, runner=runner),
+    )
+    try:
+        dc_ex.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
+        (dc_ext,) = dc_ex.runtime_extensions()
+        runner = dc_ex.runners["dsv41"]
+        # Simulate an in-flight prefill with zero in-flight decodes; releasing only
+        # notifies _prefill_cond and must wake handle("reserve_state") without deadlock.
+        with runner._lock:
+            runner._in_flight_prefills = 1
+        result_box: dict[str, object] = {}
+
+        def _reserve():
+            result_box["res"] = dc_ext.handle(
+                "reserve_state", {"request": "r-wake", "partition": 0, "prompt_len": 128},
+            )
+
+        t = threading.Thread(target=_reserve, daemon=True)
+        t.start()
+        # Give _reserve a moment to enter _prefill_cond.wait(), then release prefill.
+        import time
+
+        time.sleep(0.05)
+        with runner._prefill_cond:
+            runner._in_flight_prefills = 0
+            runner._prefill_cond.notify_all()
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "reserve_state deadlocked waiting on _decode_cond instead of _prefill_cond"
+        assert STATE in result_box["res"]
+    finally:
+        dc_ex.close()
