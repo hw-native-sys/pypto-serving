@@ -60,9 +60,11 @@ def _decode_loads(cache, requests):
     return loads
 
 
-def decode_prefix_score(cache, requests, chunk):
+def decode_prefix_score(cache, requests, chunk, *, soft_cap=None):
     """Prefer a short handoff unless it concentrates imminent Decode work."""
-    return _DecodePrefixScore(_decode_loads(cache, requests), cache._next_group_partition, chunk)
+    return _DecodePrefixScore(
+        _decode_loads(cache, requests), cache._next_group_partition, chunk, soft_cap=soft_cap
+    )
 
 
 @dataclass(frozen=True)
@@ -70,15 +72,19 @@ class _DecodePrefixScore:
     loads: list
     first: int
     chunk: int
+    soft_cap: int | None = None
 
     def __call__(self, partition, hit, restore_bytes=0):
         return self.with_restore(partition, hit, restore_bytes, restore_bytes)
 
     def with_restore(self, partition, hit, restore_bytes, fresh_bytes):
         imminent, active_tokens, assigned, tokens = self.loads[partition]
+        # Avoid pushing a single DP partition past its fused-decode request cap
+        # while another partition still has headroom.
+        overflow = 1 if (self.soft_cap is not None and assigned >= self.soft_cap) else 0
         # Count both reserved slots and their progress. Bound the price of
         # escaping congestion so a long local prefix still wins.
         penalty = min(1, max(0, assigned + imminent - 2)) * self.chunk
         # Preserve HBM locality first. For equal missing bytes, join an existing LOAD.
-        return (penalty - hit, assigned, imminent, restore_bytes, fresh_bytes, active_tokens, tokens,
+        return (overflow, penalty - hit, assigned, imminent, restore_bytes, fresh_bytes, active_tokens, tokens,
                 (partition - self.first) % len(self.loads))
