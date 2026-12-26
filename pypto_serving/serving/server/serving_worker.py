@@ -80,7 +80,7 @@ class _PreparedDecodeWork:
     """
 
     prepared: object | None
-    buffer_slot: int
+    buffer_slot: int | None
     batch: DecodeBatch | None = None
     error: str | None = None
     prefill_prepared: object | None = None
@@ -500,12 +500,14 @@ class WorkerProcess:
         )
         output_thread.start()
         device_thread.start()
+        shutdown_sent = False
         try:
             while True:
                 try:
                     raw: bytes = self._next_command()
                 except Exception:
                     work_queue.put((ShutdownCommand(), None, {}))
+                    shutdown_sent = True
                     break
                 try:
                     cmd = decode_command(raw)
@@ -574,14 +576,17 @@ class WorkerProcess:
                     logger.error("Worker step preparation failed: %s", exc, exc_info=True)
                     prepared = _PreparedDecodeWork(
                         prepared=None,
-                        buffer_slot=owned_slot if owned_slot is not None else 0,
+                        buffer_slot=owned_slot,
                         batch=None,
                         error=str(exc),
                     )
                 work_queue.put((cmd, prepared, release_cache_entries))
                 if isinstance(cmd, ShutdownCommand):
+                    shutdown_sent = True
                     break
         finally:
+            if not shutdown_sent:
+                work_queue.put((ShutdownCommand(), None, {}))
             device_thread.join()
             output_thread.join()
 
