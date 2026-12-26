@@ -225,6 +225,7 @@ class _GroupBlockPool:
     request_partitions: dict[str, int] = field(default_factory=dict)
     request_logical_blocks: dict[str, int] = field(default_factory=dict)
     hash_to_block: dict[tuple[int, bytes], KVCacheBlock] = field(default_factory=dict)
+    decode_mapping_epochs: dict[str, int] = field(default_factory=dict)
 
     def num_free_blocks_in(self, partition: int) -> int:
         return len(self.free_queues[partition])
@@ -286,6 +287,7 @@ class KvCacheManager:
         self._group_pool_names: frozenset[str] = frozenset()
         self._has_checkpoint_state_groups: bool = False
         self._group_request_partitions: dict[str, int] = {}
+        self._decode_mapping_epoch = 0
         self._request_pin_tokens: dict[str, _RequestPinToken] = {}
         self._group_revisions: list[int] = []
         self.enable_dplb = enable_dplb
@@ -994,6 +996,7 @@ class KvCacheManager:
         self._group_request_tokens[request_id] = max(boundary, load_tokens or 0)
         for name, pool in self._group_pools.items():
             owned = blocks[name]
+            pool.decode_mapping_epochs.pop(request_id, None)
             pool.request_blocks[request_id] = list(owned)
             pool.request_partitions[request_id] = partition
             pool.request_logical_blocks[request_id] = boundary // pool.spec.spec.token_capacity
@@ -2244,6 +2247,7 @@ class KvCacheManager:
             local_ids = pool.request_local_ids.get(request_id)
             old_len = len(owned)
             if table_size > old_len:
+                pool.decode_mapping_epochs.pop(request_id, None)
                 owned.extend([None] * (table_size - old_len))
                 if local_ids is not None:
                     local_ids.extend([-1] * (table_size - old_len))
@@ -2297,12 +2301,27 @@ class KvCacheManager:
                             f"KV cache group {name!r} has an unallocated table slot"
                         )
                     local_ids.append(pool.local_block_id(block))
+                pool.decode_mapping_epochs.pop(request_id, None)
                 pool.request_local_ids[request_id] = local_ids
             result[name] = local_ids.copy()
 
         self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
         self._maintain_group_checkpoints()
         return result
+
+    def decode_mapping_epochs(self, request_id: str) -> dict[str, int]:
+        """Assign versions lazily, including for fast-path prefix hits."""
+        epochs = {}
+        for name in ("cmp_c128", "cmp_c4", "idx"):
+            pool = self._group_pools.get(name)
+            if (pool is None or pool.spec.sliding_window is not None or pool.spec.is_checkpoint_state
+                    or request_id not in pool.request_local_ids):
+                continue
+            if request_id not in pool.decode_mapping_epochs:
+                self._decode_mapping_epoch += 1
+                pool.decode_mapping_epochs[request_id] = self._decode_mapping_epoch
+            epochs[name] = pool.decode_mapping_epochs[request_id]
+        return epochs
 
     def release_all_group_requests(self, request_id: str) -> None:
         """Release every grouped block owned by a request."""
@@ -2322,6 +2341,7 @@ class KvCacheManager:
             pool.request_partitions.pop(request_id, None)
             end = pool.request_logical_blocks.pop(request_id, len(blocks))
             pool.request_blocks.pop(request_id, None)
+            pool.decode_mapping_epochs.pop(request_id, None)
             pool.request_local_ids.pop(request_id, None)
             if partition is None:
                 continue

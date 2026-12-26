@@ -125,10 +125,13 @@ class PyptoExecutor(ModelExecutor, ABC):
         with profile_span("PyptoExecutor.prepare_prefill", cat="executor"):
             return runner.prepare_prefill(model, batch, buffer_slot=buffer_slot)
 
-    def dispatch_prepared_prefill(self, model: RuntimeModel, batch: PrefillBatch, prepared: object) -> object:
+    def dispatch_prepared_prefill(self, model: RuntimeModel, batch: PrefillBatch, prepared: object,
+                                  **dispatch_options: object) -> object:
         runner = self._runners[model.config.model_id]
         with profile_span("PyptoExecutor.dispatch_prepared_prefill", cat="executor"):
-            return _PendingRunnerPrefill(model.config.model_id, runner.dispatch_prepared_prefill(model, batch, prepared))
+            return _PendingRunnerPrefill(
+                model.config.model_id, runner.dispatch_prepared_prefill(model, batch, prepared, **dispatch_options)
+            )
 
     def reclaim_prepared_prefill(self, pending: object) -> PrefillResult:
         if not isinstance(pending, _PendingRunnerPrefill):

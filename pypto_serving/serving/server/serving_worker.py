@@ -16,6 +16,7 @@ import os
 import queue
 import sys
 import threading
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, perf_counter
@@ -39,7 +40,10 @@ from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 from pypto_serving.observability.decode_metrics import DecodeStepRecorder
 from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
 from pypto_serving.serving.utils.env import configure_runtime_logging
+from pypto_serving.serving.server.decode_group_versions import DecodeGroupConsumer
 from pypto_serving.serving.server.ipc import (
+    DecodeGroupsInstalled,
+    DecodeGroupsStep,
     PLACEHOLDER_TOKEN,
     WORKER_INIT_FAILED,
     DecodeRequest,
@@ -72,11 +76,25 @@ _DEFAULT_SAMPLING_CAPABILITIES = SamplingCapabilities()
 
 
 @dataclass(frozen=True)
+class _MixedDecodePreparation:
+    """The FIFO authorizes staging after its fences and joins before slot release."""
+
+    begin: Future[bool]
+    ready: Future[object | None]
+
+    def finish(self) -> object | None:
+        if not self.begin.done():
+            self.begin.set_result(False)
+            return None
+        return self.ready.result()
+
+
+@dataclass(frozen=True)
 class _PreparedDecodeWork:
     """Owned decode slot, optionally staged ahead of device execution.
 
-    Mixed commands reserve the slot on receipt but leave ``prepared`` unset
-    until their prefill has finished on the device lane.
+    Mixed commands reserve the slot on receipt. Eligible resident commands
+    stage their decode plan while the same command's prefill runs.
     """
 
     prepared: object | None
@@ -85,6 +103,10 @@ class _PreparedDecodeWork:
     error: str | None = None
     prefill_prepared: object | None = None
     prefill_batch: PrefillBatch | None = None
+    staged_prefill_embedding: object | None = None
+    mixed_prefill_descriptors: object | None = None
+    mixed_prefill_registrations: tuple[object, ...] = ()
+    mixed_decode: _MixedDecodePreparation | None = None
 
 
 @dataclass(frozen=True)
@@ -500,6 +522,7 @@ class WorkerProcess:
         )
         output_thread.start()
         device_thread.start()
+        decode_groups = DecodeGroupConsumer()
         try:
             while True:
                 try:
@@ -563,13 +586,21 @@ class WorkerProcess:
                     owned_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
                     slot_ownership[owned_slot].acquire()
                 try:
-                    prepared = (
-                        self._prepare_step_command(cmd, buffer_slot=owned_slot)
-                        if isinstance(cmd, StepCommand)
-                        else None
-                    )
+                    definitions = None
+                    if isinstance(cmd, StepCommand):
+                        if isinstance(cmd, DecodeGroupsStep) or decode_groups.current:
+                            definitions = decode_groups.capture(cmd)
+                        prepared = self._prepare_step_command(cmd, buffer_slot=owned_slot)
+                    else:
+                        decode_groups.current.clear()
+                        prepared = None
                     if prepared is None and owned_slot is not None:
                         prepared = _PreparedDecodeWork(prepared=None, buffer_slot=owned_slot)
+                    if definitions and prepared is not None and prepared.batch is not None:
+                        batch = prepared.batch
+                        batch.decode_group_installed = decode_groups.install(
+                            definitions, batch.validated_decode_groups or {},
+                        )
                 except Exception as exc:
                     logger.error("Worker step preparation failed: %s", exc, exc_info=True)
                     prepared = _PreparedDecodeWork(
@@ -578,12 +609,63 @@ class WorkerProcess:
                         batch=None,
                         error=str(exc),
                     )
+                mixed_decode = None
+                if (isinstance(cmd, StepCommand) and prepared is not None and owned_slot is not None
+                        and self._can_prepare_mixed_decode(cmd, prepared)):
+                    mixed_decode = _MixedDecodePreparation(Future(), Future())
+                    prepared = replace(prepared, mixed_decode=mixed_decode)
                 work_queue.put((cmd, prepared, release_cache_entries))
+                if mixed_decode is not None:
+                    self._prepare_mixed_decode(cmd, owned_slot, mixed_decode)
                 if isinstance(cmd, ShutdownCommand):
                     break
         finally:
             device_thread.join()
             output_thread.join()
+
+    def _can_prepare_mixed_decode(self, cmd: StepCommand, work: _PreparedDecodeWork) -> bool:
+        if (not cmd.decode_requests or not cmd.prefill_requests or cmd.new_requests
+                or cmd.finished_request_ids or work.error is not None
+                or getattr(self, "_executor_fatal_error", None) is not None
+                or getattr(self, "_services", None) is not None
+                or getattr(self.executor, "eplb_enabled", None) is not False
+                or not self.executor.supports_device_decode_embedding
+                or not self.executor.supports_device_sampling):
+            return False
+        prepare = getattr(self.executor, "prepare_mixed_decode", None)
+        if not callable(prepare):
+            return False
+        prefill_ids = set()
+        for request in cmd.prefill_requests:
+            cached = self._req_cache.get(request.request_id)
+            if (cached is None or request.num_computed_tokens + len(request.chunk_tokens)
+                    >= self._cached_prompt_length(cached)):
+                return False
+            prefill_ids.add(request.request_id)
+        for request in cmd.decode_requests:
+            cached = self._req_cache.get(request.request_id)
+            if (request.request_id in prefill_ids or cached is None or cached.temperature > 0.0
+                    or cached.constraint_spec is not None or self._min_tokens_mask_active(cached, 0)):
+                return False
+        return True
+
+    def _prepare_mixed_decode(
+        self, cmd: StepCommand, buffer_slot: int, handoff: _MixedDecodePreparation,
+    ) -> None:
+        if not handoff.begin.result():
+            return
+        plan = None
+        try:
+            model = self.model_record.runtime_model
+            batch = self._make_decode_batch(
+                cmd.decode_requests, model, resolve_tokens=False, bind_policy=False,
+                allow_device_greedy_sampling=True, allow_device_topk_sampling=False,
+            )
+            plan = self.executor.prepare_mixed_decode(model, batch, buffer_slot=buffer_slot)
+        except Exception:
+            logger.warning("Early mixed decode preparation failed; using FIFO", exc_info=True)
+        finally:
+            handoff.ready.set_result(plan)
 
     def _device_execution_loop(
         self,
@@ -619,6 +701,7 @@ class WorkerProcess:
                 barrier.completed.wait()
                 continue
             assert isinstance(cmd, StepCommand)
+            mixed_decode = prepared.mixed_decode if prepared is not None else None
             if getattr(self, "_executor_fatal_error", None) is None:
                 try:
                     self._maintain_eplb(output_work_queue)
@@ -626,6 +709,8 @@ class WorkerProcess:
                     logger.error("Worker EPLB maintenance failed; stopping model submissions", exc_info=True)
                     self._executor_fatal_error = f"EPLB maintenance failed: {exc}"
             if getattr(self, "_executor_fatal_error", None) is not None:
+                if mixed_decode is not None:
+                    mixed_decode.finish()
                 if self._release_after_fatal(cmd, release_cache_entries):
                     output_work_queue.put(_CompletedStepOutput(StepResult(new_tokens={}, step_id=cmd.step_id),
                         buffer_slot=prepared.buffer_slot if prepared is not None else None))
@@ -635,6 +720,7 @@ class WorkerProcess:
                     buffer_slot=prepared.buffer_slot if prepared is not None else None,
                 ))
                 continue
+            preflight = None
             try:
                 split_decode = self._can_split_decode_output(cmd, prepared)
                 defer_finished_release = self._can_defer_finished_release(cmd, prepared)
@@ -642,6 +728,9 @@ class WorkerProcess:
                         and not split_decode):
                     with self._pending_decode_condition:
                         prior = list(self._pending_decode_request_counts)
+                    if (prior and not cmd.new_requests and not cmd.finished_request_ids
+                            and self._can_split_prefill_output(cmd, prepared)):
+                        preflight = self._try_prefill_dispatch_preflight(cmd, prepared)
                     self._wait_for_pending_decode_reclaims(prior)
                 if not defer_finished_release:
                     self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
@@ -677,6 +766,8 @@ class WorkerProcess:
                         prior_requests = tuple(self._pending_prefill_request_counts)
                     self._wait_for_pending_prefill_reclaims(prior_requests)
             except Exception as exc:
+                if mixed_decode is not None:
+                    mixed_decode.finish()
                 logger.error("Worker command preparation for dispatch failed: %s", exc, exc_info=True)
                 output_work_queue.put(
                     _CompletedStepOutput(
@@ -690,10 +781,18 @@ class WorkerProcess:
                 try:
                     with profile_span("WorkerProcess.dispatch_prefill", cat="worker",
                                       args={"step_id": cmd.step_id, "buffer_slot": prepared.buffer_slot}):
-                        pending = self.executor.dispatch_prepared_prefill(
-                            self.model_record.runtime_model, prepared.prefill_batch,
-                            prepared.prefill_prepared,
-                        )
+                        model = self.model_record.runtime_model
+                        dispatch = self.executor.dispatch_prepared_prefill
+                        if preflight is not None:
+                            ticket, registrations = preflight
+                            if all(self._req_cache.get(pr.request_id) is registration
+                                   for pr, registration in zip(cmd.prefill_requests, registrations, strict=True)):
+                                pending = dispatch(model, prepared.prefill_batch, prepared.prefill_prepared,
+                                                   preflight=ticket, generation=(cmd.step_id, prepared.buffer_slot))
+                            else:
+                                pending = dispatch(model, prepared.prefill_batch, prepared.prefill_prepared)
+                        else:
+                            pending = dispatch(model, prepared.prefill_batch, prepared.prefill_prepared)
                     wait_for_scratch = getattr(pending, "wait_for_scratch", None)
                     self._track_pending_prefill_requests(cmd.prefill_requests)
                     output_work_queue.put(_PendingPrefillOutput(
@@ -731,6 +830,7 @@ class WorkerProcess:
                             dispatch_batch = self._late_bind_prepared_decode_batch(
                                 prepared, tuple(cmd.decode_requests), force_host_token=True,
                             )
+                            dispatch_batch.decode_group_installed = False
                             ticket = self.executor.prepare_decode(model, dispatch_batch, buffer_slot=prepared.buffer_slot)
                             pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, ticket)
                     self._track_pending_decode_requests(cmd.decode_requests)
@@ -784,12 +884,17 @@ class WorkerProcess:
                     )
                 continue
             try:
+                if mixed_decode is not None:
+                    mixed_decode.begin.set_result(True)
                 result = self._execute_step(cmd, prepared_decode=prepared)
             except Exception as exc:
                 logger.error("Worker step failed: %s", exc, exc_info=True)
                 for request in cmd.decode_requests:
                     self._last_tokens.pop(request.request_id, None)
                 result = self._step_failure(exc, cmd.step_id)
+            finally:
+                if mixed_decode is not None:
+                    mixed_decode.finish()
             output_work_queue.put(
                 _CompletedStepOutput(
                     result,
@@ -1034,6 +1139,21 @@ class WorkerProcess:
                                 for request_id in request_ids)
             )
 
+    def _try_prefill_dispatch_preflight(self, cmd, prepared):
+        """Use only the packed batch handed off with the original FIFO slot lease."""
+        try:
+            operation = getattr(self.executor, "try_prefill_dispatch_preflight", None)
+            if operation is None or prepared.buffer_slot != cmd.step_id % _DECODE_PIPELINE_SLOTS:
+                return None
+            registrations = tuple(self._req_cache[pr.request_id] for pr in cmd.prefill_requests)
+            ticket = operation(self.model_record.runtime_model, prepared.prefill_batch,
+                               prepared.prefill_prepared, (cmd.step_id, prepared.buffer_slot))
+            if ticket is not None:
+                return ticket, registrations
+        except Exception:
+            return None
+        return None
+
     def _can_split_prefill_output(self, cmd: StepCommand, prepared: _PreparedDecodeWork | None) -> bool:
         return bool(
             prepared is not None and prepared.error is None
@@ -1131,8 +1251,9 @@ class WorkerProcess:
                     request_ids=[r.request_id for r in work.scheduled], new_tokens=new_tokens,
                     num_draft_tokens=num_draft_tokens, mode="async",
                 )
-            return StepResult(
-                new_tokens=new_tokens, step_id=work.cmd.step_id, num_draft_tokens=num_draft_tokens
+            result_type = DecodeGroupsInstalled if work.batch.decode_group_installed else StepResult
+            return result_type(
+                new_tokens=new_tokens, step_id=work.cmd.step_id, num_draft_tokens=num_draft_tokens,
             )
         except Exception as exc:
             logger.error("Worker decode reclaim failed: %s", exc, exc_info=True)
@@ -1370,6 +1491,15 @@ class WorkerProcess:
                     raise RuntimeError(prepared_decode.error)
                 max_prefill_batch = self.executor.max_prefill_batch_size
                 max_prefill_tokens = getattr(self.executor, "max_prefill_tokens", None)
+                staged_embedding = prepared_decode.staged_prefill_embedding if prepared_decode is not None else None
+                mixed_descriptors = None
+                if prepared_decode is not None and prepared_decode.mixed_prefill_descriptors is not None:
+                    registrations = prepared_decode.mixed_prefill_registrations
+                    if len(registrations) == len(cmd.prefill_requests) and all(
+                        self._req_cache.get(item.request_id) is registration
+                        for item, registration in zip(cmd.prefill_requests, registrations, strict=True)
+                    ):
+                        mixed_descriptors = prepared_decode.mixed_prefill_descriptors
                 if prepared_decode is not None and prepared_decode.prefill_prepared is not None:
                     # One already packed terminal (possibly mixed-length) prefill.
                     self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
@@ -1377,7 +1507,8 @@ class WorkerProcess:
                 elif max_prefill_batch is None and max_prefill_tokens is None:
                     if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
                         self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
-                                            prefill_slot=prepared_decode.buffer_slot)
+                                            prefill_slot=prepared_decode.buffer_slot, staged_embedding=staged_embedding,
+                                            mixed_descriptors=mixed_descriptors)
                     else:
                         self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens)
                 else:
@@ -1395,10 +1526,14 @@ class WorkerProcess:
                         max_tokens=max_prefill_tokens,
                     ):
                         if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
-                            self._batch_prefill(chunk, runtime_model, new_tokens,
-                                                prefill_slot=prepared_decode.buffer_slot)
+                            self._batch_prefill(
+                                chunk, runtime_model, new_tokens, prefill_slot=prepared_decode.buffer_slot,
+                                staged_embedding=staged_embedding,
+                                mixed_descriptors=mixed_descriptors if len(chunk) == len(cmd.prefill_requests) else None,
+                            )
                         else:
                             self._batch_prefill(chunk, runtime_model, new_tokens)
+                        staged_embedding = None
             if cmd.decode_requests:
                 num_draft_tokens = self._batch_decode(
                     cmd.decode_requests,
@@ -1493,11 +1628,19 @@ class WorkerProcess:
             return prompt_length
         return len(cached.prompt_token_ids)
 
-    def _make_prefill_batch(self, scheduled: list[PrefillRequest], runtime_model) -> PrefillBatch:
+    def _make_prefill_batch(
+        self, scheduled: list[PrefillRequest], runtime_model, *, staged_embedding: object | None = None,
+        defer_embeddings: bool = False,
+    ) -> PrefillBatch:
         device = runtime_model.runtime.device
         embedding_lookup = None
-        if not self.executor.supports_device_embedding:
-            embedding_lookup = lambda token_ids: self.executor.lookup_embeddings(runtime_model, token_ids)
+        if not defer_embeddings and not self.executor.supports_device_embedding:
+            if staged_embedding is not None:
+                embedding_lookup = lambda token_ids: self.executor.lookup_prefill_embeddings_with_staged(
+                    runtime_model, token_ids, staged_embedding,
+                )
+            else:
+                embedding_lookup = lambda token_ids: self.executor.lookup_embeddings(runtime_model, token_ids)
         batch = pack_prefill_batch(
             request_ids=[pr.request_id for pr in scheduled],
             token_chunks=[pr.chunk_tokens for pr in scheduled],
@@ -1556,14 +1699,26 @@ class WorkerProcess:
         new_tokens: dict[str, list[int]],
         prefill_slot: int | None = None,
         prepared: _PreparedDecodeWork | None = None,
+        *, staged_embedding: object | None = None, mixed_descriptors: object | None = None,
     ) -> None:
         with profile_span(
             "WorkerProcess.batch_prefill",
             cat="worker",
             args={"batch_size": len(scheduled), "request_ids": [pr.request_id for pr in scheduled]},
         ):
-            batch = (prepared.prefill_batch if prepared is not None
-                     else self._make_prefill_batch(scheduled, runtime_model))
+            if prepared is not None:
+                batch = prepared.prefill_batch
+            elif mixed_descriptors is not None:
+                batch = mixed_descriptors.batch
+                batch.input_embeddings = (
+                    self.executor.lookup_prefill_embeddings_with_staged(runtime_model, batch.token_ids, staged_embedding)
+                    if staged_embedding is not None
+                    else self.executor.lookup_embeddings(runtime_model, batch.token_ids)
+                )
+            elif staged_embedding is not None:
+                batch = self._make_prefill_batch(scheduled, runtime_model, staged_embedding=staged_embedding)
+            else:
+                batch = self._make_prefill_batch(scheduled, runtime_model)
             assert batch is not None
             self._bind_prefill_sampling(batch, scheduled)
             allow_device_greedy_sampling = batch.allow_device_greedy_sampling
@@ -1571,6 +1726,15 @@ class WorkerProcess:
             if prepared is not None:
                 prefill_result = self.executor.run_prefill_in_slot(
                     runtime_model, batch, buffer_slot=prepared.buffer_slot, prepared=prepared.prefill_prepared,
+                )
+            elif prefill_slot is not None and mixed_descriptors is not None:
+                prefill_result = self.executor.run_prefill_with_staged_embedding(
+                    runtime_model, batch, buffer_slot=prefill_slot, staged_embedding=staged_embedding,
+                    mixed_descriptors=mixed_descriptors,
+                )
+            elif prefill_slot is not None and staged_embedding is not None:
+                prefill_result = self.executor.run_prefill_with_staged_embedding(
+                    runtime_model, batch, buffer_slot=prefill_slot, staged_embedding=staged_embedding,
                 )
             elif prefill_slot is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
                 prefill_result = self.executor.run_prefill_in_slot(
@@ -1652,6 +1816,7 @@ class WorkerProcess:
         """Prepare prefill or decode metadata before FIFO dispatch."""
         if cmd.prefill_requests:
             if getattr(getattr(self, "executor", None), "supports_async_prefill_reclaim", False):
+                owns_slot = buffer_slot is not None
                 if buffer_slot is None:
                     buffer_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
                 scheduled = cmd.prefill_requests
@@ -1666,9 +1831,38 @@ class WorkerProcess:
                     )
                     if len(chunks) != 1:
                         return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)
-                if cmd.decode_requests or any(item.request_id in cmd.finished_request_ids for item in scheduled):
+                if any(item.request_id in cmd.finished_request_ids for item in scheduled):
                     return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)
                 model = self.model_record.runtime_model
+                if cmd.decode_requests:
+                    staged_embedding = None
+                    stage = getattr(self.executor, "stage_prefill_embedding_in_slot", None)
+                    if owns_slot and callable(stage) and getattr(self, "_executor_fatal_error", None) is None:
+                        try:
+                            with profile_span("WorkerProcess.prepare_prefill_embedding", cat="worker",
+                                              args={"step_id": cmd.step_id, "buffer_slot": buffer_slot}):
+                                staged_embedding = stage(model, scheduled, buffer_slot=buffer_slot)
+                        except Exception:
+                            logger.warning("Early DSpark prefill embedding staging failed; using FIFO", exc_info=True)
+                    mixed_descriptors = None
+                    registrations = ()
+                    supports = getattr(self.executor, "supports_mixed_prefill_descriptors", None)
+                    if (owns_slot and not self.executor.supports_device_embedding
+                            and getattr(self, "_executor_fatal_error", None) is None and callable(supports)):
+                        try:
+                            if supports(model):
+                                registrations = tuple(self._req_cache[item.request_id] for item in scheduled)
+                                batch = self._make_prefill_batch(scheduled, model, defer_embeddings=True)
+                                mixed_descriptors = self.executor.lower_mixed_prefill_descriptors(
+                                    model, batch, buffer_slot=buffer_slot,
+                                )
+                        except Exception:
+                            logger.warning("Early mixed prefill descriptor lowering failed; using FIFO", exc_info=True)
+                    return _PreparedDecodeWork(
+                        prepared=None, buffer_slot=buffer_slot, staged_prefill_embedding=staged_embedding,
+                        mixed_prefill_descriptors=mixed_descriptors,
+                        mixed_prefill_registrations=registrations if mixed_descriptors is not None else (),
+                    )
                 batch = self._make_prefill_batch(scheduled, model)
                 with profile_span("WorkerProcess.prepare_prefill", cat="worker",
                                   args={"step_id": cmd.step_id, "buffer_slot": buffer_slot}):
@@ -1704,6 +1898,8 @@ class WorkerProcess:
             bind_policy=False,
         )
         batch.prepared_step_id = cmd.step_id
+        if isinstance(cmd, DecodeGroupsStep):
+            batch.decode_group_definitions = cmd.decode_group_versions
         batch.token_ids_from_predecessor = all(dr.last_token == PLACEHOLDER_TOKEN for dr in cmd.decode_requests)
         with profile_span(
             "WorkerProcess.prepare_decode",
@@ -1805,6 +2001,10 @@ class WorkerProcess:
                     raise RuntimeError(prepared_decode.error)
                 batch.prepared_step_id = step_id
                 prepared = prepared_decode.prepared
+                if prepared is None and prepared_decode.mixed_decode is not None:
+                    early = prepared_decode.mixed_decode.ready.result()
+                    if batch.allow_device_greedy_sampling and not batch.constraint_states and not batch.stop_token_masks:
+                        prepared = early
                 if prepared is None:
                     # Prefill has now completed. Stage the mixed command's
                     # decode into its reserved slot instead of run_decode's

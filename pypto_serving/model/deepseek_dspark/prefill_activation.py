@@ -13,6 +13,7 @@ from dataclasses import asdict
 from math import prod
 import multiprocessing as mp
 from pathlib import Path
+import threading
 
 import torch
 
@@ -32,6 +33,17 @@ class PrefillActivationUploads:
         self.slot_bytes = prod(shape) * torch.bfloat16.itemsize
         self.embeddings = (PrefillEmbeddingSlot(), PrefillEmbeddingSlot())
         self.pending = [[], []]
+        # A slot is failed once one of its uploads reports an unknown
+        # completion (its owner endpoint is quarantined from that point on),
+        # and it is ready only after a fresh upload has completed for the
+        # currently staged content. failed slots stay unavailable until
+        # reset() retires the owners; non-ready slots reject device reads.
+        self.failed = [False, False]
+        self.ready = [False, False]
+        # Serializes executor/owners/pending/failed/ready access between the
+        # staging (ingress) thread, the dispatch (device) thread, and reset().
+        # wait() only takes it to snapshot and commit, never while blocking.
+        self._lock = threading.Lock()
         self.devices = []
         self.exports = []
         self.owners = []
@@ -48,6 +60,7 @@ class PrefillActivationUploads:
         self.devices = [allocate(self.shape, torch.bfloat16, exportable=True) for _ in range(2)]
         wire = descriptor_wire(self.pool.to_descriptor())
         wire["copy_library"] = str(Path(self.library.name) / "libcache_copy.so")
+        self._wire = wire
         context = mp.get_context("spawn")
         rank_endpoints = endpoints(context, self.shape[0])
         for rank, (device, endpoint) in enumerate(zip(worker.dc.device_ids, rank_endpoints, strict=True)):
@@ -68,7 +81,29 @@ class PrefillActivationUploads:
                 endpoint.call("register", (str(slot), asdict(exported)))
         self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
 
+    def _spawn_owners(self):
+        context = mp.get_context("spawn")
+        rank_endpoints = endpoints(context, self.shape[0])
+        for rank, (device, endpoint) in enumerate(zip(self.worker.dc.device_ids, rank_endpoints, strict=True)):
+            process = context.Process(target=serve_copy, name=f"prefill-upload-{rank}",
+                                      args=(device, endpoint.child, self._wire, endpoint.stopped))
+            process.start()
+            self.owners.append((endpoint, process))
+            endpoint.child.close()
+        slots = len(self.devices)
+        for rank, (endpoint, _) in enumerate(self.owners):
+            endpoint.call("ready")
+            for slot in range(slots):
+                endpoint.call("register", (str(slot), asdict(self.exports[rank * slots + slot])))
+        self.executor = ThreadPoolExecutor(max_workers=len(self.owners), thread_name_prefix="prefill-upload")
+
     def stage(self, slot, inputs):
+        if self.failed[slot]:
+            # The owner behind this slot is quarantined; retire it and start
+            # fresh owners before the slot is staged again.
+            self.reset()
+        if self.failed[slot]:
+            raise RuntimeError("prefill upload slot still unavailable after owner retirement")
         rows = inputs.physical_tokens
         target = self.staging_view(slot, rows)
         self.embeddings[slot].stage(target, inputs.group_lengths, inputs.groups,
@@ -78,32 +113,122 @@ class PrefillActivationUploads:
     def staging_view(self, slot, rows):
         # A cancelled plan can relinquish its scheduler slot while DMA still reads it.
         self.wait(slot)
+        with self._lock:
+            if self.failed[slot]:
+                raise RuntimeError("prefill upload slot retired after a failed upload; call reset() before reuse")
+            # Handing out writable staging memory invalidates the uploaded copy:
+            # dispatch must wait for a fresh upload of the new content.
+            self.ready[slot] = False
         ranks, maximum, *tail = self.shape
         if not 0 < rows <= maximum:
             raise ValueError("activation upload rows exceed staging capacity")
         return self.host[slot].view(-1)[:ranks * rows * prod(tail)].view(ranks, rows, *tail)
 
     def upload(self, slot, rows):
-        pending = self.pending[slot]
-        if pending or not 0 < rows <= self.shape[1]:
-            raise ValueError("activation upload requires a free slot and valid row extent")
-        size = rows * self.row_bytes
-        for rank, (endpoint, _) in enumerate(self.owners):
-            offset = slot * self.slot_bytes + rank * size
-            pending.append(self.executor.submit(endpoint.call, "upload", (str(slot), offset, size)))
+        with self._lock:
+            pending = self.pending[slot]
+            if pending or self.failed[slot] or not 0 < rows <= self.shape[1]:
+                raise ValueError("activation upload requires an available slot and valid row extent")
+            size = rows * self.row_bytes
+            for rank, (endpoint, _) in enumerate(self.owners):
+                offset = slot * self.slot_bytes + rank * size
+                pending.append(self.executor.submit(endpoint.call, "upload", (str(slot), offset, size)))
 
     def wait(self, slot):
-        pending = self.pending[slot]
+        with self._lock:
+            pending = tuple(self.pending[slot])
         if not pending:
             return ()
         wait(pending)
-        receipts = tuple(future.result() for future in pending)
-        pending.clear()
+        try:
+            receipts = tuple(future.result() for future in pending)
+        except Exception:
+            with self._lock:
+                # Once completion is unknown the owner endpoint is quarantined
+                # and may still be reading the staging buffer, so the slot
+                # must stay retired until reset() installs fresh owners.
+                self.failed[slot] = True
+                self.ready[slot] = False
+                # upload() refuses while pending is non-empty, so no new
+                # futures can have appeared since the snapshot.
+                self.pending[slot].clear()
+            raise
+        with self._lock:
+            self.pending[slot].clear()
+            self.ready[slot] = True
         return receipts
 
     def device_tensor(self, slot):
         self.wait(slot)
-        return self.devices[slot]
+        with self._lock:
+            if self.failed[slot]:
+                raise RuntimeError("prefill upload slot retired after a failed upload; call reset() before reuse")
+            if not self.ready[slot]:
+                raise RuntimeError("prefill upload slot requires a successful fresh upload before dispatch")
+            return self.devices[slot]
+
+    def reset(self):
+        """Safely retire the upload owners after a failure and install fresh ones.
+
+        A timed-out upload leaves its owner endpoint quarantined with
+        completion unknown, so the only safe recovery is to stop the owners
+        (forcefully when they no longer answer) and start replacements that
+        re-register the same buffers. Slots without a proven-complete upload
+        stay non-ready, so dispatch still requires a successful fresh upload.
+        """
+        if self.worker is None:
+            raise RuntimeError("prefill activation uploads have not been started")
+        for slot in range(len(self.pending)):
+            with self._lock:
+                drainable = bool(self.pending[slot]) and not self.failed[slot]
+            if drainable:
+                try:
+                    self.wait(slot)
+                except Exception:
+                    with self._lock:
+                        self.failed[slot] = True
+                        self.ready[slot] = False
+        with self._lock:
+            if self.executor is not None:
+                self.executor.shutdown(wait=False)
+                self.executor = None
+            for endpoint, process in self.owners:
+                try:
+                    endpoint.stop()
+                except (RuntimeError, OSError, EOFError):
+                    pass
+                process.join(10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(10)
+                if process.is_alive() or not endpoint.stopped.value or process.exitcode != 0:
+                    # Retirement is only confirmed when the owner acknowledged the
+                    # stop and exited cleanly; a killed or unresponsive owner may
+                    # still have DMA outstanding into the shared buffers, so they
+                    # stay quarantined. serve_copy likewise refuses to exit when
+                    # it cannot confirm retirement.
+                    raise RuntimeError("prefill upload owner did not confirm retirement; buffers stay quarantined")
+                endpoint.parent.close()
+            self.owners.clear()
+            slots = len(self.devices)
+            if len(self.exports) != len(self.worker.dc.device_ids) * slots:
+                raise RuntimeError("prefill upload exports are incomplete; cannot retire owners safely")
+            try:
+                self._spawn_owners()
+            except Exception:
+                # Replacement startup failed midway: some owners may be only
+                # partially registered and the executor is gone, so neither
+                # slot can be used until a complete reset succeeds.
+                for slot in range(len(self.failed)):
+                    self.failed[slot] = True
+                    self.ready[slot] = False
+                    self.pending[slot].clear()
+                raise
+            for slot in range(len(self.failed)):
+                self.pending[slot].clear()
+                if self.failed[slot]:
+                    self.ready[slot] = False
+                self.failed[slot] = False
 
     def close(self):
         if self.executor is not None:

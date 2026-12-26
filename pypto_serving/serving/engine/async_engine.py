@@ -54,7 +54,10 @@ from pypto_serving.serving.sched.scheduler import (
     SchedulerConfig,
     SchedulerOutput,
 )
+from pypto_serving.serving.server.decode_group_versions import DecodeGroupProducer
 from pypto_serving.serving.server.ipc import (
+    DecodeGroupsInstalled,
+    DecodeGroupsStep,
     PLACEHOLDER_TOKEN,
     WORKER_INIT_FAILED,
     DecodeRequest,
@@ -403,6 +406,7 @@ class ReplicaEngineCore:
         # NewRequestData — prompt tokens are sent only when an executor needs
         # prefix-cache replay tokens.
         self._worker_known_req_ids: set[str] = set()
+        self._decode_group_versions: DecodeGroupProducer | None = None
         self._worker_requires_prefill_prefix_tokens = False
         self._worker_sent_pages: dict[str, dict[str, list[int]]] = {}
         # Async (pipelined) scheduling: in-flight steps dispatched to the worker
@@ -552,6 +556,12 @@ class ReplicaEngineCore:
                     num_blocks=reported_num_blocks,
                     group_num_blocks=group_sizes if any(group_sizes.values()) else None,
                 )
+                self._decode_group_versions = None
+                if (self._async_scheduling and len(cache_capacity) > async_cap_index
+                        and cache_capacity[async_cap_index] and self._cache_tiering is None
+                        and type(self.scheduler) is Scheduler
+                        and self.config.executor_cls == "PyptoDeepSeekV4DSparkExecutor"):
+                    self._decode_group_versions = DecodeGroupProducer()
                 if self.kv_cache_manager.has_groups:
                     logger.info(
                         "Grouped KV cache pools initialised: %s",
@@ -702,6 +712,7 @@ class ReplicaEngineCore:
             self._control_counter += 1
             command_id = self._control_counter
             command.command_id = command_id
+            self._invalidate_decode_group_versions()
             input_queue.put(encode_command(command))
 
             def receive_reply():
@@ -1011,6 +1022,10 @@ class ReplicaEngineCore:
                 if receipt is not None:
                     receipt.set()
 
+    def _invalidate_decode_group_versions(self) -> None:
+        if (versions := getattr(self, "_decode_group_versions", None)) is not None:
+            versions.clear()
+
     async def _engine_loop(self) -> None:
         """Pipelined schedule/execute loop.
 
@@ -1108,6 +1123,7 @@ class ReplicaEngineCore:
                 )
                 encoded = encode_command(step_cmd)
             except Exception:
+                self._invalidate_decode_group_versions()
                 # Nothing reached the worker: release pre-dispatch read pins.
                 for scheduled in scheduler_output.scheduled_requests:
                     self.scheduler.discard_scheduled_request(scheduled)
@@ -1200,6 +1216,8 @@ class ReplicaEngineCore:
                 step_result.num_draft_tokens,
                 defer_publish=defer_publish,
             )
+        if (versions := getattr(self, "_decode_group_versions", None)) is not None:
+            versions.settle(step_id, isinstance(step_result, DecodeGroupsInstalled))
         return True
 
     def _handle_executor_fatal(self, error: str | None) -> None:
@@ -1302,6 +1320,19 @@ class ReplicaEngineCore:
         new_requests: list[NewRequestData] = []
         prefill_requests: list[PrefillRequest] = []
         decode_requests: list[DecodeRequest] = []
+        versions = getattr(self, "_decode_group_versions", None)
+        handles = {}
+        if versions is not None and (
+            not step_id or finished_ids or not scheduler_output.scheduled_requests or any(
+                item.is_prefill or item.cache_partition is None
+                or item.request.request_id not in self._worker_known_req_ids
+                or item.request.constraint_spec is not None or item.request.min_tokens
+                or item.request.temperature > 0 or item.request.requires_initial_step
+                for item in scheduler_output.scheduled_requests
+            )
+        ):
+            versions.clear()
+            versions = None
 
         # A preempted request may be restarted in this same scheduler pass.
         # Forget released IDs before building deltas so such a request carries
@@ -1397,7 +1428,15 @@ class ReplicaEngineCore:
                     last_token = PLACEHOLDER_TOKEN
                 else:
                     last_token = output_ids[-1] if output_ids else prompt_ids[-1]
-                full_groups, delta_groups = self._encode_grouped_pages(req_id, sr.block_ids_by_group)
+                payload = sr.block_ids_by_group
+                if versions is not None:
+                    payload, row_handles = versions.encode_row(
+                        req_id, sr.cache_partition, payload,
+                        self.kv_cache_manager.decode_mapping_epochs(req_id), step_id,
+                    )
+                    if row_handles:
+                        handles[req_id] = row_handles
+                full_groups, delta_groups = self._encode_grouped_pages(req_id, payload)
                 decode_requests.append(DecodeRequest(
                     request_id=req_id,
                     last_token=last_token,
@@ -1415,6 +1454,14 @@ class ReplicaEngineCore:
                     cache_partition=sr.cache_partition,
                 ))
 
+        if handles:
+            return DecodeGroupsStep(
+                new_requests=new_requests, prefill_requests=prefill_requests,
+                decode_requests=decode_requests, finished_request_ids=finished_ids,
+                step_id=step_id, decode_group_versions=handles,
+            )
+        if versions is not None:
+            versions.clear()
         return StepCommand(
             new_requests=new_requests,
             prefill_requests=prefill_requests,
@@ -1460,6 +1507,7 @@ class ReplicaEngineCore:
             step_id=self._step_counter,
         )
         try:
+            self._invalidate_decode_group_versions()
             self._input_queue.put(encode_command(cleanup_cmd))
             # Drains any stale results from previously-discarded steps first, so
             # the cleanup reply is not confused with a leftover in-transit result.
@@ -1511,6 +1559,7 @@ class ReplicaEngineCore:
         (worker returned an error / step_id desync); True on timeout, where the
         failed step's result is still coming.
         """
+        self._invalidate_decode_group_versions()
         failed_batches = [scheduler_output]
         for request_id in finished_ids:
             self._schedule_worker_free(request_id)

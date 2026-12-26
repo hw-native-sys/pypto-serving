@@ -586,6 +586,9 @@ class DecodeBatch:
     request_generations: tuple[object, ...] = ()
     prepared_step_id: int | None = None
     token_ids_from_predecessor: bool = False
+    decode_group_definitions: dict[str, dict[str, int]] | None = None
+    validated_decode_groups: dict[tuple[str, str], object] | None = None
+    decode_group_installed: bool = False
 
 
 class ExecutorFatalError(RuntimeError):
