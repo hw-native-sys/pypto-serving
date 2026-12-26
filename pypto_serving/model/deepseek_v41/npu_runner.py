@@ -819,6 +819,36 @@ class V41ModelRunner:
         with profile_span('v41.V41ModelRunner._reset_request', cat='v41.host', level='verbose'):
             self.bindings.reset_request(self.resources, key, owner)
 
+    def _supports_host_only_prefill_reset(self) -> bool:
+        if os.environ.get("PYPTO_V41_PIPELINED_NEW_PREFILL", "1").strip().lower() in (
+            "0", "false", "off", "no",
+        ):
+            return False
+        return (
+            self.resources is not None
+            and callable(getattr(self.resources, "reset_request_host_only", None))
+        )
+
+    def _reset_request_host_only_for_prefill(self, key, owner):
+        """Reset host-only state for an even-start Prefill slot without device copies.
+
+        In V4.1 C2A compression (``_c2a_compress``), ``state_cache_pool`` is only read
+        when a chunk begins at an odd token position, and Phase 1 unconditionally
+        overwrites the trailing ``STATE_CAPACITY`` rows. New prefill requests always
+        start at an even 128-token boundary (0 or ``prefill_replay_start(shared)``),
+        so skipping the synchronous ``Worker.copy_to`` zero-fill is bit-exact and
+        keeps 2-deep Prefill pipelining unbroken. DSpark slot state is marked dirty
+        on host and flushed before Decode if this node ever decodes the slot.
+        """
+        with profile_span("v41.V41ModelRunner._reset_request_host_only", cat="v41.host", level="verbose"):
+            preview_tails = getattr(self, "_engram_preview_tails", None)
+            if preview_tails is not None:
+                preview_tails.pop(key, None)
+            try:
+                self.resources.reset_request_host_only(key, owner, mark_dirty=True)
+            except TypeError:
+                self.resources.reset_request_host_only(key, owner)
+
     def _flush_deferred_resets_locked(self) -> bool:
         """Complete quarantined slot resets once the decode pipeline is idle.
 
@@ -1053,18 +1083,33 @@ class V41ModelRunner:
     def _can_pipeline_prefill_step(
         self, prepared: V41PreparedPrefill, new_requests: Sequence[str],
         owners: Mapping[str, RequestProgress] | None = None,
+        *,
+        free_slots: Sequence[Sequence[int]] | None = None,
+        in_flight_ids: frozenset[str] = frozenset(),
     ) -> bool:
-        if new_requests or self._prefill_pipeline_depth() < 2:
+        if self._prefill_pipeline_depth() < 2:
             return False
         if not self._can_use_pipelined_prefill_slot(prepared):
             return False
+        new_set = set(new_requests)
+        if new_set and not self._supports_host_only_prefill_reset():
+            return False
+        need_per_partition: dict[int, int] = {}
         for item in prepared.requests:
-            key, start = item[0], item[2]
+            key, partition, start = item[0], item[1], item[2]
             owner = None if owners is None else owners.get(key)
             default_shared = 0 if owner is None else owner.shared_prefix_tokens
             shared = prepared.prefix_hits.get(key, default_shared)
-            if start == prefill_replay_start(shared):
+            if key in new_set:
+                if start % 2 != 0 or key in in_flight_ids:
+                    return False
+                need_per_partition[partition] = need_per_partition.get(partition, 0) + 1
+            elif start == prefill_replay_start(shared):
                 return False
+        if free_slots is not None:
+            for partition, needed in need_per_partition.items():
+                if not 0 <= partition < len(free_slots) or len(free_slots[partition]) < needed:
+                    return False
         return True
 
     def _mark_prefill_failure_locked(self, failure_seq: int | None) -> None:
@@ -1105,6 +1150,8 @@ class V41ModelRunner:
                 )
                 can_pipeline = self._can_pipeline_prefill_step(
                     prepared, new_requests, owners=ledger.owners,
+                    free_slots=ledger.free,
+                    in_flight_ids=frozenset(ledger._in_flight_request_ids()),
                 )
                 max_in_flight = self._prefill_pipeline_depth() if can_pipeline else 1
                 if not can_pipeline or getattr(self.resources, "_step", None) is not None:
@@ -1129,30 +1176,58 @@ class V41ModelRunner:
                 new_requests = tuple(
                     item[0] for item in prepared.requests if item[0] not in ledger.owners
                 )
+                allow_new_in_flight = False
                 if new_requests and self._in_flight_prefills:
-                    self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
-                    if self.failed or self.closed:
-                        raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
-                    can_pipeline = False
-                    max_in_flight = 1
-                    self._flush_deferred_resets_locked()
-                    ledger = self._request_ledger()
-                    new_requests = tuple(
-                        item[0] for item in prepared.requests if item[0] not in ledger.owners
-                    )
+                    if self._can_pipeline_prefill_step(
+                        prepared, new_requests, owners=ledger.owners,
+                        free_slots=ledger.free,
+                        in_flight_ids=frozenset(ledger._in_flight_request_ids()),
+                    ):
+                        allow_new_in_flight = True
+                    else:
+                        self._prefill_cond.wait_for(lambda: self._in_flight_prefills == 0)
+                        if self.failed or self.closed:
+                            raise RuntimeError("cannot dispatch prefill on a closed or failed runner")
+                        can_pipeline = False
+                        max_in_flight = 1
+                        self._flush_deferred_resets_locked()
+                        ledger = self._request_ledger()
+                        new_requests = tuple(
+                            item[0] for item in prepared.requests if item[0] not in ledger.owners
+                        )
+                begin_prefill_kwargs = {
+                    "prefix_cache_hits": dict(prepared.prefix_hits),
+                    "sampling_params": dict(getattr(batch, "sampling_params", None) or {}),
+                    "max_in_flight": max_in_flight,
+                }
+                if allow_new_in_flight:
+                    begin_prefill_kwargs["allow_new_in_flight"] = True
                 step = ledger.begin_prefill(
                     prepared.requests,
-                    prefix_cache_hits=dict(prepared.prefix_hits),
-                    sampling_params=dict(getattr(batch, "sampling_params", None) or {}),
-                    max_in_flight=max_in_flight,
+                    **begin_prefill_kwargs,
                 )
                 use_slot_buffers = self._can_use_pipelined_prefill_slot(prepared)
                 allow_overlap_following = use_slot_buffers and self._prefill_pipeline_depth() >= 2
+                use_host_only_reset = (
+                    allow_new_in_flight
+                    or (
+                        bool(new_requests)
+                        and self._supports_host_only_prefill_reset()
+                        and all(
+                            item[2] % 2 == 0
+                            for item in prepared.requests
+                            if item[0] in new_requests
+                        )
+                    )
+                )
                 reset_failed = False
                 try:
                     for key in new_requests:
                         try:
-                            self._reset_request(key, ledger.owners[key])
+                            if use_host_only_reset:
+                                self._reset_request_host_only_for_prefill(key, ledger.owners[key])
+                            else:
+                                self._reset_request(key, ledger.owners[key])
                         except BaseException:
                             reset_failed = True
                             raise
@@ -1163,6 +1238,11 @@ class V41ModelRunner:
                     }
                     if use_slot_buffers or bool(step.sampling_params):
                         begin_kwargs["allow_pipelined_prefill"] = True
+                    if allow_new_in_flight or (
+                        bool(new_requests)
+                        and all(req.prompt_length >= 128 for req in step.requests if req.starts_prefill)
+                    ):
+                        begin_kwargs["skip_draft_slot_clear"] = True
                     if pre_staged and prepared.engram_commits is not None:
                         begin_kwargs["engram_commits"] = prepared.engram_commits
                     self.resources.begin_step(
@@ -1539,7 +1619,35 @@ class V41ModelRunner:
             return True
 
     def release_finished_requests(self, request_ids):
-        self._wait_for_in_flight_prefills()
+        with self._prefill_cond:
+            if getattr(self, "_in_flight_prefills", 0) > 0:
+                if self.ledger is None:
+                    return
+                live_targets = [rid for rid in dict.fromkeys(request_ids) if rid in self.ledger.owners]
+                preview_tails = getattr(self, "_engram_preview_tails", None)
+                if preview_tails is not None:
+                    for rid in request_ids:
+                        preview_tails.pop(rid, None)
+                if not live_targets:
+                    return
+                while any(rid in self.ledger._in_flight_request_ids() for rid in live_targets):
+                    self._prefill_cond.wait()
+                live_targets = [rid for rid in live_targets if rid in self.ledger.owners]
+                if not live_targets:
+                    return
+                if getattr(self, "_in_flight_prefills", 0) > 0:
+                    if self._supports_host_only_prefill_reset():
+                        self.ledger.release(
+                            live_targets,
+                            self._reset_request_host_only_for_prefill,
+                            insert_front=True,
+                        )
+                        bounds = getattr(self, "_committed_upper_bounds", None)
+                        if bounds is not None:
+                            for rid in live_targets:
+                                bounds.pop(rid, None)
+                        return
+                    self._prefill_cond.wait_for(lambda: getattr(self, "_in_flight_prefills", 0) == 0)
         with self._decode_cond:
             if self.ledger is None:
                 return

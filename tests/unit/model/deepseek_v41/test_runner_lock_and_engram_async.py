@@ -725,3 +725,155 @@ def test_validate_page_tables_and_ledger_identity_fast_paths():
     with pytest.raises(ValueError, match="cache page belongs to another live request"):
         ledger.begin_decode(aliased, drafts={"r0": (0, 0, 0)}, max_in_flight=2, optimistic=True)
 
+
+def test_pipelined_new_prefill_and_host_only_release_overlap_without_drain():
+    """New even-start Prefill steps and finished releases overlap at depth 2 with zero device resets."""
+    groups = (
+        KVCacheGroupSpec(
+            name="window",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=128, page_size_bytes=1024),
+            num_partitions=2,
+            max_blocks_per_seq=4,
+            num_blocks=16,
+            sliding_window=128,
+        ),
+    )
+
+    class _FakeSlotHost:
+        def __init__(self):
+            self.fields = {"full_sampled_ids": torch.zeros((2, 4, 1), dtype=torch.int64)}
+
+        def stage_full(self, *_a, **_kw):
+            pass
+
+    class _FakeResources:
+        def __init__(self):
+            self.failed = False
+            self._step = None
+            self._prefill_fwd = object()
+            self.prefill_hosts = (_FakeSlotHost(), _FakeSlotHost())
+            self.final = SimpleNamespace(device_logits=object())
+            self.engram_host = None
+            self.host_only_resets = []
+            self.submitted = []
+
+        def prefill_host_slot(self, slot):
+            return self.prefill_hosts[slot]
+
+        def begin_step(self, *_a, **_kw):
+            pass
+
+        def submit_prefill_fwd(self, step, *, buffer_slot=0):
+            ev = threading.Event()
+            self.submitted.append((step, buffer_slot, ev))
+
+            class _Handle:
+                def result(self_h):
+                    ev.wait(timeout=2.0)
+
+            return _Handle()
+
+        def finish_pipelined_prefill(self, *_a, **_kw):
+            return SimpleNamespace(last_hidden=None, logits=None, sampled_token_ids=torch.tensor([1]))
+
+        def clear_active_step(self, **_kw):
+            pass
+
+        def reset_request_host_only(self, key, owner, *, mark_dirty=False):
+            self.host_only_resets.append((key, owner.partition, owner.slot, mark_dirty))
+
+        def release_request(self, _key):
+            pass
+
+    device_resets = []
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner._lock = threading.RLock()
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._prefill_cond = threading.Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_decode_slots = set()
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._prefill_dispatch_seq = 0
+    runner._prefill_failed_from_seq = None
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+    runner.failed = False
+    runner.closed = False
+    runner.preflight = lambda: None
+    runner.runtime = RuntimeConfig(
+        num_speculative_tokens=3, kv_cache_groups=groups, max_seq_len=1024, max_batch_size=4,
+    )
+    runner._draft_tokens = 3
+    runner.bindings = SimpleNamespace(
+        cache_groups=groups,
+        reset_request=lambda _res, key, _owner: device_resets.append(key),
+        wait=lambda _res: None,
+    )
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=1024, partitions=2, sliding_groups=("window",))
+    res = _FakeResources()
+    runner.resources = res
+
+    # Admit and commit an earlier request r_done so we can test zero-drain release while r0 is in flight.
+    done_step = runner.ledger.begin_prefill([("r_done", 0, 0, (1, 2), 2, {"window": (0,)})])
+    runner.ledger.commit(done_step)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_id="v41", vocab_size=32, hidden_size=8, max_position_embeddings=1024)
+    )
+
+    def _mk_batch(req_id, page_id):
+        return PrefillBatch(
+            request_ids=[req_id],
+            token_ids=torch.tensor([10, 11, 12, 13], dtype=torch.long),
+            input_embeddings=torch.zeros((4, 8), dtype=torch.bfloat16),
+            seq_lens=[4],
+            chunk_offsets=[0],
+            chunk_starts=[0],
+            chunk_lens=[4],
+            prompt_lens=[4],
+            block_ids=[[page_id]],
+            block_ids_by_group=[{"window": (page_id,)}],
+            read_block_ids_by_group=[{}],
+            cache_partitions=[0],
+            prefix_cache_hit_tokens=[0],
+            sampling_params={},
+        )
+
+    b0 = _mk_batch("r0", 1)
+    p0 = runner.prepare_prefill(model, b0, buffer_slot=0)
+    assert p0 is not None
+    pending0 = runner.dispatch_prepared_prefill(model, b0, p0)
+    assert runner._in_flight_prefills == 1
+    assert device_resets == []
+    assert res.host_only_resets == [("r0", 0, p0.predicted_slots["r0"][0], True)]
+
+    # Prepare r1 BEFORE releasing r_done so LIFO slot prediction is tested across release_finished_requests.
+    b1 = _mk_batch("r1", 2)
+    p1 = runner.prepare_prefill(model, b1, buffer_slot=1)
+    assert p1 is not None
+
+    # Release finished r_done while r0 is STILL in flight — must NOT drain r0 and must preserve LIFO slot.
+    runner.release_finished_requests(["r_done"])
+    assert runner._in_flight_prefills == 1
+    assert "r_done" not in runner.ledger.owners
+    assert device_resets == []
+    assert res.host_only_resets[-1][0] == "r_done"
+
+    # Dispatch new even-start request r1 while r0 is STILL in flight — depth-2 overlap with 0 device resets!
+    pending1 = runner.dispatch_prepared_prefill(model, b1, p1)
+    assert runner._in_flight_prefills == 2
+    assert device_resets == []
+    assert runner.ledger.owners["r1"].slot == p1.predicted_slots["r1"][0]
+
+    # Complete both in FIFO order.
+    for _, _, ev in res.submitted:
+        ev.set()
+    runner.reclaim_prepared_prefill(pending0)
+    runner.reclaim_prepared_prefill(pending1)
+    assert runner._in_flight_prefills == 0
+    assert runner.ledger.owners["r0"].length == 4
+    assert runner.ledger.owners["r1"].length == 4
+
+

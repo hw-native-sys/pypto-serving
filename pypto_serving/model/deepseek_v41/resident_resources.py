@@ -1411,9 +1411,14 @@ class ResidentDSparkBuffers:
         self._dirty_slots.discard((rank, slot))
         self._copy_slot_header(rank, slot)
 
-    def reset_slot_host_only(self, rank: int, slot: int, generation: int) -> None:
+    def reset_slot_host_only(
+        self, rank: int, slot: int, generation: int, *, mark_dirty: bool = False,
+    ) -> None:
         self.host.state.reset_slot(rank, slot, generation=generation)
-        self._dirty_slots.discard((rank, slot))
+        if mark_dirty:
+            self._dirty_slots.add((rank, slot))
+        else:
+            self._dirty_slots.discard((rank, slot))
 
     def has_dirty_slots(self) -> bool:
         return bool(self._dirty_slots)
@@ -2223,6 +2228,7 @@ class V41ResidentResources:
         self, embeddings, step, *, prefill_slot: int = 0, pre_staged: bool = False,
         allow_pipelined_prefill: bool = False,
         engram_commits=None,
+        skip_draft_slot_clear: bool = False,
     ):
         with profile_span('v41.V41ResidentResources.begin_step', cat='v41.host', level='verbose'):
             active_prefills = getattr(self, "_active_prefill_steps", None)
@@ -2233,7 +2239,11 @@ class V41ResidentResources:
                 if (self.closed or self._step is not None
                         or step.phase != "prefill" or prefill_slot in active_prefills):
                     raise RuntimeError("V4.1 worker is closed or prefill slot is already active")
-                if active_prefills and any(request.starts_prefill for request in step.requests):
+                if (
+                    active_prefills
+                    and not skip_draft_slot_clear
+                    and any(request.starts_prefill for request in step.requests)
+                ):
                     raise ValueError("cannot pipeline an initial prefill chunk")
             elif self.closed or self._step is not None or active_prefills:
                 raise RuntimeError("V4.1 worker is closed or a step is already active")
@@ -2270,7 +2280,7 @@ class V41ResidentResources:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
                 if allow_pipelined_prefill:
-                    if self._draft_slot_reset is not None:
+                    if self._draft_slot_reset is not None and not skip_draft_slot_clear:
                         try:
                             for request in step.requests:
                                 if request.starts_prefill:
@@ -3165,20 +3175,23 @@ class V41ResidentResources:
                 # prefill overwrites the visible draft window before decode
                 # activates the new generation, so stale KV rows stay unreachable.
 
-    def reset_request_host_only(self, key, owner):
+    def reset_request_host_only(self, key, owner, *, mark_dirty: bool = False):
         """Reset host-side DSpark slot metadata without issuing device control copies."""
-        if self.dspark_programs and getattr(self, "dspark_host_resources", None) is not None:
+        if getattr(self, "dspark_programs", None) and getattr(self, "dspark_host_resources", None) is not None:
             rank, slot = owner.partition, owner.slot
             generation = owner.generation
-            if self.dspark_buffers is not None:
-                self.dspark_buffers.reset_slot_host_only(rank, slot, generation)
+            if getattr(self, "dspark_buffers", None) is not None:
+                self.dspark_buffers.reset_slot_host_only(
+                    rank, slot, generation, mark_dirty=mark_dirty,
+                )
             else:
                 self.dspark_host_resources.state.reset_slot(rank, slot, generation=generation)
         self.release_request(key)
 
     def release_request(self, request_id):
-        if self.engram_host is not None:
-            self.engram_host.release_request(request_id)
+        engram_host = getattr(self, "engram_host", None)
+        if engram_host is not None:
+            engram_host.release_request(request_id)
 
     def close(self):
         if self.closed:

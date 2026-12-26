@@ -649,7 +649,8 @@ class RequestLedger:
                         batch_non_sliding.setdefault(addr, []).append((req_id, immutable, idx))
 
     def begin_prefill(
-        self, requests, *, prefix_cache_hits=None, sampling_params=None, max_in_flight: int = 1,
+        self, requests, *, prefix_cache_hits=None, sampling_params=None,
+        max_in_flight: int = 1, allow_new_in_flight: bool = False,
     ):
         """Validate the complete batch before taking ownership of any new slot.
 
@@ -693,7 +694,7 @@ class RequestLedger:
             if type(shared) is not int or shared < 0 or shared % 128 or shared >= prompt_length:
                 raise ValueError("prefix hit must be a 128-token boundary strictly before the prompt end")
             if owner is None:
-                if self._in_flight:
+                if self._in_flight and not allow_new_in_flight:
                     raise RuntimeError("cannot admit a new prefill request while another prefill is in flight")
                 if start != prefill_replay_start(shared):
                     raise ValueError("prefill must start at zero or one replay block before the prefix boundary")
@@ -820,7 +821,7 @@ class RequestLedger:
         self._pop_in_flight_step(step)
         self.epoch += 1
 
-    def release(self, request_ids, reset):
+    def release(self, request_ids, reset, *, insert_front: bool = False):
         """reset is synchronous; failed reset retains ownership and poisons reuse."""
         in_flight_ids = self._in_flight_request_ids()
         ordered_ids = tuple(dict.fromkeys(request_ids))
@@ -838,7 +839,10 @@ class RequestLedger:
             self._index_remove_owner(key, owner)
             self._generations[owner.partition][owner.slot] = owner.generation + 1
             del self.owners[key]
-            self.free[owner.partition].append(owner.slot)
+            if insert_front:
+                self.free[owner.partition].insert(0, owner.slot)
+            else:
+                self.free[owner.partition].append(owner.slot)
 
     def detach_for_deferred_reset(self, request_ids):
         """Detach finished requests from ownership/page indices while quarantining their slots.
