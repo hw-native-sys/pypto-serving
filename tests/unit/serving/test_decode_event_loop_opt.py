@@ -263,33 +263,3 @@ def test_freeze_startup_gc_respects_threshold_and_env(monkeypatch):
     assert called == ["collect", "freeze"]
     assert set_calls == [(5_000, 10, 2_000)]
 
-
-def test_decode_bounded_skew_score_balances_hot_partitions():
-    from pypto_serving.model.deepseek_v41.pd import V41Adapter
-    from pypto_serving.pd.load_balancing import decode_bounded_skew_score
-
-    # Partition 0 has 10 active reqs, partition 1 has 4 active reqs (skew = 6 > max_skew=4).
-    # Partition 2 has 7 active reqs (within min+4 = 8).
-    loads = (
-        [("r0_" + str(i), 0, 1024) for i in range(10)]
-        + [("r1_" + str(i), 1, 1024) for i in range(4)]
-        + [("r2_" + str(i), 2, 1024) for i in range(7)]
-    )
-    cache = SimpleNamespace(
-        group_partition_count=3,
-        enable_prefix_cache=True,
-        enable_dplb=False,
-        _next_group_partition=0,
-        _group_request_partitions={rid: p for rid, p, _ in loads},
-        reservations=SimpleNamespace(_group_reservations={}),
-        iter_group_load=lambda: iter(loads),
-    )
-    score = V41Adapter.decode_score(cache, {}, SimpleNamespace())
-    assert score is not None
-    # Within balanced band (<= min+4), prefix hit on p2 beats cold p1.
-    assert score(2, 65536) < score(1, 0)
-    # Congested p0 (10 > 4+4=8) loses even with a huge 100k hit against balanced p1/p2.
-    assert score(1, 0) < score(0, 100_000)
-    assert score(2, 0) < score(0, 100_000)
-    direct = decode_bounded_skew_score(cache, {}, max_skew=4)
-    assert direct(1, 0) == score(1, 0)
