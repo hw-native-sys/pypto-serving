@@ -97,8 +97,13 @@ class PrefillActivationUploads:
         if not pending:
             return ()
         wait(pending)
-        receipts = tuple(future.result() for future in pending)
-        pending.clear()
+        try:
+            receipts = tuple(future.result() for future in pending)
+        finally:
+            # A failed upload must not poison the slot: drop the receipts so a
+            # later staging round can reuse it, while the error still
+            # propagates and fails the owning prefill.
+            pending.clear()
         return receipts
 
     def device_tensor(self, slot):
