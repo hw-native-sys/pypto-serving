@@ -225,6 +225,22 @@ class _GroupBlockPool:
     request_partitions: dict[str, int] = field(default_factory=dict)
     request_logical_blocks: dict[str, int] = field(default_factory=dict)
     hash_to_block: dict[tuple[int, bytes], KVCacheBlock] = field(default_factory=dict)
+    token_capacity: int = field(init=False)
+    is_sliding: bool = field(init=False)
+    max_blocks_per_seq: int = field(init=False)
+    prefix_cacheable: bool = field(init=False)
+    is_eagle_group: bool = field(init=False)
+    is_checkpoint_state: bool = field(init=False)
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.token_capacity = self.spec.spec.token_capacity
+        self.is_sliding = self.spec.sliding_window is not None
+        self.max_blocks_per_seq = self.spec.max_blocks_per_seq
+        self.prefix_cacheable = self.spec.prefix_cacheable
+        self.is_eagle_group = self.spec.is_eagle_group
+        self.is_checkpoint_state = self.spec.is_checkpoint_state
+        self.name = self.spec.name
 
     def num_free_blocks_in(self, partition: int) -> int:
         return len(self.free_queues[partition])
@@ -283,6 +299,7 @@ class KvCacheManager:
         self.hash_to_block: dict[bytes, KVCacheBlock] = {}
         self.request_blocks: dict[str, list[KVCacheBlock]] = {}
         self._group_pools: dict[str, _GroupBlockPool] = {}
+        self._group_pool_items: tuple[tuple[str, _GroupBlockPool], ...] = ()
         self._group_pool_names: frozenset[str] = frozenset()
         self._has_checkpoint_state_groups: bool = False
         self._group_request_partitions: dict[str, int] = {}
@@ -814,9 +831,10 @@ class KvCacheManager:
                 blocks_per_partition=blocks_per_partition,
                 free_queues=free_queues,
             )
+        self._group_pool_items = tuple(self._group_pools.items())
         self._group_pool_names = frozenset(self._group_pools)
         self._has_checkpoint_state_groups = any(
-            pool.spec.is_checkpoint_state for pool in self._group_pools.values()
+            pool.is_checkpoint_state for pool in self._group_pools.values()
         )
 
     @property
@@ -1493,15 +1511,14 @@ class KvCacheManager:
 
         sliding_groups = []
         non_sliding_counts: dict[str, int] = {}
-        for name, pool in self._group_pools.items():
+        for name, pool in self._group_pool_items:
             block_ids = block_ids_by_group.get(name)
             owned = pool.request_blocks.get(request_id)
             if block_ids is None or owned is None or len(owned) != len(block_ids):
                 return self._retain_group_block_snapshot_impl(
                     block_ids_by_group, partition, token_count=token_count,
                 )
-            if pool.spec.sliding_window is not None:
-                # Sliding rings are tiny (<= 9 blocks) and rotate/COW while in flight.
+            if pool.is_sliding:
                 blocks_tuple = tuple(owned)
                 if block_ids is pool.request_local_ids.get(request_id):
                     for block in blocks_tuple:
@@ -1516,7 +1533,11 @@ class KvCacheManager:
                             return self._retain_group_block_snapshot_impl(
                                 block_ids_by_group, partition, token_count=token_count,
                             )
-                end = self._logical_group_blocks(pool, token_count) if token_count is not None else None
+                if token_count is not None:
+                    cap = pool.token_capacity
+                    end = (token_count + cap - 1) // cap if token_count > 0 else 0
+                else:
+                    end = None
                 sliding_groups.append((pool, partition, blocks_tuple, end))
             else:
                 expected_ids = pool.request_local_ids.get(request_id)
@@ -1717,26 +1738,30 @@ class KvCacheManager:
         """
         if not self.enable_prefix_cache:
             return dict(already_cached)
-        if not (block_hashes.keys() <= self._group_pool_names):
+        if block_hashes and not (block_hashes.keys() <= self._group_pool_names):
             raise ValueError("Grouped prefix hashes contain an unknown cache group")
         if block_ids_by_group.keys() != self._group_pool_names:
             raise ValueError("Grouped block snapshot does not match configured cache groups")
+        if not block_hashes:
+            return already_cached
 
         cached_counts: dict[str, int] | None = None
         num_computed = int(num_computed_tokens)
-        for name, pool in self._group_pools.items():
-            hashes = block_hashes.get(name, ())
+        for name, pool in self._group_pool_items:
+            hashes = block_hashes.get(name)
+            if not hashes:
+                continue
             safe_computed_tokens = num_computed
-            if pool.spec.is_eagle_group:
+            if pool.is_eagle_group:
                 safe_computed_tokens = max(0, safe_computed_tokens - 1)
             completed = min(
-                safe_computed_tokens // pool.spec.spec.token_capacity,
+                safe_computed_tokens // pool.token_capacity,
                 len(hashes),
             )
-            if pool.spec.is_checkpoint_state:
+            if pool.is_checkpoint_state:
                 if checkpoint_boundary is None:
                     continue
-                completed = min(completed, checkpoint_boundary // pool.spec.spec.token_capacity)
+                completed = min(completed, checkpoint_boundary // pool.token_capacity)
             prev_cached = already_cached.get(name, 0)
             if completed == prev_cached:
                 continue
@@ -1925,7 +1950,10 @@ class KvCacheManager:
 
     @staticmethod
     def _logical_group_blocks(pool: _GroupBlockPool, token_count: int) -> int:
-        return math.ceil(token_count / pool.spec.spec.token_capacity)
+        if token_count <= 0:
+            return 0
+        cap = pool.token_capacity
+        return (token_count + cap - 1) // cap
 
     def _additional_group_blocks(
         self,
@@ -1941,22 +1969,24 @@ class KvCacheManager:
 
     @staticmethod
     def _group_growth(pool, target, owned, previous, *, pinned=False, is_shared=None):
-        if pool.spec.sliding_window is None:
-            if target > pool.spec.max_blocks_per_seq:
+        if not pool.is_sliding:
+            if target > pool.max_blocks_per_seq:
                 return pool.blocks_per_partition + 1
             return max(0, target - len(owned))
 
-        table_size = min(target, pool.spec.max_blocks_per_seq)
-        missing = max(0, table_size - len(owned))
-        missing += sum(block is None for block in owned[:table_size])
-        if not owned or not pool.spec.prefix_cacheable:
+        ring = pool.max_blocks_per_seq
+        table_size = target if target < ring else ring
+        owned_len = len(owned)
+        missing = table_size - owned_len if table_size > owned_len else 0
+        if owned_len:
+            missing += owned[:table_size].count(None) if table_size < owned_len else owned.count(None)
+        if not owned or not pool.prefix_cacheable:
             return missing
         # A complete ring traversal already covers every possible COW slot.
-        ring = pool.spec.max_blocks_per_seq
         shared_slots = 0
         for logical_block in range(previous, min(target, previous + ring)):
             slot = logical_block % ring
-            if slot >= len(owned):
+            if slot >= owned_len:
                 continue
             block = owned[slot]
             if block is not None and (pinned or (block.ref_cnt > 1 if is_shared is None else is_shared(block))):
@@ -2274,35 +2304,49 @@ class KvCacheManager:
             and (partitions is None or assigned in partitions)
         ):
             fast_ok = True
-            for name, pool in self._group_pools.items():
+            bump_logical: list[tuple[_GroupBlockPool, int]] | None = None
+            for _name, pool in self._group_pool_items:
                 saved_local = pool.request_local_ids.get(request_id)
-                target = self._logical_group_blocks(pool, token_count)
-                if pool.spec.sliding_window is not None:
-                    required_table = min(target, pool.spec.max_blocks_per_seq)
+                cap = pool.token_capacity
+                target = (token_count + cap - 1) // cap if token_count > 0 else 0
+                max_blocks = pool.max_blocks_per_seq
+                if pool.is_sliding:
+                    required_table = target if target < max_blocks else max_blocks
                 else:
-                    if target > pool.spec.max_blocks_per_seq:
+                    if target > max_blocks:
                         fast_ok = False
                         break
                     required_table = target
-                if (
-                    saved_local is None
-                    or len(saved_local) < required_table
-                    or target > pool.request_logical_blocks.get(request_id, 0)
-                ):
+                if saved_local is None or len(saved_local) < required_table:
                     fast_ok = False
                     break
+                prev_logical = pool.request_logical_blocks.get(request_id, 0)
+                if target > prev_logical:
+                    if pool.is_sliding and not pool.prefix_cacheable:
+                        # Non-cacheable private rolling scratch keeps its pages in
+                        # place once the ring is materialized; only bump logical end.
+                        if bump_logical is None:
+                            bump_logical = [(pool, target)]
+                        else:
+                            bump_logical.append((pool, target))
+                    else:
+                        fast_ok = False
+                        break
             if fast_ok:
+                if bump_logical is not None:
+                    for pool, target in bump_logical:
+                        pool.request_logical_blocks[request_id] = target
                 self._group_request_tokens[request_id] = max(token_count, load_tokens or 0)
                 if self._group_checkpoints is not None:
                     self._maintain_group_checkpoints()
                 if copy_result:
                     return {
                         name: pool.request_local_ids[request_id].copy()
-                        for name, pool in self._group_pools.items()
+                        for name, pool in self._group_pool_items
                     }
                 return {
                     name: pool.request_local_ids[request_id]
-                    for name, pool in self._group_pools.items()
+                    for name, pool in self._group_pool_items
                 }
         logical_counts = {
             name: self._logical_group_blocks(pool, token_count)

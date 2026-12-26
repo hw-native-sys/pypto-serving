@@ -367,7 +367,7 @@ class WorkerRuntime:
                         raise ValueError("native write must be confirmed before releasing its permit")
                     self.gate.release(key)
                 result = None
-            elif operation == "detach" and self.settings.provider == "hccs":
+            elif operation == "detach" and self.settings.provider in ("hccs", "fabric_v2", "mooncake"):
                 result = self._detach(value)
             elif operation == "submit":
                 with span(logger, "pd.worker.decode_plan", log=False, thread_cpu=True):

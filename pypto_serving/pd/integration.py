@@ -38,7 +38,7 @@ from pypto_serving.serving.server.serving_worker import spawn_worker
 from .adapter import select_adapter
 from .config import Config, log_context
 from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+                       NodeUnavailable, RequestCancelled, decode, digest)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
@@ -235,15 +235,24 @@ class Server(ServingServer):
     async def handle(self, request, kind):
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
-        raw = await request.json()
         context = json.loads(request.headers.get("x-pd-context", "{}"))
         if set(context) != {"binding", "peer"}:
             raise ValueError("generation requires Router PD context")
         binding, peer = decode(context["binding"], Binding), decode(context["peer"], Node)
         if not peer.compatible(self.service.node) or getattr(binding, peer.role) != peer.key:
             raise ValueError("HTTP peer differs from route binding")
-        public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
-        entry = self.service.register_http(binding, raw)
+        body = await request.body()
+        model_cls = CompletionRequest if kind == "completion" else ChatCompletionRequest
+        if len(body) >= 32768:
+            def _parse_and_digest():
+                parsed = json.loads(body)
+                return parsed, model_cls.model_validate(parsed), digest(parsed)
+            raw, public, input_digest = await asyncio.to_thread(_parse_and_digest)
+        else:
+            raw = json.loads(body)
+            public = model_cls.model_validate(raw)
+            input_digest = digest(raw)
+        entry = self.service.register_http(binding, raw, input_digest=input_digest)
         if self.service.role == "prefill":
             try:
                 entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
@@ -302,7 +311,7 @@ class Server(ServingServer):
                     yield chunk
         except Exception as exc:
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
+            yield "data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}).decode("utf-8") + "\n\n"
             yield "data: [DONE]\n\n"
 
 
@@ -456,4 +465,5 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
         generate,
         chat_default_max_new_tokens=chat_default_max_new_tokens,
     )
-    uvicorn.run(application.app, host=args.host, port=args.port)
+    access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
+    uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)
