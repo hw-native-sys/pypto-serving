@@ -68,7 +68,7 @@ _CHECKPOINT_METADATA_CACHE: dict[
     tuple[str, int, int, int, int], tuple[V41TextConfig, dict, dict, dict]
 ] = {}
 _CHECKPOINT_METADATA_LOCK = Lock()
-_SAFETENSORS_HEADER_CACHE: dict[tuple[str, int, int, int, int, int], tuple[dict, int, int]] = {}
+_SAFETENSORS_HEADER_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict, int]] = {}
 _SAFETENSORS_HEADER_LOCK = Lock()
 
 
@@ -76,7 +76,7 @@ def _load_libc_pread():
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
         pread = libc.pread
-        pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long]
+        pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
         pread.restype = ctypes.c_ssize_t
         return pread
     except (OSError, AttributeError):
@@ -88,6 +88,10 @@ _LIBC_PREAD = _load_libc_pread()
 
 def _pread_into_array(fd: int, buf: np.ndarray, offset: int, nbytes: int, name: str) -> None:
     """Read *nbytes* from *fd* at *offset* directly into *buf* without allocating."""
+    if nbytes < 0:
+        raise ValueError(f"negative safetensors read size: {name}")
+    if not (buf.flags.c_contiguous and buf.flags.writeable and nbytes <= buf.nbytes):
+        raise ValueError(f"invalid pread destination buffer: {name}")
     if _LIBC_PREAD is not None:
         base_ptr = buf.ctypes.data
         done = 0
@@ -159,11 +163,12 @@ class _DirectSliceSession(ExitStack):
             handle = self.enter_context(path.open("rb", buffering=0))
             st = os.fstat(handle.fileno())
             size = st.st_size
-            cache_key = (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, size)
+            path_key = str(path)
+            stat_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, size)
             with _SAFETENSORS_HEADER_LOCK:
-                cached = _SAFETENSORS_HEADER_CACHE.get(cache_key)
-            if cached is not None:
-                header, data_start, _ = cached
+                cached = _SAFETENSORS_HEADER_CACHE.get(path_key)
+            if cached is not None and cached[0] == stat_sig:
+                _, header, data_start = cached
             else:
                 prefix = handle.read(8)
                 if len(prefix) != 8:
@@ -174,7 +179,7 @@ class _DirectSliceSession(ExitStack):
                 header = json.loads(handle.read(length), object_pairs_hook=_unique)
                 data_start = 8 + length
                 with _SAFETENSORS_HEADER_LOCK:
-                    _SAFETENSORS_HEADER_CACHE[cache_key] = (header, data_start, size)
+                    _SAFETENSORS_HEADER_CACHE[path_key] = (stat_sig, header, data_start)
             self.files[path] = handle, header, data_start, size
         handle, header, data_start, size = self.files[path]
         entry = header[name]
@@ -929,6 +934,26 @@ def _routed_projection_reservation(loader, layer_id, rank, ep_size, name):
     return max(1, 3 * source_bytes)
 
 
+def _supports_direct_routed(ranked_loaders, layer_id, ep_size) -> bool:
+    """Return True when all selected ranks can use the direct I8 native MoE pread path."""
+    for rank, loader in ranked_loaders:
+        if not (
+            loader.tp_size == 1
+            and loader.native_moe
+            and getattr(loader.store, "_direct_reads", False)
+        ):
+            return False
+        count = loader.text["n_routed_experts"] // ep_size
+        first_expert = rank * count
+        for name in ("w1", "w2", "w3"):
+            for expert in range(first_expert, first_expert + count):
+                w_name = f"layers.{layer_id}.ffn.experts.{expert}.{name}.weight"
+                spec = loader.specs.get(w_name)
+                if spec is None or spec.dtype != "I8":
+                    return False
+    return True
+
+
 def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_bytes, *, target_workers):
     """Pre-resolve safetensors spans and preallocate per-rank routed expert outputs."""
     out_weights = {}
@@ -937,6 +962,8 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
     open_fds: dict[Path, int] = {}
     routed_retained_bytes = 0
     for rank, loader in ranked_loaders:
+        if loader.tp_size != 1:
+            raise ValueError("direct native MoE loader requires tp_size == 1")
         for name in ("w1", "w2", "w3"):
             reservation = _routed_projection_reservation(loader, layer_id, rank, ep_size, name)
             if reservation > max_bundle_bytes:
@@ -986,6 +1013,10 @@ def _prepare_direct_routed_jobs(ranked_loaders, layer_id, ep_size, max_bundle_by
                                 raise ValueError(f"checkpoint shape/dtype mismatch: {w_name}")
                             if s_spec.dtype != "F8_E8M0" or s_spec.shape != (n, k // 32):
                                 raise ValueError(f"checkpoint shape/dtype mismatch: {s_name}")
+                            if w_ranges != (slice(0, n), slice(0, half_k)):
+                                raise ValueError(
+                                    f"direct native MoE loader requires unsharded weight slice: {w_name}"
+                                )
                             s_ranges = (w_ranges[0], slice(w_ranges[1].start // 16, w_ranges[1].stop // 16))
                             loader._estimate([(w_name, w_ranges), (s_name, s_ranges)])
                             w_path = loader.store._slice_path(w_name, w_ranges, w_spec.shape)
@@ -1075,10 +1106,7 @@ def _load_layer_weights(model_dir, layer_id, topology, max_bundle_bytes, *, swa_
             routed = {rank: ({}, 0) for rank in ranks}
             use_direct_routed = (
                 topology.tp == 1
-                and all(
-                    loader.native_moe and getattr(loader.store, "_direct_reads", False)
-                    for _, loader in ranked_loaders
-                )
+                and _supports_direct_routed(ranked_loaders, layer_id, topology.world)
             )
             routed_futures = []
             if use_direct_routed:
