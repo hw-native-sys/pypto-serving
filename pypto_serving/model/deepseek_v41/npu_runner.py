@@ -24,7 +24,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from pathlib import Path
-from threading import Condition, Event, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from typing import Callable
 
 import torch
@@ -577,6 +577,17 @@ class V41PendingPrefill:
 
 
 @dataclass(frozen=True)
+class _PrefillDecodeSnapshot:
+    """Stable owners unrelated to one synchronous prefill. Never used for dispatch."""
+
+    resources: V41ResidentResources
+    max_seq_len: int
+    owners: Mapping[str, RequestProgress]
+    committed_bounds: Mapping[str, int]
+    committed: Event = field(default_factory=Event)
+
+
+@dataclass(frozen=True)
 class V41PreparedDecode:
     """Prepared V4.1 DSpark decode plan owning one ping-pong Host buffer slot."""
 
@@ -591,6 +602,7 @@ class V41PreparedDecode:
     predecessor_upper_bounds: Mapping[str, int] = field(
         default_factory=lambda: MappingProxyType({}),
     )
+    prefill_snapshot: _PrefillDecodeSnapshot | None = field(default=None, repr=False, compare=False)
 
 
 class V41ModelRunner:
@@ -629,6 +641,8 @@ class V41ModelRunner:
         self._in_flight_decodes = 0
         self._in_flight_decode_slots: set[int] = set()
         self._prefill_cond = Condition(self._lock)
+        self._prefill_snapshot_lock = Lock() if os.getenv("PYPTO_V41_PREFILL_DECODE_SNAPSHOT") == "1" else None
+        self._prefill_snapshot: _PrefillDecodeSnapshot | None = None
         self._in_flight_prefills = 0
         self._in_flight_prefill_slots: set[int] = set()
         self._prefill_dispatch_seq = 0
@@ -804,11 +818,51 @@ class V41ModelRunner:
             deferred.pop(0)
         return True
 
+    @contextmanager
+    def _publish_prefill_snapshot(self, batch):
+        """Called under _lock. Keep exclusive ownership of the ledger and device lane."""
+        lock = getattr(self, "_prefill_snapshot_lock", None)
+        ledger = self.ledger
+        if (lock is None or ledger is None or ledger._in_flight or self._in_flight_decode_slots
+                or not getattr(self.resources, "supports_device_dspark_state", False)
+                or not self._prepare_dspark_decode_accepts_owner_states(self.resources.prepare_dspark_decode)):
+            yield
+            return
+        excluded = set(batch.request_ids)
+        owners = {
+            key: replace(owner, pages=MappingProxyType(dict(owner.pages)))
+            for key, owner in ledger.owners.items()
+            if key not in excluded and owner.length >= owner.prompt_length and owner.anchor_token is not None
+        }
+        snapshot = _PrefillDecodeSnapshot(
+            self.resources, ledger.max_seq_len, MappingProxyType(owners),
+            MappingProxyType(dict(self._committed_upper_bounds)),
+        )
+        with lock:
+            self._prefill_snapshot = snapshot
+        try:
+            yield
+            snapshot.committed.set()
+        finally:
+            with lock:
+                self._prefill_snapshot = None
+
+    def _snapshot_for_decode(self, batch):
+        lock = getattr(self, "_prefill_snapshot_lock", None)
+        if lock is None:
+            return None
+        # Release this lock before entering the normal runner lock on a miss.
+        with lock:
+            snapshot = self._prefill_snapshot
+        if snapshot is not None and all(key in snapshot.owners for key in batch.request_ids):
+            return snapshot
+        return None
+
     def run_prefill(self, model, batch):
         with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
-            with self._lock:
+            with self._lock, self._publish_prefill_snapshot(batch):
                 self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 requests = prefill_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
@@ -1228,7 +1282,7 @@ class V41ModelRunner:
         with profile_span("v41.V41ModelRunner.run_prefill_in_slot", cat="v41.host", level="verbose"):
             self._wait_for_in_flight_prefills()
             self._wait_for_in_flight_decodes()
-            with self._lock:
+            with self._lock, self._publish_prefill_snapshot(batch):
                 self._flush_deferred_resets_locked()
                 ledger = self._request_ledger()
                 new_requests = tuple(
@@ -1521,8 +1575,15 @@ class V41ModelRunner:
         rebased_drafts: dict[str, tuple[int, ...]] = {}
         ends = []
         changed = False
+        snapshot = prepared.prefill_snapshot
+        if snapshot is not None and (not snapshot.committed.is_set() or snapshot.resources is not self.resources):
+            raise RuntimeError("cannot dispatch decode from an uncommitted or obsolete prefill snapshot")
         for key, partition, start, token, pages in prepared.requests:
             owner = self._dspark_decode_owner(ledger, key)
+            if snapshot is not None:
+                staged = snapshot.owners[key]
+                if (owner.partition, owner.slot, owner.generation) != (staged.partition, staged.slot, staged.generation):
+                    raise RuntimeError("DSpark decode owner changed after prefill snapshot")
             if type(start) is not int or owner.partition != partition:
                 raise ValueError("decode must continue at the committed position and DP partition")
             max_advance = ledger._in_flight_max_advance(key) if optimistic else 0
@@ -1610,20 +1671,25 @@ class V41ModelRunner:
                 )
             if self.resources is None:
                 raise MissingCompositeInterface("V4.1 DSpark resources are not initialized")
-            self._wait_for_in_flight_prefills()
-            with self._lock:
-                if buffer_slot in self._in_flight_decode_slots:
+            snapshot = self._snapshot_for_decode(batch)
+            if snapshot is None:
+                self._wait_for_in_flight_prefills()
+            with self._lock if snapshot is None else profile_span(
+                "v41.prepare_decode.prefill_snapshot_hit", cat="v41.host", level="verbose",
+            ):
+                if snapshot is None and buffer_slot in self._in_flight_decode_slots:
                     raise RuntimeError(
                         f"DSpark decode buffer_slot {buffer_slot} is still in flight"
                     )
-                ledger = self._request_ledger()
+                ledger = snapshot if snapshot is not None else self._request_ledger()
                 raw_requests = decode_requests(
                     batch, model.config, self.runtime, self.bindings.cache_groups,
                     validate_pages=False,
                 )
                 planned_drafts = {}
                 predecessor_upper_bounds: dict[str, int] = {}
-                committed_bounds = getattr(self, "_committed_upper_bounds", {})
+                committed_bounds = (snapshot.committed_bounds if snapshot is not None
+                                    else getattr(self, "_committed_upper_bounds", {}))
                 ends = []
                 previous_pages = []
                 owner_states = {}
@@ -1637,14 +1703,15 @@ class V41ModelRunner:
                         owner.length,
                         owner.anchor_token,
                     )
-                    max_advance = ledger._in_flight_max_advance(key)
+                    # Snapshot publication requires an idle ledger.
+                    max_advance = 0 if snapshot is not None else ledger._in_flight_max_advance(key)
                     upper_bound = max(
                         owner.length + max_advance,
                         committed_bounds.get(key, owner.length),
                     )
                     if upper_bound > owner.length:
                         predecessor_upper_bounds[key] = upper_bound
-                    min_anchor = owner.length + ledger._in_flight_min_advance(key)
+                    min_anchor = owner.length + (0 if snapshot is not None else ledger._in_flight_min_advance(key))
                     count = (self.runtime.num_speculative_tokens
                              if min_anchor + self.runtime.num_speculative_tokens < max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
@@ -1660,7 +1727,8 @@ class V41ModelRunner:
                 (key, partition, start, token, pages)
                 for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages)
             )
-            prepare_fn = self.resources.prepare_dspark_decode
+            resources = snapshot.resources if snapshot is not None else self.resources
+            prepare_fn = resources.prepare_dspark_decode
             if self._prepare_dspark_decode_accepts_owner_states(prepare_fn):
                 ranks, rows, bound_args = prepare_fn(
                     model=model, batch=batch, buffer_slot=buffer_slot, async_mode=True,
@@ -1681,6 +1749,7 @@ class V41ModelRunner:
                 bound_args=bound_args,
                 optimistic=True,
                 predecessor_upper_bounds=MappingProxyType(predecessor_upper_bounds),
+                prefill_snapshot=snapshot,
             )
 
     def dispatch_prepared_decode(self, model, batch, prepared: V41PreparedDecode) -> V41PendingDecode:
