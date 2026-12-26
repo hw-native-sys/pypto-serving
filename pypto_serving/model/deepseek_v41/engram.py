@@ -230,6 +230,12 @@ class _PackedEngramShardStream(io.RawIOBase):
         self._position = offset
         return offset
 
+    def _shutdown_pool(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            self._pool = None
+            pool.shutdown(wait=True)
+
     def _release_active_layer(self):
         self._active_p_u64 = None
         self._active_s_u64 = None
@@ -259,44 +265,51 @@ class _PackedEngramShardStream(io.RawIOBase):
         if p_end > p_size or s_end > s_size:
             raise EOFError("truncated Engram checkpoint shard")
         p_mm = mmap.mmap(p_file.fileno(), 0, access=mmap.ACCESS_READ)
+        mms: tuple[mmap.mmap, ...] = (p_mm,)
+        p_arr = s_arr = p_u64 = s_u64 = None
         try:
             if s_file is p_file:
                 s_mm = p_mm
-                mms = (p_mm,)
             else:
                 s_mm = mmap.mmap(s_file.fileno(), 0, access=mmap.ACCESS_READ)
                 mms = (p_mm, s_mm)
+            p_arr = np.frombuffer(
+                p_mm, dtype=np.uint8, offset=p_base, count=live_rows * self._payload_bytes,
+            ).reshape(live_rows, self._payload_bytes)
+            s_arr = np.frombuffer(
+                s_mm, dtype=np.uint8, offset=s_base, count=live_rows * self._scale_bytes,
+            ).reshape(live_rows, self._scale_bytes)
+            if (
+                self._payload_bytes % 8 == 0
+                and self._scale_bytes % 8 == 0
+                and p_base % 8 == 0
+                and s_base % 8 == 0
+            ):
+                p_u64 = p_arr.view(np.uint64)
+                s_u64 = s_arr.view(np.uint64)
         except BaseException:
-            p_mm.close()
+            p_arr = s_arr = p_u64 = s_u64 = None
+            for mm in mms:
+                mm.close()
             raise
         self._active_mms = mms
         self._active_p_mm = p_mm
         self._active_s_mm = s_mm
-        p_arr = np.frombuffer(
-            p_mm, dtype=np.uint8, offset=p_base, count=live_rows * self._payload_bytes,
-        ).reshape(live_rows, self._payload_bytes)
-        s_arr = np.frombuffer(
-            s_mm, dtype=np.uint8, offset=s_base, count=live_rows * self._scale_bytes,
-        ).reshape(live_rows, self._scale_bytes)
         self._active_p_arr = p_arr
         self._active_s_arr = s_arr
-        if (
-            self._payload_bytes % 8 == 0
-            and self._scale_bytes % 8 == 0
-            and p_base % 8 == 0
-            and s_base % 8 == 0
-        ):
-            self._active_p_u64 = p_arr.view(np.uint64)
-            self._active_s_u64 = s_arr.view(np.uint64)
+        self._active_p_u64 = p_u64
+        self._active_s_u64 = s_u64
+        p_arr = s_arr = p_u64 = s_u64 = None
         self._active_layer = layer
         self._active_advised_row = 0
 
-    def _advise_consumed(self, layer: int, consumed_row: int):
+    def _advise_consumed(self, layer: int, consumed_row: int, *, force: bool = False):
         if consumed_row <= self._active_advised_row:
             return
-        advise_rows = max(1, self._ADVISE_STEP_BYTES // self._payload_bytes)
-        if consumed_row - self._active_advised_row < advise_rows:
-            return
+        if not force:
+            advise_rows = max(1, self._ADVISE_STEP_BYTES // self._payload_bytes)
+            if consumed_row - self._active_advised_row < advise_rows:
+                return
         if not hasattr(mmap, "MADV_DONTNEED"):
             return
         _, p_base, _, s_base, _ = self._layers[layer]
@@ -416,7 +429,8 @@ class _PackedEngramShardStream(io.RawIOBase):
                     take = min(self._row_bytes - row_offset, limit)
                     self._pack_partial_row(row, row_offset, take, target, 0)
                     pos += take
-                    row += 1
+                    if row_offset + take == self._row_bytes:
+                        row += 1
                 full_rows = (limit - pos) // self._row_bytes
                 if full_rows:
                     end_pos = pos + full_rows * self._row_bytes
@@ -427,25 +441,31 @@ class _PackedEngramShardStream(io.RawIOBase):
                 rem = limit - pos
                 if rem:
                     self._pack_partial_row(row, 0, rem, target, pos)
-                self._advise_consumed(layer, row)
                 count = limit
+                if offset + count == data_bytes:
+                    self._advise_consumed(layer, live_rows, force=True)
+                    self._release_active_layer()
+                else:
+                    self._advise_consumed(layer, row)
             else:
                 count = min(len(target), self._layer_bytes - offset)
                 with target[:count] as pad_view:
                     np.frombuffer(pad_view, dtype=np.uint8).fill(0)
         self._position += count
+        if self._position >= self._size:
+            self._release_active_layer()
+            self._shutdown_pool()
         return count
 
     def close(self):
-        pool = getattr(self, "_pool", None)
-        if pool is not None:
-            self._pool = None
-            pool.shutdown(wait=True)
         try:
-            self._release_active_layer()
+            self._shutdown_pool()
         finally:
-            self._files.close()
-            super().close()
+            try:
+                self._release_active_layer()
+            finally:
+                self._files.close()
+                super().close()
 
 
 class EngramWindowSources:
