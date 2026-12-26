@@ -148,6 +148,10 @@ class StepCommand(msgspec.Struct, tag="step"):
     step_id: int = 0
 
 
+class DecodeGroupsStep(StepCommand, tag="step-decode-groups", kw_only=True):
+    decode_group_versions: dict[str, dict[str, int]]
+
+
 class ShutdownCommand(msgspec.Struct, tag="shutdown"):
     """Signals the worker to exit its busy-loop cleanly."""
 
@@ -168,7 +172,7 @@ class ControlCommand(msgspec.Struct, tag="control"):
 
 
 # Union used for the decoder — tag field ("type") discriminates.
-Command = Union[StepCommand, ShutdownCommand, ProfileCommand, ControlCommand]
+Command = Union[StepCommand, DecodeGroupsStep, ShutdownCommand, ProfileCommand, ControlCommand]
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +196,10 @@ class StepResult(msgspec.Struct, tag="step"):
     step_id: int = 0
     num_draft_tokens: dict[str, int] = msgspec.field(default_factory=dict)
     executor_fatal: bool = False
+
+
+class DecodeGroupsInstalled(StepResult, tag="step-decode-groups-installed"):
+    """Receipt for the complete set of definitions installed by this step."""
 
 
 class ReleaseResult(msgspec.Struct, tag="release"):
@@ -224,7 +232,7 @@ class ControlResult(msgspec.Struct, tag="control"):
 _cmd_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
 _cmd_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(Command)
 _result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
-_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(Union[StepResult, ReleaseResult])
+_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(Union[StepResult, DecodeGroupsInstalled, ReleaseResult])
 _profile_result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
 _profile_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(ProfileResult)
 _control_result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()

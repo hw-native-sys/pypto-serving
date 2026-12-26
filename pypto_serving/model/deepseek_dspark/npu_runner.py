@@ -64,6 +64,7 @@ from pypto_serving.model.common.runner.buffer_set import (
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin, PendingL3Dispatch
 from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.deepseek_dspark.cache_capacity import cache_pool_bytes, plan_cache_pages
+from pypto_serving.serving.server.decode_group_versions import CheckedDecodeBlocks
 from pypto_serving.model.deepseek_dspark.cache_tables import DecodeTableRows, DrafterTableRows
 from pypto_serving.model.deepseek_dspark.prefill_staging import PrefillEmbeddingSlot
 from pypto_serving.model.common.eplb.state import Placement as EplbPlacement
@@ -1243,6 +1244,8 @@ class DSparkPreparedPrefillInputs:
     sampled_slots: tuple[tuple[int, int], ...]
     # Only a standalone source knows whether this batch will read the shared hidden tap.
     source_tail_capture: bool | None = None
+    # Large Host-only tables can have one row per TP group until staging.
+    group_metadata: bool = False
 
 
 @dataclass(frozen=True)
@@ -1383,6 +1386,54 @@ class DSparkPreparedPrefillPlan:
     token_ids: torch.Tensor
     groups: tuple[int, ...]
     blocks: tuple[dict[str, tuple[int, ...]], ...]
+
+
+@dataclass(frozen=True)
+class _PrefillDispatchPreflight:
+    plan: DSparkPreparedPrefillPlan
+    batch: PrefillBatch
+    generation: tuple[int, int]
+    fields: tuple[list, ...]
+    token_stamp: tuple[object, ...]
+    clone_stamp: tuple[object, ...]
+    task_args: TaskArgs
+    views: dict[str, tuple[torch.Tensor, tuple[object, ...], int, torch.Tensor]]
+
+
+@dataclass(frozen=True)
+class _StagedPrefillEmbedding:
+    slot: PrefillEmbeddingSlot
+    revision: int
+    weight: torch.Tensor
+    request_ids: tuple[str, ...]
+    starts: tuple[int, ...]
+    lengths: tuple[int, ...]
+    groups: tuple[int, ...]
+    offsets: tuple[int, ...]
+    source_offsets: tuple[int, ...]
+    group_lengths: tuple[int, ...]
+    rows: int
+    token_ids: torch.Tensor
+    embeddings: torch.Tensor
+
+    def matches(self, batch: PrefillBatch, inputs: DSparkPreparedPrefillInputs) -> bool:
+        return (self.request_ids == inputs.request_ids
+                and self.starts == inputs.chunk_starts
+                and self.lengths == inputs.actual_tokens
+                and self.groups == inputs.groups
+                and self.offsets == inputs.packed_offsets
+                and self.source_offsets == tuple(batch.chunk_offsets)
+                and self.group_lengths == inputs.group_lengths
+                and self.rows == inputs.physical_tokens
+                and batch.token_ids.device.type == "cpu"
+                and torch.equal(self.token_ids, batch.token_ids))
+
+
+@dataclass(frozen=True)
+class _MixedPrefillDescriptors:
+    buffer_slot: int
+    batch: PrefillBatch
+    inputs: DSparkPreparedPrefillInputs
 
 
 @dataclass(frozen=True)
@@ -3099,10 +3150,82 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
     def run_prefill_in_slot(
         self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int,
         prepared: DSparkPreparedPrefillPlan | None = None,
+        staged_embedding: _StagedPrefillEmbedding | None = None,
+        mixed_descriptors: _MixedPrefillDescriptors | None = None,
     ) -> PrefillResult:
         if not self._compiled.prefill_async or buffer_slot not in (0, 1):
             raise ValueError("DSpark synchronous fallback needs an owned async prefill slot")
-        return self._execute_prefill_step(model, batch, buffer_slot=buffer_slot, prepared=prepared)
+        return self._execute_prefill_step(
+            model, batch, buffer_slot=buffer_slot, prepared=prepared,
+            staged_embedding=staged_embedding, mixed_descriptors=mixed_descriptors,
+        )
+
+    def supports_mixed_prefill_descriptors(self, model: RuntimeModel) -> bool:
+        return (self._compiled.prefill is not None and self._compiled.prefill_async
+                and self.speculative and self._needs_source_tail_capture is None
+                and torch.device(model.runtime.device).type == "cpu")
+
+    @torch.inference_mode()
+    def lower_mixed_prefill_descriptors(
+        self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int,
+    ) -> _MixedPrefillDescriptors:
+        """Lower private tensors without gathering embeddings or binding leases."""
+        inputs = self._lower_prefill_inputs(model, batch, defer_state=True, defer_embeddings=True)
+        return _MixedPrefillDescriptors(buffer_slot, batch, inputs)
+
+    @torch.inference_mode()
+    def stage_prefill_embedding_in_slot(
+        self, model: RuntimeModel, scheduled: Sequence, *, buffer_slot: int,
+    ) -> _StagedPrefillEmbedding | None:
+        """Pack and, on A2/A3, upload the leased embedding slot."""
+        weight = self._compiled.embedding_weight
+        if (not self._compiled.prefill_async or not self._l3_shared_buffers_ready
+                or self._l3_worker is None or self.runtime_extension is not None
+                or weight is None or weight.device.type != "cpu" or weight.dtype != torch.bfloat16
+                or weight.ndim != 2 or weight.shape[1] != model.config.hidden_size
+                or torch.device(model.runtime.device).type != "cpu"):
+            return None
+        activation = self._prefill_activation
+        if activation is not None:
+            backing = activation.host
+            slot = activation.embeddings[buffer_slot]
+        else:
+            backing = self._prefill_task_arg_slots[buffer_slot].tensors["embedding"]
+            slot = self._prefill_embedding_slots.get(backing)
+        if slot is None or not slot.can_stage_early:
+            return None
+        layout = self._compiled.layout
+        groups = tuple(item.cache_partition for item in scheduled)
+        if not groups or any(group is None or not 0 <= group < layout.partitions for group in groups):
+            return None
+        lengths = tuple(len(item.chunk_tokens) for item in scheduled)
+        if any(length <= 0 for length in lengths):
+            return None
+        group_lengths = [0] * layout.partitions
+        offsets = []
+        source_offsets = []
+        source = 0
+        for group, length in zip(groups, lengths, strict=True):
+            offsets.append(group_lengths[group])
+            group_lengths[group] += length
+            source_offsets.append(source)
+            source += length
+        rows = self._prefill_kernel_tokens(max(group_lengths))
+        view = (activation.staging_view(buffer_slot, rows) if activation is not None
+                else self._packed_host_prefix(backing, rows))
+        token_ids = torch.tensor([token for item in scheduled for token in item.chunk_tokens], dtype=torch.long,
+                                 device="cpu")
+        embeddings = weight.index_select(0, token_ids)
+        padding, packed_offsets = tuple(group_lengths), tuple(offsets)
+        with profile_span("DSparkModelRunner.prefill.stage_embeddings_ingress", cat="executor"):
+            slot.stage(view, padding, groups, packed_offsets, embeddings.split(lengths))
+            if activation is not None:
+                activation.upload(buffer_slot, rows)
+        return _StagedPrefillEmbedding(
+            slot, slot.revision, weight, tuple(item.request_id for item in scheduled),
+            tuple(item.num_computed_tokens for item in scheduled), lengths, groups, packed_offsets,
+            tuple(source_offsets), padding, rows, token_ids, embeddings,
+        )
 
     def prepare_prefill(
         self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int,
@@ -3114,7 +3237,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             if buffer_slot in self._pending_prefill_dispatches:
                 raise RuntimeError(f"Cannot prepare prefill buffer {buffer_slot} while its dispatch is pending")
         with profile_span("DSparkModelRunner.prefill.prepare_early", cat="executor"):
-            inputs = self.prepare_prefill_inputs(model, batch, defer_state=True)
+            inputs = self._lower_prefill_inputs(model, batch, defer_state=True)
             self._stage_prefill_inputs(inputs, task_args=self._prefill_task_arg_slots[buffer_slot])
         return DSparkPreparedPrefillPlan(
             buffer_slot=buffer_slot, inputs=inputs, request_ids=tuple(batch.request_ids),
@@ -3126,23 +3249,100 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                                                            actual_batch=len(batch.request_ids))),
         )
 
+    @staticmethod
+    def _owned_prefill_fields(batch: PrefillBatch) -> tuple[list, ...]:
+        return (batch.request_ids, batch.chunk_starts, batch.chunk_lens,
+                batch.prompt_lens, batch.cache_partitions)
+
+    @staticmethod
+    def _prefill_host_stamp(tensor: torch.Tensor) -> tuple[object, ...]:
+        return (tensor.untyped_storage()._cdata, tensor.data_ptr(), tensor.dtype,
+                tensor.shape, tensor.stride(), tensor.storage_offset())
+
+    @classmethod
+    def _prefill_token_stamp(cls, tensor: torch.Tensor) -> tuple[object, ...]:
+        if (type(tensor) is not torch.Tensor or tensor.device.type != "cpu"
+                or tensor.layout != torch.strided or tensor.is_shared()):
+            raise ValueError("Unsupported owned prefill token backing")
+        return (id(tensor), tensor._version, *cls._prefill_host_stamp(tensor))
+
+    @staticmethod
+    def _prefill_identity_matches(batch: PrefillBatch, prepared: DSparkPreparedPrefillPlan) -> bool:
+        return (tuple(batch.request_ids) == prepared.request_ids
+                and tuple(batch.chunk_starts) == prepared.chunk_starts
+                and tuple(batch.chunk_lens) == prepared.chunk_lens
+                and tuple(batch.prompt_lens) == prepared.prompt_lens
+                and torch.equal(batch.token_ids, prepared.token_ids)
+                and tuple(batch.cache_partitions) == prepared.groups)
+
+    def try_prefill_dispatch_preflight(self, batch, prepared, generation):
+        """Read only the ingress-owned batch and registered tensors of its leased slot."""
+        if (self.runtime_extension is not None or not self._compiled.prefill_async
+                or type(batch) is not PrefillBatch
+                or type(prepared) is not DSparkPreparedPrefillPlan
+                or prepared.buffer_slot != generation[1]):
+            return None
+        fields = self._owned_prefill_fields(batch)
+        if any(type(value) is not list for value in fields):
+            return None
+        token_stamp = self._prefill_token_stamp(batch.token_ids)
+        clone_stamp = self._prefill_token_stamp(prepared.token_ids)
+        if not self._prefill_identity_matches(batch, prepared):
+            return None
+        task_args = self._prefill_task_arg_slots[prepared.buffer_slot]
+        registered = {slot.name for slot in task_args._slots}
+        views = {}
+        physical = prepared.inputs.physical_tokens
+        local = physical // self._compiled.layout.tp_size
+        for name, rows in (("embedding", physical), ("position_ids_local", local), ("input_ids", local),
+                           ("query_start_loc", prepared.inputs.query_start_loc.shape[1])):
+            if name == "embedding" and self._prefill_activation is not None:
+                continue
+            if name in self._prefill_prepared_device or name not in registered:
+                return None
+            source = task_args.tensors.get(name)
+            if (type(source) is not torch.Tensor or source.device.type != "cpu"
+                    or source.layout != torch.strided or not source.is_contiguous()
+                    or not source.is_shared() or source.storage_offset() != 0):
+                return None
+            stamp = self._prefill_host_stamp(source)
+            view = self._packed_host_prefix(source, rows)
+            if view.data_ptr() != source.data_ptr() or not view.is_contiguous():
+                return None
+            views[name] = (source, stamp, rows, view)
+        return _PrefillDispatchPreflight(prepared, batch, generation, fields,
+                                         token_stamp, clone_stamp, task_args, views)
+
+    def _prefill_preflight_is_current(self, batch, prepared, preflight, generation) -> bool:
+        if (preflight is None or preflight.batch is not batch or preflight.plan is not prepared
+                or preflight.generation != generation
+                or preflight.task_args is not self._prefill_task_arg_slots[prepared.buffer_slot]):
+            return False
+        try:
+            return (all(value is saved for value, saved in zip(
+                        self._owned_prefill_fields(batch), preflight.fields, strict=True))
+                    and preflight.token_stamp == self._prefill_token_stamp(batch.token_ids)
+                    and preflight.clone_stamp == self._prefill_token_stamp(prepared.token_ids))
+        except Exception:
+            return False
+
     def _bind_prepared_prefill(
         self, batch: PrefillBatch, prepared: DSparkPreparedPrefillPlan, buffer_slot: int,
+        *, preflight: _PrefillDispatchPreflight | None = None,
     ) -> DSparkPreparedPrefillInputs:
         """Validate the owned snapshot and bind live leases on the ordered device lane."""
         if (not self._compiled.prefill_async or not isinstance(prepared, DSparkPreparedPrefillPlan)
                 or prepared.buffer_slot != buffer_slot):
             raise ValueError("DSpark prepared prefill requires its original slot")
-        if (tuple(batch.request_ids) != prepared.request_ids
-                or tuple(batch.chunk_starts) != prepared.chunk_starts
-                or tuple(batch.chunk_lens) != prepared.chunk_lens
-                or tuple(batch.prompt_lens) != prepared.prompt_lens
-                or not torch.equal(batch.token_ids, prepared.token_ids)
-                or tuple(batch.cache_partitions) != prepared.groups
+        if ((preflight is None and not self._prefill_identity_matches(batch, prepared))
                 or tuple(self._normalize_group_block_ids(batch.block_ids_by_group,
                                                          actual_batch=len(batch.request_ids))) != prepared.blocks):
             raise ValueError("DSpark prepared prefill snapshot changed before dispatch")
-        inputs = prepared.inputs
+        return self._bind_prefill_leases(batch, prepared.inputs)
+
+    def _bind_prefill_leases(
+        self, batch: PrefillBatch, inputs: DSparkPreparedPrefillInputs,
+    ) -> DSparkPreparedPrefillInputs:
         # The async intermediate path also retains a lease for Host tail
         # capture when the device capture kernel is disabled.
         if not self.speculative and self._compiled.prefill_capture is None and batch.has_terminal_chunk:
@@ -3162,6 +3362,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
     def dispatch_prepared_prefill(
         self, model: RuntimeModel, batch: PrefillBatch, prepared: DSparkPreparedPrefillPlan,
+        *, preflight: _PrefillDispatchPreflight | None = None, generation: tuple[int, int] | None = None,
     ) -> _DSparkPendingPrefill:
         if not isinstance(prepared, DSparkPreparedPrefillPlan):
             raise TypeError("DSpark async prefill needs an owned Host-prepared plan")
@@ -3172,7 +3373,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._wait_for_pending_prefill_dispatches()
         self._wait_for_pending_decode_dispatches()
         self._ensure_l3_shared_buffers(model)
-        inputs = self._bind_prepared_prefill(batch, prepared, prepared.buffer_slot)
+        # Dispatch proceeds with the original validation if any speculative
+        # result no longer describes this exact FIFO command and leased slot.
+        if preflight is not None and not self._prefill_preflight_is_current(batch, prepared, preflight, generation):
+            preflight = None
+        inputs = self._bind_prepared_prefill(batch, prepared, prepared.buffer_slot, preflight=preflight)
         prepared = replace(prepared, inputs=inputs)
         if self._compiled.prefill_capture is not None:
             self._grant_prefill_generations(inputs.request_ids)
@@ -3181,7 +3386,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         args.clear_outputs()
         dispatch_args = self._prefill_dispatch_args(
             prepared.inputs.physical_tokens, prepared.inputs.query_start_loc.shape[1] - 1,
-            task_args=args,
+            task_args=args, preflight=preflight,
         )
         dispatch_args = self._grammar_dispatch_args(dispatch_args, args.names, constrained=False)
         dispatch_args = align_positional_args(self._compiled.prefill, args.names, dispatch_args)
@@ -3236,6 +3441,8 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
     def _execute_prefill_step(
         self, model: RuntimeModel, batch: PrefillBatch, *, buffer_slot: int = 0,
         prepared: DSparkPreparedPrefillPlan | None = None,
+        staged_embedding: _StagedPrefillEmbedding | None = None,
+        mixed_descriptors: _MixedPrefillDescriptors | None = None,
     ) -> PrefillResult:
         """Run packed prefill chunks per TP group at their common TP-aligned extent."""
         if self._compiled.prefill is None:
@@ -3255,8 +3462,29 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             if prepared is not None:
                 inputs = self._bind_prepared_prefill(batch, prepared, buffer_slot)
             else:
-                inputs = self.prepare_prefill_inputs(model, batch)
-                self._stage_prefill_inputs(inputs, task_args=task_args)
+                embeddings = batch.input_embeddings
+                if (mixed_descriptors is not None and mixed_descriptors.batch is batch
+                        and mixed_descriptors.buffer_slot == buffer_slot
+                        and embeddings is not None and embeddings.ndim > 0
+                        and embeddings.shape[0] >= batch.token_ids.shape[0]):
+                    lowered = mixed_descriptors.inputs
+                    inputs = self._bind_prefill_leases(batch, replace(lowered, embeddings=tuple(
+                        embeddings[offset:offset + length].detach().cpu()
+                        for offset, length in zip(batch.chunk_offsets, lowered.actual_tokens, strict=True)
+                    )))
+                else:
+                    inputs = self._lower_prefill_inputs(model, batch)
+                skip_embeddings = False
+                if staged_embedding is not None:
+                    slot = (self._prefill_activation.embeddings[buffer_slot]
+                            if self._prefill_activation is not None
+                            else self._prefill_embedding_slots.get(task_args.tensors["embedding"]))
+                    skip_embeddings = (staged_embedding.slot is slot
+                                       and staged_embedding.weight is self._compiled.embedding_weight
+                                       and slot is not None and slot.can_stage_early
+                                       and staged_embedding.revision == slot.revision
+                                       and staged_embedding.matches(batch, inputs))
+                self._stage_prefill_inputs(inputs, task_args=task_args, skip_embeddings=skip_embeddings)
             if self._compiled.prefill_capture is not None:
                 self._grant_prefill_generations(inputs.request_ids)
                 self._stage_prefill_capture_descriptors(inputs, buffer_slot=buffer_slot)
@@ -3423,7 +3651,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
     def _prefill_dispatch_args(
         self, physical_tokens: int, request_rows: int,
-        *, task_args: TaskArgs | None = None,
+        *, task_args: TaskArgs | None = None, preflight: _PrefillDispatchPreflight | None = None,
     ) -> tuple[Any, ...]:
         """Build prefill args with the kernel's exact dynamic P/L descriptors."""
         task_args = self._prefill_task_args if task_args is None else task_args
@@ -3445,7 +3673,19 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             if rows is None:
                 bounded.append(arg)
             elif isinstance(arg, torch.Tensor):
-                bounded.append(self._packed_host_prefix(arg, rows))
+                view = None
+                if (preflight is not None and preflight.task_args is task_args
+                        and name not in self._prefill_prepared_device):
+                    cached = preflight.views.get(name)
+                    if cached is not None:
+                        source, stamp, expected_rows, early_view = cached
+                        if arg is source and rows == expected_rows:
+                            try:
+                                if stamp == self._prefill_host_stamp(arg):
+                                    view = early_view
+                            except Exception:
+                                pass
+                bounded.append(self._packed_host_prefix(arg, rows) if view is None else view)
             elif isinstance(arg, StackedDeviceTensor):
                 bounded.append(self._stacked_device_prefix(arg, rows))
             else:
@@ -3458,8 +3698,20 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
     def prepare_prefill_inputs(
         self, model: RuntimeModel, batch: PrefillBatch, *, defer_state: bool = False,
     ) -> DSparkPreparedPrefillInputs:
+        """Return the public rank-indexed prefill descriptors."""
+        return self._lower_prefill_inputs(model, batch, defer_state=defer_state, compact=False)
+
+    def _lower_prefill_inputs(
+        self, model: RuntimeModel, batch: PrefillBatch, *, defer_state: bool = False,
+        defer_embeddings: bool = False, compact: bool = True,
+    ) -> DSparkPreparedPrefillInputs:
         """Build TP-aligned host tensors for one packed prefill dispatch."""
+        if defer_embeddings and (not defer_state or batch.input_embeddings is not None
+                                 or not self.supports_mixed_prefill_descriptors(model)):
+            raise ValueError("Deferred prefill embeddings require private DSpark descriptor lowering")
         layout = self._compiled.layout
+        group_metadata = compact and layout.tp_size > 1
+        metadata_rows = layout.partitions if group_metadata else layout.ranks
         request_count = len(batch.request_ids)
         if request_count <= 0 or request_count > layout.prefill_batch:
             raise ValueError(
@@ -3479,7 +3731,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             raise ValueError(
                 f"DSpark prefill cache partitions must be in [0, {layout.partitions - 1}]"
             )
-        if batch.input_embeddings is None:
+        if batch.input_embeddings is None and not defer_embeddings:
             raise ValueError("DSpark prefill requires host input embeddings")
         if any(len(values) != request_count for values in (
             batch.chunk_lens, batch.chunk_starts, batch.chunk_offsets, batch.prompt_lens,
@@ -3531,7 +3783,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
         input_ids = torch.zeros((layout.ranks, local_tokens), dtype=torch.int64)
         position_ids_local = torch.zeros((layout.ranks, local_tokens), dtype=torch.int32)
-        position_ids_full = torch.zeros((layout.ranks, tokens), dtype=torch.int32)
+        position_ids_full = torch.zeros((metadata_rows, tokens), dtype=torch.int32)
         group_input_ids = torch.zeros((layout.partitions, tokens), dtype=torch.int64)
         # Packed-prefill boundaries (pypto-lib#1095): monotonic per-rank starts
         # ending at the group's logical length; [0, 0] leaves a group idle.
@@ -3540,10 +3792,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         )
         checkpoint_tiles = math.ceil(layout.prefill_tokens / DSPARK_CHECKPOINT_TILE_TOKENS)
         state_checkpoint_ends = torch.zeros(
-            (layout.ranks, request_rows, checkpoint_tiles, DSPARK_CHECKPOINTS_PER_TILE), dtype=torch.int32
+            (metadata_rows, request_rows, checkpoint_tiles, DSPARK_CHECKPOINTS_PER_TILE), dtype=torch.int32
         )
         slot_mappings = {
-            name: torch.full((layout.ranks, tokens), -1, dtype=torch.int64)
+            name: torch.full((metadata_rows, tokens), -1, dtype=torch.int64)
             for name in (
                 "ori_slot_mapping_full",
                 "hca_cmp_slot_mapping_full",
@@ -3558,7 +3810,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             batch.block_ids_by_group, actual_batch=request_count
         )
         block_tables = {
-            name: torch.full((layout.ranks, request_rows, depth), -1, dtype=torch.int32)
+            name: torch.full((metadata_rows, request_rows, depth), -1, dtype=torch.int32)
             for name, (_, depth, _) in _PREFILL_PAGE_TABLE_SPECS.items()
         }
         logit_row_indices = torch.full(
@@ -3568,13 +3820,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         chunk_starts: list[int] = []
         embeddings_by_request: list[torch.Tensor] = []
         descriptors: list[DSparkStepDescriptor] = []
-        # Per-rank rope rows: every TP group gathers its own table at its own
-        # chunk positions (the kernel takes [N_RANKS, tokens, ROPE_HEAD_DIM]
-        # and expects metadata identical only *within* a group, so a dispatch
-        # with several groups must not share one request's rotary phase).
+        # Rotary phases differ across TP groups; stage one copy per rank only
+        # at the ABI boundary when the private input plan uses group rows.
         rope_tables = {
             name: torch.zeros(
-                (layout.ranks, tokens, DSPARK_ROPE_HEAD_DIM), dtype=torch.bfloat16
+                (metadata_rows, tokens, DSPARK_ROPE_HEAD_DIM), dtype=torch.bfloat16
             )
             for name in (
                 "swa_freqs_cos",
@@ -3633,9 +3883,9 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             if state is not None:
                 state.prefill_descriptor = descriptors[-1]
             chunk_starts.append(chunk_start)
-            ranks = tuple(
-                range(group * layout.tp_size, (group + 1) * layout.tp_size)
-            )
+            rank_lo = group * layout.tp_size
+            rank_hi = rank_lo + layout.tp_size
+            rows = slice(group, group + 1) if group_metadata else slice(rank_lo, rank_hi)
             positions = torch.arange(chunk_start, chunk_start + actual_tokens, dtype=torch.int64)
             positions_c = positions.clamp(max=max_position - 1)
             group_rope_rows = {
@@ -3666,20 +3916,20 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             group_rope_rows["hca_cmp_freqs_sin"] = rope.gather(
                 rope.ratio128_sin, hca_boundary
             ).to(torch.bfloat16)
-            rank_lo = group * layout.tp_size
-            for name, rows in group_rope_rows.items():
-                rope_tables[name][rank_lo : rank_lo + layout.tp_size, packed_start:packed_end] = rows
+            for name, rope_rows in group_rope_rows.items():
+                rope_tables[name][rows, packed_start:packed_end] = rope_rows
             token_ids = (
                 batch.token_ids[chunk_offset : chunk_offset + actual_tokens]
                 .detach()
                 .cpu()
                 .to(torch.long)
             )
-            embeddings_by_request.append(
-                batch.input_embeddings[chunk_offset:chunk_offset + actual_tokens].detach().cpu()
-            )
+            if not defer_embeddings:
+                embeddings_by_request.append(
+                    batch.input_embeddings[chunk_offset:chunk_offset + actual_tokens].detach().cpu()
+                )
             group_input_ids[group, packed_start:packed_end] = token_ids
-            position_ids_full[rank_lo:rank_lo + layout.tp_size, packed_start:packed_end] = positions_c
+            position_ids_full[rows, packed_start:packed_end] = positions_c
             if self._compiled.prefill_publish is None or descriptors[-1].sample_valid:
                 logit_row_indices[group * layout.tp_size, ordinal] = packed_end - 1
 
@@ -3760,28 +4010,39 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             checkpoint_rows = builder.checkpoint_tiles(
                 ends, start=chunk_start, length=actual_tokens, tiles=checkpoint_tiles,
             )
-            for rank in ranks:
-                query_start_loc[rank, ordinal + 1:] = packed_end
+            if group_metadata:
+                query_start_loc[rank_lo:rank_hi, ordinal + 1:] = packed_end
                 if ends:
-                    state_checkpoint_ends[rank, ordinal] = checkpoint_rows
+                    state_checkpoint_ends[group, ordinal] = checkpoint_rows
                 for name, table in tables.items():
-                    block_tables[name][rank, ordinal] = table
+                    block_tables[name][group, ordinal] = table
                 for name, mapping in mappings.items():
-                    slot_mappings[name][rank, packed_start:packed_end] = mapping.reshape(-1)
+                    slot_mappings[name][group, packed_start:packed_end] = mapping.reshape(-1)
+            else:
+                for rank in range(rank_lo, rank_hi):
+                    query_start_loc[rank, ordinal + 1:] = packed_end
+                    if ends:
+                        state_checkpoint_ends[rank, ordinal] = checkpoint_rows
+                    for name, table in tables.items():
+                        block_tables[name][rank, ordinal] = table
+                    for name, mapping in mappings.items():
+                        slot_mappings[name][rank, packed_start:packed_end] = mapping.reshape(-1)
 
         for group, length in enumerate(group_lengths):
             rank_lo = group * layout.tp_size
             rank_hi = rank_lo + layout.tp_size
+            rows = slice(group, group + 1) if group_metadata else slice(rank_lo, rank_hi)
             if 0 < length < tokens:
                 # Padding positions follow the highest live position, including
                 # groups packing requests with different chunk starts.
                 start = group_max_end[group]
-                position_ids_full[rank_lo:rank_hi, length:] = torch.arange(
+                position_ids_full[rows, length:] = torch.arange(
                     start, start + tokens - length, dtype=torch.int32
                 )
             input_ids[rank_lo:rank_hi] = group_input_ids[group].view(layout.tp_size, local_tokens)
             # Full positions are identical within a TP group.
-            position_ids_local[rank_lo:rank_hi] = position_ids_full[rank_lo].view(layout.tp_size, local_tokens)
+            first_row = group if group_metadata else rank_lo
+            position_ids_local[rank_lo:rank_hi] = position_ids_full[first_row].view(layout.tp_size, local_tokens)
 
         return DSparkPreparedPrefillInputs(
             request_ids=tuple(batch.request_ids),
@@ -3806,6 +4067,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 (group * layout.tp_size, ordinal)
                 for group, ordinal in zip(groups, request_ordinals, strict=True)
             ),
+            group_metadata=group_metadata,
             source_tail_capture=(
                 self._needs_source_tail_capture(descriptors) if self._needs_source_tail_capture is not None else None
             ),
@@ -3813,7 +4075,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
 
     def _stage_prefill_inputs(
         self, inputs: DSparkPreparedPrefillInputs,
-        task_args: TaskArgs | None = None,
+        task_args: TaskArgs | None = None, *, skip_embeddings: bool = False,
     ) -> None:
         """Pack one dispatch into compact views over max-sized shared buffers."""
         task_args = self._prefill_task_args if task_args is None else task_args
@@ -3836,11 +4098,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         # Repacking is required because a simple [:, :P] view retains the max-P
         # rank stride and cannot cross the address-free tensor wire ABI.
         layout = self._compiled.layout
-        if self._prefill_activation is not None:
+        if not skip_embeddings and self._prefill_activation is not None:
             with profile_span("DSparkModelRunner.prefill.stage_embeddings", cat="executor"):
                 slot = self._prefill_task_arg_slots.index(task_args)
                 self._prefill_activation.stage(slot, inputs)
-        else:
+        elif not skip_embeddings:
             backing = tensors["embedding"]
             embedding = self._packed_host_prefix(backing, inputs.physical_tokens)
             slot = self._prefill_embedding_slots.get(backing)
@@ -3862,7 +4124,18 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 )
             elif name in _PREFILL_REQUEST_DYNAMIC_NAMES or name == "query_start_loc":
                 destination = self._packed_host_prefix(destination, value.shape[1])
-            copy_shared(destination, value, name=f"dspark_prefill_{name}")
+            if inputs.group_metadata and name not in (
+                "input_ids", "position_ids_local", "query_start_loc", "logit_row_indices",
+            ):
+                expanded_shape = (layout.ranks, *value.shape[1:])
+                if (value.shape[0] != layout.partitions or destination.shape != expanded_shape
+                        or destination.dtype != value.dtype):
+                    raise ValueError(f"dspark_prefill_{name} group metadata shape/dtype mismatch")
+                destination.view(layout.partitions, layout.tp_size, *value.shape[1:]).copy_(
+                    value.unsqueeze(1)
+                )
+            else:
+                copy_shared(destination, value, name=f"dspark_prefill_{name}")
 
         # Idle TP groups keep their zero-initialized staging (query_start_loc
         # terminal 0, -1 logit rows and cache mappings): the kernel skips their
@@ -4077,6 +4350,32 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 return self.run_prepared_decode(model, batch, plan)
             inputs = self.prepare_decode_inputs(model, batch, buffer_slot=buffer_slot)
             return self._execute_decode(batch, inputs)
+
+    def prepare_mixed_decode(
+        self, model: RuntimeModel, batch: DecodeBatch, *, buffer_slot: int,
+    ) -> DSparkPreparedDecodePlan | None:
+        """Stage an established one-L2 turn during disjoint, nonterminal prefill."""
+        if (not self.speculative or not self._compiled.decode_full_fused
+                or not self._compiled.prefill_async or not self._l3_shared_buffers_ready
+                or self._dspark_device_state_tokens is None or self._dspark_device_state_meta is None
+                or self._dspark_rope_device_tables is None or torch.device(model.runtime.device).type != "cpu"
+                or buffer_slot not in (0, 1)
+                or not (len(self._decode_table_rows) == len(self._fused_drafter_block_tables)
+                        == len(self._fused_drafter_task_args) == len(self._fused_markov_task_args) == 2)):
+            return None
+        for request_id in batch.request_ids:
+            state = self._drafter_states.get(request_id)
+            if state is None or not state.device_state_initialized:
+                return None
+        try:
+            plan = self.prepare_decode(model, batch, buffer_slot=buffer_slot)
+        except BaseException:
+            for rows in self._decode_table_rows[buffer_slot].values():
+                rows.invalidate()
+            for backing in self._fused_drafter_block_tables[buffer_slot].values():
+                self._drafter_table_rows[id(backing)].invalidate()
+            raise
+        return None if self.prepared_decode_requires_token(plan) else plan
 
     def prepare_decode(
         self,
@@ -5030,6 +5329,18 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 actual_batch=actual_batch,
             )
         )
+        if (batch.decode_group_definitions and self._compiled.decode_full_fused
+                and self.runtime_extension is None):
+            owner = self._cache_group_num_blocks
+            batch.validated_decode_groups = {
+                (request_id, name): CheckedDecodeBlocks(blocks[name], owner, owner[name])
+                for request_id, raw, blocks in zip(
+                    batch.request_ids, batch.block_ids_by_group, request_blocks, strict=True,
+                )
+                for name in batch.decode_group_definitions.get(request_id, {})
+                if isinstance(raw.get(name), (list, tuple))
+            }
+
         def batch_tables(name, ids, *, depth: int, ring: bool, out: torch.Tensor | None = None):
             if direct_shared:
                 cached = self._decode_table_rows[buffer_slot][group, name]
@@ -6004,7 +6315,13 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 )
             entry = {}
             for name in DSPARK_CACHE_GROUP_NAMES:
-                blocks = tuple(int(block_id) for block_id in row[name])
+                incoming = row[name]
+                if (isinstance(incoming, CheckedDecodeBlocks)
+                        and incoming.owner is self._cache_group_num_blocks
+                        and incoming.upper_bound == self._cache_group_num_blocks[name]):
+                    entry[name] = incoming.ids
+                    continue
+                blocks = tuple(int(block_id) for block_id in incoming)
                 # Immutable prefix pages may be shared across requests, but
                 # two logical pages of the same request must never alias.
                 if len(blocks) != len(set(blocks)):

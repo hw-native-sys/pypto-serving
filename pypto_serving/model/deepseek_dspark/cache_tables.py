@@ -28,6 +28,10 @@ class DecodeTableRows:
         for row, block in enumerate(fillers):
             self.update(row, None, (block,))
 
+    def invalidate(self) -> None:
+        """Do not trust a binding after a partially completed write."""
+        self._bindings[:] = [None] * len(self._bindings)
+
     def update(self, row: int, identity: tuple | None, blocks: tuple[int, ...]) -> bool:
         binding = (identity, blocks)
         if self._bindings[row] == binding:
@@ -61,6 +65,11 @@ class DrafterTableRows:
         ranks, _, batch, _ = table.shape
         self._bindings: list[list[tuple | None]] = [[None] * batch for _ in range(ranks)]
         np.add(patterns[None, :, None, :], filler_base, out=self._array)
+
+    def invalidate(self) -> None:
+        """Invalidate active and filler bindings, including the None key."""
+        for rows in self._bindings:
+            rows[:] = [()] * len(rows)
 
     def update(self, rank: int, row: int, identity: tuple | None, base: int) -> bool:
         binding = None if identity is None else (identity, base)

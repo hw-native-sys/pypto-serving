@@ -339,6 +339,55 @@ class DeepSeekV4DSparkPyptoExecutor(CorePyptoExecutor):
         """Pipeline Host-only decode planning when every runner supports it."""
         return super().supports_async_decode_prepare
 
+    def try_prefill_dispatch_preflight(self, model, batch, prepared, generation):
+        runner = self._runners[model.config.model_id]
+        return runner.try_prefill_dispatch_preflight(batch, prepared, generation)
+
+    def dispatch_prepared_prefill(self, model, batch, prepared, *, preflight=None, generation=None):
+        if preflight is None:
+            return super().dispatch_prepared_prefill(model, batch, prepared)
+        return super().dispatch_prepared_prefill(model, batch, prepared,
+                                                preflight=preflight, generation=generation)
+
+    def prepare_mixed_decode(self, model: RuntimeModel, batch, *, buffer_slot: int):
+        runner = self._runners[model.config.model_id]
+        return runner.prepare_mixed_decode(model, batch, buffer_slot=buffer_slot)
+
+    def stage_prefill_embedding_in_slot(self, model: RuntimeModel, scheduled: Sequence, *, buffer_slot: int):
+        runner = self._runners[model.config.model_id]
+        return runner.stage_prefill_embedding_in_slot(model, scheduled, buffer_slot=buffer_slot)
+
+    def supports_mixed_prefill_descriptors(self, model: RuntimeModel) -> bool:
+        runner = self._runners.get(model.config.model_id)
+        return runner is not None and runner.supports_mixed_prefill_descriptors(model)
+
+    def lower_mixed_prefill_descriptors(self, model: RuntimeModel, batch, *, buffer_slot: int):
+        runner = self._runners[model.config.model_id]
+        return runner.lower_mixed_prefill_descriptors(model, batch, buffer_slot=buffer_slot)
+
+    def run_prefill_with_staged_embedding(
+        self, model: RuntimeModel, batch, *, buffer_slot: int, staged_embedding, mixed_descriptors=None,
+    ):
+        runner = self._runners[model.config.model_id]
+        with profile_span("PyptoExecutor.run_prefill_in_slot", cat="executor",
+                          args={"model_id": model.config.model_id, "batch_size": len(batch.request_ids)}):
+            return runner.run_prefill_in_slot(
+                model, batch, buffer_slot=buffer_slot, staged_embedding=staged_embedding,
+                mixed_descriptors=mixed_descriptors,
+            )
+
+    def lookup_prefill_embeddings_with_staged(self, model: RuntimeModel, token_ids: torch.Tensor,
+                                              staged_embedding) -> torch.Tensor:
+        """Reuse the host gather only for the same table and packed token sequence."""
+        compiled = self._compiled.get(model.config.model_id)
+        if (compiled is not None
+                and staged_embedding.weight is compiled.embedding_weight
+                and token_ids.device.type == "cpu"
+                and token_ids.dtype == torch.long
+                and torch.equal(token_ids, staged_embedding.token_ids)):
+            return staged_embedding.embeddings
+        return self.lookup_embeddings(model, token_ids)
+
     def lookup_embeddings(self, model: RuntimeModel, token_ids: torch.Tensor) -> torch.Tensor:
         """Prefill embedding lookup from the lazily loaded DSpark table."""
         runner = self._runners.get(model.config.model_id)

@@ -15,9 +15,13 @@ class PrefillEmbeddingSlot:
     def __init__(self, *, dirty_rows: int = 0):
         self.used_rows = dirty_rows
         self.dirty = ((0, dirty_rows),) if dirty_rows else ()
+        self.revision = 0
+        self.can_stage_early = not dirty_rows
 
     def stage(self, target: torch.Tensor, group_lengths: tuple[int, ...], groups: tuple[int, ...],
               offsets: tuple[int, ...], embeddings: tuple[torch.Tensor, ...]) -> None:
+        self.revision += 1
+        self.can_stage_early = False
         ranks, rows = target.shape[:2]
         tp = ranks // len(group_lengths)
         exposed_rows = ranks * rows
@@ -48,3 +52,4 @@ class PrefillEmbeddingSlot:
         # Dynamic P can shrink temporarily, leaving an old dirty suffix in the backing.
         dirty.extend((max(lo, exposed_rows), hi) for lo, hi in previous if hi > exposed_rows)
         self.dirty = tuple(dirty)
+        self.can_stage_early = True
