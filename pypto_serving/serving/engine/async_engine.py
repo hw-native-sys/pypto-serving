@@ -938,6 +938,7 @@ class ReplicaEngineCore:
         seed: int | None = None,
         stop_strings: tuple[str, ...] = (),
         eos_token_id: int | None = None,
+        eos_token_ids: tuple[int, ...] = (),
         stream: bool = True,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
@@ -963,6 +964,7 @@ class ReplicaEngineCore:
             seed=seed,
             stop_strings=stop_strings,
             eos_token_id=eos_token_id,
+            eos_token_ids=tuple(eos_token_ids),
             constraint_spec=constraint_spec,
         )
         ctx = _RequestContext(
