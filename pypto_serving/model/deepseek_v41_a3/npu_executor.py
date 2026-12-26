@@ -123,6 +123,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         capture_prefill_tail: bool = False,
         engram_storage: str = "host",
         prefill_prefix_cache: bool = False,
+        enable_dplb: bool = False,
         tp_size: int = 4,
         dp_size: int = 4,
         ep_size: int = 16,
@@ -146,6 +147,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
         if engram_storage not in ("host", "device"):
             raise ValueError("engram_storage must be 'host' or 'device'")
         self.engram_storage = engram_storage
+        self.enable_dplb = bool(enable_dplb)
         self.requires_prefill_prefix_tokens = execution_role in ("prefill", "mixed") and prefill_prefix_cache
         self._extension_factory = runner_extension_factory
         self._offload_factory = cache_offload_factory
@@ -171,6 +173,7 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             num_speculative_tokens=self.num_speculative_tokens,
             capture_prefill_tail=self.capture_prefill_tail,
             engram_storage=self.engram_storage,
+            enable_dplb=self.enable_dplb,
             tp_size=self.tp_size,
             dp_size=self.dp_size,
             ep_size=self.ep_size,

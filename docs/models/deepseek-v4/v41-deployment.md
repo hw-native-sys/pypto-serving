@@ -76,6 +76,30 @@ The DSpark drafter retains its own ND expert weights. Prefill and mixed
 workers ignore this switch. Check the Decode startup log for
 `fused_moe=True packed_routed_weights=True` before benchmarking.
 
+### A3 data-parallel load balancing
+
+Add `--enable-dplb` to both A3 nodes to balance admission by active request
+count and complete logical KV length across the DP partitions. The request
+keeps its selected partition for every Prefill and Decode step. The `window`,
+`c2a`, and `c1a` cache groups are allocated atomically in that partition, so
+the A3 runner receives one consistent partition and page-table namespace.
+
+The policy is useful when prompts have different lengths. A long prompt is
+placed on the feasible partition with the smaller logical KV load. A short
+prompt fills the partition with fewer active requests. Prefix hits remain
+partition-local and longer hits still take priority.
+
+```bash
+task-submit --device auto --device-num 16 --run \
+  'pypto-serving --model "$MODEL_DIR" --platform a2a3 --devices "$TASK_DEVICE" \
+     --tp 4 --dp 4 --ep 16 --pd-config "$PD_CONFIG" --pd-role "$PD_ROLE" \
+     --enable-dplb --host 0.0.0.0 --port "$PD_PORT" --max-model-len 8192 \
+     --max-num-seqs 16 --max-num-batched-tokens 4096 --async-scheduling'
+```
+
+Use the same flag on Prefill and Decode so both sides apply the same admission
+policy. DPLB does not migrate an active request's KV pages between partitions.
+
 ## DeepSeek V4.1 Flash on Ascend A5
 
 Use separate Prefill and Decode hosts in the same SuperPoD and set

@@ -38,6 +38,7 @@ class ServingOptions:
     long_prefill_token_threshold: int
     enable_prefix_caching: bool
     eplb: EplbConfig | None
+    enable_dplb: bool = False
     max_requests_explicit: bool = True
     engram_storage: str = "host"
     moe_offload_expert_slots: int = 0
