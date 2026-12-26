@@ -73,7 +73,7 @@ class Sampler:
         if 0.0 < params.top_p < 1.0:
             sorted_probs, sorted_indices = torch.sort(probs, descending=True)
             cumulative = torch.cumsum(sorted_probs, dim=-1)
-            keep = cumulative <= params.top_p
+            keep = (cumulative - sorted_probs) <= params.top_p
             keep[0] = True
             filtered_probs = torch.zeros_like(probs)
             filtered_probs[sorted_indices[keep]] = probs[sorted_indices[keep]]
@@ -115,17 +115,17 @@ class Sampler:
                 f"candidate values/ids width mismatch: {values.numel()} != {token_ids.numel()}"
             )
 
-        width = values.numel()
-        if params.top_k is not None and params.top_k > 0:
-            width = min(width, params.top_k)
-        values = self._sanitize_logits(values[:width])
-        token_ids = token_ids[:width]
         if params.forbidden_token_ids:
             allowed = ~torch.isin(token_ids, torch.tensor(params.forbidden_token_ids, device=token_ids.device))
             if not allowed.any():
                 raise ValueError("sampling candidates contain no allowed tokens")
             values = values[allowed]
             token_ids = token_ids[allowed]
+        width = values.numel()
+        if params.top_k is not None and params.top_k > 0:
+            width = min(width, params.top_k)
+        values = self._sanitize_logits(values[:width])
+        token_ids = token_ids[:width]
         if params.temperature <= 0.0:
             return int(token_ids[self._greedy_token(values)].item())
 
@@ -137,7 +137,7 @@ class Sampler:
         if 0.0 < params.top_p < 1.0:
             sorted_probs, sorted_positions = torch.sort(probs, descending=True)
             cumulative = torch.cumsum(sorted_probs, dim=-1)
-            keep = cumulative <= params.top_p
+            keep = (cumulative - sorted_probs) <= params.top_p
             keep[0] = True
             filtered_probs = torch.zeros_like(probs)
             filtered_probs[sorted_positions[keep]] = probs[sorted_positions[keep]]
