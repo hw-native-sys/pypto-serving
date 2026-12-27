@@ -1755,7 +1755,10 @@ class V41ModelRunner:
             if self.resources is None or not hasattr(self.resources, "initialize_dspark_prefill"):
                 raise MissingCompositeInterface("V4.1 resources do not expose DSpark prefill initialization")
             ledger = self._request_ledger()
-            if defer_device_copy:
+            effective_defer = defer_device_copy or bool(
+                getattr(self.resources, "supports_dspark_staged_slot_init", False)
+            )
+            if effective_defer:
                 self.resources.initialize_dspark_prefill(
                     ledger,
                     tuple(request_ids),
@@ -1985,7 +1988,33 @@ class V41ModelRunner:
                     )
                 ledger = self._request_ledger()
                 dspark_buffers = getattr(self.resources, "dspark_buffers", None)
-                if dspark_buffers is not None and dspark_buffers.has_dirty_slots():
+                staged_slot_init = bool(
+                    getattr(self.resources, "supports_dspark_staged_slot_init", False)
+                )
+                if staged_slot_init and dspark_buffers is not None:
+                    slot_buffers = self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
+                    in_flight_slots = {
+                        (owner.partition, owner.slot)
+                        for req_id in ledger._in_flight_request_ids()
+                        if (owner := ledger.owners.get(req_id)) is not None
+                    }
+                    batch_slots = {
+                        (owner.partition, owner.slot)
+                        for req_id in prepared.request_ids
+                        if (owner := ledger.owners.get(req_id)) is not None
+                    }
+                    if dspark_buffers.has_dirty_slots() and (
+                        dspark_buffers._dirty_slots & batch_slots & in_flight_slots
+                    ):
+                        while self._in_flight_decodes > 0:
+                            self._decode_cond.wait()
+                        if self.failed or self.closed:
+                            raise RuntimeError("cannot dispatch decode on a closed or failed runner")
+                        if getattr(self, "_deferred_resets", None):
+                            self._flush_deferred_resets_locked()
+                        in_flight_slots = set()
+                    dspark_buffers.stage_dirty_slots_into(slot_buffers, exclude=in_flight_slots)
+                elif dspark_buffers is not None and dspark_buffers.has_dirty_slots():
                     dirty = dspark_buffers._dirty_slots
                     batch_needs_flush = any(
                         (owner.partition, owner.slot) in dirty
@@ -2118,6 +2147,14 @@ class V41ModelRunner:
                         req.request_id: ledger.owners[req.request_id].length
                         for req in step.requests
                     }
+                    if (
+                        getattr(self.resources, "supports_dspark_staged_slot_init", False)
+                        and getattr(self.resources, "dspark_buffers", None) is not None
+                        and getattr(self.resources, "dspark_host_resources", None) is not None
+                    ):
+                        self.resources.dspark_buffers.stage_dirty_slots_into(
+                            self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
+                        )
                     self.resources.run_dspark_decode_bound(prepared.bound_args)
                     result = self.resources.consume_dspark_decode_outputs(
                         prepared.request_ids,

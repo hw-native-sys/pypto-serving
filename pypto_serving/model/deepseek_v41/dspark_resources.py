@@ -281,11 +281,17 @@ class DSparkDecodeSlotBuffers:
     generations: torch.Tensor
     workspace: dict[str, torch.Tensor]
     cache_tables: dict[str, torch.Tensor]
+    init_slot_mask: torch.Tensor
+    init_state_tokens: torch.Tensor
+    init_state_meta: torch.Tensor
 
     def host_tensors(self) -> tuple[torch.Tensor, ...]:
         return (
             self.slot_ids,
             self.generations,
+            self.init_slot_mask,
+            self.init_state_tokens,
+            self.init_state_meta,
             *self.workspace.values(),
             *self.cache_tables.values(),
         )
@@ -316,6 +322,15 @@ class DSparkHostResources:
                     key: value.clone().share_memory_()
                     for key, value in self.cache_tables.items()
                 },
+                init_slot_mask=_shared(
+                    self.layout.state_shapes["slot_ids"], self.layout.state_dtypes["slot_ids"],
+                ),
+                init_state_tokens=_shared(
+                    self.layout.state_shapes["state_tokens"], self.layout.state_dtypes["state_tokens"],
+                ),
+                init_state_meta=_shared(
+                    self.layout.state_shapes["state_meta"], self.layout.state_dtypes["state_meta"],
+                ),
             )
             self.decode_slots = (slot0,)
 
@@ -560,6 +575,13 @@ def allocate_dspark_host_resources(
             generations=generations,
             workspace=slot_workspace,
             cache_tables=_alloc_cache_tables(),
+            init_slot_mask=_shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"]),
+            init_state_tokens=_shared(
+                layout.state_shapes["state_tokens"], layout.state_dtypes["state_tokens"],
+            ),
+            init_state_meta=_shared(
+                layout.state_shapes["state_meta"], layout.state_dtypes["state_meta"],
+            ),
         ))
     # Geometry uses the same full precision RoPE convention as the target
     # metadata resources.  The provider fills this from decode_host's table.

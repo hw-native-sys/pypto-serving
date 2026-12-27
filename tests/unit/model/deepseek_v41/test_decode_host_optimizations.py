@@ -1108,3 +1108,132 @@ def test_a5_pd_decode_async_release_and_join_overlap():
     assert "fin" not in runner._committed_upper_bounds
     assert runner._deferred_resets == []
     assert ledger.free[0] == [owner_fin.slot]
+
+
+def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
+    """Per-step slot header staging admits joining requests while decode is in flight without draining."""
+    from threading import Condition, RLock
+    from types import MappingProxyType, SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        _STATE_ANCHOR,
+        _STATE_GENERATION,
+        _STATE_LIMIT,
+        _STATE_VALID,
+        allocate_dspark_host_resources,
+    )
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        ResidentDSparkBuffers,
+        V41ResidentResources,
+    )
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=1024, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=2)
+
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buffers.host = host
+    buffers._dirty_slots = set()
+    copy_calls = []
+    buffers._copy_slot_header = lambda rank, slot: copy_calls.append((rank, slot))
+
+    # Simulate rank 0 slot 0 active (already in flight) and rank 0 slot 1 newly joined (dirty).
+    buffers.initialize_slot(
+        0, 0, generation=1, prompt_length=8, anchor_token=101, position_limit=256, defer_device_copy=True,
+    )
+    buffers.initialize_slot(
+        0, 1, generation=2, prompt_length=12, anchor_token=202, position_limit=256, defer_device_copy=True,
+    )
+    assert buffers._dirty_slots == {(0, 0), (0, 1)}
+
+    # Exclude in-flight slot (0, 0): only (0, 1) is staged into slot1; (0, 0) stays dirty.
+    slot1 = host.decode_slot(1)
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == 1
+    assert buffers._dirty_slots == {(0, 0)}
+    assert slot1.init_slot_mask[0].tolist() == [0, 1, 0, 0]
+    assert int(slot1.init_state_tokens[0, 1, 0]) == 202
+    assert int(slot1.init_state_meta[0, 1, _STATE_VALID]) == 1
+    assert int(slot1.init_state_meta[0, 1, _STATE_GENERATION]) == 2
+    assert int(slot1.init_state_meta[0, 1, _STATE_ANCHOR]) == 12
+    assert int(slot1.init_state_meta[0, 1, _STATE_LIMIT]) == 256
+
+    # Next step reusing slot1 with no dirty non-excluded slots must clear init_slot_mask back to 0.
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == 0
+    assert slot1.init_slot_mask[0].tolist() == [0, 0, 0, 0]
+
+    # End-to-end dispatch_prepared_decode with 1 decode in flight on buffer_slot=0:
+    # joining r1 on buffer_slot=1 must NOT wait on _decode_cond and must NOT call flush_dirty_slots.
+    buffers._dirty_slots.clear()
+    buffers.initialize_slot(
+        0, 2, generation=1, prompt_length=16, anchor_token=303, position_limit=256, defer_device_copy=True,
+    )
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.failed = False
+    res.dspark_param_names = {
+        "decode": ("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+    }
+    assert res.supports_dspark_staged_slot_init is True
+    res.dspark_host_resources = host
+    res.dspark_buffers = buffers
+    submitted = []
+    res.submit_dspark_decode = lambda bound_args: (submitted.append(bound_args), SimpleNamespace())[1]
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = {0}
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+    runner.resources = res
+
+    ledger = RequestLedger(max_requests=4, max_seq_len=256, partitions=2, sliding_groups=("window",))
+    runner.ledger = ledger
+    p0 = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+    p1 = {"window": (1,), "c2a": (1,), "c1a": (1,)}
+    o0 = ledger.reserve_import("r0", 0, 8)
+    ledger.commit_import("r0", 8, p0, 0)
+    o0.anchor_token = 101
+    o1 = ledger.reserve_import("r1", 0, 16)
+    ledger.commit_import("r1", 16, p1, 0)
+    o1.anchor_token = 303
+    # Ensure dirty slot matches o1's assigned slot on partition 0.
+    buffers._dirty_slots.clear()
+    buffers.host.state.meta[0, o1.slot, _STATE_VALID] = 0
+    buffers.initialize_slot(
+        0, o1.slot, generation=o1.generation, prompt_length=16, anchor_token=303,
+        position_limit=256, defer_device_copy=True,
+    )
+    # Mark r0 as in-flight step 0.
+    ledger.begin_decode([("r0", 0, 8, 101, p0)], drafts={"r0": (0, 0, 0, 0, 0)}, max_in_flight=2)
+
+    prepared = V41PreparedDecode(
+        buffer_slot=1,
+        request_ids=("r0", "r1"),
+        requests=(("r0", 0, 14, 101, p0), ("r1", 0, 16, 303, p1)),
+        planned_drafts=MappingProxyType({"r0": (0, 0, 0, 0, 0), "r1": (0, 0, 0, 0, 0)}),
+        request_ranks=(0, 0),
+        request_rows=(0, 1),
+        bound_args=("mock",),
+        optimistic=True,
+    )
+    pending = runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), prepared)
+    assert pending is not None
+    assert len(submitted) == 1
+    assert copy_calls == []
+    assert buffers._dirty_slots == set()
+    assert int(slot1.init_slot_mask[0, o1.slot]) == 1
+    assert int(slot1.init_slot_mask[0, o0.slot]) == 0
+    assert int(slot1.init_state_tokens[0, o1.slot, 0]) == 303
+    assert runner._in_flight_decodes == 2
+

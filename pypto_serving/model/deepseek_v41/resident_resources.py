@@ -1434,6 +1434,32 @@ class ResidentDSparkBuffers:
             flushed += 1
         return flushed
 
+    def stage_dirty_slots_into(
+        self,
+        slot_buffers,
+        *,
+        exclude: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset(),
+    ) -> int:
+        """Stage non-excluded dirty slot headers into per-step ping-pong host buffers."""
+        from .dspark_resources import _STATE_HEADER_WIDTH
+
+        slot_buffers.init_slot_mask.zero_()
+        if not self._dirty_slots:
+            return 0
+        host = self.host.state
+        staged = 0
+        for rank, slot in sorted(self._dirty_slots):
+            if (rank, slot) in exclude:
+                continue
+            slot_buffers.init_state_tokens[rank, slot].copy_(host.tokens[rank, slot])
+            slot_buffers.init_state_meta[rank, slot, :_STATE_HEADER_WIDTH].copy_(
+                host.meta[rank, slot, :_STATE_HEADER_WIDTH]
+            )
+            slot_buffers.init_slot_mask[rank, slot] = 1
+            self._dirty_slots.discard((rank, slot))
+            staged += 1
+        return staged
+
     def close(self):
         for tensor in reversed(self._owned):
             self.worker.free_stacked_tensor(tensor)
@@ -1979,6 +2005,7 @@ class V41ResidentResources:
                 rows_by_rank[rank] = row + 1
                 request_rows.append(row)
             slot_buffers = resources.decode_slot(buffer_slot)
+            slot_buffers.init_slot_mask.zero_()
             workspace = slot_buffers.workspace
             device_state = self.supports_device_dspark_state
             zero_names = (
@@ -2665,6 +2692,9 @@ class V41ResidentResources:
         arguments.update(
             slot_ids=slot_buffers.slot_ids,
             generations=slot_buffers.generations,
+            init_slot_mask=slot_buffers.init_slot_mask,
+            init_state_tokens=slot_buffers.init_state_tokens,
+            init_state_meta=slot_buffers.init_state_meta,
             state_tokens=resources.state.tokens,
             state_meta=resources.state.meta,
             mtp_token_ids_pool=resources.state.mtp_token_ids_pool,
@@ -2721,6 +2751,17 @@ class V41ResidentResources:
             )
             bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
             return ranks, rows, bound_args
+
+    @property
+    def supports_dspark_staged_slot_init(self) -> bool:
+        """Return whether compiled DSpark decode accepts per-step slot header staging."""
+        param_names = self.dspark_param_names.get("decode")
+        return bool(
+            param_names
+            and "init_slot_mask" in param_names
+            and "init_state_tokens" in param_names
+            and "init_state_meta" in param_names
+        )
 
     def _dspark_decode_hash_indices(self) -> dict[str, int]:
         cached = getattr(self, "_dspark_decode_hash_idx_cache", None)
@@ -2918,6 +2959,11 @@ class V41ResidentResources:
             draft_rope_table=rope["draft_rope_table"],
             attention_num_tokens=target["attention_num_tokens"], moe_num_tokens=target["moe_num_tokens"],
         )
+        if self.dspark_host_resources is not None:
+            slot0 = self.dspark_host_resources.decode_slot(0)
+            arguments.setdefault("init_slot_mask", slot0.init_slot_mask)
+            arguments.setdefault("init_state_tokens", slot0.init_state_tokens)
+            arguments.setdefault("init_state_meta", slot0.init_state_meta)
         arguments.update({"draft_" + name: value for name, value in lowered.draft_model.items()})
         arguments.update({"markov_" + name: value for name, value in lowered.markov_model.items()})
         return {name: arguments[name] for name in self.dspark_param_names["decode"]}
@@ -3062,6 +3108,14 @@ class V41ResidentResources:
                 "serving must bind target decode, acceptance, draft/Markov outputs "
                 "and return DecodeResult"
             )
+        if (
+            self.supports_dspark_staged_slot_init
+            and self.dspark_buffers is not None
+            and self.dspark_host_resources is not None
+        ):
+            self.dspark_buffers.stage_dirty_slots_into(self.dspark_host_resources.decode_slot(0))
+        elif self.dspark_buffers is not None and self.dspark_buffers.has_dirty_slots():
+            self.dspark_buffers.flush_dirty_slots()
         arguments = self._dspark_decode_arguments(lowered)
         try:
             self._run_dspark_orchestrator(arguments, phase="decode")
