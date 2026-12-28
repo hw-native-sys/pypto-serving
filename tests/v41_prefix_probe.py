@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 
 import torch
 
@@ -156,12 +157,29 @@ def install(report_dir):
             ))
         return items
 
+    probe_cond = threading.Condition()
+    pending_warm_prefills = 0
+
+    def _wait_probe_idle():
+        with probe_cond:
+            while pending_warm_prefills > 0:
+                probe_cond.wait()
+
+    def _drain_runner(runner):
+        for attr in ("_wait_for_in_flight_decodes", "_wait_for_in_flight_prefills"):
+            wait_fn = getattr(runner, attr, None)
+            if callable(wait_fn):
+                wait_fn()
+
     pending_prefill_snapshots = {}
     original_transaction = V41ModelRunner._run_transaction
 
     def transaction(runner, step, embeddings, **kwargs):
         nonlocal counter
+        _wait_probe_idle()
         warm = [r for r in step.requests if r.shared_prefix_tokens]
+        if warm:
+            _drain_runner(runner)
         before = snapshot(runner, warm, padding=step.phase == "prefill")
         result = original_transaction(runner, step, embeddings, **kwargs)
         if step.phase == "prefill":
@@ -184,30 +202,60 @@ def install(report_dir):
     original_dispatch_prefill = V41ModelRunner.dispatch_prepared_prefill
     original_reclaim_prefill = V41ModelRunner.reclaim_prepared_prefill
     original_run_prefill_in_slot = V41ModelRunner.run_prefill_in_slot
+    original_dispatch_decode = V41ModelRunner.dispatch_prepared_decode
+    original_run_decode = V41ModelRunner.run_decode
+    original_run_prepared_decode = V41ModelRunner.run_prepared_decode
+    original_run_dspark_decode_batch = V41ModelRunner.run_dspark_decode_batch
+    original_release_finished = V41ModelRunner.release_finished_requests
 
     def dispatch_prefill(runner, model, batch, prepared):
+        nonlocal pending_warm_prefills
+        _wait_probe_idle()
         reqs = _requests_from_prepared(runner, prepared)
         warm = [r for r in reqs if r.shared_prefix_tokens]
-        before = snapshot(runner, warm, padding=True) if warm else {}
+        if warm:
+            _drain_runner(runner)
+            with probe_cond:
+                pending_warm_prefills += 1
+            try:
+                before = snapshot(runner, warm, padding=True)
+                pending = original_dispatch_prefill(runner, model, batch, prepared)
+            except BaseException:
+                with probe_cond:
+                    pending_warm_prefills -= 1
+                    probe_cond.notify_all()
+                raise
+            pending_prefill_snapshots[id(pending)] = (warm, before)
+            return pending
         pending = original_dispatch_prefill(runner, model, batch, prepared)
-        pending_prefill_snapshots[id(pending)] = (warm, before)
+        pending_prefill_snapshots[id(pending)] = ([], {})
         return pending
 
     def reclaim_prefill(runner, pending):
+        nonlocal pending_warm_prefills
         warm, before = pending_prefill_snapshots.pop(id(pending), ([], {}))
-        result = original_reclaim_prefill(runner, pending)
-        record_prefill_replay(runner, pending.step.requests, prefill_slot=pending.prepared.buffer_slot)
-        if warm:
-            after = snapshot(runner, warm, padding=True)
-            report("prefill", warm, before, after)
-        return result
+        try:
+            result = original_reclaim_prefill(runner, pending)
+            record_prefill_replay(runner, pending.step.requests, prefill_slot=pending.prepared.buffer_slot)
+            if warm:
+                after = snapshot(runner, warm, padding=True)
+                report("prefill", warm, before, after)
+            return result
+        finally:
+            if warm:
+                with probe_cond:
+                    pending_warm_prefills -= 1
+                    probe_cond.notify_all()
 
     def run_prefill_in_slot(runner, model, batch, *, buffer_slot=0, prepared=None):
         nonlocal counter
+        _wait_probe_idle()
         if prepared is None:
             return original_run_prefill_in_slot(runner, model, batch, buffer_slot=buffer_slot, prepared=None)
         reqs = _requests_from_prepared(runner, prepared)
         warm = [r for r in reqs if r.shared_prefix_tokens]
+        if warm:
+            _drain_runner(runner)
         before = snapshot(runner, warm, padding=True) if warm else {}
         result = original_run_prefill_in_slot(
             runner, model, batch, buffer_slot=buffer_slot, prepared=prepared,
@@ -228,6 +276,26 @@ def install(report_dir):
                        destination / f"logits.{os.getpid()}.{counter}.pt")
         return result
 
+    def dispatch_decode(runner, model, batch, prepared):
+        _wait_probe_idle()
+        return original_dispatch_decode(runner, model, batch, prepared)
+
+    def run_decode(runner, model, batch):
+        _wait_probe_idle()
+        return original_run_decode(runner, model, batch)
+
+    def run_prepared_decode(runner, model, batch, prepared):
+        _wait_probe_idle()
+        return original_run_prepared_decode(runner, model, batch, prepared)
+
+    def run_dspark_decode_batch(runner, model, batch):
+        _wait_probe_idle()
+        return original_run_dspark_decode_batch(runner, model, batch)
+
+    def release_finished(runner, request_ids):
+        _wait_probe_idle()
+        return original_release_finished(runner, request_ids)
+
     original_reset = V41ModelRunner._reset_request
 
     def reset(runner, key, owner):
@@ -241,4 +309,9 @@ def install(report_dir):
     V41ModelRunner.dispatch_prepared_prefill = dispatch_prefill
     V41ModelRunner.reclaim_prepared_prefill = reclaim_prefill
     V41ModelRunner.run_prefill_in_slot = run_prefill_in_slot
+    V41ModelRunner.dispatch_prepared_decode = dispatch_decode
+    V41ModelRunner.run_decode = run_decode
+    V41ModelRunner.run_prepared_decode = run_prepared_decode
+    V41ModelRunner.run_dspark_decode_batch = run_dspark_decode_batch
+    V41ModelRunner.release_finished_requests = release_finished
     V41ModelRunner._reset_request = reset

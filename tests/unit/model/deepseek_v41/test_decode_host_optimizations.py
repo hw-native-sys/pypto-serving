@@ -1237,3 +1237,138 @@ def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
     assert int(slot1.init_state_tokens[0, o1.slot, 0]) == 303
     assert runner._in_flight_decodes == 2
 
+
+def test_v41_prefix_probe_quiesces_dispatch_until_after_snapshot(tmp_path, monkeypatch):
+    """Prefix probe snapshots must never overlap in-flight decode dispatches."""
+    import ctypes
+    import threading
+    import time
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from tests.v41_prefix_probe import install
+
+    orig_methods = {
+        name: getattr(V41ModelRunner, name)
+        for name in (
+            "_run_transaction",
+            "dispatch_prepared_prefill",
+            "reclaim_prepared_prefill",
+            "run_prefill_in_slot",
+            "dispatch_prepared_decode",
+            "run_decode",
+            "run_prepared_decode",
+            "run_dspark_decode_batch",
+            "release_finished_requests",
+            "_reset_request",
+        )
+    }
+    in_flight = 0
+    in_flight_lock = threading.Lock()
+    reclaim_done = threading.Event()
+    errors: list[BaseException] = []
+    copy_calls = 0
+
+    class FakeWorker:
+        def copy_from(self, dst_ptr, base_ptr, nbytes, *, src_offset=0, worker_id=0):
+            nonlocal copy_calls
+            with in_flight_lock:
+                if in_flight > 0:
+                    raise RuntimeError(f"Worker.copy_from: {in_flight} run(s) still in flight")
+            # Hold briefly so an unguarded concurrent dispatch would overlap.
+            time.sleep(0.02)
+            with in_flight_lock:
+                if in_flight > 0:
+                    raise RuntimeError(f"Worker.copy_from raced with {in_flight} run(s)")
+            ctypes.memset(dst_ptr, 0, nbytes)
+            copy_calls += 1
+
+    class FakeCache:
+        def __init__(self):
+            self.plan = SimpleNamespace(
+                family_groups=SimpleNamespace(c2a="c2a", c1a="c1a"),
+                group_blocks={"c2a": 4, "c1a": 4},
+                group_sources={
+                    "c2a": {"compressed": ("c2a_s0",), "index": ("c2a_s0",)},
+                    "c1a": {"compressed": ("c1a_s0",), "index": ("c1a_s0",)},
+                },
+            )
+            self._buf = torch.zeros((1, 5, 4), dtype=torch.uint8)
+
+        def view(self, field, source):
+            shard = SimpleNamespace(data_ptr=self._buf.data_ptr(), byte_offset=0)
+            return SimpleNamespace(shape=self._buf.shape, dtype=self._buf.dtype, shards=(shard,), worker_ids=(0,))
+
+    def fake_dispatch_prefill(self, model, batch, prepared):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+        return SimpleNamespace(
+            prepared=prepared,
+            step=SimpleNamespace(requests=()),
+        )
+
+    def fake_reclaim_prefill(self, pending):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight -= 1
+        reclaim_done.set()
+        return SimpleNamespace()
+
+    def fake_dispatch_decode(self, model, batch, prepared):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+        time.sleep(0.005)
+        with in_flight_lock:
+            in_flight -= 1
+        return SimpleNamespace()
+
+    monkeypatch.setattr(V41ModelRunner, "dispatch_prepared_prefill", fake_dispatch_prefill)
+    monkeypatch.setattr(V41ModelRunner, "reclaim_prepared_prefill", fake_reclaim_prefill)
+    monkeypatch.setattr(V41ModelRunner, "dispatch_prepared_decode", fake_dispatch_decode)
+
+    try:
+        install(tmp_path)
+        runner = V41ModelRunner.__new__(V41ModelRunner)
+        runner.ledger = SimpleNamespace(owners={})
+        runner.resources = SimpleNamespace(
+            worker=FakeWorker(),
+            cache=FakeCache(),
+            prefill_host_slot=lambda slot: SimpleNamespace(fields={}),
+        )
+        runner._wait_for_in_flight_decodes = lambda: None
+        runner._wait_for_in_flight_prefills = lambda: None
+
+        prepared = SimpleNamespace(
+            buffer_slot=0,
+            requests=(("req-warm", 0, 0, [1, 2, 3], 256, {"c2a": (0,), "c1a": (0,)}),),
+            prefix_hits={"req-warm": 128},
+        )
+        pending = runner.dispatch_prepared_prefill(SimpleNamespace(), SimpleNamespace(), prepared)
+
+        def run_reclaim():
+            try:
+                runner.reclaim_prepared_prefill(pending)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def run_decode_dispatch():
+            try:
+                assert reclaim_done.wait(timeout=2.0)
+                runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t_reclaim = threading.Thread(target=run_reclaim)
+        t_decode = threading.Thread(target=run_decode_dispatch)
+        t_reclaim.start()
+        t_decode.start()
+        t_reclaim.join(timeout=5.0)
+        t_decode.join(timeout=5.0)
+        assert not t_reclaim.is_alive() and not t_decode.is_alive()
+        assert errors == []
+        assert copy_calls == 24
+    finally:
+        for name, fn in orig_methods.items():
+            setattr(V41ModelRunner, name, fn)
+
