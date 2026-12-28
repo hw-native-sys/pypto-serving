@@ -30,7 +30,7 @@ from .dspark_runtime import (
     DSparkLoweredInputs,
     draft_width,
 )
-from .topology import SAMPLING_EPS
+from .topology import MAX_SUPPORTED_REQUESTS_PER_DP, SAMPLING_EPS
 
 
 DSPARK_MAX_BATCH_PER_DP = 16
@@ -129,6 +129,7 @@ class DSparkResourceLayout:
     vocab_size: int = 0
     engram_history: int = DSPARK_ENGRAM_HISTORY
     draft_tokens: int = field(default_factory=draft_width)
+    max_batch_per_dp: int = DSPARK_MAX_BATCH_PER_DP
 
     def __post_init__(self) -> None:
         if type(self.draft_tokens) is not int or self.draft_tokens not in SUPPORTED_DRAFT_WIDTHS:
@@ -145,15 +146,38 @@ class DSparkResourceLayout:
             raise ValueError("DSpark vocab_size must be a positive integer")
         if type(self.engram_history) is not int or self.engram_history != DSPARK_ENGRAM_HISTORY:
             raise ValueError(f"DSpark engram_history must be {DSPARK_ENGRAM_HISTORY}")
+        if (type(self.max_batch_per_dp) is not int
+                or not 1 <= self.max_batch_per_dp <= MAX_SUPPORTED_REQUESTS_PER_DP):
+            raise ValueError(
+                f"DSpark max_batch_per_dp must be in [1, {MAX_SUPPORTED_REQUESTS_PER_DP}], "
+                f"got {self.max_batch_per_dp}"
+            )
+
+    @property
+    def target_rows(self) -> int:
+        return self.max_batch_per_dp * (self.draft_tokens + 1)
+
+    @property
+    def padded_rows(self) -> int:
+        return (self.target_rows + 15) // 16 * 16
+
+    @property
+    def compact_pool_slots(self) -> int:
+        return max(DSPARK_COMPACT_POOL_SLOTS, self.max_batch_per_dp + 1)
+
+    @property
+    def compact_pool_rows(self) -> int:
+        return self.compact_pool_slots * self.draft_tokens
 
     @property
     def state_shapes(self) -> Mapping[str, tuple[int, ...]]:
-        pool_rows = DSPARK_COMPACT_POOL_SLOTS * self.draft_tokens
+        batch = self.max_batch_per_dp
+        pool_rows = self.compact_pool_rows
         return {
-            "slot_ids": (self.dp_size, DSPARK_MAX_BATCH_PER_DP),
-            "generations": (self.dp_size, DSPARK_MAX_BATCH_PER_DP),
-            "state_tokens": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.draft_tokens + 1),
-            "state_meta": (self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.state_meta_width),
+            "slot_ids": (self.dp_size, batch),
+            "generations": (self.dp_size, batch),
+            "state_tokens": (self.dp_size, batch, self.draft_tokens + 1),
+            "state_meta": (self.dp_size, batch, self.state_meta_width),
             "mtp_token_ids_pool": (self.dp_size, pool_rows),
             "mtp_confidence_pool": (self.dp_size, pool_rows),
             "mtp_logprobs_index_pool": (self.dp_size, pool_rows, DSPARK_COMPACT_TOPK),
@@ -180,18 +204,21 @@ class DSparkResourceLayout:
 
     @property
     def decode_shapes(self) -> Mapping[str, tuple[int, ...]]:
-        world, batch, rows = self.dp_size, DSPARK_MAX_BATCH_PER_DP, self.draft_tokens + 1
-        target_rows = batch * rows
+        world = self.dp_size
+        batch = self.max_batch_per_dp
+        rows = self.draft_tokens + 1
+        target_rows = self.target_rows
+        padded_rows = self.padded_rows
         return {
             "active_widths": (world, batch),
-            "x_hc": (world, target_rows, DSPARK_HC_MULT, self.hidden_size),
-            "pre_mix": (world, target_rows, DSPARK_HC_MULT),
-            "position_ids": (world, target_rows),
-            "request_ids": (world, target_rows),
-            "window_slots": (world, target_rows),
-            "window_indices": (world, target_rows, DSPARK_WINDOW),
-            "c2a_slots": (world, target_rows),
-            "c1a_slots": (world, target_rows),
+            "x_hc": (world, padded_rows, DSPARK_HC_MULT, self.hidden_size),
+            "pre_mix": (world, padded_rows, DSPARK_HC_MULT),
+            "position_ids": (world, padded_rows),
+            "request_ids": (world, padded_rows),
+            "window_slots": (world, padded_rows),
+            "window_indices": (world, padded_rows, DSPARK_WINDOW),
+            "c2a_slots": (world, padded_rows),
+            "c1a_slots": (world, padded_rows),
             "query_starts": (world, batch + 1),
             "engram_history": (world, batch, self.engram_history),
             "state_block_table": (world, batch, 1),
@@ -201,7 +228,7 @@ class DSparkResourceLayout:
             "sampling_top_ps": (world, batch),
             "sampling_seeds": (world, batch),
             "sampling_positions": (world, target_rows),
-            "target_hidden_padded": (world, target_rows, self.main_hidden_size),
+            "target_hidden_padded": (world, padded_rows, self.main_hidden_size),
             "target_sampled_ids": (world, target_rows, DSPARK_SAMPLED_STRIDE),
             "accepted_ids": (world, batch, rows),
             "accepted_counts": (world, batch),
@@ -254,11 +281,17 @@ class DSparkDecodeSlotBuffers:
     generations: torch.Tensor
     workspace: dict[str, torch.Tensor]
     cache_tables: dict[str, torch.Tensor]
+    init_slot_mask: torch.Tensor
+    init_state_tokens: torch.Tensor
+    init_state_meta: torch.Tensor
 
     def host_tensors(self) -> tuple[torch.Tensor, ...]:
         return (
             self.slot_ids,
             self.generations,
+            self.init_slot_mask,
+            self.init_state_tokens,
+            self.init_state_meta,
             *self.workspace.values(),
             *self.cache_tables.values(),
         )
@@ -289,6 +322,15 @@ class DSparkHostResources:
                     key: value.clone().share_memory_()
                     for key, value in self.cache_tables.items()
                 },
+                init_slot_mask=_shared(
+                    self.layout.state_shapes["slot_ids"], self.layout.state_dtypes["slot_ids"],
+                ),
+                init_state_tokens=_shared(
+                    self.layout.state_shapes["state_tokens"], self.layout.state_dtypes["state_tokens"],
+                ),
+                init_state_meta=_shared(
+                    self.layout.state_shapes["state_meta"], self.layout.state_dtypes["state_meta"],
+                ),
             )
             self.decode_slots = (slot0,)
 
@@ -495,15 +537,16 @@ def allocate_dspark_host_resources(
     table_pages = (layout.max_seq_len + DSPARK_WINDOW - 1) // DSPARK_WINDOW
 
     def _alloc_cache_tables() -> dict[str, torch.Tensor]:
+        batch = layout.max_batch_per_dp
         tables = {
             "target_window": _shared(
-                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, min(3, table_pages)), torch.int32),
+                (layout.dp_size, batch, min(3, table_pages)), torch.int32),
             "target_c2a": _shared(
-                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
+                (layout.dp_size, batch, table_pages), torch.int32),
             "target_c1a": _shared(
-                (layout.dp_size, DSPARK_MAX_BATCH_PER_DP, table_pages), torch.int32),
+                (layout.dp_size, batch, table_pages), torch.int32),
             "draft": _shared(
-                (layout.dp_size, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH_PER_DP, DSPARK_DRAFT_PAGES_PER_SLOT),
+                (layout.dp_size, DSPARK_DRAFT_LAYERS, batch, DSPARK_DRAFT_PAGES_PER_SLOT),
                 torch.int32),
         }
         for value in tables.values():
@@ -532,6 +575,13 @@ def allocate_dspark_host_resources(
             generations=generations,
             workspace=slot_workspace,
             cache_tables=_alloc_cache_tables(),
+            init_slot_mask=_shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"]),
+            init_state_tokens=_shared(
+                layout.state_shapes["state_tokens"], layout.state_dtypes["state_tokens"],
+            ),
+            init_state_meta=_shared(
+                layout.state_shapes["state_meta"], layout.state_dtypes["state_meta"],
+            ),
         ))
     # Geometry uses the same full precision RoPE convention as the target
     # metadata resources.  The provider fills this from decode_host's table.
@@ -677,6 +727,7 @@ class V41DSparkLoweringProvider:
             set(lowered.workspace)
             | set(lowered.target_model)
             | {"slot_ids", "generations", "state_tokens", "state_meta",
+               "init_slot_mask", "init_state_tokens", "init_state_meta",
                "mtp_token_ids_pool", "mtp_confidence_pool",
                "mtp_logprobs_index_pool", "mtp_logprobs_pool",
                "target_embedding_weight", "target_window_table",
@@ -709,7 +760,7 @@ class V41DSparkLoweringProvider:
         rank, slot, generation = int(rank), int(slot), int(generation)
         if not 0 <= rank < self.resources.layout.dp_size:
             raise ValueError("DSpark state rank is outside the selected DP topology")
-        if not 0 <= slot < DSPARK_MAX_BATCH_PER_DP or generation < 0:
+        if not 0 <= slot < self.resources.layout.max_batch_per_dp or generation < 0:
             raise ValueError("DSpark state slot or generation is invalid")
         return rank, slot, generation
 

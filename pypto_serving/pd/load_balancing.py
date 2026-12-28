@@ -65,6 +65,52 @@ def decode_prefix_score(cache, requests, chunk):
     return _DecodePrefixScore(_decode_loads(cache, requests), cache._next_group_partition, chunk)
 
 
+def decode_soft_skew_score(
+    cache,
+    requests,
+    *,
+    max_skew: int = 4,
+    penalty_tokens_per_excess: int = 8192,
+):
+    """Preserve long Decode prefix locality while shedding short turns from hot DP ranks."""
+    loads = _decode_loads(cache, requests)
+    min_assigned = min((row[2] for row in loads), default=0)
+    return _DecodeSoftSkewScore(
+        loads,
+        cache._next_group_partition,
+        min_assigned,
+        max_skew,
+        penalty_tokens_per_excess,
+    )
+
+
+@dataclass(frozen=True)
+class _DecodeSoftSkewScore:
+    loads: list
+    first: int
+    min_assigned: int
+    max_skew: int
+    penalty_tokens_per_excess: int
+
+    def __call__(self, partition, hit, restore_bytes=0):
+        return self.with_restore(partition, hit, restore_bytes, restore_bytes)
+
+    def with_restore(self, partition, hit, restore_bytes, fresh_bytes):
+        imminent, active_tokens, assigned, tokens = self.loads[partition]
+        excess = max(0, assigned - (self.min_assigned + self.max_skew))
+        penalty = excess * self.penalty_tokens_per_excess
+        return (
+            penalty - hit,
+            assigned,
+            imminent,
+            restore_bytes,
+            fresh_bytes,
+            active_tokens,
+            tokens,
+            (partition - self.first) % len(self.loads),
+        )
+
+
 @dataclass(frozen=True)
 class _DecodePrefixScore:
     loads: list

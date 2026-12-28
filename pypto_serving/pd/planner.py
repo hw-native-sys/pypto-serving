@@ -95,11 +95,24 @@ def page_indices(group, component, start, end, final, table, p_hit, d_hit, publi
     if group.sliding_window is not None and indices:
         if indices.start < max(0, logical_end - len(table)):
             raise ValueError("rolling snapshot cannot cover required logical pages")
-    rows = {i: group.spec.storage_block_size for i in indices}
+    storage_block_size = group.spec.storage_block_size
+    result = [(i, storage_block_size) for i in indices] if storage_block_size > 0 else []
     remainder = end % capacity
     if final and remainder and (component.final or group.sliding_window is not None or end > d_hit):
-        rows[end // capacity] = remainder // group.spec.compress_ratio
-    return tuple((i, n) for i, n in sorted(rows.items()) if n > 0)
+        tail_idx = end // capacity
+        tail_rows = remainder // group.spec.compress_ratio
+        if result and tail_idx < result[-1][0]:
+            rows = dict(result)
+            rows[tail_idx] = tail_rows
+            return tuple((i, n) for i, n in sorted(rows.items()) if n > 0)
+        if result and result[-1][0] == tail_idx:
+            if tail_rows > 0:
+                result[-1] = (tail_idx, tail_rows)
+            else:
+                result.pop()
+        elif tail_rows > 0:
+            result.append((tail_idx, tail_rows))
+    return tuple(result)
 
 
 def physical(group, table, logical):
@@ -145,22 +158,69 @@ def inspect_copies(copies, limits, *, split, native=None):
     """Check the complete plan before returning sender batches or receiver coverage."""
     if native is not None:
         return native.inspect(copies, limits, split)
-    batches, occupied = {}, {}
-    previous = None
+    batches, occupied, is_sorted, limit_cache = {}, {}, {}, {}
+    prev_sr = prev_dr = prev_comp = None
+    src = dst = page = unit = 0
+    spans = None
+    cur_sorted = True
+    cur_dest_key = None
+    batch_list = None
     for c in copies:
-        key = (c.source_rank, c.destination_rank, c.component)
-        if key != previous:
-            src, dst, page, unit = limits(*key)
-            previous = key
-        if (min(c.source_offset, c.destination_offset) < 0 or c.length <= 0 or c.length % unit
-                or c.source_offset % page or c.destination_offset % page
-                or c.source_offset + c.length > src or c.destination_offset + c.length > dst):
+        sr = c.source_rank
+        dr = c.destination_rank
+        comp = c.component
+        if sr != prev_sr or dr != prev_dr or comp != prev_comp:
+            if cur_dest_key is not None:
+                is_sorted[cur_dest_key] = cur_sorted
+            key = (sr, dr, comp)
+            cached = limit_cache.get(key)
+            if cached is None:
+                cached = limits(sr, dr, comp)
+                limit_cache[key] = cached
+            src, dst, page, unit = cached
+            prev_sr, prev_dr, prev_comp = sr, dr, comp
+            cur_dest_key = (dr, comp)
+            spans = occupied.get(cur_dest_key)
+            if spans is None:
+                spans = []
+                occupied[cur_dest_key] = spans
+                cur_sorted = True
+            else:
+                cur_sorted = is_sorted[cur_dest_key]
+            if split:
+                batch_list = batches.setdefault((sr, dr), [])
+        source_offset = c.source_offset
+        destination_offset = c.destination_offset
+        length = c.length
+        if (source_offset < 0 or destination_offset < 0 or length <= 0 or length % unit
+                or source_offset % page or destination_offset % page
+                or source_offset + length > src or destination_offset + length > dst):
             raise ValueError("copy outside compatible physical layout")
-        occupied.setdefault(key[1:], []).append((c.destination_offset, c.destination_offset + c.length))
+        dest_end = destination_offset + length
+        if not spans:
+            spans.append((destination_offset, dest_end))
+        elif cur_sorted:
+            prev_start, prev_end = spans[-1]
+            if destination_offset == prev_end:
+                spans[-1] = (prev_start, dest_end)
+            elif destination_offset > prev_end:
+                spans.append((destination_offset, dest_end))
+            elif dest_end > prev_start:
+                raise ValueError("write aliases shared Prefix or another write")
+            else:
+                cur_sorted = False
+                spans.append((destination_offset, dest_end))
+        else:
+            spans.append((destination_offset, dest_end))
         if split:
-            batches.setdefault(key[:2], []).append(c)
-    for key, spans in occupied.items():
-        occupied[key] = merge_ranges(spans, reject_overlap=True)
+            batch_list.append(c)
+    if cur_dest_key is not None:
+        is_sorted[cur_dest_key] = cur_sorted
+    for key, span_list in occupied.items():
+        if is_sorted[key]:
+            occupied[key] = tuple(span_list)
+        else:
+            occupied[key] = merge_ranges(span_list, reject_overlap=True)
     return batches if split else occupied
 
 

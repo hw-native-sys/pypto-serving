@@ -672,24 +672,66 @@ def test_scheduler_normal_async_completion_emits_batch_release_profile_span(monk
 
 
 def test_select_disable_pgo_programs_policy(monkeypatch):
-    """A5 Calendar PGO is disabled for all V4.1 programs unless decode opt-in is set."""
-    from pypto_serving.model.deepseek_v41.resident_resources import _select_disable_pgo_programs
+    """A5 static Calendar caching is enabled by default for V4.1 prefill and decode."""
+    from pypto_serving.model.deepseek_v41.metadata import _prefill_shape_bucketing_enabled
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        _needs_outer_calendar_hash,
+        _select_disable_pgo_programs,
+        _v41_calendar_pgo_mode,
+    )
 
     prefill_prog = SimpleNamespace(name="prefill")
     decode_prog = SimpleNamespace(name="decode")
     gen_prog = SimpleNamespace(name="generation_head")
     programs = [prefill_prog, decode_prog, gen_prog]
 
+    for key in (
+        "PYPTO_V41_ENABLE_DECODE_PGO",
+        "PYPTO_V41_PREFILL_CALENDAR_PGO_MODE",
+        "PYPTO_V41_DECODE_CALENDAR_PGO_MODE",
+        "PYPTO_V41_PREFILL_SHAPE_BUCKETING",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Default: static Calendar caching ("disabled") + prefill shape bucketing enabled.
+    assert _v41_calendar_pgo_mode("prefill") == "disabled"
+    assert _v41_calendar_pgo_mode("decode") == "disabled"
+    assert _prefill_shape_bucketing_enabled() is True
+    assert _select_disable_pgo_programs(programs, prefill_prog) == ()
+
+    # Explicitly disabling prefill shape bucketing auto-disables prefill Calendar caching
+    # unless PYPTO_V41_PREFILL_CALENDAR_PGO_MODE is explicitly forced.
+    monkeypatch.setenv("PYPTO_V41_PREFILL_SHAPE_BUCKETING", "0")
+    assert _prefill_shape_bucketing_enabled() is False
+    assert _v41_calendar_pgo_mode("prefill") is None
+    assert _select_disable_pgo_programs(programs, prefill_prog) == (prefill_prog,)
+
+    monkeypatch.setenv("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "static")
+    assert _v41_calendar_pgo_mode("prefill") == "disabled"
+    assert _select_disable_pgo_programs(programs, prefill_prog) == ()
+
+    monkeypatch.delenv("PYPTO_V41_PREFILL_SHAPE_BUCKETING", raising=False)
+    monkeypatch.setenv("PYPTO_V41_ENABLE_DECODE_PGO", "1")
+    assert _v41_calendar_pgo_mode("decode") == "default"
+    assert _select_disable_pgo_programs([decode_prog], None) == ()
+
     monkeypatch.delenv("PYPTO_V41_ENABLE_DECODE_PGO", raising=False)
+    monkeypatch.setenv("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "static")
+    monkeypatch.setenv("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "disabled")
+    assert _v41_calendar_pgo_mode("prefill") == "disabled"
+    assert _v41_calendar_pgo_mode("decode") == "disabled"
+    assert _select_disable_pgo_programs(programs, prefill_prog) == ()
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode="disabled"))
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode=2))
+    assert _needs_outer_calendar_hash(SimpleNamespace(outer_calendar_hash=0, calendar_pgo_mode="graph_only"))
+    monkeypatch.setenv("PYPTO_V41_PREFILL_CALENDAR_PGO_MODE", "off")
+    monkeypatch.setenv("PYPTO_V41_DECODE_CALENDAR_PGO_MODE", "off")
+    assert _prefill_shape_bucketing_enabled() is False
     assert _select_disable_pgo_programs(programs, prefill_prog) == (
         prefill_prog,
         decode_prog,
         gen_prog,
     )
-
-    monkeypatch.setenv("PYPTO_V41_ENABLE_DECODE_PGO", "1")
-    assert _select_disable_pgo_programs(programs, prefill_prog) == (prefill_prog,)
-    assert _select_disable_pgo_programs([decode_prog], None) == ()
 
 
 def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypatch):
@@ -761,6 +803,36 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
         (decode_cc, {"workers": None, "disable_pgo": True}),
     ]
 
+    # enable_pgo_programs overrides pypto#3992's automatic disable_pgo=True for host-tensor callables,
+    # and _register_and_start_worker accepts pypto#3999's extra disabled_names argument.
+    class _HostTensorDistributedWorker(_FakeDistributedWorker):
+        def __init__(self, compiled_programs, **kwargs):
+            self._w = _FakeInnerWorker()
+            loaded = [
+                (prefill_prog.compiled, {"l2_prefill_fwd_dspark": prefill_cc}, {}),
+                (decode_prog.compiled, {"l2_decode_fwd_dspark": decode_cc}, {}),
+            ]
+            self._register_and_start_worker(loaded, kwargs.get("config"), frozenset())
+
+        def _register_and_start_worker(self, loaded, config, disabled_names=frozenset()):
+            for _, chip_callables, _ in loaded:
+                for cc in chip_callables.values():
+                    self._w.register(cc, disable_pgo=True)
+
+    calls.clear()
+    fake_pypto_runtime.DistributedWorker = _HostTensorDistributedWorker
+    make_segment_worker(
+        [prefill_prog, decode_prog],
+        run_config=object(),
+        disable_pgo_programs=(prefill_prog,),
+        enable_pgo_programs=(decode_prog,),
+    )
+    assert calls == [
+        (prefill_cc, {"workers": None, "disable_pgo": True}),
+        (decode_cc, {"workers": None, "disable_pgo": False}),
+    ]
+    fake_pypto_runtime.DistributedWorker = _FakeDistributedWorker
+
     # Older simpler runtimes without a disable_pgo parameter fall back cleanly.
     legacy_calls: list[object] = []
 
@@ -788,3 +860,698 @@ def test_make_segment_worker_disables_a5_pgo_only_for_selected_programs(monkeypa
         disable_pgo_programs=(prefill_prog, decode_prog),
     )
     assert legacy_calls == [prefill_cc, decode_cc]
+
+
+def test_dspark_max_batch_per_dp_32_layout_topology_and_buckets():
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        allocate_dspark_host_resources,
+        validate_resource_mapping,
+    )
+    from pypto_serving.model.deepseek_v41.resident_resources import _bucket_dspark_decode_requests
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    topo = SegmentTopology.for_decode(tp=1, dp=8, lm_head_tp=8, max_requests=32)
+    assert topo.decode_batch == 32
+    assert topo.local_capacity == 128
+
+    prefill_topo = SegmentTopology.for_prefill(dp=8, max_tokens=4096, lm_head_tp=8, max_requests=32)
+    assert prefill_topo.decode_batch == 32
+    assert prefill_topo.local_capacity == 4096
+
+    layout = DSparkResourceLayout(dp_size=8, max_seq_len=4096, vocab_size=129280, max_batch_per_dp=32)
+    assert layout.target_rows == 128
+    assert layout.padded_rows == 128
+    assert layout.state_shapes["slot_ids"] == (8, 32)
+    assert layout.decode_shapes["active_widths"] == (8, 32)
+    assert layout.decode_shapes["x_hc"] == (8, 128, 4, 5120)
+    assert layout.decode_shapes["query_starts"] == (8, 33)
+
+    host = allocate_dspark_host_resources(layout)
+    validate_resource_mapping(host, "decode")
+    assert host.cache_tables["target_window"].shape == (8, 32, 3)
+    assert host.cache_tables["draft"].shape == (8, 3, 32, 3)
+
+    assert _bucket_dspark_decode_requests(1, 32) == 1
+    assert _bucket_dspark_decode_requests(9, 32) == 10
+    assert _bucket_dspark_decode_requests(16, 32) == 16
+    assert _bucket_dspark_decode_requests(17, 32) == 20
+    assert _bucket_dspark_decode_requests(21, 32) == 24
+    assert _bucket_dspark_decode_requests(25, 32) == 32
+    assert _bucket_dspark_decode_requests(16, 16) == 16
+
+
+def test_hbm_budget_history_kv_sizing_decouples_from_max_num_seqs(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.cache_pools import (
+        estimate_kv_memory_budget_bytes,
+        plan_decode_cache_pools,
+    )
+    from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
+    from pypto_serving.model.deepseek_v41.weight_loader import LayerPlan
+
+    layers = tuple(
+        LayerPlan(
+            layer_id=i,
+            mode="c1a_full" if i == 30 else ("c2a_full" if i in (0, 10, 20) else "c2a_reuse"),
+            kv_source=30 if i >= 30 else ((i // 10) * 10),
+            index_source=30 if i >= 30 else ((i // 10) * 10),
+            candidate_source=30 if i >= 30 else ((i // 10) * 10),
+        )
+        for i in range(40)
+    )
+    abi = SimpleNamespace(
+        N_LAYERS=40, KV_SOURCE_COUNT=4, C2A_SOURCE_COUNT=3, INDEX_SOURCE_COUNT=4,
+        BLOCK_SIZE=128, C2A_STORAGE_ROWS=64, C1A_STORAGE_ROWS=128, COMPRESSED_POOL_UNIT_ROWS=64,
+        HEAD_DIM=512, INDEX_DIM=128, INDEX_CACHE_GROUP=32,
+        WINDOW_CACHE_BYTES=528, COMPRESSED_CACHE_BYTES=288,
+        STATE_CAPACITY=8, STATE_WIDTH=1024, EP_SIZE=8, TP_SIZE=1,
+    )
+    groups = build_cache_groups(layers, 1048576, dp_size=8, request_slots=16)
+    budget_pf = estimate_kv_memory_budget_bytes(
+        npu_memory_utilization=0.90, ring_heap_bytes=16 << 30, total_hbm_bytes=96 << 30, ep_size=8,
+    )
+    monkeypatch.setenv("PYPTO_V41_KV_HBM_SIZING", "1")
+    plan_pf = plan_decode_cache_pools(
+        layers, groups, max_seq_len=1048576, primary_num_blocks=3 * 16,
+        request_slots=16, abi=abi, kv_memory_budget_bytes=budget_pf,
+    )
+    assert plan_pf.group_blocks["window"] == 48
+    assert plan_pf.group_blocks["c2a"] == plan_pf.group_blocks["c1a"] == 190976
+    assert plan_pf.physical_group_blocks["c2a"] * 64 * 288 <= (1 << 32) - 1
+
+    # Explicit budget is respected strictly (never overridden upward by legacy slot sizing)
+    # and fails clearly if it cannot fit even one max-length sequence.
+    plan_1g = plan_decode_cache_pools(
+        layers, groups, max_seq_len=1048576, primary_num_blocks=3 * 16,
+        request_slots=16, abi=abi, kv_memory_budget_bytes=1 << 30,
+    )
+    assert 8192 <= plan_1g.group_blocks["c2a"] < 16 * 8192
+    with pytest.raises(ValueError, match="cannot fit one max-length sequence"):
+        plan_decode_cache_pools(
+            layers, groups, max_seq_len=1048576, primary_num_blocks=3 * 16,
+            request_slots=16, abi=abi, kv_memory_budget_bytes=512 << 20,
+        )
+
+    # EP4 accounts for 2x routed MoE weight reserve (falls back cleanly when 96G headroom <= 0,
+    # and sizes conservatively on 128G cards instead of allocating a 20 GiB pool).
+    assert estimate_kv_memory_budget_bytes(
+        npu_memory_utilization=0.90, ring_heap_bytes=18 << 30, total_hbm_bytes=96 << 30, ep_size=4,
+    ) is None
+    budget_ep4_128g = estimate_kv_memory_budget_bytes(
+        npu_memory_utilization=0.90, ring_heap_bytes=18 << 30, total_hbm_bytes=128 << 30, ep_size=4,
+    )
+    assert budget_ep4_128g is not None and 8 << 30 <= budget_ep4_128g <= 10 << 30
+
+    monkeypatch.setenv("PYPTO_V41_KV_HBM_SIZING", "0")
+    plan_legacy = plan_decode_cache_pools(
+        layers, groups, max_seq_len=1048576, primary_num_blocks=3 * 16,
+        request_slots=16, abi=abi, kv_memory_budget_bytes=budget_pf,
+    )
+    assert plan_legacy.group_blocks["c2a"] == 16 * 8192
+
+
+def test_a5_pd_decode_async_release_and_join_overlap():
+    """A5 PD Decode supports async finished release, host-only slot release, and split join overlap."""
+    from queue import Queue
+    from threading import Condition, RLock
+    from types import MappingProxyType, SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+    from pypto_serving.serving.server.ipc import DecodeRequest, NewRequestData, StepCommand
+    from pypto_serving.serving.server.serving_worker import WorkerProcess, _PreparedDecodeWork
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = {0}
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._in_flight_prefill_slots = set()
+    runner._committed_upper_bounds = {"fin": 10}
+    runner._deferred_resets = []
+    runner._pd_decode_role = True
+    runner._draft_tokens = 5
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5)
+
+    host_resets = []
+    device_resets = []
+    wait_calls = []
+    runner.bindings = SimpleNamespace(
+        wait=lambda _res: wait_calls.append("wait"),
+        reset_request=lambda _res, key, owner: device_resets.append((key, owner.slot)),
+    )
+    runner.resources = SimpleNamespace(
+        failed=False,
+        supports_async_dspark_reclaim=True,
+        reset_request_host_only=lambda key, owner, *, mark_dirty=False: host_resets.append(
+            (key, owner.slot, mark_dirty)
+        ),
+        release_request=lambda _key: None,
+    )
+
+    ledger = RequestLedger(max_requests=2, max_seq_len=256, partitions=1, sliding_groups=("window",))
+    runner.ledger = ledger
+    owner_fin = ledger.reserve_import("fin", 0, 4)
+    ledger.commit_import("fin", 4, {"window": (0,), "c2a": (0,), "c1a": (0,)}, 0)
+    owner_fin.anchor_token = 11
+    owner_join = ledger.reserve_import("join", 0, 4)
+    ledger.commit_import("join", 4, {"window": (1,), "c2a": (1,), "c1a": (1,)}, 0)
+    owner_join.anchor_token = 42
+    assert ledger.free[0] == []
+
+    executor = DeepSeekV41PyptoExecutor.__new__(DeepSeekV41PyptoExecutor)
+    executor.runners = {"m": runner}
+    decode_ext = SimpleNamespace(
+        transfer=SimpleNamespace(settings=SimpleNamespace(role="decode")),
+        retire=lambda _ids: None,
+    )
+    executor._pd_extensions = {"m": decode_ext}
+    assert executor.supports_async_decode_reclaim is True
+    assert executor.supports_async_finished_release is True
+
+    prepared = V41PreparedDecode(
+        buffer_slot=1,
+        request_ids=("join",),
+        requests=(),
+        planned_drafts=MappingProxyType({}),
+        request_ranks=(0,),
+        request_rows=(0,),
+        bound_args=(),
+    )
+    batch = SimpleNamespace(
+        request_ids=["join"],
+        cache_partitions=[0],
+        block_ids_by_group=[{"window": (1,), "c2a": (1,), "c1a": (1,)}],
+        prefill_first_tokens=(("join", 42),),
+        constraint_states={},
+        stop_token_masks={},
+    )
+    reg = NewRequestData(
+        "join", [1, 2, 3, 4], 0.0, 1.0, None,
+        initialize_from_cache=True, initial_output_token_ids=(42,),
+    )
+    assert executor.can_overlap_decode_join(prepared, batch, [reg]) is True
+    # Reject mismatched handoff token or non-decode PD role.
+    bad_batch = SimpleNamespace(**{**batch.__dict__, "prefill_first_tokens": (("join", 99),)})
+    assert executor.can_overlap_decode_join(prepared, bad_batch, [reg]) is False
+    executor._pd_extensions = {
+        "m": SimpleNamespace(transfer=SimpleNamespace(settings=SimpleNamespace(role="prefill")))
+    }
+    assert executor.can_overlap_decode_join(prepared, batch, [reg]) is False
+    executor._pd_extensions = {"m": decode_ext}
+
+    # Worker allows simultaneous disjoint join + deferred finish on the split path.
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = executor
+    worker._pending_decode_condition = Condition()
+    worker._pending_decode_request_counts = {}
+    worker._pending_prefill_request_counts = {}
+    worker.output_queue = Queue()
+    work = _PreparedDecodeWork(prepared=prepared, buffer_slot=1, batch=batch)
+    cmd_both = StepCommand(
+        new_requests=[reg],
+        prefill_requests=[],
+        decode_requests=[
+            DecodeRequest("join", -1, 5, [], block_ids_by_group=batch.block_ids_by_group[0], cache_partition=0)
+        ],
+        finished_request_ids=["fin"],
+        step_id=2,
+    )
+    assert worker._can_split_decode_output(cmd_both, work) is True
+    assert worker._can_defer_finished_release(cmd_both, work) is True
+
+    # Overlapping join + finished ID must NOT take the split path.
+    cmd_overlap = StepCommand(
+        new_requests=[reg],
+        prefill_requests=[],
+        decode_requests=cmd_both.decode_requests,
+        finished_request_ids=["join"],
+        step_id=3,
+    )
+    assert worker._can_split_decode_output(cmd_overlap, work) is False
+
+    # Host-only PD Decode release frees "fin" without draining, without device copy,
+    # and returns its slot directly to ledger.free.
+    runner.release_finished_requests(["fin"])
+    assert wait_calls == []
+    assert device_resets == []
+    assert host_resets == [("fin", owner_fin.slot, False)]
+    assert "fin" not in ledger.owners
+    assert "fin" not in runner._committed_upper_bounds
+    assert runner._deferred_resets == []
+    assert ledger.free[0] == [owner_fin.slot]
+
+
+def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
+    """Per-step slot header staging admits joining requests while decode is in flight without draining."""
+    from threading import Condition, RLock
+    from types import MappingProxyType, SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        _STATE_ANCHOR,
+        _STATE_GENERATION,
+        _STATE_LIMIT,
+        _STATE_VALID,
+        allocate_dspark_host_resources,
+    )
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        ResidentDSparkBuffers,
+        V41ResidentResources,
+    )
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=1024, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=2)
+
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buffers.host = host
+    buffers._dirty_slots = set()
+    copy_calls = []
+    buffers._copy_slot_header = lambda rank, slot: copy_calls.append((rank, slot))
+
+    # Simulate rank 0 slot 0 active (already in flight) and rank 0 slot 1 newly joined (dirty).
+    buffers.initialize_slot(
+        0, 0, generation=1, prompt_length=8, anchor_token=101, position_limit=256, defer_device_copy=True,
+    )
+    buffers.initialize_slot(
+        0, 1, generation=2, prompt_length=12, anchor_token=202, position_limit=256, defer_device_copy=True,
+    )
+    assert buffers._dirty_slots == {(0, 0), (0, 1)}
+
+    # Exclude in-flight slot (0, 0): only (0, 1) is staged into slot1; (0, 0) stays dirty.
+    slot1 = host.decode_slot(1)
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == ((0, 1),)
+    assert buffers._dirty_slots == {(0, 0)}
+    assert slot1.init_slot_mask[0].tolist() == [0, 1, 0, 0]
+    assert int(slot1.init_state_tokens[0, 1, 0]) == 202
+    assert int(slot1.init_state_meta[0, 1, _STATE_VALID]) == 1
+    assert int(slot1.init_state_meta[0, 1, _STATE_GENERATION]) == 2
+    assert int(slot1.init_state_meta[0, 1, _STATE_ANCHOR]) == 12
+    assert int(slot1.init_state_meta[0, 1, _STATE_LIMIT]) == 256
+
+    # Next step reusing slot1 with no dirty non-excluded slots must clear init_slot_mask back to 0.
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == ()
+    assert slot1.init_slot_mask[0].tolist() == [0, 0, 0, 0]
+
+    # End-to-end dispatch_prepared_decode with 1 decode in flight on buffer_slot=0:
+    # joining r1 on buffer_slot=1 must NOT wait on _decode_cond and must NOT call flush_dirty_slots.
+    buffers._dirty_slots.clear()
+    buffers.initialize_slot(
+        0, 2, generation=1, prompt_length=16, anchor_token=303, position_limit=256, defer_device_copy=True,
+    )
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.failed = False
+    res.dspark_param_names = {
+        "decode": ("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+    }
+    res.dspark_host_resources = host
+    res.dspark_buffers = buffers
+    submitted = []
+    res.submit_dspark_decode = lambda bound_args: (submitted.append(bound_args), SimpleNamespace())[1]
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 1
+    runner._in_flight_decode_slots = {0}
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+    runner.resources = res
+
+    ledger = RequestLedger(max_requests=4, max_seq_len=256, partitions=2, sliding_groups=("window",))
+    runner.ledger = ledger
+    p0 = {"window": (0,), "c2a": (0,), "c1a": (0,)}
+    p1 = {"window": (1,), "c2a": (1,), "c1a": (1,)}
+    o0 = ledger.reserve_import("r0", 0, 8)
+    ledger.commit_import("r0", 8, p0, 0)
+    o0.anchor_token = 101
+    o1 = ledger.reserve_import("r1", 0, 16)
+    ledger.commit_import("r1", 16, p1, 0)
+    o1.anchor_token = 303
+    # Ensure dirty slot matches o1's assigned slot on partition 0.
+    buffers._dirty_slots.clear()
+    buffers.host.state.meta[0, o1.slot, _STATE_VALID] = 0
+    buffers.initialize_slot(
+        0, o1.slot, generation=o1.generation, prompt_length=16, anchor_token=303,
+        position_limit=256, defer_device_copy=True,
+    )
+    # Mark r0 as in-flight step 0.
+    ledger.begin_decode([("r0", 0, 8, 101, p0)], drafts={"r0": (0, 0, 0, 0, 0)}, max_in_flight=2)
+
+    prepared = V41PreparedDecode(
+        buffer_slot=1,
+        request_ids=("r0", "r1"),
+        requests=(("r0", 0, 14, 101, p0), ("r1", 0, 16, 303, p1)),
+        planned_drafts=MappingProxyType({"r0": (0, 0, 0, 0, 0), "r1": (0, 0, 0, 0, 0)}),
+        request_ranks=(0, 0),
+        request_rows=(0, 1),
+        bound_args=("mock",),
+        optimistic=True,
+    )
+    pending = runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), prepared)
+    assert pending is not None
+    assert len(submitted) == 1
+    assert copy_calls == []
+    assert buffers._dirty_slots == set()
+    assert int(slot1.init_slot_mask[0, o1.slot]) == 1
+    assert int(slot1.init_slot_mask[0, o0.slot]) == 0
+    assert int(slot1.init_state_tokens[0, o1.slot, 0]) == 303
+    assert runner._in_flight_decodes == 2
+
+
+def test_v41_prefix_probe_quiesces_dispatch_until_after_snapshot(tmp_path, monkeypatch):
+    """Prefix probe snapshots must never overlap in-flight decode dispatches."""
+    import ctypes
+    import threading
+    import time
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+    from tests.v41_prefix_probe import install
+
+    orig_methods = {
+        name: getattr(V41ModelRunner, name)
+        for name in (
+            "_run_transaction",
+            "dispatch_prepared_prefill",
+            "reclaim_prepared_prefill",
+            "run_prefill_in_slot",
+            "dispatch_prepared_decode",
+            "run_decode",
+            "run_prepared_decode",
+            "run_dspark_decode_batch",
+            "release_finished_requests",
+            "_reset_request",
+        )
+    }
+    in_flight = 0
+    in_flight_lock = threading.Lock()
+    reclaim_done = threading.Event()
+    errors: list[BaseException] = []
+    copy_calls = 0
+
+    class FakeWorker:
+        def copy_from(self, dst_ptr, base_ptr, nbytes, *, src_offset=0, worker_id=0):
+            nonlocal copy_calls
+            with in_flight_lock:
+                if in_flight > 0:
+                    raise RuntimeError(f"Worker.copy_from: {in_flight} run(s) still in flight")
+            # Hold briefly so an unguarded concurrent dispatch would overlap.
+            time.sleep(0.02)
+            with in_flight_lock:
+                if in_flight > 0:
+                    raise RuntimeError(f"Worker.copy_from raced with {in_flight} run(s)")
+            ctypes.memset(dst_ptr, 0, nbytes)
+            copy_calls += 1
+
+    class FakeCache:
+        def __init__(self):
+            self.plan = SimpleNamespace(
+                family_groups=SimpleNamespace(c2a="c2a", c1a="c1a"),
+                group_blocks={"c2a": 4, "c1a": 4},
+                group_sources={
+                    "c2a": {"compressed": ("c2a_s0",), "index": ("c2a_s0",)},
+                    "c1a": {"compressed": ("c1a_s0",), "index": ("c1a_s0",)},
+                },
+            )
+            self._buf = torch.zeros((1, 5, 4), dtype=torch.uint8)
+
+        def view(self, field, source):
+            shard = SimpleNamespace(data_ptr=self._buf.data_ptr(), byte_offset=0)
+            return SimpleNamespace(shape=self._buf.shape, dtype=self._buf.dtype, shards=(shard,), worker_ids=(0,))
+
+    def fake_dispatch_prefill(self, model, batch, prepared):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+        return SimpleNamespace(
+            prepared=prepared,
+            step=SimpleNamespace(requests=()),
+        )
+
+    def fake_reclaim_prefill(self, pending):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight -= 1
+        reclaim_done.set()
+        return SimpleNamespace()
+
+    def fake_dispatch_decode(self, model, batch, prepared):
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+        time.sleep(0.005)
+        with in_flight_lock:
+            in_flight -= 1
+        return SimpleNamespace()
+
+    monkeypatch.setattr(V41ModelRunner, "dispatch_prepared_prefill", fake_dispatch_prefill)
+    monkeypatch.setattr(V41ModelRunner, "reclaim_prepared_prefill", fake_reclaim_prefill)
+    monkeypatch.setattr(V41ModelRunner, "dispatch_prepared_decode", fake_dispatch_decode)
+
+    try:
+        install(tmp_path)
+        runner = V41ModelRunner.__new__(V41ModelRunner)
+        runner.ledger = SimpleNamespace(owners={})
+        runner.resources = SimpleNamespace(
+            worker=FakeWorker(),
+            cache=FakeCache(),
+            prefill_host_slot=lambda slot: SimpleNamespace(fields={}),
+        )
+        runner._wait_for_in_flight_decodes = lambda: None
+        runner._wait_for_in_flight_prefills = lambda: None
+
+        prepared = SimpleNamespace(
+            buffer_slot=0,
+            requests=(("req-warm", 0, 0, [1, 2, 3], 256, {"c2a": (0,), "c1a": (0,)}),),
+            prefix_hits={"req-warm": 128},
+        )
+        pending = runner.dispatch_prepared_prefill(SimpleNamespace(), SimpleNamespace(), prepared)
+
+        def run_reclaim():
+            try:
+                runner.reclaim_prepared_prefill(pending)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def run_decode_dispatch():
+            try:
+                assert reclaim_done.wait(timeout=2.0)
+                runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t_reclaim = threading.Thread(target=run_reclaim)
+        t_decode = threading.Thread(target=run_decode_dispatch)
+        t_reclaim.start()
+        t_decode.start()
+        t_reclaim.join(timeout=5.0)
+        t_decode.join(timeout=5.0)
+        assert not t_reclaim.is_alive() and not t_decode.is_alive()
+        assert errors == []
+        assert copy_calls == 24
+    finally:
+        for name, fn in orig_methods.items():
+            setattr(V41ModelRunner, name, fn)
+
+
+def test_dispatch_prepared_decode_preserves_dirty_slots_on_pre_submit_error():
+    from threading import Condition, RLock
+    from types import MappingProxyType
+
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        allocate_dspark_host_resources,
+    )
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        ResidentDSparkBuffers,
+        V41ResidentResources,
+    )
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=32, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=2)
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buffers.host = host
+    buffers._dirty_slots = set()
+    buffers.initialize_slot(0, 0, generation=1, prompt_length=8, anchor_token=101, position_limit=256)
+    assert buffers._dirty_slots == {(0, 0)}
+
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.failed = False
+    res.dspark_param_names = {
+        "decode": ("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+    }
+    res.dspark_host_resources = host
+    res.dspark_buffers = buffers
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_decode_slots = set()
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+    runner.resources = res
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=256, partitions=1, sliding_groups=("window",))
+
+    prepared = V41PreparedDecode(
+        buffer_slot=0,
+        request_ids=("missing-req",),
+        requests=(("missing-req", 0, 8, 101, {"window": (0,)}),),
+        planned_drafts=MappingProxyType({"missing-req": (0, 0, 0, 0, 0)}),
+        request_ranks=(0,),
+        request_rows=(0,),
+        bound_args=("mock",),
+        optimistic=False,
+    )
+    with pytest.raises(Exception):
+        runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), prepared)
+    # Dirty slot must remain queued because dispatch failed before device submission.
+    assert buffers._dirty_slots == {(0, 0)}
+
+
+def test_prepare_decode_waits_for_pending_prefill_finalization():
+    import threading
+    from threading import Condition, RLock
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_prefills = 0
+    runner._in_flight_decode_slots = set()
+    runner._pending_prefill_finalizations = {"r1"}
+    runner._pd_prefill_role = False
+    runner.ledger = SimpleNamespace(owners={})
+    runner.resources = SimpleNamespace(initialize_dspark_prefill=lambda *a: None)
+
+    unblocked = threading.Event()
+    errors = []
+
+    def waiter():
+        try:
+            with runner._prefill_cond:
+                while (
+                    not runner.failed
+                    and not runner.closed
+                    and "r1" in runner._pending_prefill_finalizations
+                ):
+                    runner._prefill_cond.wait(timeout=2.0)
+            unblocked.set()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    assert not unblocked.wait(timeout=0.05)
+    runner.finalize_prefill(["r1"], [42])
+    assert unblocked.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert errors == []
+    assert runner._pending_prefill_finalizations == set()
+
+
+def test_sync_dspark_lowering_abi_accepts_slot_init_fields():
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkLoweredInputs,
+        DSparkResourceLayout,
+        V41DSparkLoweringProvider,
+        allocate_dspark_host_resources,
+    )
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=32, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=1)
+    provider = V41DSparkLoweringProvider(
+        host,
+        decode_param_names=("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+        target_param_names=(),
+    )
+    lowered = SimpleNamespace(
+        workspace={},
+        target_model={
+            "window_cache_pool": None,
+            "compressed_cache_pool": None,
+            "index_cache_pool": None,
+            "index_cache_scale_pool": None,
+            "state_cache_pool": None,
+            "attention_num_tokens": None,
+            "embedding_weight": None,
+            "moe_num_tokens": None,
+        },
+        draft_model={},
+        markov_model={},
+    )
+    # _validate_compiled_abis must accept init_slot_mask/init_state_tokens/init_state_meta.
+    provider._validate_compiled_abis(lowered)
+    assert DSparkLoweredInputs is not None
+
+
+def test_auto_hbm_budget_falls_back_cleanly_while_explicit_budget_raises():
+    from pypto_serving.model.deepseek_v41.cache_pools import resolve_history_cache_blocks
+
+    # Automatic budget smaller than one max-length sequence falls back to legacy slot sizing.
+    fallback = resolve_history_cache_blocks(
+        slots=4,
+        history_max_seq_blocks=16,
+        c2a_sources=3,
+        c1a_sources=1,
+        compressed_cache_bytes=512,
+        index_dim=128,
+        index_cache_group=32,
+        kv_memory_budget_bytes=1024,
+        explicit_kv_budget=False,
+    )
+    assert fallback == 64
+
+    # Explicit budget smaller than one max-length sequence remains a hard ValueError.
+    with pytest.raises(ValueError, match="cannot fit one max-length sequence"):
+        resolve_history_cache_blocks(
+            slots=4,
+            history_max_seq_blocks=16,
+            c2a_sources=3,
+            c1a_sources=1,
+            compressed_cache_bytes=512,
+            index_dim=128,
+            index_cache_group=32,
+            kv_memory_budget_bytes=1024,
+            explicit_kv_budget=True,
+        )

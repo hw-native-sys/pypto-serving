@@ -18,6 +18,7 @@ import msgspec
 VERSION = 4
 MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
+MAX_RUNNING_HEADER = "x-pypto-pd-max-running-requests"
 DECODE_RESERVATION = "decode_reservation"
 
 
@@ -49,6 +50,26 @@ def digest(value):
         data = msgspec.json.encode(value, order="sorted")
         if data.isascii() and b"\x7f" not in data:
             return hashlib.sha256(data).hexdigest()
+    if isinstance(value, Continuation):
+        # Tokens are pure ASCII integers (~100K-700K per request); encode them via
+        # msgspec while keeping json.dumps on the tiny metadata fields so output is
+        # byte-for-byte identical to the canonical sorted JSON representation.
+        meta = json.dumps(
+            msgspec.to_builtins({
+                "config": value.config,
+                "constraint": value.constraint,
+                "parser": value.parser,
+            }),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        hasher = hashlib.sha256()
+        hasher.update(meta[:-1].encode())
+        hasher.update(b',"tokens":')
+        hasher.update(msgspec.json.encode(value.tokens))
+        hasher.update(b"}")
+        return hasher.hexdigest()
     return hashlib.sha256(json.dumps(msgspec.to_builtins(value), sort_keys=True,
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 

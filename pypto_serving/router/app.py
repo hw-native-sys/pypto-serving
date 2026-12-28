@@ -17,6 +17,7 @@ hosts with no NPU stack, so it must not share that import graph.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 from dataclasses import replace
 import logging
@@ -93,7 +94,8 @@ def default_client_factory(config: RouterConfig):
     # streams -- a coding agent does -- reaches it with far fewer users than
     # the number suggests.
     limits = httpx.Limits(max_connections=config.max_connections,
-                          max_keepalive_connections=config.max_keepalive_connections)
+                          max_keepalive_connections=config.max_keepalive_connections,
+                          keepalive_expiry=60.0)
     # PD control and generation target the explicitly configured internal nodes.
     # An ambient proxy can answer health probes yet reject their generation POSTs.
     return httpx.AsyncClient(timeout=timeout, limits=limits, follow_redirects=False,
@@ -137,6 +139,7 @@ class ServingRouter:
                                     self.health.probe_node) if config.is_pd
                       else ReplicaProxy(self.registry, self.client, config.connect_timeout_seconds))
         self._admin_token = admin_token
+        self._resetting_prefix_cache = False
         fleet_kwargs = {
             "state_path": state_path,
             # Readiness and liveness are different questions, and the fleet
@@ -165,9 +168,20 @@ class ServingRouter:
         self.app.add_api_route(
             "/replicas/{name}", self._remove_replica, methods=["DELETE"], response_model=None
         )
+        self.app.add_api_route(
+            "/reset_prefix_cache", self._reset_prefix_cache, methods=["POST"], response_model=None
+        )
 
     def _make_handler(self, path: str):
         async def handler(request: Request):
+            if self._resetting_prefix_cache:
+                return JSONResponse(
+                    {
+                        "object": "error",
+                        "message": "Prefix cache reset in progress; retry shortly",
+                    },
+                    status_code=409,
+                )
             return await self.proxy.forward(request, path)
         handler.__name__ = f"proxy_{path.strip('/').replace('/', '_')}"
         return handler
@@ -294,6 +308,67 @@ class ServingRouter:
             "replicas": [self._replica_view(state) for state in self.registry.states],
             "capacity": self.fleet.capacity(),
         })
+
+    async def _reset_prefix_cache(self, request: Request) -> JSONResponse:
+        """Fan out prefix cache reset to every registered replica and clear session pins."""
+        if not self._authorized(request):
+            return self._unauthorized()
+        states = list(self.registry.states)
+        if not states:
+            return JSONResponse({"status": "unavailable", "replicas": {}}, status_code=503)
+        if (
+            self._resetting_prefix_cache
+            or any(state.outstanding > 0 for state in states)
+            or bool(getattr(self.proxy, "active", None))
+        ):
+            return JSONResponse(
+                {
+                    "status": "busy",
+                    "error": "Cannot reset prefix cache while routed requests are in flight",
+                },
+                status_code=409,
+            )
+
+        async def _reset_one(state):
+            try:
+                resp = await self.probe_client.post(
+                    f"{state.spec.base_url}/reset_prefix_cache",
+                    timeout=max(30.0, self.config.connect_timeout_seconds),
+                )
+                try:
+                    body = resp.json()
+                except Exception:  # noqa: BLE001
+                    body = {"text": resp.text}
+                return state.name, resp.status_code, body
+            except Exception as exc:  # noqa: BLE001
+                return state.name, 502, {"error": str(exc)}
+
+        self._resetting_prefix_cache = True
+        try:
+            results = await asyncio.gather(*(_reset_one(state) for state in states))
+        finally:
+            self._resetting_prefix_cache = False
+        replicas = {}
+        statuses = []
+        for name, code, body in results:
+            statuses.append(code)
+            replicas[name] = {"status_code": code, "body": body}
+        if all(code == 200 for code in statuses):
+            cleared_sessions = self.sessions.clear()
+            return JSONResponse(
+                {"status": "ok", "cleared_sessions": cleared_sessions, "replicas": replicas},
+                status_code=200,
+            )
+        for name, code, _ in results:
+            if code == 200:
+                self.sessions.forget_replica(name)
+        for candidate in (502, 503, 409, 400):
+            if candidate in statuses:
+                status_code = candidate
+                break
+        else:
+            status_code = 502
+        return JSONResponse({"status": "error", "replicas": replicas}, status_code=status_code)
 
     async def _add_replica(self, request: Request) -> JSONResponse:
         """Launch one more replica on the next free declared device."""
@@ -585,7 +660,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}")
         return 1
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=120)
     return 0
 
 
