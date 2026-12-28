@@ -359,6 +359,9 @@ class ServingRouter:
                 {"status": "ok", "cleared_sessions": cleared_sessions, "replicas": replicas},
                 status_code=200,
             )
+        for name, code, _ in results:
+            if code == 200:
+                self.sessions.forget_replica(name)
         for candidate in (502, 503, 409, 400):
             if candidate in statuses:
                 status_code = candidate

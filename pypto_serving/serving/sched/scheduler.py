@@ -212,6 +212,8 @@ class Request:
     prefix_cache_wait_steps: int = field(default=0, init=False, repr=False, compare=False)
     prefix_cache_wait_partition: int | None = field(default=None, init=False, repr=False, compare=False)
     prefix_cache_wait_hit_tokens: int = field(default=0, init=False, repr=False, compare=False)
+    prefix_cache_wait_revision: int | None = field(default=None, init=False, repr=False, compare=False)
+    prefix_cache_wait_blocks: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -833,6 +835,8 @@ class Scheduler:
                 # partition from the beginning of the prompt.
                 request.prefix_cache_wait_partition = None
                 request.prefix_cache_wait_hit_tokens = 0
+                request.prefix_cache_wait_revision = None
+                request.prefix_cache_wait_blocks = None
                 self._release_waiting_prefix_blocks(request)
                 cold_partition, cold_num_new = _select_cold_partition()
                 request.cache_partition = cold_partition
@@ -855,6 +859,8 @@ class Scheduler:
             if not allocated:
                 request.prefix_cache_wait_partition = None
                 request.prefix_cache_wait_hit_tokens = 0
+                request.prefix_cache_wait_revision = None
+                request.prefix_cache_wait_blocks = None
                 self._release_waiting_prefix_blocks(request)
                 remaining_waiting.append(request)
                 if num_new <= 0 or partition_token_budgets is not None:
@@ -897,6 +903,8 @@ class Scheduler:
         request.prefix_cache_wait_steps = 0
         request.prefix_cache_wait_partition = None
         request.prefix_cache_wait_hit_tokens = 0
+        request.prefix_cache_wait_revision = None
+        request.prefix_cache_wait_blocks = None
         self.running.append(request)
         scheduled.num_computed_tokens = request.num_computed_tokens
         scheduled.block_ids = request.cached_block_ids + request.allocated_block_ids
@@ -1009,6 +1017,13 @@ class Scheduler:
             or self._requires_single_prefill_dispatch()
         ):
             return False
+        revs = getattr(self.kv_cache_manager, "_group_revisions", None)
+        if (
+            revs is not None
+            and 0 <= part < len(revs)
+            and request.prefix_cache_wait_revision != revs[part]
+        ):
+            return False
         computed = self._prefill_start(request, hit)
         if computed >= request.num_prompt_tokens:
             computed = max(0, request.num_prompt_tokens - 1)
@@ -1026,7 +1041,13 @@ class Scheduler:
         if not still_blocked:
             return False
         if not self._can_hold_prefix_partition(
-            request, part, hit, computed, num_new, blocks_claimed=False,
+            request,
+            part,
+            hit,
+            computed,
+            num_new,
+            blocks_claimed=False,
+            prefix_blocks=request.prefix_cache_wait_blocks,
         ):
             return False
         request.prefix_cache_wait_steps += 1
@@ -1097,6 +1118,7 @@ class Scheduler:
                 request.group_block_hashes,
                 max_cache_hit_tokens=request.group_checkpoint_boundary,
                 partition=partition,
+                probe_slot_blocked_prefixes=True,
             )
             if hit > 0 and selected_part is not None:
                 computed = self._prefill_start(request, hit)
@@ -1128,6 +1150,11 @@ class Scheduler:
                     request.prefix_cache_wait_steps += 1
                     request.prefix_cache_wait_partition = selected_part
                     request.prefix_cache_wait_hit_tokens = hit
+                    revs = getattr(cache, "_group_revisions", None)
+                    request.prefix_cache_wait_revision = (
+                        revs[selected_part] if revs is not None and 0 <= selected_part < len(revs) else None
+                    )
+                    request.prefix_cache_wait_blocks = blocks
                     return False, best_prefix
             match = (
                 cache.claim_group_prefix_blocks(request.request_id, blocks, hit, selected_part)

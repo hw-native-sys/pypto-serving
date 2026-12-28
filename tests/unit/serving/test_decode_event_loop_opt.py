@@ -333,7 +333,7 @@ def test_add_prefilled_request_pre_frees_only_when_finished():
 
         def fake_build(outputs, *, registered, pre_freed_ids):
             seen.append((outputs[0].request_id, set(pre_freed_ids)))
-            return SimpleNamespace(items=()), {}
+            return SimpleNamespace(items=(), released_ids=[]), {}
 
         core._build_detok_batch = fake_build
 

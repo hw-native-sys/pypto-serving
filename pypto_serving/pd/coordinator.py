@@ -110,6 +110,7 @@ class PDCoordinator:
         self.registry.set_ready(name, False)
         if previous is not None and self.config.prefill_inflight_limit is not None:
             self.reservations.wake_next()
+        self._wake_slot_waiter()
         return False
 
     def _decode_limit(self, node_id):

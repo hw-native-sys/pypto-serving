@@ -1217,7 +1217,10 @@ class ReplicaEngineCore:
                 registered=self._detok_registered_req_ids,
                 pre_freed_ids={request_id} if first_output.finished else set(),
             )
-            if batch.items:
+            if getattr(self, "_detok_pending_releases", None):
+                batch.released_ids.extend(self._detok_pending_releases)
+                self._detok_pending_releases.clear()
+            if batch.items or batch.released_ids:
                 detok.submit_batch(batch)
                 self._detok_pending_batches += 1
         else:

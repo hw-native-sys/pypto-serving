@@ -2248,9 +2248,15 @@ class KvCacheManager:
                 return False
             # Only live shared pages (ref_cnt > 0) reduce allocation demand; evictable
             # zero-ref cached pages already count toward num_free_blocks_in(partition).
+            # Sliding-window groups still require COW into a free block when advancing
+            # past a shared ring page.
             live_shared = (
-                sum(1 for blk in prefix_blocks.get(name, ()) if isinstance(blk, KVCacheBlock) and blk.ref_cnt > 0)
-                if prefix_blocks
+                sum(
+                    1
+                    for blk in prefix_blocks.get(name, ())
+                    if isinstance(blk, KVCacheBlock) and blk.ref_cnt > 0
+                )
+                if prefix_blocks and pool.spec.sliding_window is None
                 else 0
             )
             needed = max(0, self._additional_group_blocks(pool, request_id, token_count) - live_shared)
@@ -2271,6 +2277,13 @@ class KvCacheManager:
         assigned = self._group_request_partitions.get(request_id)
         if assigned is not None and assigned != partition:
             return False
+        if assigned is None:
+            request_limit = next(iter(self._group_pools.values())).spec.max_requests_per_partition
+            if (
+                request_limit is not None
+                and sum(owner == partition for owner in self._group_request_partitions.values()) >= request_limit
+            ):
+                return False
         for pool in self._group_pools.values():
             if pool.spec.prefix_cacheable:
                 continue

@@ -2167,8 +2167,9 @@ class V41ResidentResources:
             if self._decode_binding is None:
                 raise RuntimeError("full decode was not registered")
             program, names, run_config, counts_are_tensor = self._decode_binding
+            decode_run_config = getattr(self, "_decode_run_config", _with_calendar_pgo_mode(run_config, "decode"))
             self._decode_fwd = DecodeForwardSegment(
-                self.worker, program, names, run_config, self.decode_host.topology,
+                self.worker, program, names, decode_run_config, self.decode_host.topology,
                 counts_are_tensor, self.weights, self.cache, self.decode_host, self.final, self.engram,
                 rope=getattr(self, "rope", None))
 
@@ -2533,7 +2534,7 @@ class V41ResidentResources:
         self.worker.run(
             self._decode_head_program.compiled,
             *(head_arguments[name] for name in self._decode_head_param_names),
-            config=self.run_config,
+            config=getattr(self, "_decode_run_config", self.run_config),
         )
         return state
 
