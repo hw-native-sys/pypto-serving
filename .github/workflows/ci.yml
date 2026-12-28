@@ -179,6 +179,58 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      - name: Prepare Qwen3.5-0.8B weights
+        if: inputs.platform == ''
+        working-directory: dist-checkout
+        shell: bash
+        run: |
+          source activate.sh
+
+          revision=2fc06364715b967f1860aea9cf38778875588b17
+          root="${CI_CACHE_ROOT:?}/models/Qwen3.5-0.8B"
+          checkpoint="$root/$revision"
+          mkdir -p "$root"
+
+          complete() {
+            [[ -s "$1/config.json" && -s "$1/tokenizer.json" &&
+               -s "$1/model.safetensors.index.json" &&
+               -s "$1/model.safetensors-00001-of-00001.safetensors" ]]
+          }
+
+          # Serialize writers and publish only a validated, same-filesystem download.
+          exec 9<"$root"
+          flock 9
+          if ! complete "$checkpoint"; then
+            staging=$(mktemp -d "$root/.download.XXXXXXXX")
+            trap 'rm -rf -- "$staging"' EXIT
+            uv tool run --from huggingface_hub hf download Qwen/Qwen3.5-0.8B \
+              --revision "$revision" --local-dir "$staging"
+            if ! complete "$staging"; then
+              echo "::error::Incomplete Qwen3.5-0.8B download for $revision."
+              exit 1
+            fi
+            chmod -R a+rX "$staging"
+            rm -rf -- "$checkpoint"
+            mv -T "$staging" "$checkpoint"
+          fi
+          echo "PYPTO_QWEN35_MODEL_DIR=$checkpoint" >> "$GITHUB_ENV"
+
+      - name: Check Qwen3.5-0.8B packed prefill and decode accuracy
+        if: inputs.platform == ''
+        working-directory: dist-checkout
+        shell: bash
+        run: |
+          source activate.sh
+          checkpoint="$PYPTO_QWEN35_MODEL_DIR"
+          printf -v checkout '%q' "$PWD"
+          printf -v model '%q' "$checkpoint"
+          run_cmd="cd $checkout && source activate.sh"
+          run_cmd+=' && DEVICE_ID=$TASK_DEVICE PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"'
+          run_cmd+=' PYPTO_LIB_ROOT="$PWD/pypto-lib" OMP_NUM_THREADS=8'
+          run_cmd+=" PYPTO_QWEN35_MODEL_DIR=$model"
+          run_cmd+=" python -m pytest -q -s tests/test_qwen35_accuracy.py"
+          task-submit --device auto --device-num 1 --timeout 0 --max-time 1800 --run "$run_cmd"
+
       - name: Run DSpark HTTP guard (K=7, one 8-card server)
         env:
           # Cold startup compiles the programs and stages weights on all eight ranks.

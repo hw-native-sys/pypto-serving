@@ -5,6 +5,7 @@ Choose the checkpoint and device topology before following a deployment command.
 | Path | Checkpoint | Devices and placement | Decode | HTTP tools |
 | --- | --- | --- | --- | --- |
 | [Qwen3-14B](qwen3-14b.md) | Hugging Face style checkpoint | Single device; TP for offline runs; DP replicas for HTTP serving | Standard generation | Function tools without structural constraints |
+| [Qwen3.5-0.8B](qwen3-5-0-8b.md) | BF16 text weights with tied embeddings | One A2/A3 device, TP1 and EP1 | Hybrid GDN and full-attention decode | No registered tool parser |
 | [Qwen3.8-27B W8A8](qwen3-8-27b.md) | Eco-Tech Qwen3.8-27B W8A8 | Single device per replica; TP and EP must both be one | Hybrid GDN and full-attention decode; no speculative decoding | No registered tool parser |
 | [GLM-5.3-Flash](glm53.md) | Published Flash W8A8 | 8 or 16 devices, overlapped TP8/EP8/DP1 or TP16/EP16/DP1 | Chunked prefill and decode; up to 16 requests | No registered tool parser |
 | [DeepSeek V4 MTP](deepseek-v4/mtp.md) | Converted Flash W8A8 | 8 devices, overlapped DP8/EP8/TP1 | Autoregressive or MTP speculative | Function tools without structural constraints |
