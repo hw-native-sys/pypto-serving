@@ -727,6 +727,7 @@ class V41DSparkLoweringProvider:
             set(lowered.workspace)
             | set(lowered.target_model)
             | {"slot_ids", "generations", "state_tokens", "state_meta",
+               "init_slot_mask", "init_state_tokens", "init_state_meta",
                "mtp_token_ids_pool", "mtp_confidence_pool",
                "mtp_logprobs_index_pool", "mtp_logprobs_pool",
                "target_embedding_weight", "target_window_table",

@@ -36,19 +36,40 @@ def _remaining(deadline):
     return remaining
 
 
+def _send_all(channel, view, deadline):
+    sent = 0
+    total = len(view)
+    while sent < total:
+        try:
+            written = channel.send(view[sent:])
+        except BlockingIOError:
+            wait = _remaining(deadline)
+            if not select.select((), (channel,), (), wait)[1]:
+                raise TimeoutError("independent transfer send deadline")
+            continue
+        if written <= 0:
+            raise EOFError("independent transfer channel closed")
+        sent += written
+
+
 def _send_frame(channel, payload, deadline):
     if not 0 < len(payload) <= MAX_FRAME:
         raise ValueError("invalid independent transfer frame size")
-    channel.settimeout(_remaining(deadline))
-    channel.sendall(struct.pack("!I", len(payload)) + payload)
+    frame = struct.pack("!I", len(payload)) + payload
+    _send_all(channel, memoryview(frame), deadline)
 
 
 def _receive_frame(channel, deadline):
     def exact(size):
         parts = bytearray()
         while len(parts) < size:
-            channel.settimeout(_remaining(deadline))
-            part = channel.recv(size - len(parts))
+            try:
+                part = channel.recv(size - len(parts))
+            except BlockingIOError:
+                wait = _remaining(deadline)
+                if not select.select((channel,), (), (), wait)[0]:
+                    raise TimeoutError("independent transfer response deadline")
+                continue
             if not part:
                 raise EOFError("independent transfer channel closed")
             parts.extend(part)
@@ -489,6 +510,8 @@ def _set_future_exception(future, exc):
 class ProgressServer:
     def __init__(self, channel, handle, timeout=300.0, *, max_workers=16):
         self.channel, self.handle, self.timeout = channel, handle, timeout
+        if hasattr(channel, "setblocking"):
+            channel.setblocking(False)
         self.stop = threading.Event()
         self._send_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pd-progress")
@@ -537,6 +560,8 @@ class Progress:
 
     def __init__(self, channel, timeout, capacity):
         self.channel, self.timeout, self.capacity = channel, timeout, capacity
+        if hasattr(channel, "setblocking"):
+            channel.setblocking(False)
         self.pending = {}
         self.task = None
         self.sequence = self.calls = self._active_calls = 0
@@ -559,6 +584,12 @@ class Progress:
     def _send_packet(self, packet, deadline):
         with self._send_lock:
             _send_frame(self.channel, packet, deadline)
+
+    def _finish_send_locked(self, remaining_view, deadline):
+        try:
+            _send_all(self.channel, remaining_view, deadline)
+        finally:
+            self._send_lock.release()
 
     def _read_loop(self):
         try:
@@ -602,15 +633,26 @@ class Progress:
             except RuntimeError:
                 pass
 
-    async def _finish_cancelled_reply(self, reply_future, operation):
+    async def _finish_cancelled_reply(self, reply_future, operation, deadline):
         while not reply_future.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._fail_channel(
+                    TransferError("cancelled transfer progress reply timed out", uncertain=True),
+                )
+                break
             try:
-                await asyncio.shield(reply_future)
+                await asyncio.wait_for(asyncio.shield(reply_future), remaining)
             except asyncio.CancelledError:
                 continue
+            except (asyncio.TimeoutError, TimeoutError):
+                self._fail_channel(
+                    TransferError("cancelled transfer progress reply timed out", uncertain=True),
+                )
+                break
             except Exception:
                 break
-        if not reply_future.cancelled():
+        if reply_future.done() and not reply_future.cancelled():
             error = reply_future.exception()
             if error is not None:
                 self._fail_channel(error)
@@ -652,38 +694,69 @@ class Progress:
                 self._inflight[sequence] = (loop, reply_future, operation)
             self._ensure_reader()
             with span(logger, "pd.progress.roundtrip", log=False, operation=operation, command_id=sequence):
-                sent_inline = False
+                send_task = None
                 if len(packet) <= self._INLINE_SEND_BYTES and self._send_lock.acquire(blocking=False):
+                    frame = memoryview(struct.pack("!I", len(packet)) + packet)
                     try:
-                        _send_frame(self.channel, packet, deadline)
-                        sent_inline = True
+                        written = self.channel.send(frame)
+                    except BlockingIOError:
+                        self._send_lock.release()
+                        send_task = asyncio.create_task(
+                            asyncio.to_thread(self._send_packet, packet, deadline)
+                        )
                     except Exception as exc:
+                        self._send_lock.release()
                         with self._state_lock:
                             self._inflight.pop(sequence, None)
                         self._fail_channel(exc)
                         raise self.error from exc
-                    finally:
-                        self._send_lock.release()
-                if not sent_inline:
+                    else:
+                        if written <= 0:
+                            self._send_lock.release()
+                            with self._state_lock:
+                                self._inflight.pop(sequence, None)
+                            self._fail_channel(EOFError("independent transfer channel closed"))
+                            raise self.error
+                        if written == len(frame):
+                            self._send_lock.release()
+                        else:
+                            # Hand off remaining bytes while keeping _send_lock held so
+                            # concurrent writers cannot interleave inside this frame.
+                            send_task = asyncio.create_task(
+                                asyncio.to_thread(self._finish_send_locked, frame[written:], deadline)
+                            )
+                else:
                     send_task = asyncio.create_task(
                         asyncio.to_thread(self._send_packet, packet, deadline)
                     )
+                if send_task is not None:
                     try:
                         await asyncio.shield(send_task)
                     except asyncio.CancelledError:
                         while not send_task.done():
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                self._fail_channel(
+                                    TransferError("cancelled transfer progress send timed out", uncertain=True),
+                                )
+                                break
                             try:
-                                await asyncio.shield(send_task)
+                                await asyncio.wait_for(asyncio.shield(send_task), remaining)
                             except asyncio.CancelledError:
                                 continue
+                            except (asyncio.TimeoutError, TimeoutError):
+                                self._fail_channel(
+                                    TransferError("cancelled transfer progress send timed out", uncertain=True),
+                                )
+                                break
                             except Exception:
                                 break
-                        if not send_task.cancelled() and send_task.exception() is not None:
+                        if send_task.done() and not send_task.cancelled() and send_task.exception() is not None:
                             with self._state_lock:
                                 self._inflight.pop(sequence, None)
                             self._fail_channel(send_task.exception())
-                        else:
-                            await self._finish_cancelled_reply(reply_future, operation)
+                        elif send_task.done() and not send_task.cancelled():
+                            await self._finish_cancelled_reply(reply_future, operation, deadline)
                         raise
                     except Exception as exc:
                         with self._state_lock:
@@ -695,7 +768,7 @@ class Progress:
                 except asyncio.CancelledError:
                     # Keep waiting for our own in-flight reply until it finishes,
                     # including a late submit ack. Cancellation is not native completion.
-                    await self._finish_cancelled_reply(reply_future, operation)
+                    await self._finish_cancelled_reply(reply_future, operation, deadline)
                     raise
                 except (asyncio.TimeoutError, TimeoutError) as exc:
                     self._fail_channel(

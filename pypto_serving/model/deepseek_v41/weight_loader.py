@@ -136,11 +136,13 @@ _F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _F_SEAL_WRITE = getattr(fcntl, "F_SEAL_WRITE", 0x0008)
 
 
-def _is_staged_memfd_symlink(candidate: Path) -> bool:
+def _is_staged_memfd_symlink(candidate: Path, model_dir: Path | None = None) -> bool:
     """Allow task-submit device-stage symlinks pointing to write-sealed memfd buffers."""
     if os.environ.get("TASK_STAGE_ROLE") != "device" or not candidate.is_symlink():
         return False
     try:
+        if model_dir is not None and not candidate.parent.resolve().is_relative_to(model_dir):
+            return False
         link_target = os.readlink(candidate)
         if not link_target.startswith("/proc/"):
             return False
@@ -148,6 +150,8 @@ def _is_staged_memfd_symlink(candidate: Path) -> bool:
             return False
         fd = os.open(candidate, os.O_RDONLY)
         try:
+            if not os.readlink(f"/proc/self/fd/{fd}").startswith("/memfd:"):
+                return False
             seals = fcntl.fcntl(fd, _F_GET_SEALS)
             return bool(seals & _F_SEAL_WRITE)
         finally:
@@ -171,7 +175,7 @@ def _validate_shard_paths(model_dir, weight_map):
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("checkpoint shard path must stay inside model directory")
         candidate = model_dir / relative
-        if _is_staged_memfd_symlink(candidate):
+        if _is_staged_memfd_symlink(candidate, model_dir):
             continue
         path = candidate.resolve()
         if not path.is_relative_to(model_dir) and (shared_root is None or not path.is_relative_to(shared_root)):

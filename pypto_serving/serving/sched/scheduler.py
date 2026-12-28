@@ -562,7 +562,13 @@ class Scheduler:
                 self._release_scheduled_group_blocks(scheduled)
             raise
 
-    def _schedule(self, output: SchedulerOutput, *, allow_reject_stalled: bool) -> SchedulerOutput:
+    def _schedule(
+        self,
+        output: SchedulerOutput,
+        *,
+        allow_reject_stalled: bool,
+        _allow_prefill_fallback: bool = True,
+    ) -> SchedulerOutput:
         token_budget = self.config.max_num_scheduled_tokens
         partition_token_budgets: dict[int, int] | None = None
         if (
@@ -696,7 +702,24 @@ class Scheduler:
         # scheduler step, after the round-robin selector rotates away from decode.
         if grouped_phase == "decode":
             return output
-        return self._schedule_waiting(output, token_budget, partition_token_budgets=partition_token_budgets)
+        output = self._schedule_waiting(
+            output, token_budget, partition_token_budgets=partition_token_budgets,
+        )
+        if (
+            _allow_prefill_fallback
+            and grouped_phase == "prefill"
+            and not output.scheduled_requests
+            and not output.rejected_requests
+            and self._has_runnable_decode()
+        ):
+            self._grouped_cache_phase_streak = 0
+            self._next_grouped_cache_phase = "decode"
+            return self._schedule(
+                output,
+                allow_reject_stalled=allow_reject_stalled,
+                _allow_prefill_fallback=False,
+            )
+        return output
 
     def _schedule_waiting(
         self,
@@ -1328,6 +1351,18 @@ class Scheduler:
             >= request.num_prompt_tokens + request.max_new_tokens
         )
 
+    def _has_runnable_decode(self) -> bool:
+        return any(
+            request.status is not RequestStatus.PREEMPTED
+            and not request.terminal_prefill_in_flight
+            and not request.prefill_complete
+            and not request.scheduling_held
+            and not request.is_prefill
+            and request.num_new_tokens_needed > 0
+            and not self._is_tail_held(request)
+            for request in self.running
+        )
+
     def _grouped_cache_phase(self) -> str | None:
         """Choose one homogeneous kernel phase and rotate fairly."""
         if not self.config.requires_homogeneous_prefill_decode:
@@ -1345,16 +1380,7 @@ class Scheduler:
             len(self.running) < self.config.max_num_running_reqs
         )
         has_prefill = has_running_prefill or can_admit_waiting_prefill
-        has_decode = any(
-            request.status is not RequestStatus.PREEMPTED
-            and not request.terminal_prefill_in_flight
-            and not request.prefill_complete
-            and not request.scheduling_held
-            and not request.is_prefill
-            and request.num_new_tokens_needed > 0
-            and not self._is_tail_held(request)
-            for request in self.running
-        )
+        has_decode = self._has_runnable_decode()
         if not has_prefill and not has_decode:
             return None
 

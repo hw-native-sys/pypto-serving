@@ -51,7 +51,6 @@ from pypto_serving.serving.utils.env import (
     worker_init_timeout_seconds,
     worker_step_timeout_seconds,
 )
-from pypto_serving.serving.utils.gc_utils import freeze_gc_heap
 from pypto_serving.serving.sched.scheduler import (
     Request,
     RequestStatus,
@@ -107,9 +106,6 @@ _TOKENIZE_POOL_MAX_WORKERS = 4
 _TOKENIZE_EXECUTOR: ThreadPoolExecutor | None = None
 _TOKENIZE_EXECUTOR_LOCK = threading.Lock()
 _PARALLEL_ENCODE_MIN_CHARS = 16384
-_UNSET = object()
-
-
 def _build_parallel_encode_plan(tokenizer):
     """Build a self-verified, bit-exact special-token split plan for fast Rust tokenizers.
 
@@ -131,6 +127,8 @@ def _build_parallel_encode_plan(tokenizer):
         backend is None
         or not hasattr(backend, "encode_batch")
         or not hasattr(backend, "get_added_tokens_decoder")
+        or getattr(backend, "padding", None) is not None
+        or getattr(backend, "truncation", None) is not None
     ):
         return None
     try:
@@ -199,7 +197,20 @@ def _build_parallel_encode_plan(tokenizer):
         return None
     if not verified:
         return None
-    os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
+    unverified_added = {
+        content
+        for tok in added.values()
+        for content in (getattr(tok, "content", None),)
+        if isinstance(content, str) and content and content not in seen
+    }
+    if unverified_added:
+        verified = [
+            (tok_s, tid)
+            for tok_s, tid in verified
+            if not any(tok_s in other for other in unverified_added)
+        ]
+    if not verified:
+        return None
     verified.sort(key=lambda item: len(item[0]), reverse=True)
     pattern = re.compile("(" + "|".join(re.escape(tok_s) for tok_s, _ in verified) + ")")
     return (backend, pattern, dict(verified), prefix, suffix)
@@ -744,11 +755,8 @@ class ReplicaEngineCore:
 
         if self._cache_tiering is not None:
             await self._cache_tiering.start()
-        # The KV-cache block pool, scheduler tables and tokenizer are now
-        # resident. Freeze the engine-process heap so the GC won't rescan them
-        # during serving (see gc_utils). Per-process: the worker freezes its
-        # own heap separately.
-        freeze_gc_heap()
+        if not getattr(self, "_defer_startup_gc_freeze", False):
+            self._freeze_startup_gc()
 
         self._running = True
         self._loop_task = asyncio.create_task(self._engine_loop())
@@ -2439,6 +2447,9 @@ class AsyncLLMEngine:
         self.config = config
         self.tokenizer = tokenizer
         assert self.tokenizer is not None
+        self._parallel_encode_plan = _build_parallel_encode_plan(self.tokenizer)
+        if self._parallel_encode_plan is not None:
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
         self.eos_token_id = tokenizer.eos_token_id
         self.bos_token_id = tokenizer.bos_token_id
         self.parallel_config = parallel
@@ -2477,6 +2488,10 @@ class AsyncLLMEngine:
 
     async def start(self) -> None:
         """Start all DP engine cores in parallel."""
+        multi_core = len(self._cores) > 1
+        if multi_core:
+            for core in self._cores:
+                core._defer_startup_gc_freeze = True
         tasks = [asyncio.create_task(core.start()) for core in self._cores]
         try:
             await asyncio.gather(*tasks)
@@ -2487,7 +2502,7 @@ class AsyncLLMEngine:
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.stop()
             raise
-        if self._cores:
+        if multi_core and self._cores:
             self._cores[0]._freeze_startup_gc()
 
     async def stop(self) -> bool:
@@ -2779,10 +2794,7 @@ class AsyncLLMEngine:
         return self._cores[0]
 
     def _tokenize_prompt(self, prompt: str) -> Sequence[int] | None:
-        plan = getattr(self, "_parallel_encode_plan", _UNSET)
-        if plan is _UNSET:
-            plan = _build_parallel_encode_plan(self.tokenizer)
-            self._parallel_encode_plan = plan
+        plan = getattr(self, "_parallel_encode_plan", None)
         prompt_token_ids = _encode_prompt_with_plan(self.tokenizer, prompt, plan)
         if not prompt_token_ids and self.tokenizer.bos_token_id is not None:
             prompt_token_ids = [self.tokenizer.bos_token_id]

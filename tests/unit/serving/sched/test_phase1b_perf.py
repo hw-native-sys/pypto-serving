@@ -329,19 +329,16 @@ def test_prefix_affinity_waits_on_sliding_window_slot_saturation_and_recovers():
     warm_req = Request(request_id="warm-p0", prompt_token_ids=prompt, max_new_tokens=4)
     sched.add_request(warm_req)
 
-    # Prefill turn: warm-p0 waits rather than falling back cold to partition 1.
+    # Prefill turn: warm-p0 waits rather than falling back cold to partition 1,
+    # and the scheduler immediately falls back to decode in the same step instead of idling.
     sched._next_grouped_cache_phase = "prefill"
     sched._grouped_cache_phase_streak = 0
     out0 = sched.schedule()
-    assert out0.is_empty
     assert warm_req.prefix_cache_wait_steps == 1
     assert warm_req in sched.waiting
-
-    # Next step rotates to decode and progresses the busy partition.
-    out_dec = sched.schedule()
-    assert {s.request.request_id for s in out_dec.scheduled_requests} == {"dec-0", "dec-1"}
-    assert all(not s.is_prefill for s in out_dec.scheduled_requests)
-    sched.update_from_output(out_dec, {"dec-0": [1], "dec-1": [2]})
+    assert {s.request.request_id for s in out0.scheduled_requests} == {"dec-0", "dec-1"}
+    assert all(not s.is_prefill for s in out0.scheduled_requests)
+    sched.update_from_output(out0, {"dec-0": [1], "dec-1": [2]})
 
     # Finish dec-0 so 3 sliding-window blocks open up on partition 0.
     sched.finish_request("dec-0", RequestStatus.FINISHED_STOP)

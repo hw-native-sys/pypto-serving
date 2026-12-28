@@ -190,6 +190,7 @@ def resolve_history_cache_blocks(
     kv_memory_budget_bytes: int | None = None,
     fixed_overhead_bytes: int = 0,
     block_alignment: int = 128,
+    explicit_kv_budget: bool = True,
 ) -> int:
     """Compute per-DP history (C2A/C1A) block capacity from HBM budget or request slots.
 
@@ -212,6 +213,8 @@ def resolve_history_cache_blocks(
     raw_blocks = usable // bytes_per_block - 1
     min_one_req = min(max_compressed_blocks, history_max_seq_blocks)
     if raw_blocks < min_one_req:
+        if not explicit_kv_budget:
+            return legacy_blocks
         required = (min_one_req + 1) * bytes_per_block + max(0, int(fixed_overhead_bytes))
         raise ValueError(
             f"V4.1 KV cache HBM budget ({int(kv_memory_budget_bytes)} bytes) cannot fit one "
@@ -227,7 +230,8 @@ def resolve_history_cache_blocks(
 
 def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
                             request_slots, abi, max_prefill_tokens=MAX_PREFILL_TOKENS_PER_DP,
-                            kv_memory_budget_bytes: int | None = None) -> DecodeCachePlan:
+                            kv_memory_budget_bytes: int | None = None,
+                            explicit_kv_budget: bool = True) -> DecodeCachePlan:
     """Match scheduler page capacities to decode_fwd's source-sliced pools.
 
     ``abi`` is the imported decode_fwd module from the selected lib revision.
@@ -281,6 +285,7 @@ def plan_decode_cache_pools(layers, groups, *, max_seq_len, primary_num_blocks,
         index_cache_group=abi.INDEX_CACHE_GROUP,
         kv_memory_budget_bytes=kv_memory_budget_bytes,
         fixed_overhead_bytes=window_overhead_bytes,
+        explicit_kv_budget=explicit_kv_budget,
     )
     group_blocks = {}
     for group in groups:

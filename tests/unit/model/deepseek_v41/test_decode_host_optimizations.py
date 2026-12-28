@@ -1486,3 +1486,72 @@ def test_prepare_decode_waits_for_pending_prefill_finalization():
     t.join(timeout=2.0)
     assert errors == []
     assert runner._pending_prefill_finalizations == set()
+
+
+def test_sync_dspark_lowering_abi_accepts_slot_init_fields():
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkLoweredInputs,
+        DSparkResourceLayout,
+        V41DSparkLoweringProvider,
+        allocate_dspark_host_resources,
+    )
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=32, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=1)
+    provider = V41DSparkLoweringProvider(
+        host,
+        decode_param_names=("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+        target_param_names=(),
+    )
+    lowered = SimpleNamespace(
+        workspace={},
+        target_model={
+            "window_cache_pool": None,
+            "compressed_cache_pool": None,
+            "index_cache_pool": None,
+            "index_cache_scale_pool": None,
+            "state_cache_pool": None,
+            "attention_num_tokens": None,
+            "embedding_weight": None,
+            "moe_num_tokens": None,
+        },
+        draft_model={},
+        markov_model={},
+    )
+    # _validate_compiled_abis must accept init_slot_mask/init_state_tokens/init_state_meta.
+    provider._validate_compiled_abis(lowered)
+    assert DSparkLoweredInputs is not None
+
+
+def test_auto_hbm_budget_falls_back_cleanly_while_explicit_budget_raises():
+    from pypto_serving.model.deepseek_v41.cache_pools import resolve_history_cache_blocks
+
+    # Automatic budget smaller than one max-length sequence falls back to legacy slot sizing.
+    fallback = resolve_history_cache_blocks(
+        slots=4,
+        history_max_seq_blocks=16,
+        c2a_sources=3,
+        c1a_sources=1,
+        compressed_cache_bytes=512,
+        index_dim=128,
+        index_cache_group=32,
+        kv_memory_budget_bytes=1024,
+        explicit_kv_budget=False,
+    )
+    assert fallback == 64
+
+    # Explicit budget smaller than one max-length sequence remains a hard ValueError.
+    with pytest.raises(ValueError, match="cannot fit one max-length sequence"):
+        resolve_history_cache_blocks(
+            slots=4,
+            history_max_seq_blocks=16,
+            c2a_sources=3,
+            c1a_sources=1,
+            compressed_cache_bytes=512,
+            index_dim=128,
+            index_cache_group=32,
+            kv_memory_budget_bytes=1024,
+            explicit_kv_budget=True,
+        )

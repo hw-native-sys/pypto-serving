@@ -1129,6 +1129,7 @@ class V41ModelRunner:
         new_set = set(new_requests)
         if new_set and not self._supports_host_only_prefill_reset():
             return False
+        needs_draft_clear = getattr(self.resources, "_draft_slot_reset", None) is not None
         need_per_partition: dict[int, int] = {}
         for item in prepared.requests:
             key, partition, start = item[0], item[1], item[2]
@@ -1137,6 +1138,8 @@ class V41ModelRunner:
             shared = prepared.prefix_hits.get(key, default_shared)
             if key in new_set:
                 if start % 2 != 0 or key in in_flight_ids:
+                    return False
+                if needs_draft_clear and len(item) >= 5 and int(item[4]) < 128:
                     return False
                 need_per_partition[partition] = need_per_partition.get(partition, 0) + 1
             elif start == prefill_replay_start(shared):
@@ -1273,9 +1276,8 @@ class V41ModelRunner:
                     }
                     if use_slot_buffers or bool(step.sampling_params):
                         begin_kwargs["allow_pipelined_prefill"] = True
-                    if allow_new_in_flight or (
-                        bool(new_requests)
-                        and all(req.prompt_length >= 128 for req in step.requests if req.starts_prefill)
+                    if bool(new_requests) and all(
+                        req.prompt_length >= 128 for req in step.requests if req.starts_prefill
                     ):
                         begin_kwargs["skip_draft_slot_clear"] = True
                     if pre_staged and prepared.engram_commits is not None:
@@ -2644,12 +2646,14 @@ def make_production_bindings(
         rope = importlib.import_module("models.deepseek_v4_1_flash.rope_tables")
         swa_tables = rope.precompute_rope_tables(max_seq_len, False)
         compressed_tables = rope.precompute_rope_tables(max_seq_len, True)
-        if runtime.ring_heap is None:
-            ring_heap_bytes = sum(prefill_ring_heap(prefill_topology.capacity))
-        elif isinstance(runtime.ring_heap, int):
-            ring_heap_bytes = 4 * max(0, int(runtime.ring_heap))
+        resolved_ring_heap = run_config.ring_heap
+        if isinstance(resolved_ring_heap, int):
+            ring_heap_bytes = 4 * max(0, int(resolved_ring_heap))
+        elif resolved_ring_heap is not None:
+            ring_heap_bytes = sum(max(0, int(size)) for size in resolved_ring_heap)
         else:
-            ring_heap_bytes = sum(max(0, int(size)) for size in runtime.ring_heap)
+            ring_heap_bytes = 0
+        explicit_kv_budget = bool(os.environ.get("PYPTO_V41_KV_CACHE_HBM_BUDGET_GB", "").strip())
         kv_memory_budget_bytes = estimate_kv_memory_budget_bytes(
             npu_memory_utilization=runtime.npu_memory_utilization,
             ring_heap_bytes=ring_heap_bytes,
@@ -2661,6 +2665,7 @@ def make_production_bindings(
             request_slots=request_slots, abi=abi,
             max_prefill_tokens=prefill_topology.capacity,
             kv_memory_budget_bytes=kv_memory_budget_bytes,
+            explicit_kv_budget=explicit_kv_budget,
         )
         if (runtime.total_kv_pages is not None and
                 runtime.total_kv_pages < cache_plan.primary_num_blocks):

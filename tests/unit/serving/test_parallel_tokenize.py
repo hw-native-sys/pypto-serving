@@ -173,3 +173,30 @@ def test_parallel_encode_rejects_add_prefix_space_and_lstrip_and_bos_dedup():
     # Conditional BOS dedup is rejected outright to prevent double-BOS on rendered chat prompts.
     tok_dedup = _FakeFastTokenizer(bos=[1000], dedup_bos=True)
     assert _build_parallel_encode_plan(tok_dedup) is None
+
+    # Active padding or truncation on the Rust backend must reject parallel batching.
+    tok_pad = _FakeFastTokenizer()
+    tok_pad._tokenizer.padding = {"pad_id": 0}
+    assert _build_parallel_encode_plan(tok_pad) is None
+    tok_trunc = _FakeFastTokenizer()
+    tok_trunc._tokenizer.truncation = {"max_length": 128}
+    assert _build_parallel_encode_plan(tok_trunc) is None
+
+    # Verified special token that is a substring of an unverified added token is excluded.
+    tok_sub = _FakeFastTokenizer()
+    orig_decoder = tok_sub._tokenizer.get_added_tokens_decoder
+    tok_sub._tokenizer.get_added_tokens_decoder = lambda: {
+        **orig_decoder(),
+        9999: SimpleNamespace(
+            content="<|eos|>extra",
+            special=True,
+            lstrip=False,
+            rstrip=True,
+            single_word=False,
+            normalized=False,
+        ),
+    }
+    plan_sub = _build_parallel_encode_plan(tok_sub)
+    assert plan_sub is not None
+    assert "<|eos|>" not in plan_sub[2]
+    assert "<|bos|>" in plan_sub[2]
