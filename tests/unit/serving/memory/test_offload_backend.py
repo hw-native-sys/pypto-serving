@@ -39,7 +39,8 @@ class Owner:
                 completed_ns=4, native_commands=len(payload[1]))
 
 
-@pytest.mark.parametrize('tp,failed,replicated', [(1, False, False), (4, False, False),
+@pytest.mark.parametrize('tp,failed,replicated', [(1, False, False), (2, False, False), (2, True, False),
+                                                (2, False, True), (4, False, False),
                                                 (4, True, False), (4, False, True)])
 def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated):
     owners = [Owner(failed and i == 0) for i in range(2 * tp)]

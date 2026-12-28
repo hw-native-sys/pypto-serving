@@ -1273,6 +1273,30 @@ def test_async_defers_prefix_cache_publish_until_confirmed():
     assert request.num_blocks_cached >= 1
 
 
+@pytest.mark.parametrize("victim_first", [True, False])
+def test_decode_preemption_refunds_only_a_scheduled_slot(victim_first):
+    scheduler = _grouped_scheduler(
+        block_size=2, num_blocks=4, max_blocks_per_seq=4, max_decode_requests_per_partition=2,
+    )
+    cache = scheduler.kv_cache_manager
+    # Only "old" needs a new page. Rotation can put the youngest victim before it.
+    for arrival, rid in enumerate(("old", "next", "last", "young")):
+        prompt = [1, 2] if rid == "old" else [1]
+        req = Request(rid, prompt, max_new_tokens=4, arrival_time=arrival,
+                      status=RequestStatus.RUNNING, num_computed_tokens=len(prompt), output_token_ids=[3])
+        req.cache_partition = 0
+        req.allocated_group_block_ids = cache.ensure_group_blocks(rid, len(prompt), partition=0)
+        scheduler.requests[rid] = req
+        scheduler.running.append(req)
+    if victim_first:
+        scheduler.running.insert(0, scheduler.running.pop())
+
+    output = scheduler.schedule()
+    assert [r.request_id for r in output.preempted_requests] == ["young"]
+    assert [s.request.request_id for s in output.scheduled_requests] == ["old", "next"]
+    assert output.num_decode_tokens == 2
+
+
 def test_grouped_cache_preemption_removes_victim_from_running_queue():
     manager = KvCacheManager(block_size=1, enable_prefix_cache=False)
     manager.init_groups(

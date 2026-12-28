@@ -601,21 +601,24 @@ def test_a3_decode_score_supports_tp2_dp8_and_tp1_dp16():
             iter_group_load=lambda: (),
         )
 
-    def _cfg(max_reqs: int):
+    def _cfg(max_reqs: int, width=None):
         return SimpleNamespace(
             max_num_running_reqs=max_reqs,
-            runtime_config=SimpleNamespace(num_speculative_tokens=5),
+            runtime_config=SimpleNamespace(num_speculative_tokens=5, max_decode_requests_per_partition=width),
         )
 
-    # TP=1 / DP=16 with C64
-    tp1_scorer = adapter.decode_score(_cache(16), {}, _cfg(64))
-    assert tp1_scorer is not None and tp1_scorer.soft_cap is None
+    # TP1 keeps its scoring order with or without the dedicated Decode step limit.
+    for max_reqs, width in ((64, None), (512, None), (128, 5), (256, 5), (320, 5)):
+        scorer = adapter.decode_score(_cache(16), {}, _cfg(max_reqs, width))
+        assert scorer is not None and scorer.soft_cap is None
     # TP=2 / DP=8 with C64, C96, C128 applies soft_cap=12 to avoid >12-req sync fallback.
     for max_reqs in (64, 96, 128):
         scorer = adapter.decode_score(_cache(8), {}, _cfg(max_reqs))
         assert scorer is not None
         assert len(scorer.loads) == 8
         assert scorer.soft_cap == 12
+    for max_reqs, width in ((16, 2), (32, 4), (512, 12)):
+        assert adapter.decode_score(_cache(8), {}, _cfg(max_reqs, width)).soft_cap == width
     # Hot-prefix overflow: a DP partition at >=12 assigned requests must lose to a <12 partition.
     congested = _cache(8)
     congested.iter_group_load = lambda: [(f"r{i}", 0, 1024) for i in range(12)]
@@ -623,7 +626,7 @@ def test_a3_decode_score_supports_tp2_dp8_and_tp1_dp16():
     c128_scorer = adapter.decode_score(congested, {}, _cfg(128))
     assert c128_scorer is not None
     assert c128_scorer(1, 0) < c128_scorer(0, 65536)
-    # Unsupported DP partition count or concurrency returns None.
+    # Without a fused width, the legacy TP1 gate still applies.
     assert adapter.decode_score(_cache(4), {}, _cfg(64)) is None
     assert adapter.decode_score(_cache(16), {}, _cfg(128)) is None
 

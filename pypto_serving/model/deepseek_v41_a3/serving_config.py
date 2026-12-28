@@ -16,7 +16,7 @@ from pypto_serving.model.serving_config import ModelServingConfig, ServingOption
 
 from .cache_pools import C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
-from .lib_loader import supports_fused_dspark
+from .lib_loader import fused_dspark_max_reqs, select_fused_dspark_capacity, supports_fused_dspark
 
 A3_MAX_PREFILL_TOKENS = 8192
 
@@ -51,10 +51,21 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     runtime = options.runtime
     if runtime.page_size != 128:
         raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128")
-    max_requests_limit = min(options.dp_size * 16, 48 if options.dp_size == 4 else options.dp_size * 16)
+    spec_tokens = runtime.num_speculative_tokens
+    fused_dspark_async = supports_fused_dspark(
+        speculative=spec_tokens == DSPARK_SPEC_TOKENS,
+        tp_size=options.tp_size,
+        engram_storage=options.engram_storage,
+    )
+    dedicated_decode = options.pd_role == "decode" and fused_dspark_async
+    max_requests_limit = options.dp_size * 16
+    if options.dp_size == 4 and options.pd_role != "prefill":
+        max_requests_limit = 48
     max_batch_size = runtime.max_batch_size
     if not options.max_requests_explicit and options.pd_role == "decode":
         max_batch_size = max_requests_limit
+    if dedicated_decode:
+        max_requests_limit = 512
     if not 1 <= max_batch_size <= max_requests_limit:
         raise ValueError(f"DeepSeek V4.1 A3 serving supports 1 to {max_requests_limit} requests")
     if runtime.num_speculative_tokens not in (0, DSPARK_SPEC_TOKENS):
@@ -62,7 +73,6 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             f"DeepSeek V4.1 A3 supports num_speculative_tokens in (0, {DSPARK_SPEC_TOKENS}), "
             f"got {runtime.num_speculative_tokens}"
         )
-    spec_tokens = runtime.num_speculative_tokens
 
     text = options.checkpoint.get("text_config", options.checkpoint)
     layers = tuple(range(int(text["num_hidden_layers"])))
@@ -78,16 +88,24 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     max_batched_tokens = per_dp_batched_tokens * dp_size
 
     slots = (max_batch_size + dp_size - 1) // dp_size
+    step_width = None
+    if dedicated_decode:
+        capacity = select_fused_dspark_capacity(slots, tp_size=options.tp_size)
+        step_width = fused_dspark_max_reqs(capacity, tp_size=options.tp_size)
+    history_slots = min(slots, 4 if options.tp_size == 2 else 2) if options.pd_role == "decode" else slots
     c1a_blocks = (runtime.max_seq_len + 127) // 128
     # w8a8 stores 128 compressed rows per physical page: 256 original tokens for C2A, 128 for C1A/SWA.
     c2a_blocks = (runtime.max_seq_len + 255) // 256
-    window_blocks = min(c1a_blocks, max(3, (max_prefill_per_req + 127) // 128 + 2))
+    if options.pd_role == "decode":
+        # The 128-token window and a six-row K5 verification can span three pages.
+        window_blocks = min(c1a_blocks, 3)
+    else:
+        window_blocks = min(c1a_blocks, max(3, (max_prefill_per_req + 127) // 128 + 2))
 
     if (options.pd_role == "prefill" and options.enable_prefix_caching
             and max_prefill_per_req == A3_MAX_PREFILL_TOKENS and slots >= 2):
         window_blocks = min(window_blocks, PREFILL_TAIL_PAGES)
 
-    decode_history_slots = min(slots, 4 if options.tp_size == 2 else 2)
     groups = (
         KVCacheGroupSpec(
             name="window",
@@ -105,7 +123,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             layer_indices=c2a,
             spec=KVCacheSpec(256, 16, 2),
             max_blocks_per_seq=c2a_blocks,
-            num_blocks=c2a_blocks * (decode_history_slots if options.pd_role == "decode" else slots),
+            num_blocks=c2a_blocks * history_slots,
             num_partitions=dp_size,
             max_requests_per_partition=slots,
             sliding_window=None,
@@ -116,7 +134,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             layer_indices=c1a,
             spec=KVCacheSpec(128, 16, 1),
             max_blocks_per_seq=c1a_blocks,
-            num_blocks=c1a_blocks * (decode_history_slots if options.pd_role == "decode" else slots),
+            num_blocks=c1a_blocks * history_slots,
             num_partitions=dp_size,
             max_requests_per_partition=slots,
             sliding_window=None,
@@ -128,11 +146,6 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     replay_prefix = bool(options.enable_prefix_caching or spec_tokens)
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1/TP2 device-Engram fused DSpark.
-    fused_dspark_async = supports_fused_dspark(
-        speculative=spec_tokens == DSPARK_SPEC_TOKENS,
-        tp_size=options.tp_size,
-        engram_storage=options.engram_storage,
-    )
     async_scheduling = spec_tokens == 0 or options.pd_role == "prefill" or fused_dspark_async
     return ModelServingConfig(
         executor_cls="PyptoDeepSeekV41A3Executor",
@@ -142,6 +155,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             max_batch_size=max_batch_size,
             max_num_batched_tokens=max_batched_tokens,
             max_num_batched_tokens_per_partition=per_dp_batched_tokens,
+            max_decode_requests_per_partition=step_width,
             max_prefill_tokens_per_request=max_prefill_per_req,
             requires_homogeneous_prefill_decode=True,
             kv_cache_groups=groups,

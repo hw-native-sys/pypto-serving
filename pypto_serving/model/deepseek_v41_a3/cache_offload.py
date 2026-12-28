@@ -9,6 +9,7 @@
 """Expose only complete A3 C2A and C1A history pages to the local DDR tier."""
 
 from mmap import PAGESIZE
+import os
 from types import SimpleNamespace
 
 from pypto_serving.serving.memory.tiering.owners import CacheCopyOwners
@@ -39,8 +40,12 @@ class A3CacheOffload(CacheCopyOwners):
         runner = self.runner
         pools, tp = runner.cache_pools, runner.tp_size
         groups = history_regions(pools.layout)
-        # TP4 replicates history. One complete prefix unit covers two C1A pages and one C2A page.
-        copies = 1 if tp == 4 else tp
+        # Only share TP2 history on deployments with byte-identical peer pages.
+        replicated = tp == 4 or (
+            tp == 2 and runner.execution_role == "decode"
+            and os.environ.get("PYPTO_V41_A3_TP2_REPLICATED_HISTORY") == "1"
+        )
+        copies = 1 if replicated else tp
         minimum = 0
         for name, spans in groups.items():
             size = sum(layers * width for _, layers, _, width, _ in spans)
@@ -49,4 +54,4 @@ class A3CacheOffload(CacheCopyOwners):
             raise ValueError("A3 DDR budget cannot hold a complete history prefix")
         self.start(runner.worker, runner.device_ids)
         tensors = {name: SimpleNamespace(shards=pools.prefill_shards[name]) for _, name in HISTORY_FIELDS}
-        self.register(tensors, groups, tp, replicated=tp == 4)
+        self.register(tensors, groups, tp, replicated=replicated)

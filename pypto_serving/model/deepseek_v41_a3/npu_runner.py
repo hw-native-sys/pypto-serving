@@ -466,7 +466,7 @@ def _reset_sampling_buffers(bufs: dict[str, torch.Tensor]) -> None:
 
 def _stage_sampling_row(
     bufs: dict[str, torch.Tensor],
-    rank: int,
+    rank: int | slice,
     slot_idx: int,
     *,
     request_id: str,
@@ -2357,25 +2357,19 @@ class A3ModelRunner:
         if views:
             bufs = dict(bufs, c1a_index_block_table=views[0], c2a_index_block_table=views[1])
         row_map: list[tuple[int, str, int, int, bool]] = []
-        max_reqs = self.fused_dspark_max_reqs
-        for dp in range(self.dp_size):
+        bufs["slot_ids"].fill_(-1)
+        bufs["generations"].zero_()
+        bufs["can_speculate"].zero_()
+        bufs["window_ring_lens"].zero_()
+        for dp, group in dp_groups.items():
             owner = dp * self.tp_size
-            peers = slice(owner, owner + self.tp_size)
-            group = dp_groups[dp]
+            peers = owner if self.tp_size == 1 else slice(owner, owner + self.tp_size)
             if not group:
-                bufs["slot_ids"][peers].fill_(-1)
-                bufs["generations"][peers].zero_()
-                bufs["can_speculate"][peers].zero_()
-                bufs["window_ring_lens"][peers].zero_()
                 bufs["propose_num_tokens"][peers] = 0
                 bufs["moe_num_tokens"][peers] = 0
                 bufs["attention_num_tokens"][peers] = 0
                 continue
 
-            bufs["slot_ids"][peers].fill_(-1)
-            bufs["generations"][peers].zero_()
-            bufs["can_speculate"][peers].zero_()
-            bufs["window_ring_lens"][peers].zero_()
             bufs["window_table"][peers].fill_(-1)
             bufs["c2a_index_block_table"][peers].fill_(-1)
             bufs["c1a_index_block_table"][peers].fill_(-1)
@@ -2651,16 +2645,11 @@ class A3ModelRunner:
             if params_by_rid:
                 for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
                     owner = dp * self.tp_size
-                    for rank in range(owner, owner + self.tp_size):
-                        _stage_sampling_row(
-                            bufs,
-                            rank,
-                            req_idx,
-                            request_id=rid,
-                            params=params_by_rid.get(rid),
-                            position=0,
-                            vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
-                        )
+                    peers = owner if self.tp_size == 1 else slice(owner, owner + self.tp_size)
+                    _stage_sampling_row(
+                        bufs, peers, req_idx, request_id=rid, params=params_by_rid.get(rid), position=0,
+                        vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                    )
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0

@@ -132,5 +132,7 @@ class _DecodePrefixScore:
         # escaping congestion so a long local prefix still wins.
         penalty = min(1, max(0, assigned + imminent - 2)) * self.chunk
         # Preserve HBM locality first. For equal missing bytes, join an existing LOAD.
-        return (overflow, penalty - hit, assigned, imminent, restore_bytes, fresh_bytes, active_tokens, tokens,
-                (partition - self.first) % len(self.loads))
+        # Only TP2 uses a soft cap. Break ties with coarse history buckets before request count.
+        work = assigned + tokens // (256 * 1024) if self.soft_cap is not None else assigned
+        return (overflow, penalty - hit, work, assigned, imminent, restore_bytes, fresh_bytes, active_tokens,
+                tokens, (partition - self.first) % len(self.loads))

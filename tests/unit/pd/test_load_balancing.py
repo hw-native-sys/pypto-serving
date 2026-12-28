@@ -532,6 +532,21 @@ def test_decode_confirmed_prefill_progress_changes_predicted_arrival_load():
     assert score(1, 16384) < score(0, 0) < score(1, 256)
 
 
+def test_decode_step_width_is_a_preference_and_context_breaks_ties():
+    manager = cache()
+    manager.iter_group_load = lambda: iter([("long", 0, 800000), ("short", 1, 1024), ("next", 1, 1024)])
+    # Without a per-step cap, the existing TP1 policy still prefers fewer reservations.
+    score = decode_prefix_score(manager, {}, 8192)
+    assert score(0, 0) < score(1, 0)
+    score = decode_prefix_score(manager, {}, 8192, soft_cap=12)
+    assert score(1, 0) < score(0, 0)
+    assert score(0, 16384) < score(1, 0)
+    score = decode_prefix_score(manager, {}, 8192, soft_cap=2)
+    assert score(0, 0) < score(1, 16384)
+    score = decode_prefix_score(manager, {}, 8192, soft_cap=1)
+    assert score(1, 16384) < score(0, 0)
+
+
 def test_future_decode_owners_still_enforce_capacity_and_uncertain_write_safety():
     manager = cache(slots=1)
     decode_service(manager)
