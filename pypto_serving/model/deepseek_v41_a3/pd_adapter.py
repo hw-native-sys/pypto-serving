@@ -18,7 +18,7 @@ import threading
 from pypto_serving.pd.adapter import A3Adapter
 from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.planner import rank_mapping
-from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
+from pypto_serving.pd.protocol import Component, Contract, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, HISTORY_FIELDS, REPLAY_TOKENS
@@ -178,16 +178,6 @@ class DeepSeekV41A3(A3Adapter):
     def state_ranges(groups, end):
         # State is a private slot outside the scheduler page groups.
         return {}
-
-    @staticmethod
-    def prefix_spec(tokens, cache):
-        hashes = (
-            cache.compute_group_block_hashes(list(tokens), group_names=("c2a", "c1a"))
-            if cache.enable_prefix_cache
-            else {}
-        )
-        alignment = getattr(cache, "group_prefix_cache_alignment", 256)
-        return Prefix(len(tokens), alignment, {k: tuple(h.hex() for h in v) for k, v in hashes.items()})
 
     @staticmethod
     def validate(config):

@@ -9,6 +9,8 @@
 """Essential PD transfer, Prefix and lease safety using existing cache fixtures."""
 
 import asyncio
+import hashlib
+import json
 import math
 import socket
 import threading
@@ -38,6 +40,16 @@ from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
+
+
+@pytest.mark.parametrize("tokens", [(), tuple(range(8193))])
+def test_continuation_digest_matches_wire_format(tokens):
+    value = Continuation(tokens, {"top_p": 1.0, "temperature": 1e-6, "stop": ["\u4e2d\x7f"]},
+                         {"type": "stream"}, {"nested": [True, None, -1]})
+    encoded = json.dumps(msgspec.to_builtins(value), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    assert digest(value) == hashlib.sha256(encoded.encode()).hexdigest()
+    with pytest.raises(ValueError):
+        digest(msgspec.structs.replace(value, config={"temperature": math.nan}))
 
 
 def test_parallel_prefill_tokenization_keeps_request_identity_and_drains():
@@ -123,7 +135,7 @@ def handoff(length, p_hit=0, d_hit=0, p_tp=4, d_tp=1, ori_blocks=9, enabled=True
     source_request = request + "-source"
     prefix = adapter.prefix_spec(tokens, d)
     reservation = d.reserve_group_cache(request, request, length + 512, prompt_token_count=length,
-        prefix_block_hashes={k: [bytes.fromhex(h) for h in values] for k, values in prefix.hashes.items()},
+        prefix_block_hashes=prefix.hashes,
         shareable_group_names=tuple(prefix.hashes))
     core = SimpleNamespace(kv_cache_manager=d, is_ready=lambda: True)
     config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=4)

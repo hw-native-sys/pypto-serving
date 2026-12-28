@@ -81,6 +81,47 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated
         assert all(o.calls[-1][0] == 'stop' for o in owners)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_queued_load_waits_for_all_readers_and_preserves_unknown(fail):
+    owners = [Owner(), Owner()]
+    backend = SimplerBackend(owners, dict(tp=2, replicated=True, groups={"kv": (("k", 1, 4, 32, 0),)}),
+                             4 * PAGESIZE)
+    gate, ready = threading.Event(), threading.Event()
+    try:
+        backend.set_notify(ready.set)
+        assert backend.reserve(1, ("kv", 0, 0))
+        backend.store(1, ("kv", 0, 0)).result(2)
+        assert ready.wait(3)
+        ready.clear()
+        original = owners[1].call
+
+        def delayed(*args):
+            assert gate.wait(3)
+            return original(*args)
+
+        owners[1].call, owners[1].failed = delayed, fail
+        job, = backend.load_queued([(1, ("kv", 0, 1))], request="r")
+        assert not list(backend.pop_completed("load")) and backend.records[1].active == 1
+        with pytest.raises(RuntimeError, match="no completion proof"):
+            job.result()
+        gate.set()
+        assert ready.wait(3) and list(backend.pop_completed("load")) == [(1, 0)]
+        if fail:
+            with pytest.raises(RuntimeError, match="unknown"):
+                job.result()
+            assert backend.records[1].uncertain
+        else:
+            assert job.result() == dict(bytes=64, native_completed=True, stopped=True)
+            backend.release(1).result(2)
+    finally:
+        gate.set()
+        if fail:
+            with pytest.raises(RuntimeError, match="uncertain"):
+                backend.close()
+        else:
+            backend.close()
+
+
 def test_replicated_tp4_stripes_whole_store_pages_across_batches():
     owners = [Owner() for _ in range(4)]
     geometry = dict(tp=4, replicated=True, groups={"kv": (("k", 2, 8, 64, 0),)})
@@ -381,12 +422,29 @@ def test_drain_failure_stops_progress_thread_and_retains_pool():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("initialized", [0, 100002])
+def test_copy_process_finalizes_only_its_own_acl(monkeypatch, initialized):
+    from pypto_serving.serving.utils import native_buffers
+
+    acl = Mock()
+    acl.aclInit.return_value = initialized
+    for fn in (acl.aclrtSetDevice, acl.aclrtCreateContext, acl.aclrtSetCurrentContext,
+               acl.aclrtDestroyContext, acl.aclFinalize):
+        fn.return_value = 0
+    monkeypatch.setattr(native_buffers.ctypes, "CDLL", lambda _: acl)
+    context = native_buffers.DeviceContext(0)
+    context.close()
+    context.finalize()
+    context.finalize()
+    assert acl.aclFinalize.call_count == int(initialized == 0)
+
+
 def test_copy_owner_finishing_initialization_after_timeout_stops(monkeypatch):
     from pypto_serving.serving.memory.tiering import simpler
     release, closed = threading.Event(), []
     retired = SimpleNamespace(value=False)
     monkeypatch.setattr(simpler, 'DeviceContext', lambda _: SimpleNamespace(
-        bind=lambda: None, close=lambda: closed.append('context')))
+        bind=lambda: None, close=lambda: closed.append('context'), finalize=lambda: closed.append('finalize')))
     monkeypatch.setattr(simpler, 'NativeCopy', lambda _: SimpleNamespace(
         initialize_pool=lambda _: release.wait(2), close=lambda: closed.append(True)))
     monkeypatch.setenv('PYPTO_WORKER_INIT_TIMEOUT', '0')
@@ -396,7 +454,7 @@ def test_copy_owner_finishing_initialization_after_timeout_stops(monkeypatch):
     process_main.start()
     try:
         process_main.join(2)
-        assert not process_main.is_alive() and retired.value and closed == [True, 'context']
+        assert not process_main.is_alive() and retired.value and closed == [True, 'context', 'finalize']
     finally:
         release.set()
 
