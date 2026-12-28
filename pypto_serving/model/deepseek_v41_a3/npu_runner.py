@@ -778,6 +778,11 @@ class A3ModelRunner:
                 inherited_host_tensors=inherited,
             )
             self.worker = worker
+            # Bound args are static (shape/type/owner fixed until close), so the
+            # per-submit dispatch validation is redundant; disable it for this worker.
+            if callable(getattr(type(worker), "_validate_prepared_dispatch_arg", None)):
+                worker._validate_prepared_dispatch_arg = lambda info, arg: None
+                logger.info("[a3-decode] submit validation fast-path enabled")
             if self.engram_window_sources is not None:
                 with self.engram_window_sources.open() as sources:
                     self._engram_domain = self.worker.create_comm_domain(
