@@ -507,10 +507,12 @@ def test_v41_dspark_buffers_defer_copy_on_reserve_and_commit():
         position_limit=2048, engram_history=[1, 2, 3], defer_device_copy=True,
     )
     assert not copied and buf.has_dirty_slots()
-    with pytest.raises(RuntimeError, match="transient copy failure"):
-        buf.flush_dirty_slots()
-    # Succeeded slot (2, 1) was cleared; failed slot (3, 0) remains dirty.
-    assert copied == [(2, 1)] and buf._dirty_slots == {(3, 0)}
+    slot0 = host.decode_slot(0)
+    staged = buf.stage_dirty_slots_into(slot0, exclude={(3, 0)})
+    # Non-excluded slot (2, 1) was staged and cleared; excluded slot (3, 0) remains dirty.
+    assert staged == 1 and not copied and buf._dirty_slots == {(3, 0)}
+    assert int(slot0.init_slot_mask[2, 1]) == 1 and int(slot0.init_slot_mask[3, 0]) == 0
+    assert int(slot0.init_state_tokens[2, 1, 0]) == 77
 
 
 def test_fabric_sender_pids_are_consistent_per_rank():

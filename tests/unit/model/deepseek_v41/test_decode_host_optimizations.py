@@ -1176,7 +1176,6 @@ def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
     res.dspark_param_names = {
         "decode": ("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
     }
-    assert res.supports_dspark_staged_slot_init is True
     res.dspark_host_resources = host
     res.dspark_buffers = buffers
     submitted = []

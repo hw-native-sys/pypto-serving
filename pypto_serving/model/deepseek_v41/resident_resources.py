@@ -1423,17 +1423,6 @@ class ResidentDSparkBuffers:
     def has_dirty_slots(self) -> bool:
         return bool(self._dirty_slots)
 
-    def flush_dirty_slots(self) -> int:
-        if not self._dirty_slots:
-            return 0
-        pending = sorted(self._dirty_slots)
-        flushed = 0
-        for rank, slot in pending:
-            self._copy_slot_header(rank, slot)
-            self._dirty_slots.discard((rank, slot))
-            flushed += 1
-        return flushed
-
     def stage_dirty_slots_into(
         self,
         slot_buffers,
@@ -2752,17 +2741,6 @@ class V41ResidentResources:
             bound_args = self._get_or_build_dspark_decode_args(buffer_slot)
             return ranks, rows, bound_args
 
-    @property
-    def supports_dspark_staged_slot_init(self) -> bool:
-        """Return whether compiled DSpark decode accepts per-step slot header staging."""
-        param_names = self.dspark_param_names.get("decode")
-        return bool(
-            param_names
-            and "init_slot_mask" in param_names
-            and "init_state_tokens" in param_names
-            and "init_state_meta" in param_names
-        )
-
     def _dspark_decode_hash_indices(self) -> dict[str, int]:
         cached = getattr(self, "_dspark_decode_hash_idx_cache", None)
         param_names = self.dspark_param_names.get("decode")
@@ -2802,8 +2780,6 @@ class V41ResidentResources:
         with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
             if self.closed or self.failed:
                 raise RuntimeError("cannot dispatch DSpark on a closed or failed worker")
-            if self.dspark_buffers is not None and self.dspark_buffers.has_dirty_slots():
-                self.dspark_buffers.flush_dirty_slots()
             try:
                 program = self.dspark_programs["decode"]
             except KeyError as exc:
@@ -3108,14 +3084,8 @@ class V41ResidentResources:
                 "serving must bind target decode, acceptance, draft/Markov outputs "
                 "and return DecodeResult"
             )
-        if (
-            self.supports_dspark_staged_slot_init
-            and self.dspark_buffers is not None
-            and self.dspark_host_resources is not None
-        ):
+        if self.dspark_buffers is not None and self.dspark_host_resources is not None:
             self.dspark_buffers.stage_dirty_slots_into(self.dspark_host_resources.decode_slot(0))
-        elif self.dspark_buffers is not None and self.dspark_buffers.has_dirty_slots():
-            self.dspark_buffers.flush_dirty_slots()
         arguments = self._dspark_decode_arguments(lowered)
         try:
             self._run_dspark_orchestrator(arguments, phase="decode")
