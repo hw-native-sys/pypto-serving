@@ -68,3 +68,8 @@ def graceful_shutdown_timeout_seconds() -> float:
     return _positive_env_timeout_seconds(
         "PYPTO_GRACEFUL_SHUTDOWN_TIMEOUT", _DEFAULT_GRACEFUL_SHUTDOWN_SECONDS
     )
+
+
+def v41_mock_sim_enabled() -> bool:
+    """Return whether the CPU-only DeepSeek V4.1 timed mock simulator is enabled."""
+    return os.environ.get("PYPTO_V41_MOCK_SIM", "").strip().lower() in ("1", "true", "yes", "on")

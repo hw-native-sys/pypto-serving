@@ -10,11 +10,14 @@
 """Resolve V4.1 composite kernel and cache capacities before worker startup."""
 
 from dataclasses import replace
+import json
+from pathlib import Path
 
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.model.deepseek_v41.dspark_runtime import SUPPORTED_DRAFT_WIDTHS, draft_profile
 from pypto_serving.model.deepseek_v41.encoding import V41TextConfig
 from pypto_serving.model.serving_config import ModelServingConfig, ServingOptions
+from pypto_serving.serving.utils.env import v41_mock_sim_enabled
 
 
 def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | None) -> int:
@@ -71,18 +74,37 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     request_slots = runtime.max_batch_size
     global_max_seqs = request_slots * dp
     with draft_profile(runtime.num_speculative_tokens):
-        bindings = load_composite_bindings(
-            options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots,
-        )
-        prefill = SegmentTopology.for_prefill(
-            dp=dp, max_tokens=runtime.max_num_batched_tokens,
-            lm_head_tp=lm_head_tp,
-        )
-    bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
-    if bindings.segment_topology is None:
-        raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
-    bindings.segment_topology.validate_decode_width(runtime.num_speculative_tokens)
-    groups = tuple(bindings.cache_groups)
+        if v41_mock_sim_enabled():
+            from .task_args import build_cache_groups
+            from .weight_loader import plan_layers
+
+            raw_cfg = json.loads((Path(options.model_dir) / "config.json").read_text(encoding="utf-8"))
+            groups = tuple(
+                build_cache_groups(
+                    plan_layers(raw_cfg),
+                    runtime.max_seq_len,
+                    dp_size=dp,
+                    request_slots=request_slots,
+                )
+            )
+            prefill = SegmentTopology.for_prefill(
+                dp=dp, max_tokens=runtime.max_num_batched_tokens,
+                lm_head_tp=lm_head_tp,
+            )
+        else:
+            bindings = load_composite_bindings(
+                options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp,
+                request_slots=request_slots,
+            )
+            prefill = SegmentTopology.for_prefill(
+                dp=dp, max_tokens=runtime.max_num_batched_tokens,
+                lm_head_tp=lm_head_tp,
+            )
+            bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
+            if bindings.segment_topology is None:
+                raise MissingCompositeInterface("V4.1 bindings must declare the selected lib decode capacity")
+            bindings.segment_topology.validate_decode_width(runtime.num_speculative_tokens)
+            groups = tuple(bindings.cache_groups)
     if not groups or any(not isinstance(group, KVCacheGroupSpec) for group in groups):
         raise MissingCompositeInterface("V4.1 bindings must provide concrete grouped cache specifications")
     if any(group.num_partitions != dp for group in groups):

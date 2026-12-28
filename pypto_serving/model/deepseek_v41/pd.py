@@ -120,6 +120,10 @@ class V41Adapter(ModelAdapter):
 
     @staticmethod
     def worker_factory(**kwargs):
+        if getattr(kwargs.get("runner"), "is_timed_mock", False):
+            from .mock_sim import V41MockPDExtension
+
+            return V41MockPDExtension(**kwargs)
         return V41Extension(**kwargs)
 
 
