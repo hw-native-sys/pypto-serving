@@ -594,12 +594,16 @@ def test_grouped_cache_empty_prefill_attempt_does_not_starve_decode():
 
     first_decode = scheduler.schedule()
     scheduler.update_from_output(first_decode, {"decode": [10]})
-    blocked_prefill = scheduler.schedule()
+    # When the prefill turn cannot allocate any waiting request, it falls back
+    # to scheduling runnable decode in the same step instead of emitting an idle bubble.
+    fallback_decode = scheduler.schedule()
+    scheduler.update_from_output(fallback_decode, {"decode": [11]})
     second_decode = scheduler.schedule()
 
     assert _scheduled_phase(first_decode) == "decode"
-    assert blocked_prefill.is_empty
+    assert _scheduled_phase(fallback_decode) == "decode"
     assert _scheduled_phase(second_decode) == "decode"
+    assert [r.request_id for r in scheduler.waiting] == ["prefill"]
 
 
 def test_scheduler_does_not_readmit_an_async_preemption_in_the_same_step():

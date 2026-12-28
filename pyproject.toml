@@ -15,7 +15,14 @@ authors = [
 dependencies = []
 
 [project.optional-dependencies]
-pd = ["fastapi", "httpx", "msgspec>=0.19", "uvicorn"]
+pd = [
+  "fastapi",
+  "httptools",
+  "httpx",
+  "msgspec>=0.19",
+  "uvicorn",
+  "uvloop; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
+]
 
 [project.urls]
 Repository = "https://github.com/hw-native-sys/pypto-serving"

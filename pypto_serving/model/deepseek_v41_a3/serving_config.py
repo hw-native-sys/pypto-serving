@@ -16,6 +16,7 @@ from pypto_serving.model.serving_config import ModelServingConfig, ServingOption
 
 from .cache_pools import C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
 from .dspark import DSPARK_SPEC_TOKENS
+from .lib_loader import supports_fused_dspark
 
 A3_MAX_PREFILL_TOKENS = 8192
 
@@ -86,6 +87,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             and max_prefill_per_req == A3_MAX_PREFILL_TOKENS and slots >= 2):
         window_blocks = min(window_blocks, PREFILL_TAIL_PAGES)
 
+    decode_history_slots = min(slots, 4 if options.tp_size == 2 else 2)
     groups = (
         KVCacheGroupSpec(
             name="window",
@@ -103,7 +105,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             layer_indices=c2a,
             spec=KVCacheSpec(256, 16, 2),
             max_blocks_per_seq=c2a_blocks,
-            num_blocks=c2a_blocks * (min(slots, 2) if options.pd_role == "decode" else slots),
+            num_blocks=c2a_blocks * (decode_history_slots if options.pd_role == "decode" else slots),
             num_partitions=dp_size,
             max_requests_per_partition=slots,
             sliding_window=None,
@@ -114,7 +116,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             layer_indices=c1a,
             spec=KVCacheSpec(128, 16, 1),
             max_blocks_per_seq=c1a_blocks,
-            num_blocks=c1a_blocks * (min(slots, 2) if options.pd_role == "decode" else slots),
+            num_blocks=c1a_blocks * (decode_history_slots if options.pd_role == "decode" else slots),
             num_partitions=dp_size,
             max_requests_per_partition=slots,
             sliding_window=None,
@@ -125,11 +127,11 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     # starting on an even token, so the first compressed pair is independent.
     replay_prefix = bool(options.enable_prefix_caching or spec_tokens)
     parallel = options.parallel_config("overlapped", model_local_attention=True)
-    # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1 device-Engram fused DSpark.
-    fused_dspark_async = (
-        spec_tokens == DSPARK_SPEC_TOKENS
-        and options.tp_size == 1
-        and options.engram_storage == "device"
+    # Enable 2-slot async scheduling for Prefill, target-only Decode, and TP1/TP2 device-Engram fused DSpark.
+    fused_dspark_async = supports_fused_dspark(
+        speculative=spec_tokens == DSPARK_SPEC_TOKENS,
+        tp_size=options.tp_size,
+        engram_storage=options.engram_storage,
     )
     async_scheduling = spec_tokens == 0 or options.pd_role == "prefill" or fused_dspark_async
     return ModelServingConfig(
