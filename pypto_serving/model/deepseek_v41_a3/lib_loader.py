@@ -29,6 +29,17 @@ DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
 
 
+def supports_fused_dspark(
+    *,
+    speculative: bool,
+    has_decode: bool = True,
+    tp_size: int,
+    engram_storage: str,
+) -> bool:
+    """Return whether A3 Decode can use the single-graph fused DSpark K=5 entry."""
+    return bool(speculative and has_decode and tp_size in (1, 2) and engram_storage == "device")
+
+
 def _resolve_fused_moe(
     phases: tuple[str, ...],
     *,
@@ -36,13 +47,17 @@ def _resolve_fused_moe(
     warn: bool = True,
 ) -> bool:
     """Resolve and validate the A3 Decode FusedDeepMoE toggle from explicit arg or env."""
-    if fused_moe is None:
-        raw = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
-        if raw not in ("0", "1"):
-            raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
-        requested = raw == "1"
-    else:
+    if fused_moe is not None:
         requested = bool(fused_moe)
+        if requested and phases != ("decode",):
+            raise ValueError(
+                f"fused_moe=True requires decode-only phases=('decode',), got phases={phases}"
+            )
+        return requested
+    raw = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
+    if raw not in ("0", "1"):
+        raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
+    requested = raw == "1"
     if requested and phases != ("decode",):
         if warn:
             logging.getLogger(__name__).warning(
@@ -57,11 +72,12 @@ def select_fused_dspark_capacity(
     request_slots: int,
     *,
     tp_size: int = 1,
-    phases: tuple[str, ...] = ("decode",),
-    fused_moe: bool | None = None,
 ) -> int:
     """Select fused DSpark decode capacity (16, 32, or 80) respecting single-rank 64-row MoE limits."""
-    _resolve_fused_moe(phases, fused_moe=fused_moe, warn=False)
+    if tp_size not in (1, 2):
+        raise ValueError(f"Fused DSpark decode requires tp_size in (1, 2), got {tp_size}")
+    if request_slots <= 0:
+        raise ValueError(f"request_slots must be positive, got {request_slots}")
     if request_slots <= 2:
         return 16
     if request_slots <= 4 or tp_size == 1:
@@ -71,7 +87,13 @@ def select_fused_dspark_capacity(
 
 def fused_dspark_max_reqs(decode_capacity: int) -> int:
     """Return per-DP request capacity matching decode_metadata.DSPARK_MAX_REQS."""
-    return 2 if decode_capacity <= 16 else (4 if decode_capacity <= 32 else 12)
+    if decode_capacity == 16:
+        return 2
+    if decode_capacity == 32:
+        return 4
+    if decode_capacity == 80:
+        return 12
+    raise ValueError(f"Unsupported fused DSpark decode_capacity={decode_capacity}; expected 16, 32, or 80")
 
 
 def resolve_w8a8_dir(explicit_lib_root: str | Path | None = None) -> Path:
@@ -152,7 +174,17 @@ def load_w8a8_modules(
         loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
         loaded["dspark_markov"] = importlib.import_module("dspark_markov")
     if include_fused_dspark:
-        loaded["decode_fwd_dspark"] = importlib.import_module("decode_fwd_dspark")
+        decode_meta = importlib.import_module("decode_metadata")
+        decode_dspark = importlib.import_module("decode_fwd_dspark")
+        expected_reqs = fused_dspark_max_reqs(decode_capacity)
+        kernel_reqs = getattr(decode_meta, "DSPARK_MAX_REQS", None)
+        if kernel_reqs != expected_reqs:
+            raise ValueError(
+                f"Fused DSpark request extent mismatch for decode_capacity={decode_capacity}: "
+                f"serving expects {expected_reqs}, pypto-lib exposes DSPARK_MAX_REQS={kernel_reqs}"
+            )
+        loaded["decode_metadata"] = decode_meta
+        loaded["decode_fwd_dspark"] = decode_dspark
     return loaded
 
 

@@ -49,6 +49,7 @@ from .lib_loader import (
     fused_dspark_max_reqs,
     load_w8a8_modules,
     select_fused_dspark_capacity,
+    supports_fused_dspark,
 )
 from .timing import A3StepTimingTracker
 from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
@@ -615,13 +616,14 @@ class A3ModelRunner:
         self.phases: tuple[str, ...] = (
             ("prefill", "decode") if execution_role == "mixed" else (execution_role,)
         )
-        self.fused_dspark = bool(
-            self.speculative and "decode" in self.phases and tp_size in (1, 2) and self.device_engram_forward
+        self.fused_dspark = supports_fused_dspark(
+            speculative=self.speculative,
+            has_decode="decode" in self.phases,
+            tp_size=tp_size,
+            engram_storage=self.engram_storage,
         )
         if self.fused_dspark:
-            self.decode_capacity = select_fused_dspark_capacity(
-                self.request_slots, tp_size=tp_size, phases=self.phases
-            )
+            self.decode_capacity = select_fused_dspark_capacity(self.request_slots, tp_size=tp_size)
         elif self.speculative:
             self.decode_capacity = 80
         else:

@@ -31,6 +31,7 @@ from pypto_serving.model.model_loader import SafetensorsDirectoryLoader, _build_
 from pypto_serving.model.tokenizer import load_tokenizer
 
 from .dspark import DSPARK_SPEC_TOKENS
+from .lib_loader import supports_fused_dspark
 from .npu_runner import A3ModelRunner, PREFILL_CAPACITY, PreparedFusedDSparkSlot
 
 
@@ -240,7 +241,11 @@ class DeepSeekV41A3PyptoExecutor(ModelExecutor):
             return False
         if self.num_speculative_tokens == 0:
             return True
-        return self.tp_size in (1, 2) and self.engram_storage == "device"
+        return supports_fused_dspark(
+            speculative=self.num_speculative_tokens == DSPARK_SPEC_TOKENS,
+            tp_size=self.tp_size,
+            engram_storage=self.engram_storage,
+        )
 
     @property
     def supports_async_decode_reclaim(self) -> bool:

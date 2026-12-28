@@ -125,7 +125,7 @@ class _DecodePrefixScore:
 
     def with_restore(self, partition, hit, restore_bytes, fresh_bytes):
         imminent, active_tokens, assigned, tokens = self.loads[partition]
-        # Avoid pushing a single DP partition past its fused-decode request cap
+        # Avoid pushing a single partition past its per-partition soft request cap
         # while another partition still has headroom.
         overflow = 1 if (self.soft_cap is not None and assigned >= self.soft_cap) else 0
         # Count both reserved slots and their progress. Bound the price of

@@ -18,6 +18,7 @@ from .lib_loader import (
     compile_a3_programs,
     load_w8a8_modules,
     select_fused_dspark_capacity,
+    supports_fused_dspark,
 )
 from .weights import AttentionFormat
 
@@ -48,11 +49,14 @@ def precompile_v41_a3_programs(
     )
     include_context = bool(dspark or capture_prefill_tail)
     include_drafter = bool(dspark and "decode" in phases)
-    include_fused_dspark = bool(include_drafter and tp_size in (1, 2) and engram_storage == "device")
+    include_fused_dspark = supports_fused_dspark(
+        speculative=dspark,
+        has_decode="decode" in phases,
+        tp_size=tp_size,
+        engram_storage=engram_storage,
+    )
     if include_fused_dspark:
-        effective_decode_cap = select_fused_dspark_capacity(
-            request_slots, tp_size=tp_size, phases=phases, fused_moe=fused_moe
-        )
+        effective_decode_cap = select_fused_dspark_capacity(request_slots, tp_size=tp_size)
     else:
         effective_decode_cap = 80 if (dspark and "decode" in phases) else decode_capacity
     modules = load_w8a8_modules(

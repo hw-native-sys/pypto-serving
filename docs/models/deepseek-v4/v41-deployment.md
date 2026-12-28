@@ -7,8 +7,8 @@ This page documents Prefill/Decode disaggregated deployment for DeepSeek V4.1 Fl
 Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
 Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Each
 16-device PD node uses EP16 — symmetrically with TP4/DP4 on both nodes (shown
-below), or asymmetrically with TP4/DP4 Prefill and `--tp 1 --dp 16` Decode — in
-target-only mode or with DSpark K5
+below), or asymmetrically with TP4/DP4 Prefill and `--tp 1 --dp 16` or
+`--tp 2 --dp 8` Decode — in target-only mode or with DSpark K5
 (`--speculative-config '{"method":"dspark","num_speculative_tokens":5}'`).
 Configure [Mooncake](../../user-guide/pd-disaggregation.md#mooncake-on-a3)
 (`"provider": "mooncake"`, default) or
@@ -44,10 +44,11 @@ The first token is carried in the control-plane handoff metadata
 `sampled_ids` directly; host-only controls such as grammar constraints and
 stop-token masks fall back to host logits. D rebuilds the request's Engram
 history and continues decoding. Two-slot ping-pong async Decode pipelining is
-used for target-only Decode and for DSpark K5 with TP1 and device-resident
-Engram; symmetric TP4/DP4 Decode falls back to synchronous Decode when K5 is
-enabled, even if `--async-scheduling` is passed. Use `--no-async-scheduling` on
-both nodes for a synchronous run.
+used for target-only Decode and for DSpark K5 with TP1 or TP2 and
+device-resident Engram (`--engram-storage device`); symmetric TP4/DP4 Decode
+falls back to synchronous Decode when K5 is enabled, even if
+`--async-scheduling` is passed. Use `--no-async-scheduling` on both nodes for a
+synchronous run.
 
 For V4.1 A3, Prefill replays the last 128 tokens of a nonempty prefix
 hit to rebuild private sliding-window state. Hits and nonterminal chunks
@@ -68,13 +69,17 @@ for both completions before it adopts the request. With
 that needs fewer bytes restored from DDR. For equal restore sizes, Decode
 prefers the group that can reuse more in-flight LOAD bytes.
 
-To use the V4.1 A3 W8A8 fused target MoE, set
-`PYPTO_V41_A3_FUSED_MOE=1` for both Decode precompilation (`--phase decode`)
-and the dedicated Decode service. The default is `0`. The enabled graph
-uses NZ routed weights and supports at most 64 owned rows per rank.
-The DSpark drafter retains its own ND expert weights. Prefill and mixed
-workers ignore this switch. Check the Decode startup log for
-`fused_moe=True packed_routed_weights=True` before benchmarking.
+To use the V4.1 A3 W8A8 fused target MoE, pass `--fused-moe` with
+`--phase decode` to `pypto_serving.model.deepseek_v41_a3.precompile` (or set
+`PYPTO_V41_A3_FUSED_MOE=1`) and set `PYPTO_V41_A3_FUSED_MOE=1` on the dedicated
+Decode service. The default is `0`. Passing `--fused-moe` without
+`--phase decode` raises `ValueError`. The enabled graph uses NZ routed weights
+and supports at most 64 owned rows per rank (covering fused DSpark `cap=80` /
+12 requests per DP group under TP2/DP8, where each rank owns at most 36 target
+rows). The DSpark drafter retains its own ND expert weights. Prefill and mixed
+workers ignore the `PYPTO_V41_A3_FUSED_MOE=1` environment variable. Check the
+Decode startup log for `fused_moe=True packed_routed_weights=True` before
+benchmarking.
 
 ## DeepSeek V4.1 Flash on Ascend A5
 
