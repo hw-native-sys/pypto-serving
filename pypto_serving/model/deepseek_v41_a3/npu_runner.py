@@ -29,11 +29,12 @@ from pypto_serving.config.types import (
     RuntimeConfig,
     StaleDecodeMetadata,
 )
+from pypto_serving.model.common.runner.l3_dispatch import _bind_l3_array_args
 from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
 from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
-from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
+from .device_views import await_all_results, bind_program_args, slice_device_tensor, stack_shards
 from .dspark import (
     A3DSparkEngine,
     DSPARK_CONTEXT_ROWS,
@@ -449,17 +450,6 @@ def _select_decode_capacity(request_slots: int) -> int:
     raise ValueError(f"request_slots={request_slots} exceeds A3 decode capacity")
 
 
-def _bind_program_args(callable_spec, bindings: dict[str, object]) -> tuple[object, ...]:
-    """Order bound arguments strictly according to compiled L3Callable.param_names."""
-    param_names = callable_spec.param_names
-    if not param_names:
-        raise RuntimeError(f"Compiled callable {callable_spec.name!r} has no param_names metadata")
-    missing = [name for name in param_names if name not in bindings]
-    if missing:
-        raise KeyError(f"Missing arguments for {callable_spec.name}: {missing}")
-    return tuple(bindings[name] for name in param_names)
-
-
 def _reset_sampling_buffers(bufs: dict[str, torch.Tensor]) -> None:
     """Reset per-slot device sampling inputs to fast greedy defaults."""
     if "sampling_temperatures" in bufs:
@@ -628,7 +618,7 @@ class A3ModelRunner:
             self.decode_capacity = 80
         else:
             self.decode_capacity = _select_decode_capacity(self.request_slots)
-        self.fused_dspark_max_reqs = fused_dspark_max_reqs(self.decode_capacity)
+        self.fused_dspark_max_reqs = fused_dspark_max_reqs(self.decode_capacity, tp_size=tp_size)
         self.prefill_capacity = PREFILL_CAPACITY
         self._prefill_tap_rows = self.request_slots * DSPARK_CONTEXT_ROWS if self.has_draft_cache else 1
         self._decode_tap_slots = min(self.request_slots, MAX_LOGIT_ROWS)
@@ -825,11 +815,11 @@ class A3ModelRunner:
             if "prefill" in self.phases:
                 for slot in range(len(self._prefill_host_slots)):
                     bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
-                    self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
+                    self._prefill_bound_args.append(self._bind_phase_args("prefill", bindings))
                     if self._prefill_device_logits is not None:
                         dev_bindings = dict(bindings, logits=self._prefill_device_logits)
                         self._prefill_device_logits_bound_args.append(
-                            _bind_program_args(self.programs["prefill"], dev_bindings)
+                            self._bind_phase_args("prefill", dev_bindings)
                         )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["prefill"].append(
@@ -844,7 +834,7 @@ class A3ModelRunner:
                         bindings["x_hc"] = self._decode_x_hc_device_slots[slot]
                         bindings["pre_mix"] = self._decode_pre_mix_device_slots[slot]
                         self._input_pack_bound_args.append(
-                            _bind_program_args(
+                            bind_program_args(
                                 self.programs["input_pack"],
                                 {
                                     "input_ids": self._decode_host_slots[slot]["token_ids"],
@@ -854,11 +844,11 @@ class A3ModelRunner:
                                 },
                             )
                         )
-                    self._decode_bound_args.append(_bind_program_args(self.programs["decode"], bindings))
+                    self._decode_bound_args.append(self._bind_phase_args("decode", bindings))
                     if slot < len(self._decode_device_logits_slots):
                         dev_bindings = dict(bindings, logits=self._decode_device_logits_slots[slot])
                         self._decode_device_logits_bound_args.append(
-                            _bind_program_args(self.programs["decode"], dev_bindings)
+                            self._bind_phase_args("decode", dev_bindings)
                         )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["decode"].append(
@@ -868,7 +858,7 @@ class A3ModelRunner:
                     for slot in range(PIPELINE_SLOTS):
                         fused_bindings = self._build_fused_dspark_bindings(self._fused_dspark_host_slots[slot])
                         self._fused_dspark_bound_args.append(
-                            _bind_program_args(self.programs["decode_dspark"], fused_bindings)
+                            bind_program_args(self.programs["decode_dspark"], fused_bindings)
                         )
         except BaseException:
             engram_domain = getattr(self, "_engram_domain", None)
@@ -1070,7 +1060,7 @@ class A3ModelRunner:
             ]
             for rank, shard in enumerate(shards):
                 per_rank_weights[rank][name] = shard
-            self._resident_args[name] = shards
+            self._resident_args[name] = stack_shards(shards)
 
         t_weights0 = time.perf_counter()
         self.weights.upload_all(self.worker, per_rank_weights)
@@ -1312,95 +1302,36 @@ class A3ModelRunner:
         self._fused_device_args["engram_lookup"] = self._decode_engram_device_slots[0]
         self._fused_device_args["target_hidden"] = self._decode_scratch_args["target_hidden"]
 
+    def _bind_phase_args(self, phase: str, bindings: dict[str, object]) -> tuple[object, ...]:
+        # CPU fallbacks (embedding, Engram, logits) share the runner's long-lived host slots.
+        program = self.programs[phase]
+        args = bind_program_args(program, bindings)
+        bound, _ = _bind_l3_array_args(self.worker, program.compiled, args)
+        return bound
+
+    def _resident_bindings(self, phase: str) -> dict[str, object]:
+        caches = self.cache_pools.prefill_shards if phase == "prefill" else self.cache_pools.decode_shards
+        return {
+            **self._resident_args,
+            **{name: stack_shards(caches[name]) for name in self.programs[phase].param_names if name in caches},
+        }
+
     def _build_fused_dspark_bindings(self, host_slot: dict[str, torch.Tensor]) -> dict[str, object]:
-        from pypto.runtime import StackedDeviceTensor
-
-        worker_ids = list(range(self.ep_size))
-        callable_spec = self.programs["decode_dspark"]
-        program = callable_spec.compiled
-        get_metadata = getattr(program, "_get_metadata", None)
-        if callable(get_metadata):
-            param_infos, _, _ = get_metadata()
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in param_infos}
-        else:
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in program.parameters}
-        bindings: dict[str, object] = {}
-
-        # Target weights + RoPE.
-        for name, value in self._resident_args.items():
-            if name not in param_meta:
-                continue
-            if isinstance(value, list):
-                bindings[name] = resident_graph_argument(value, worker_ids, param_meta[name])
-            else:
-                bindings[name] = value
-
-        # Embeddings and Host-window Engram domain tensors.
-        bindings["target_embedding_weight"] = self._target_embedding_arg
-        bindings["draft_embedding_weight"] = self._draft_embedding_arg
-        bindings["engram_payload"] = self._engram_payload
-        bindings["engram_scales"] = self._engram_scales
-
-        # Drafter, Markov, and Context weights (zero-copy reuse of A3DSparkEngine shards).
         assert self.dspark is not None
-        for name, shards in self.dspark._drafter_shards.items():
-            param_name = f"draft_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-        for name, shards in self.dspark._markov_shards.items():
-            param_name = f"markov_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-        for name, shards in self.dspark._context_shards.items():
-            param_name = f"ctx_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-
-        # Target KV/index/state caches.
-        for name, shards in self.cache_pools.decode_shards.items():
-            if name in param_meta:
-                bindings[name] = StackedDeviceTensor(shards, (self.ep_size, *shards[0].shape), worker_ids)
-
-        bindings.update(self._fused_device_args)
-        bindings.update(host_slot)
-        return bindings
+        return {
+            **self._resident_bindings("decode_dspark"),
+            **self.dspark.fused_weights(),
+            "target_embedding_weight": self._target_embedding_arg,
+            "draft_embedding_weight": self._draft_embedding_arg,
+            "engram_payload": self._engram_payload,
+            "engram_scales": self._engram_scales,
+            **self._fused_device_args,
+            **host_slot,
+        }
 
     def _build_phase_bindings(self, phase: str, host_slot: dict[str, torch.Tensor]) -> dict[str, object]:
-        from pypto.runtime import StackedDeviceTensor
-
-        worker_ids = list(range(self.ep_size))
-        callable_spec = self.programs[phase]
-        program = callable_spec.compiled
-        get_metadata = getattr(program, "_get_metadata", None)
-        if callable(get_metadata):
-            param_infos, _, _ = get_metadata()
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in param_infos}
-        else:
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in program.parameters}
-        bindings: dict[str, object] = {}
-
-        # Weights (bound as NZ banks where required by compiled parameter metadata).
-        for name, value in self._resident_args.items():
-            if name not in param_meta:
-                continue
-            if isinstance(value, list):
-                bindings[name] = resident_graph_argument(value, worker_ids, param_meta[name])
-            else:
-                bindings[name] = value
-
-        # Exportable native caches (5D/4D for prefill, flattened views for decode).
-        cache_map = (
-            self.cache_pools.prefill_shards if phase == "prefill" else self.cache_pools.decode_shards
-        )
-        for name, shards in cache_map.items():
-            if name in param_meta:
-                bindings[name] = StackedDeviceTensor(shards, (self.ep_size, *shards[0].shape), worker_ids)
-
-        if phase == "prefill":
-            bindings.update(self._prefill_scratch_args)
-        else:
-            bindings.update(self._decode_scratch_args)
-
+        bindings = self._resident_bindings(phase)
+        bindings.update(self._prefill_scratch_args if phase == "prefill" else self._decode_scratch_args)
         bindings.update({
             name: value
             for name, value in host_slot.items()
@@ -1426,7 +1357,7 @@ class A3ModelRunner:
             "active_counts": host_slot["engram_active_counts"],
             "previous_counts": host_slot["engram_previous_counts"],
         }
-        return _bind_program_args(self.programs["engram_device"], bindings)
+        return bind_program_args(self.programs["engram_device"], bindings)
 
     def _run_device_engram(self, phase: str, buffer_slot: int) -> object | None:
         """Queue BF16 lookup rows before the phase forward dispatch.

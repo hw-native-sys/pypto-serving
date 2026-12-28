@@ -195,7 +195,8 @@ def _slot_specs(host, leaf, plan, moe_module, expert_cache, prefill_moe_layout) 
     local_experts = plan.local_experts
     if (moe_module.N_RANKS, moe_module.N_LOCAL) != (plan.ranks, local_experts):
         raise ValueError("MoE module EP geometry disagrees with requested offload geometry")
-    packed = parameter(host, "routed_w1").type.shape[1]
+    shape, _ = _routed_layout(parameter(host, "routed_w1").type, host=True)
+    packed = shape[0]
     if not isinstance(packed, ir.ConstInt) or packed.value != plan.layers * local_experts:
         raise ValueError(f"{entry} requires exactly {plan.layers} layers of {local_experts} experts")
     token_extent = parameter(leaf, "x_hc").type.shape[0]
@@ -506,6 +507,15 @@ def _extents(shape):
     return tuple(dim.value for dim in shape)
 
 
+def _routed_layout(ty, *, host):
+    """Return the per-rank layout for a HOST array, a stacked bank or a chip tensor."""
+    from pypto import ir
+
+    if isinstance(ty, ir.TensorArrayType):
+        return ty.element_type.shape, ty.element_type.dtype
+    return (ty.shape[1:] if host else ty.shape), ty.dtype
+
+
 def _routed_weight_slice(old, op, host):
     from pypto.ir.op import tensor
 
@@ -558,6 +568,9 @@ def _rewrite_weight_uses(fn: ir.Function, replacements: dict, bind_callee) -> ir
                 bind_callee(op.op.name, tracked)
                 return op
             if tracked == (0,):
+                if op.op.name == "tensor_array.get_element" and fn.level == ir.Level.HOST:
+                    # The communication domain already selects the executing rank's shard.
+                    return op.args[0]
                 if op.op.name == "tensor.slice":
                     return _routed_weight_slice(old, op, fn.level == ir.Level.HOST)
                 if op.op.name == "tensor.reshape" and fn.name.startswith(_PREFIX + "_copy_field"):
@@ -604,10 +617,9 @@ def distribute_routed_weights(functions: dict[str, ir.Function], entry: str) -> 
         replacements = {}
         for i in signatures[name]:
             var = params[i]
-            shape = _extents(var.type.shape)
-            if name == entry:
-                shape = shape[1:]
-            ty = ir.DistributedTensorType([shape[0], prod(shape[1:])], var.type.dtype)
+            dims, dtype = _routed_layout(var.type, host=name == entry)
+            shape = _extents(dims)
+            ty = ir.DistributedTensorType([shape[0], prod(shape[1:])], dtype)
             params[i] = replacements[var] = ir.Var(var.name_hint, ty, var.span)
         body = _rewrite_weight_uses(fn, replacements, bind)
         params = list(zip(params, fn.param_directions, strict=True))

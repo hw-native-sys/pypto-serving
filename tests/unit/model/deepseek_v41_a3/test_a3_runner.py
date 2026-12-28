@@ -1494,6 +1494,33 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     assert not t_err.is_alive()
 
 
+def test_phase_array_binding_preserves_rank_order_and_host_slot_storage(monkeypatch):
+    from types import SimpleNamespace
+
+    runtime = pytest.importorskip("pypto.runtime.distributed_runner")
+    from pypto.runtime import DeviceTensor
+    from pypto_serving.model.deepseek_v41_a3.device_views import stack_shards
+
+    monkeypatch.setattr(runtime, "bind_host_tensors", lambda worker, tensors: tensors)
+    params = [SimpleNamespace(array_extent=extent) for extent in (2, None, 2)]
+    spec = SimpleNamespace(
+        param_names=("engram_wkv", "counts", "logits"),
+        compiled=SimpleNamespace(_get_metadata=lambda: (params, (), ())),
+    )
+    runner = _make_stub_a3_runner(programs={"prefill": spec}, worker=SimpleNamespace(_w=object()))
+    weights = torch.zeros(2, 2, 1, 1, 16, 16, dtype=torch.bfloat16)
+    bank = stack_shards([DeviceTensor(t.data_ptr(), t.shape, t.dtype) for t in weights])
+    counts = torch.ones(2, 2, dtype=torch.int32)
+    slots = [torch.zeros(2, 3).share_memory_() for _ in range(2)]
+    for i, logits in enumerate(slots):
+        args = runner._bind_phase_args("prefill", dict(logits=logits, counts=counts, engram_wkv=bank))
+        assert args[0] is bank and args[1] is counts
+        assert bank.shards[i].data_ptr == weights[i].data_ptr()
+        args[2][i].fill_(i + 1)
+    assert slots[0].tolist() == [[1] * 3, [0] * 3]
+    assert slots[1].tolist() == [[0] * 3, [2] * 3]
+
+
 def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engram_counts():
     from types import SimpleNamespace
     from pypto_serving.config.types import PrefillBatch
@@ -2683,6 +2710,29 @@ def _make_stub_a3_runner(**overrides):
     return runner
 
 
+def test_fused_dspark_fifth_row_and_resident_slot_are_independent():
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import fused_dspark_max_reqs, select_fused_dspark_capacity
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot, RequestState
+
+    capacity = select_fused_dspark_capacity(32, tp_size=1)
+    runner = _make_stub_a3_runner(request_slots=32, decode_capacity=capacity,
+                                  fused_dspark_max_reqs=fused_dspark_max_reqs(capacity, tp_size=1))
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+    ids = [str(i) for i in (2, 7, 13, 21, 31)]
+    runner._requests = {i: RequestState(i, 0, int(i), 4, committed=4, device_seeded=True) for i in ids}
+    for count in (5, 1):
+        batch = DecodeBatch(request_ids=ids[:count], token_ids=torch.ones(count, dtype=torch.int64),
+                            hidden_states=None, seq_lens=torch.full((count,), 5), block_ids=[],
+                            block_ids_by_group=[{"window": (0, 1), "c2a": (0,), "c1a": (0,)}] * count,
+                            cache_partitions=[0] * count, allow_device_greedy_sampling=True)
+        assert isinstance(runner.prepare_decode(batch, buffer_slot=0), PreparedFusedDSparkSlot)
+        buf = runner._fused_dspark_host_slots[0]
+        assert buf["slot_ids"][0].tolist() == list(map(int, ids[:count])) + [-1] * (5 - count)
+        assert buf["attention_num_tokens"][0] == 6 * count
+        assert buf["propose_num_tokens"][0] == 5 * count
+
+
 def test_stub_a3_runner_covers_init_attributes():
     """Guard against drift between A3ModelRunner.__init__ attributes and unit-test stubs."""
     import ast
@@ -3753,7 +3803,8 @@ def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypa
     with pytest.raises(ValueError, match="positive"):
         select_fused_dspark_capacity(0, tp_size=2)
     assert fused_dspark_max_reqs(16) == 2
-    assert fused_dspark_max_reqs(32) == 4
+    assert fused_dspark_max_reqs(32, tp_size=1) == 5
+    assert fused_dspark_max_reqs(32, tp_size=2) == 4
     assert fused_dspark_max_reqs(80) == 12
     with pytest.raises(ValueError, match="decode_capacity"):
         fused_dspark_max_reqs(64)

@@ -85,12 +85,12 @@ def select_fused_dspark_capacity(
     return 80
 
 
-def fused_dspark_max_reqs(decode_capacity: int) -> int:
+def fused_dspark_max_reqs(decode_capacity: int, *, tp_size: int = 1) -> int:
     """Return per-DP request capacity matching decode_metadata.DSPARK_MAX_REQS."""
     if decode_capacity == 16:
         return 2
     if decode_capacity == 32:
-        return 4
+        return 5 if tp_size == 1 else 4
     if decode_capacity == 80:
         return 12
     raise ValueError(f"Unsupported fused DSpark decode_capacity={decode_capacity}; expected 16, 32, or 80")
@@ -176,7 +176,7 @@ def load_w8a8_modules(
     if include_fused_dspark:
         decode_meta = importlib.import_module("decode_metadata")
         decode_dspark = importlib.import_module("decode_fwd_dspark")
-        expected_reqs = fused_dspark_max_reqs(decode_capacity)
+        expected_reqs = fused_dspark_max_reqs(decode_capacity, tp_size=tp_size)
         kernel_reqs = getattr(decode_meta, "DSPARK_MAX_REQS", None)
         if kernel_reqs != expected_reqs:
             raise ValueError(
