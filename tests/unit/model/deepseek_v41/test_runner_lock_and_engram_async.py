@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from pypto_serving.config.types import (
@@ -29,7 +31,7 @@ from pypto_serving.model.deepseek_v41.engram import (
     compute_hash_multipliers,
 )
 from pypto_serving.model.deepseek_v41.metadata import HostEngramResources
-from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedPrefill
 from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestLedger, RequestSlice
 from pypto_serving.model.deepseek_v41.topology import SegmentTopology
 
@@ -128,7 +130,7 @@ def test_stage_ids_preview_matches_stage_ids_including_shrinking_batches():
     assert async_host.raw_history["a"] == ref_host.raw_history["a"]
 
 
-def test_prepare_decode_runs_staging_outside_runner_lock():
+def _make_decode_runner():
     groups = (
         KVCacheGroupSpec(
             name="window",
@@ -186,11 +188,107 @@ def test_prepare_decode_runs_staging_outside_runner_lock():
         cache_partitions=[0],
     )
     model = SimpleNamespace(config=SimpleNamespace(vocab_size=256, max_position_embeddings=1024))
+    return runner, model, batch, lock_was_free, seen_owner_states
+
+
+def test_prepare_decode_runs_staging_outside_runner_lock():
+    runner, model, batch, lock_was_free, seen_owner_states = _make_decode_runner()
     prepared = runner.prepare_decode(model, batch, buffer_slot=0)
     assert lock_was_free == [True]
     assert "req1" in seen_owner_states
-    assert seen_owner_states["req1"][0] == ledger.owners["req1"].slot
+    assert seen_owner_states["req1"][0] == runner.ledger.owners["req1"].slot
     assert prepared.bound_args == ("arg",)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_terminal_prefill_overlaps_only_unrelated_decode_preparation(staged):
+    runner, model, batch, lock_was_free, owner_states = _make_decode_runner()
+    runner._prefill_snapshot_lock = threading.Lock()
+    runner._prefill_snapshot = None
+    runner.resources.supports_device_dspark_state = True
+    runner.resources.dspark_host_resources = SimpleNamespace(decode_slots=(0, 1))
+    runner.bindings.wait = lambda _resources: None
+    runner._reset_request = lambda *_args: None
+    runner._committed_upper_bounds["req1"] = 5
+    prefill = PrefillBatch(
+        request_ids=["req2"], token_ids=torch.tensor([13, 14]), input_embeddings=None,
+        seq_lens=[2], chunk_lens=[2], chunk_offsets=[0], chunk_starts=[0], prompt_lens=[2],
+        block_ids=[[1]], block_ids_by_group=[{"window": (1,)}], read_block_ids_by_group=[{}],
+        cache_partitions=[0],
+    )
+    plan = V41PreparedPrefill(
+        buffer_slot=0, requests=(("req2", 0, 0, (13, 14), 2, {"window": (1,)}),),
+        prefix_hits={}, predicted_slots={"req2": (1, 0)}, embeddings=None, device_embedding=True,
+    ) if staged else None
+    started, resume, submitted = threading.Event(), threading.Event(), threading.Event()
+
+    def forward(*_args):
+        started.set()
+        assert resume.wait(5)
+
+    runner._execute_step = forward
+    runner.resources.begin_step = lambda *_args, **_kwargs: None
+    runner.resources.run_prefill_fwd = forward
+    runner._finish_step = lambda *_args: None
+    runner.resources.submit_dspark_decode = lambda _args: submitted.set()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = pool.submit(runner.run_prefill_in_slot, model, prefill, prepared=plan)
+        try:
+            assert started.wait(3)
+            assert runner._snapshot_for_decode(prefill) is None
+            assert runner._snapshot_for_decode(SimpleNamespace(request_ids=["req1", "req2"])) is None
+            prepared = pool.submit(runner.prepare_decode, model, batch).result(timeout=3)
+            assert prepared.prefill_snapshot is not None
+            assert prepared.predecessor_upper_bounds == {"req1": 5}
+            assert lock_was_free == [False]
+            assert owner_states["req1"] == (0, runner.ledger.owners["req1"].generation, 2, 12)
+            reached_barrier = threading.Event()
+            original_wait = runner._wait_for_in_flight_prefills
+
+            def observe_wait():
+                reached_barrier.set()
+                original_wait()
+
+            runner._wait_for_in_flight_prefills = observe_wait
+            dispatch = pool.submit(runner.dispatch_prepared_decode, model, batch, prepared)
+            assert reached_barrier.wait(3)
+            assert not submitted.is_set()
+        finally:
+            resume.set()
+        pending.result(timeout=3)
+        dispatch.result(timeout=3)
+    assert submitted.is_set()
+    assert runner._prefill_snapshot is None
+
+
+def test_prefill_snapshot_revalidates_abort_generation_and_page_ownership():
+    runner, model, batch, _, _ = _make_decode_runner()
+    runner._lock = threading.RLock()
+    runner._prefill_cond = threading.Condition(runner._lock)
+    runner._decode_cond = threading.Condition(runner._lock)
+    runner._prefill_snapshot_lock = threading.Lock()
+    runner._prefill_snapshot = None
+    runner.resources.supports_device_dspark_state = True
+    runner.resources.dspark_host_resources = SimpleNamespace(decode_slots=(0, 1))
+    prefill = SimpleNamespace(request_ids=["req2"])
+    with pytest.raises(ValueError, match="aborted"):
+        with runner._lock, runner._publish_prefill_snapshot(prefill):
+            aborted = runner.prepare_decode(model, batch)
+            raise ValueError("aborted")
+    assert runner._prefill_snapshot is None
+    with pytest.raises(RuntimeError, match="uncommitted"):
+        runner.dispatch_prepared_decode(model, batch, aborted)
+    with runner._lock, runner._publish_prefill_snapshot(prefill):
+        prepared = runner.prepare_decode(model, batch)
+    runner.ledger.owners["req1"].generation += 1
+    with pytest.raises(RuntimeError, match="owner changed"):
+        runner.dispatch_prepared_decode(model, batch, prepared)
+    batch.block_ids_by_group[0] = {"window": (1,)}
+    with runner._lock, runner._publish_prefill_snapshot(prefill):
+        prepared = runner.prepare_decode(model, batch)
+        runner.ledger.commit(runner.ledger.begin_prefill([("req2", 0, 0, (13, 14), 2, {"window": (1,)})]))
+    with pytest.raises(ValueError, match="another live request"):
+        runner.dispatch_prepared_decode(model, batch, prepared)
 
 
 def test_prepare_prefill_stages_engram_off_lock_and_commits_after_reset():
@@ -442,8 +540,6 @@ def test_prepare_prefill_falls_back_on_same_step_restart_with_prefix_cache_hit()
 
 
 def test_prepare_decode_propagates_internal_type_error_and_locks_legacy_stub():
-    import pytest
-
     groups = (
         KVCacheGroupSpec(
             name="window",
