@@ -47,6 +47,21 @@ compilation follows the usual startup configuration.
 To use shared host allocations for the three routed expert weight matrices
 when packing online, set `PYPTO_DSPARK_SHARED_EXPERT_WEIGHTS=1` independently.
 
+## Optional Parallel Checkpoint Packing
+
+Set `PYPTO_DSPARK_PACK_WORKERS=2` or `4` to pack target layers concurrently
+on CPU. The first layer defines the layout. Workers fill separate slices of
+the same weight banks and finish before device workers start. Unset the
+variable or set it to `1` to restore serial packing (the default). Other
+values are rejected before packing. A valid prepacked sidecar bypasses
+packing, and custom expert placement keeps the serial policy.
+
+Start with two workers only if the host has spare memory and I/O bandwidth.
+Each active layer can require several GiB of temporary storage. More workers
+can slow startup under memory pressure. The staging pool temporarily sets
+the process-wide PyTorch thread count to one. This setting does not enable
+shared expert allocations or change the drafter or device upload policy.
+
 ## Start the Server
 
 ```bash

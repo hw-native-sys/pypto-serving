@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import mmap
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import prod
@@ -329,8 +330,17 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
                     if prepacked is not None:
                         return prepacked
 
+        policy = DSPARK_STAGING_POLICY
+        if self.device == "cpu" and expert_placement is None:
+            workers = os.environ.get("PYPTO_DSPARK_PACK_WORKERS", "1")
+            if workers not in ("1", "2", "4"):
+                raise ValueError("PYPTO_DSPARK_PACK_WORKERS must be 1, 2 or 4")
+            policy = replace(policy, workers=int(workers))
+
         logger.info(
-            "Packing DSpark hidden-layer weights from checkpoint (shared experts=%s)", shared_expert_weights
+            "Packing DSpark hidden-layer weights from checkpoint (shared experts=%s, workers=%d)",
+            shared_expert_weights,
+            policy.workers,
         )
         allocators = dict.fromkeys(_ROUTED_EXPERT_MATRICES, _anonymous_shared_slab) if shared_expert_weights else None
         first = self.load_packed_layer_weights(
@@ -372,7 +382,7 @@ class DSparkWeightStore(DeepSeekV4WeightStore):
             pack_into=pack_into,
             template_layer_id=0,
             on_layer_done=log_progress,
-            policy=DSPARK_STAGING_POLICY,
+            policy=policy,
             allocators=allocators,
             new_axis_members=DSPARK_NEW_AXIS_STACKED_WEIGHT_NAMES,
             rank_error=DSPARK_RANK_ERROR,
