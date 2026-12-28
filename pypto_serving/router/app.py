@@ -139,6 +139,7 @@ class ServingRouter:
                                     self.health.probe_node) if config.is_pd
                       else ReplicaProxy(self.registry, self.client, config.connect_timeout_seconds))
         self._admin_token = admin_token
+        self._resetting_prefix_cache = False
         fleet_kwargs = {
             "state_path": state_path,
             # Readiness and liveness are different questions, and the fleet
@@ -173,6 +174,14 @@ class ServingRouter:
 
     def _make_handler(self, path: str):
         async def handler(request: Request):
+            if self._resetting_prefix_cache:
+                return JSONResponse(
+                    {
+                        "object": "error",
+                        "message": "Prefix cache reset in progress; retry shortly",
+                    },
+                    status_code=409,
+                )
             return await self.proxy.forward(request, path)
         handler.__name__ = f"proxy_{path.strip('/').replace('/', '_')}"
         return handler
@@ -307,7 +316,11 @@ class ServingRouter:
         states = list(self.registry.states)
         if not states:
             return JSONResponse({"status": "unavailable", "replicas": {}}, status_code=503)
-        if any(state.outstanding > 0 for state in states):
+        if (
+            self._resetting_prefix_cache
+            or any(state.outstanding > 0 for state in states)
+            or bool(getattr(self.proxy, "active", None))
+        ):
             return JSONResponse(
                 {
                     "status": "busy",
@@ -330,7 +343,11 @@ class ServingRouter:
             except Exception as exc:  # noqa: BLE001
                 return state.name, 502, {"error": str(exc)}
 
-        results = await asyncio.gather(*(_reset_one(state) for state in states))
+        self._resetting_prefix_cache = True
+        try:
+            results = await asyncio.gather(*(_reset_one(state) for state in states))
+        finally:
+            self._resetting_prefix_cache = False
         replicas = {}
         statuses = []
         for name, code, body in results:
@@ -342,7 +359,12 @@ class ServingRouter:
                 {"status": "ok", "cleared_sessions": cleared_sessions, "replicas": replicas},
                 status_code=200,
             )
-        status_code = 409 if any(code == 409 for code in statuses) else 502
+        for candidate in (502, 503, 409, 400):
+            if candidate in statuses:
+                status_code = candidate
+                break
+        else:
+            status_code = 502
         return JSONResponse({"status": "error", "replicas": replicas}, status_code=status_code)
 
     async def _add_replica(self, request: Request) -> JSONResponse:

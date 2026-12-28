@@ -717,7 +717,6 @@ class ReplicaEngineCore:
                         reported_num_blocks,
                         self._runtime.page_size,
                     )
-                self._freeze_startup_gc()
             except BaseException:
                 if detok_client is not None:
                     await asyncio.to_thread(detok_client.close)
@@ -802,6 +801,7 @@ class ReplicaEngineCore:
         reaped = await asyncio.to_thread(
             self._shutdown_worker, timeout=WORKER_SHUTDOWN_TIMEOUT_SECONDS,
         )
+        self._unfreeze_startup_gc()
         if reaped:
             logger.info("ReplicaEngineCore stopped")
         return reaped
@@ -818,6 +818,10 @@ class ReplicaEngineCore:
             and not self.scheduler.waiting
             and not self._batch_queue
             and not self._request_contexts
+            and not getattr(self, "_pending_free_ids", None)
+            and not getattr(self, "_worker_free_ids_by_step", None)
+            and getattr(self, "_deferred_publish", None) is None
+            and getattr(self, "_detok_pending_batches", 0) == 0
             and self.kv_cache_manager.can_reset_prefix_cache()
         )
 
@@ -825,7 +829,7 @@ class ReplicaEngineCore:
         """Freeze long-lived KV block pools to prevent cyclic GC STW pauses.
 
         Grouped 1M-context deployments pre-allocate millions of doubly-linked
-        ``KVCacheBlock`` objects. On CPython < 3.14, default generation-2 scans
+        ``KVCacheBlock`` objects. On CPython < 3.14, default cyclic GC scans
         traverse those permanent objects while holding the GIL (400-500 ms per
         pause under high concurrency). Freezing startup objects moves them to
         the permanent generation, matching vLLM's EngineCore pattern.
@@ -843,18 +847,34 @@ class ReplicaEngineCore:
         if total_blocks < 10_000:
             return False
         thresholds = gc.get_threshold()
+        if getattr(self, "_gc_saved_thresholds", None) is None:
+            self._gc_saved_thresholds = thresholds
         gc.collect()
         gc.freeze()
         if thresholds[0] and thresholds[1] and thresholds[2]:
-            new_gen0 = max(thresholds[0], 5_000)
-            new_gen2 = min(2**31 - 1, max(thresholds[2] * 200, 2_000))
-            gc.set_threshold(new_gen0, thresholds[1], new_gen2)
+            new_gen0 = max(thresholds[0], 50_000)
+            new_gen1 = max(thresholds[1], 50)
+            new_gen2 = max(thresholds[2], 50)
+            gc.set_threshold(new_gen0, new_gen1, new_gen2)
+        self._gc_frozen = True
         logger.info(
             "Froze startup KV cache objects for GC (blocks=%d, thresholds=%s)",
             total_blocks,
             gc.get_threshold(),
         )
         return True
+
+    def _unfreeze_startup_gc(self) -> None:
+        """Restore GC thresholds and unfreeze startup objects on shutdown."""
+        if not getattr(self, "_gc_frozen", False):
+            return
+        self._gc_frozen = False
+        saved = getattr(self, "_gc_saved_thresholds", None)
+        self._gc_saved_thresholds = None
+        if hasattr(gc, "unfreeze"):
+            gc.unfreeze()
+        if saved is not None:
+            gc.set_threshold(*saved)
 
     def reset_prefix_cache(self) -> int | None:
         """Clear all prefix-cache hash entries when this replica core is idle."""
@@ -1195,7 +1215,7 @@ class ReplicaEngineCore:
             batch, _ = self._build_detok_batch(
                 [first_output],
                 registered=self._detok_registered_req_ids,
-                pre_freed_ids={request_id},
+                pre_freed_ids={request_id} if first_output.finished else set(),
             )
             if batch.items:
                 detok.submit_batch(batch)
@@ -1518,21 +1538,21 @@ class ReplicaEngineCore:
         full_groups: dict[str, list[int]] = {}
         delta_groups: dict[str, list[int]] = {}
         for name, block_ids in block_ids_by_group.items():
-            prev = req_cache.get(name)
-            if prev is not None and block_ids is prev:
-                delta_groups[name] = []
-            elif (
-                prev is not None
-                and len(block_ids) >= len(prev)
-                and block_ids[:len(prev)] == prev
-            ):
-                delta = list(block_ids[len(prev):])
-                delta_groups[name] = delta
-                req_cache[name] = block_ids
-            else:
-                copied = list(block_ids)
-                full_groups[name] = copied
-                req_cache[name] = block_ids if type(block_ids) is list else copied
+            cached = req_cache.get(name)
+            if cached is not None:
+                prev, prev_len = cached
+                if block_ids is prev and len(block_ids) == prev_len:
+                    delta_groups[name] = []
+                    continue
+                if len(block_ids) >= prev_len and block_ids[:prev_len] == prev[:prev_len]:
+                    delta = list(block_ids[prev_len:])
+                    delta_groups[name] = delta
+                    req_cache[name] = (block_ids, len(block_ids))
+                    continue
+            copied = list(block_ids)
+            full_groups[name] = copied
+            stored = block_ids if type(block_ids) is list else copied
+            req_cache[name] = (stored, len(stored))
         return full_groups, delta_groups
 
     def _build_step_command(
@@ -2118,7 +2138,13 @@ class ReplicaEngineCore:
                 self._request_contexts.pop(item.request_id, None)
                 ctx.queue.put_nowait(ValueError(item.parser_error))
                 self.scheduler.abort_request(item.request_id)
-                if release_worker and item.request_id not in pre_freed_ids:
+                if release_worker and (
+                    item.request_id not in pre_freed_ids
+                    or (
+                        item.request_id in self._worker_known_req_ids
+                        and getattr(ctx, "worker_release_step", None) is None
+                    )
+                ):
                     self._schedule_worker_free(item.request_id)
                 if stat_logger is not None:
                     stat_logger.finish_request(engine_index, item.request_id, "error")
@@ -2140,7 +2166,13 @@ class ReplicaEngineCore:
             if item.finished:
                 if registered is not None:
                     registered.discard(item.request_id)
-                if release_worker and item.request_id not in pre_freed_ids:
+                if release_worker and (
+                    item.request_id not in pre_freed_ids
+                    or (
+                        item.request_id in self._worker_known_req_ids
+                        and getattr(ctx, "worker_release_step", None) is None
+                    )
+                ):
                     self._schedule_worker_free(item.request_id)
                 elif (
                     item.request_id in pre_freed_ids
@@ -2452,6 +2484,8 @@ class AsyncLLMEngine:
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.stop()
             raise
+        if self._cores:
+            self._cores[0]._freeze_startup_gc()
 
     async def stop(self) -> bool:
         """Stop all DP engine cores. False if a worker could not be reaped."""
@@ -2483,6 +2517,8 @@ class AsyncLLMEngine:
         """Clear all prefix-cache hash entries across every replica when idle."""
         if not self.is_ready():
             raise RuntimeError("Serving engine is not ready")
+        if getattr(self, "_pending_tokenization", None):
+            return None
         if not all(core.can_reset_prefix_cache() for core in self._cores):
             return None
         cleared = 0

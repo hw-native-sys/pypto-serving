@@ -2612,17 +2612,17 @@ class KvCacheManager:
         if self._group_pools:
             for pool in self._group_pools.values():
                 cleared += len(pool.hash_to_block)
-                pool.hash_to_block.clear()
-                for block in pool.blocks:
+                for block in pool.hash_to_block.values():
                     block.block_hash = None
+                pool.hash_to_block.clear()
             self._group_revisions = [rev + 1 for rev in self._group_revisions]
             if self._group_checkpoints is not None:
                 self._group_checkpoints = GroupPrefixCheckpoints()
         else:
             cleared += len(self.hash_to_block)
-            self.hash_to_block.clear()
-            for block in self.blocks:
+            for block in self.hash_to_block.values():
                 block.block_hash = None
+            self.hash_to_block.clear()
         return cleared
 
     def group_num_blocks(self, group_name: str) -> int:

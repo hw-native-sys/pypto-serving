@@ -506,10 +506,19 @@ def load_segment_modules(lib_root, topology):
                 f"V4.1 lib batch ({config.DECODE_BATCH}) or DSpark K ({config.DSPARK_SPEC_TOKENS}) "
                 f"disagrees with serving decode_batch={topology.decode_batch}, K={width}"
             )
-        if topology.capacity != config.DECODE_MAX_TOKENS:
+        expected_decode_tokens = topology.decode_batch * (width + 1)
+        if config.DECODE_MAX_TOKENS != expected_decode_tokens:
+            raise MissingCompositeInterface(
+                f"V4.1 decode tokens {expected_decode_tokens} disagrees with lib "
+                f"DECODE_MAX_TOKENS={config.DECODE_MAX_TOKENS}"
+            )
+        expected_input_tokens = getattr(
+            config, "DECODE_INPUT_MAX_TOKENS", (config.DECODE_MAX_TOKENS + 15) // 16 * 16,
+        )
+        if topology.capacity != expected_input_tokens:
             raise MissingCompositeInterface(
                 f"V4.1 decode capacity {topology.capacity} disagrees with lib "
-                f"DECODE_MAX_TOKENS={config.DECODE_MAX_TOKENS}"
+                f"DECODE_INPUT_MAX_TOKENS={expected_input_tokens}"
             )
         # Lib siblings import `config`; package imports must use that same
         # object. Prefill and Decode freeze their own, different MoE extents.
@@ -1381,6 +1390,20 @@ class V41ModelRunner:
                         )
                     self._clear_prefill_active_step(prepared.buffer_slot)
                     self.ledger.commit(pending.step)
+                    if (
+                        self.runtime.num_speculative_tokens > 0
+                        and not getattr(self, "_pd_prefill_role", False)
+                        and any(pending.step.terminal_prefill)
+                    ):
+                        pending_fin = getattr(self, "_pending_prefill_finalizations", None)
+                        if pending_fin is None:
+                            pending_fin = set()
+                            self._pending_prefill_finalizations = pending_fin
+                        for req, is_terminal in zip(
+                            pending.step.requests, pending.step.terminal_prefill,
+                        ):
+                            if is_terminal:
+                                pending_fin.add(req.request_id)
                     return result
                 except BaseException as exc:
                     self._clear_prefill_active_step(prepared.buffer_slot)
@@ -1458,19 +1481,19 @@ class V41ModelRunner:
                     self._in_flight_prefill_slots.add(prepared.buffer_slot)
                 if hasattr(self, "_in_flight_prefills"):
                     self._in_flight_prefills += 1
-            run_error: Exception | None = None
+            run_error: BaseException | None = None
             result: PrefillResult | None = None
             try:
                 state = self.resources.run_prefill_fwd(step)
                 result = self._finish_step(state, step)
                 with profile_span("v41.wait", cat="v41.host", level="verbose"):
                     self.bindings.wait(self.resources)
-            except Exception as exc:
+            except BaseException as exc:
                 run_error = exc
             with lock_ctx:
                 try:
                     if run_error is not None:
-                        if isinstance(run_error, ExecutorFatalError):
+                        if isinstance(run_error, ExecutorFatalError) or not isinstance(run_error, Exception):
                             self.failed = ledger.poisoned = True
                             raise run_error
                         try:
@@ -1646,6 +1669,15 @@ class V41ModelRunner:
 
     def release_finished_requests(self, request_ids):
         with self._prefill_cond:
+            pending_fin = getattr(self, "_pending_prefill_finalizations", None)
+            if pending_fin:
+                removed = False
+                for rid in request_ids:
+                    if rid in pending_fin:
+                        pending_fin.discard(rid)
+                        removed = True
+                if removed:
+                    self._prefill_cond.notify_all()
             if getattr(self, "_in_flight_prefills", 0) > 0:
                 if self.ledger is None:
                     return
@@ -1740,9 +1772,10 @@ class V41ModelRunner:
                     bounds.pop(rid, None)
 
     def finalize_prefill(
-        self, request_ids, sampled_token_ids, sampling_params=None, *, defer_device_copy: bool = False,
+        self, request_ids, sampled_token_ids, sampling_params=None, *, defer_device_copy: bool = True,
     ):
         """Initialize proposal-first DSpark slot state from prefill anchors without L3 dispatch."""
+        del defer_device_copy
         if self.runtime.num_speculative_tokens == 0:
             return
         if self.runtime.num_speculative_tokens != self._draft_tokens:
@@ -1751,23 +1784,25 @@ class V41ModelRunner:
             )
         if len(request_ids) != len(sampled_token_ids):
             raise ValueError("DSpark prefill finalization request and token counts must match")
-        with self._lock:
-            if self.resources is None or not hasattr(self.resources, "initialize_dspark_prefill"):
-                raise MissingCompositeInterface("V4.1 resources do not expose DSpark prefill initialization")
-            ledger = self._request_ledger()
-            if defer_device_copy or getattr(self.resources, "dspark_buffers", None) is not None:
-                self.resources.initialize_dspark_prefill(
-                    ledger,
-                    tuple(request_ids),
-                    tuple(int(token) for token in sampled_token_ids),
-                    defer_device_copy=True,
-                )
-            else:
+        cond = getattr(self, "_prefill_cond", None)
+        lock_ctx = cond if cond is not None else self._lock
+        with lock_ctx:
+            try:
+                if self.resources is None or not hasattr(self.resources, "initialize_dspark_prefill"):
+                    raise MissingCompositeInterface("V4.1 resources do not expose DSpark prefill initialization")
+                ledger = self._request_ledger()
                 self.resources.initialize_dspark_prefill(
                     ledger,
                     tuple(request_ids),
                     tuple(int(token) for token in sampled_token_ids),
                 )
+            finally:
+                pending_fin = getattr(self, "_pending_prefill_finalizations", None)
+                if pending_fin:
+                    for rid in request_ids:
+                        pending_fin.discard(rid)
+                if cond is not None:
+                    cond.notify_all()
 
     @staticmethod
     def _dspark_decode_owner(ledger, key):
@@ -1890,7 +1925,13 @@ class V41ModelRunner:
             lock_ctx = cond if cond is not None else self._lock
             with lock_ctx:
                 if cond is not None:
-                    while getattr(self, "_in_flight_prefills", 0) > 0:
+                    while not self.failed and not self.closed:
+                        pending_fin = getattr(self, "_pending_prefill_finalizations", None)
+                        has_pending_fin = bool(
+                            pending_fin and any(key in pending_fin for key, _, _, _, _ in raw_requests)
+                        )
+                        if getattr(self, "_in_flight_prefills", 0) == 0 and not has_pending_fin:
+                            break
                         ledger = self._request_ledger()
                         needs_prefill = any(
                             (owner := ledger.owners.get(key)) is None
@@ -1985,8 +2026,8 @@ class V41ModelRunner:
                     )
                 ledger = self._request_ledger()
                 dspark_buffers = getattr(self.resources, "dspark_buffers", None)
+                in_flight_slots: set[tuple[int, int]] = set()
                 if dspark_buffers is not None:
-                    slot_buffers = self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
                     in_flight_slots = {
                         (owner.partition, owner.slot)
                         for req_id in ledger._in_flight_request_ids()
@@ -2007,7 +2048,6 @@ class V41ModelRunner:
                         if getattr(self, "_deferred_resets", None):
                             self._flush_deferred_resets_locked()
                         in_flight_slots = set()
-                    dspark_buffers.stage_dirty_slots_into(slot_buffers, exclude=in_flight_slots)
                 requests, planned_drafts = self._resolve_prepared_decode_plan(
                     ledger, prepared, optimistic=prepared.optimistic,
                 )
@@ -2018,6 +2058,9 @@ class V41ModelRunner:
                     max_in_flight=max_in_flight,
                     optimistic=prepared.optimistic,
                 )
+                if dspark_buffers is not None:
+                    slot_buffers = self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
+                    dspark_buffers.stage_dirty_slots_into(slot_buffers, exclude=in_flight_slots)
                 self._in_flight_decode_slots.add(prepared.buffer_slot)
                 self._in_flight_decodes += 1
             try:
@@ -2121,6 +2164,7 @@ class V41ModelRunner:
                     max_in_flight=1,
                     optimistic=False,
                 )
+                staged_slots: tuple[tuple[int, int], ...] = ()
                 try:
                     prev_lengths = {
                         req.request_id: ledger.owners[req.request_id].length
@@ -2130,7 +2174,7 @@ class V41ModelRunner:
                         getattr(self.resources, "dspark_buffers", None) is not None
                         and getattr(self.resources, "dspark_host_resources", None) is not None
                     ):
-                        self.resources.dspark_buffers.stage_dirty_slots_into(
+                        staged_slots = self.resources.dspark_buffers.stage_dirty_slots_into(
                             self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
                         )
                     self.resources.run_dspark_decode_bound(prepared.bound_args)
@@ -2154,6 +2198,12 @@ class V41ModelRunner:
                     return result
                 except Exception:
                     self._clear_committed_upper_bounds(step)
+                    if (
+                        staged_slots
+                        and not self.failed
+                        and getattr(self.resources, "dspark_buffers", None) is not None
+                    ):
+                        self.resources.dspark_buffers.restore_dirty_slots(staged_slots)
                     try:
                         with profile_span("v41.wait", cat="v41.host", level="verbose"):
                             self.bindings.wait(self.resources)

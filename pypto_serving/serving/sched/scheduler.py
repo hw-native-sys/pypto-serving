@@ -324,7 +324,9 @@ class Scheduler:
             "PYPTO_SERVING_GROUPED_PREFILL_BURST", self.config.grouped_prefill_burst,
         )
         self._prefix_affinity_max_wait = self._resolve_nonneg_env_int(
-            "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT", self.config.prefix_cache_affinity_max_wait_steps,
+            "PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT",
+            self.config.prefix_cache_affinity_max_wait_steps,
+            config_default=SchedulerConfig.prefix_cache_affinity_max_wait_steps,
         )
 
     @staticmethod
@@ -341,7 +343,9 @@ class Scheduler:
         return val if val > 0 else default
 
     @staticmethod
-    def _resolve_nonneg_env_int(env_name: str, default: int) -> int:
+    def _resolve_nonneg_env_int(env_name: str, default: int, *, config_default: int | None = None) -> int:
+        if config_default is not None and default != config_default:
+            return default
         raw = os.environ.get(env_name)
         if raw is None or raw == "":
             return default
@@ -530,6 +534,8 @@ class Scheduler:
         request.status = status
         if was_finished:
             return
+        if self.kv_cache_manager.tiering is not None:
+            self.kv_cache_manager.tiering.cancel(request_id)
         self._free_request_blocks(request)
         self.running = [r for r in self.running if r.request_id != request_id]
         self.waiting = deque(r for r in self.waiting if r.request_id != request_id)
@@ -847,6 +853,8 @@ class Scheduler:
                         num_new = cold_num_new
 
             if not allocated:
+                request.prefix_cache_wait_partition = None
+                request.prefix_cache_wait_hit_tokens = 0
                 self._release_waiting_prefix_blocks(request)
                 remaining_waiting.append(request)
                 if num_new <= 0 or partition_token_budgets is not None:

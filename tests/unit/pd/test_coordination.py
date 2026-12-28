@@ -439,7 +439,7 @@ def test_decode_concurrency_queues_locally_without_503_or_abort(source):
                 asyncio.create_task(router.proxy.forward(request({"seq": i}), "/v1/completions"))
                 for i in range(4)
             ]
-            while len(dispatch_order) < 2 or len(router.proxy._slot_waiters) < 2:
+            while len(dispatch_order) < 2 or router.proxy._slot_waiter_count() < 2:
                 await asyncio.sleep(0)
             assert max_active_decode == 2
             assert len(dispatch_order) == 2
@@ -454,7 +454,7 @@ def test_decode_concurrency_queues_locally_without_503_or_abort(source):
             assert [r.status_code for r in responses] == [200, 200, 200, 200]
             assert dispatch_order == [0, 1, 2, 3]
             assert not any(path.endswith("abort") for _, path in peers.calls)
-            assert not router.proxy._slot_waiters
+            assert router.proxy._slot_waiter_count() == 0
             assert_idle(router)
     asyncio.run(run())
 
@@ -485,10 +485,10 @@ def test_decode_slot_waiter_disconnect_wakes_next_and_avoids_backend_dispatch():
             while len(dispatched) < 1:
                 await asyncio.sleep(0)
             t1 = asyncio.create_task(router.proxy.forward(request({"seq": 1}, disc1), "/v1/completions"))
-            while len(router.proxy._slot_waiters) < 1:
+            while router.proxy._slot_waiter_count() < 1:
                 await asyncio.sleep(0)
             t2 = asyncio.create_task(router.proxy.forward(request({"seq": 2}), "/v1/completions"))
-            while len(router.proxy._slot_waiters) < 2:
+            while router.proxy._slot_waiter_count() < 2:
                 await asyncio.sleep(0)
 
             # Cancel the head waiter before slot 0 frees; t2 must move to head and succeed cleanly.

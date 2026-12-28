@@ -173,13 +173,11 @@ def install(report_dir):
 
     pending_prefill_snapshots = {}
     original_transaction = V41ModelRunner._run_transaction
+    original_run_prefill = V41ModelRunner.run_prefill
 
     def transaction(runner, step, embeddings, **kwargs):
         nonlocal counter
-        _wait_probe_idle()
         warm = [r for r in step.requests if r.shared_prefix_tokens]
-        if warm:
-            _drain_runner(runner)
         before = snapshot(runner, warm, padding=step.phase == "prefill")
         result = original_transaction(runner, step, embeddings, **kwargs)
         if step.phase == "prefill":
@@ -199,6 +197,10 @@ def install(report_dir):
                        destination / f"logits.{os.getpid()}.{counter}.pt")
         return result
 
+    def run_prefill(runner, model, batch):
+        _wait_probe_idle()
+        return original_run_prefill(runner, model, batch)
+
     original_dispatch_prefill = V41ModelRunner.dispatch_prepared_prefill
     original_reclaim_prefill = V41ModelRunner.reclaim_prepared_prefill
     original_run_prefill_in_slot = V41ModelRunner.run_prefill_in_slot
@@ -210,14 +212,15 @@ def install(report_dir):
 
     def dispatch_prefill(runner, model, batch, prepared):
         nonlocal pending_warm_prefills
-        _wait_probe_idle()
         reqs = _requests_from_prepared(runner, prepared)
         warm = [r for r in reqs if r.shared_prefix_tokens]
         if warm:
-            _drain_runner(runner)
             with probe_cond:
+                while pending_warm_prefills > 0:
+                    probe_cond.wait()
                 pending_warm_prefills += 1
             try:
+                _drain_runner(runner)
                 before = snapshot(runner, warm, padding=True)
                 pending = original_dispatch_prefill(runner, model, batch, prepared)
             except BaseException:
@@ -227,12 +230,13 @@ def install(report_dir):
                 raise
             pending_prefill_snapshots[id(pending)] = (warm, before)
             return pending
+        _wait_probe_idle()
         pending = original_dispatch_prefill(runner, model, batch, prepared)
         pending_prefill_snapshots[id(pending)] = ([], {})
         return pending
 
     def reclaim_prefill(runner, pending):
-        nonlocal pending_warm_prefills
+        nonlocal counter, pending_warm_prefills
         warm, before = pending_prefill_snapshots.pop(id(pending), ([], {}))
         try:
             result = original_reclaim_prefill(runner, pending)
@@ -240,6 +244,16 @@ def install(report_dir):
             if warm:
                 after = snapshot(runner, warm, padding=True)
                 report("prefill", warm, before, after)
+            if any(getattr(pending.step, "terminal_prefill", ())):
+                counter += 1
+                torch.save({"requests": [{"id": r.request_id, "start": r.start, "end": r.end,
+                                          "hit": r.shared_prefix_tokens} for r in pending.step.requests],
+                            "logits": None if result.logits is None else result.logits.detach().clone(),
+                            "sampled_token_ids": (
+                                None if result.sampled_token_ids is None
+                                else result.sampled_token_ids.detach().clone()
+                            )},
+                           destination / f"logits.{os.getpid()}.{counter}.pt")
             return result
         finally:
             if warm:
@@ -306,6 +320,7 @@ def install(report_dir):
         return result
 
     V41ModelRunner._run_transaction = transaction
+    V41ModelRunner.run_prefill = run_prefill
     V41ModelRunner.dispatch_prepared_prefill = dispatch_prefill
     V41ModelRunner.reclaim_prepared_prefill = reclaim_prefill
     V41ModelRunner.run_prefill_in_slot = run_prefill_in_slot

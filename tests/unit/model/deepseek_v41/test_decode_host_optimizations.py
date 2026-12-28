@@ -1152,7 +1152,7 @@ def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
 
     # Exclude in-flight slot (0, 0): only (0, 1) is staged into slot1; (0, 0) stays dirty.
     slot1 = host.decode_slot(1)
-    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == 1
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == ((0, 1),)
     assert buffers._dirty_slots == {(0, 0)}
     assert slot1.init_slot_mask[0].tolist() == [0, 1, 0, 0]
     assert int(slot1.init_state_tokens[0, 1, 0]) == 202
@@ -1162,7 +1162,7 @@ def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
     assert int(slot1.init_state_meta[0, 1, _STATE_LIMIT]) == 256
 
     # Next step reusing slot1 with no dirty non-excluded slots must clear init_slot_mask back to 0.
-    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == 0
+    assert buffers.stage_dirty_slots_into(slot1, exclude={(0, 0)}) == ()
     assert slot1.init_slot_mask[0].tolist() == [0, 0, 0, 0]
 
     # End-to-end dispatch_prepared_decode with 1 decode in flight on buffer_slot=0:
@@ -1186,6 +1186,7 @@ def test_dspark_staged_slot_init_avoids_in_flight_decode_drain():
     runner.closed = False
     runner.num_pages = 16
     runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
     runner._lock = RLock()
     runner._decode_cond = Condition(runner._lock)
     runner._in_flight_decodes = 1
@@ -1371,3 +1372,117 @@ def test_v41_prefix_probe_quiesces_dispatch_until_after_snapshot(tmp_path, monke
         for name, fn in orig_methods.items():
             setattr(V41ModelRunner, name, fn)
 
+
+def test_dispatch_prepared_decode_preserves_dirty_slots_on_pre_submit_error():
+    from threading import Condition, RLock
+    from types import MappingProxyType
+
+    from pypto_serving.model.deepseek_v41.dspark_resources import (
+        DSparkResourceLayout,
+        allocate_dspark_host_resources,
+    )
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner, V41PreparedDecode
+    from pypto_serving.model.deepseek_v41.resident_resources import (
+        ResidentDSparkBuffers,
+        V41ResidentResources,
+    )
+    from pypto_serving.model.deepseek_v41.task_args import RequestLedger
+
+    layout = DSparkResourceLayout(
+        dp_size=4, max_batch_per_dp=4, max_seq_len=256, vocab_size=32, draft_tokens=5,
+    )
+    host = allocate_dspark_host_resources(layout, pipeline_slots=2)
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    buffers.host = host
+    buffers._dirty_slots = set()
+    buffers.initialize_slot(0, 0, generation=1, prompt_length=8, anchor_token=101, position_limit=256)
+    assert buffers._dirty_slots == {(0, 0)}
+
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.failed = False
+    res.dspark_param_names = {
+        "decode": ("slot_ids", "generations", "init_slot_mask", "init_state_tokens", "init_state_meta"),
+    }
+    res.dspark_host_resources = host
+    res.dspark_buffers = buffers
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_decode_slots = set()
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_prefills = 0
+    runner._committed_upper_bounds = {}
+    runner._deferred_resets = []
+    runner.resources = res
+    runner.ledger = RequestLedger(max_requests=4, max_seq_len=256, partitions=1, sliding_groups=("window",))
+
+    prepared = V41PreparedDecode(
+        buffer_slot=0,
+        request_ids=("missing-req",),
+        requests=(("missing-req", 0, 8, 101, {"window": (0,)}),),
+        planned_drafts=MappingProxyType({"missing-req": (0, 0, 0, 0, 0)}),
+        request_ranks=(0,),
+        request_rows=(0,),
+        bound_args=("mock",),
+        optimistic=False,
+    )
+    with pytest.raises(Exception):
+        runner.dispatch_prepared_decode(SimpleNamespace(), SimpleNamespace(), prepared)
+    # Dirty slot must remain queued because dispatch failed before device submission.
+    assert buffers._dirty_slots == {(0, 0)}
+
+
+def test_prepare_decode_waits_for_pending_prefill_finalization():
+    import threading
+    from threading import Condition, RLock
+
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.failed = False
+    runner.closed = False
+    runner.num_pages = 16
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=256)
+    runner._draft_tokens = 5
+    runner._lock = RLock()
+    runner._decode_cond = Condition(runner._lock)
+    runner._prefill_cond = Condition(runner._lock)
+    runner._in_flight_decodes = 0
+    runner._in_flight_prefills = 0
+    runner._in_flight_decode_slots = set()
+    runner._pending_prefill_finalizations = {"r1"}
+    runner._pd_prefill_role = False
+    runner.ledger = SimpleNamespace(owners={})
+    runner.resources = SimpleNamespace(initialize_dspark_prefill=lambda *a: None)
+
+    unblocked = threading.Event()
+    errors = []
+
+    def waiter():
+        try:
+            with runner._prefill_cond:
+                while (
+                    not runner.failed
+                    and not runner.closed
+                    and "r1" in runner._pending_prefill_finalizations
+                ):
+                    runner._prefill_cond.wait(timeout=2.0)
+            unblocked.set()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    assert not unblocked.wait(timeout=0.05)
+    runner.finalize_prefill(["r1"], [42])
+    assert unblocked.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert errors == []
+    assert runner._pending_prefill_finalizations == set()

@@ -510,7 +510,7 @@ def test_v41_dspark_buffers_defer_copy_on_reserve_and_commit():
     slot0 = host.decode_slot(0)
     staged = buf.stage_dirty_slots_into(slot0, exclude={(3, 0)})
     # Non-excluded slot (2, 1) was staged and cleared; excluded slot (3, 0) remains dirty.
-    assert staged == 1 and not copied and buf._dirty_slots == {(3, 0)}
+    assert staged == ((2, 1),) and not copied and buf._dirty_slots == {(3, 0)}
     assert int(slot0.init_slot_mask[2, 1]) == 1 and int(slot0.init_slot_mask[3, 0]) == 0
     assert int(slot0.init_state_tokens[2, 1, 0]) == 77
 
@@ -783,3 +783,44 @@ def test_v41_state_operations_use_independent_progress_channel():
     asyncio.run(run())
 
 
+def test_progress_call_post_send_timeout_marks_uncertain():
+    import socket
+    from pypto_serving.pd.transfer import TransferError
+    from pypto_serving.pd.worker import Progress
+
+    async def run():
+        parent, child = socket.socketpair()
+        progress = Progress(parent, timeout=0.05, capacity=2)
+        try:
+            with pytest.raises(TransferError, match="timed out") as err:
+                await progress.call("reserve_write", b"x")
+            assert err.value.uncertain is True
+        finally:
+            await progress.close()
+            child.close()
+
+    asyncio.run(run())
+
+
+def test_reserve_state_returns_exhausted_without_waiting_when_no_deferred_resets():
+    from threading import Condition, RLock
+    from pypto_serving.model.deepseek_v41.pd import V41Extension
+
+    ext = V41Extension.__new__(V41Extension)
+    ext.use_dspark = True
+    lock = RLock()
+    ledger = Mock()
+    ledger.reserve_import.return_value = None
+    ext.runner = SimpleNamespace(
+        _lock=lock,
+        _decode_cond=Condition(lock),
+        _in_flight_decodes=1,
+        _deferred_resets=[],
+        failed=False,
+        closed=False,
+        ledger=ledger,
+        _request_ledger=lambda: ledger,
+    )
+    res = ext.handle("reserve_state", {"request": "r1", "partition": 0, "prompt_len": 16})
+    assert res == {"capacity_exhausted": True}
+    ledger.reserve_import.assert_called_once()

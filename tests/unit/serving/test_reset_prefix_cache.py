@@ -177,3 +177,47 @@ def test_router_reset_prefix_cache_fanout():
     router.registry.state("p0").outstanding = 1
     resp = client.post("/reset_prefix_cache")
     assert resp.status_code == 409
+
+
+def test_router_gates_requests_during_reset_and_preserves_error_precedence():
+    import asyncio
+    from pypto_serving.router.app import ServingRouter
+    from pypto_serving.router.config import ReplicaSpec, RouterConfig
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowResetClient:
+            async def post(self, url, timeout=30.0):
+                entered.set()
+                await release.wait()
+                code = 502 if "18001" in url else 409
+                return SimpleNamespace(status_code=code, json=lambda: {"status": "err"}, text="err")
+
+            async def aclose(self):
+                pass
+
+        cfg = RouterConfig(
+            replicas=(
+                ReplicaSpec(name="p0", host="127.0.0.1", port=18001, role="prefill"),
+                ReplicaSpec(name="d0", host="127.0.0.1", port=18002, role="decode"),
+            ),
+        )
+        router = ServingRouter(cfg, client_factory=lambda _c: SlowResetClient())
+        reset_task = asyncio.create_task(router._reset_prefix_cache(SimpleNamespace(headers={})))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert router._resetting_prefix_cache is True
+
+        # New inference admission is gated with 409 while reset is running.
+        handler = router._make_handler("/v1/completions")
+        gated_resp = await handler(SimpleNamespace(headers={}))
+        assert gated_resp.status_code == 409
+
+        release.set()
+        reset_resp = await reset_task
+        assert router._resetting_prefix_cache is False
+        # 502 takes precedence over 409.
+        assert reset_resp.status_code == 502
+
+    asyncio.run(run())

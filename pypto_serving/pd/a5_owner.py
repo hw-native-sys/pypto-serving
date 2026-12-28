@@ -192,13 +192,24 @@ class A5Owner:
                     if leaked is not None:
                         try:
                             runtime.release_export(leaked)
-                        except Exception:
-                            pass
+                        except Exception as rel_exc:
+                            self.exports[address] = (runtime, leaked, b"")
+                            raise TransferError(
+                                f"failed to release partial Fabric export: {rel_exc}",
+                                uncertain=True,
+                            ) from exc
                     raise
                 try:
                     descriptor = pack_native_fabric_descriptor(exported)
-                except Exception:
-                    runtime.release_export(exported)
+                except Exception as exc:
+                    try:
+                        runtime.release_export(exported)
+                    except Exception as rel_exc:
+                        self.exports[address] = (runtime, exported, b"")
+                        raise TransferError(
+                            f"failed to release Fabric export after descriptor failure: {rel_exc}",
+                            uncertain=True,
+                        ) from exc
                     raise
                 entry = (runtime, exported, descriptor)
                 self.exports[address] = entry

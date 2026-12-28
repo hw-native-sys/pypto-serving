@@ -13,12 +13,10 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -245,54 +243,6 @@ def _with_outer_calendar_hash(run_config, outer_hash: int | None):
     if outer_hash is None or not _needs_outer_calendar_hash(run_config):
         return run_config
     return replace(run_config, outer_calendar_hash=outer_hash)
-
-
-_PREFILL_SWIMLANE_MATCHES = 0
-_PREFILL_SWIMLANE_CAPTURED = False
-
-
-def _maybe_enable_prefill_swimlane(run_config, arguments: dict[str, object]):
-    """Optionally enable one-shot L2 chip swimlane capture on a matching prefill dispatch."""
-    global _PREFILL_SWIMLANE_MATCHES, _PREFILL_SWIMLANE_CAPTURED
-    if _PREFILL_SWIMLANE_CAPTURED or run_config is None:
-        return run_config, False
-    target_raw = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_STEP", "").strip()
-    if not target_raw:
-        return run_config, False
-    target_step = int(target_raw)
-    if target_step <= 0:
-        return run_config, False
-    min_tokens = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_TOKENS", "0") or "0")
-    min_ranks = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_MIN_RANKS", "0") or "0")
-    counts = arguments.get("counts")
-    if counts is not None and (min_tokens > 0 or min_ranks > 0):
-        arr = counts.detach().cpu().numpy() if isinstance(counts, torch.Tensor) else np.asarray(counts)
-        active_tokens = arr[:, 0] if arr.ndim >= 2 and arr.shape[1] >= 1 else arr.reshape(-1)
-        n_active_ranks = int(np.sum(active_tokens > 0))
-        min_rank_tok = int(np.min(active_tokens)) if active_tokens.size else 0
-        if n_active_ranks < min_ranks or min_rank_tok < min_tokens:
-            return run_config, False
-    _PREFILL_SWIMLANE_MATCHES += 1
-    if _PREFILL_SWIMLANE_MATCHES != target_step:
-        return run_config, False
-    _PREFILL_SWIMLANE_CAPTURED = True
-    level = int(os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_LEVEL", "1") or "1")
-    return replace(run_config, enable_chip_swimlane=level), True
-
-
-def _preserve_swimlane_capture(handle) -> None:
-    """Copy a captured swimlane directory out of the transient DFX session if requested."""
-    out_dir = os.environ.get("PYPTO_V41_PREFILL_SWIMLANE_OUT", "").strip()
-    capture_dir = getattr(handle, "capture_directory", None)
-    if not out_dir or capture_dir is None:
-        return
-    src = Path(capture_dir)
-    if not src.exists():
-        return
-    dst = Path(out_dir)
-    if dst.exists():
-        shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(src, dst)
 
 
 def _select_disable_pgo_programs(programs, prefill_program):
@@ -1033,14 +983,10 @@ class PrefillForwardSegment:
                     dispatch_cfg = _with_outer_calendar_hash(
                         dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
                     )
-                dispatch_cfg, captured_swimlane = _maybe_enable_prefill_swimlane(dispatch_cfg, arguments)
                 with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
-                    handle = self.worker.submit(self.program.compiled,
-                                                *(arguments[name] for name in self.param_names),
-                                                config=dispatch_cfg)
-                if captured_swimlane:
-                    _preserve_swimlane_capture(handle)
-                return handle
+                    return self.worker.submit(self.program.compiled,
+                                              *(arguments[name] for name in self.param_names),
+                                              config=dispatch_cfg)
             except BaseException:
                 self.failed = True
                 raise
@@ -1393,18 +1339,15 @@ class ResidentDSparkBuffers:
     def initialize_slot(
         self, rank: int, slot: int, *, generation: int, prompt_length: int,
         anchor_token: int, position_limit: int, engram_history=None,
-        defer_device_copy: bool = False,
+        defer_device_copy: bool = True,
     ) -> None:
+        del defer_device_copy
         self.host.state.initialize_slot(
             rank, slot, generation=generation, prompt_length=prompt_length,
             anchor_token=anchor_token, position_limit=position_limit,
             engram_history=engram_history,
         )
-        if defer_device_copy:
-            self._dirty_slots.add((rank, slot))
-        else:
-            self._dirty_slots.discard((rank, slot))
-            self._copy_slot_header(rank, slot)
+        self._dirty_slots.add((rank, slot))
 
     def reset_slot(self, rank: int, slot: int, generation: int) -> None:
         self.host.state.reset_slot(rank, slot, generation=generation)
@@ -1423,20 +1366,24 @@ class ResidentDSparkBuffers:
     def has_dirty_slots(self) -> bool:
         return bool(self._dirty_slots)
 
+    def restore_dirty_slots(self, slots) -> None:
+        if slots:
+            self._dirty_slots.update(slots)
+
     def stage_dirty_slots_into(
         self,
         slot_buffers,
         *,
         exclude: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset(),
-    ) -> int:
+    ) -> tuple[tuple[int, int], ...]:
         """Stage non-excluded dirty slot headers into per-step ping-pong host buffers."""
         from .dspark_resources import _STATE_HEADER_WIDTH
 
         slot_buffers.init_slot_mask.zero_()
         if not self._dirty_slots:
-            return 0
+            return ()
         host = self.host.state
-        staged = 0
+        staged = []
         for rank, slot in sorted(self._dirty_slots):
             if (rank, slot) in exclude:
                 continue
@@ -1446,8 +1393,8 @@ class ResidentDSparkBuffers:
             )
             slot_buffers.init_slot_mask[rank, slot] = 1
             self._dirty_slots.discard((rank, slot))
-            staged += 1
-        return staged
+            staged.append((rank, slot))
+        return tuple(staged)
 
     def close(self):
         for tensor in reversed(self._owned):
@@ -2275,6 +2222,36 @@ class V41ResidentResources:
                     self.cache.reset_padding(partition)
             host = self.prefill_host_slot(prefill_slot) if step.phase == "prefill" else self.decode_host
             if step.phase == "prefill":
+                if allow_pipelined_prefill:
+                    slot_sampled = host.fields.get("full_sampled_ids")
+                    staged_locations = None
+                    staged_sampling = None
+                    if step.sampling_params:
+                        if self._prefill_fwd is None or not all(
+                            name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS
+                        ):
+                            raise MissingCompositeInterface(
+                                "V4.1 pipelined terminal prefill requires lib sampling inputs"
+                            )
+                        logit_rows_cap = getattr(
+                            host, "_full_logit_rows_cap",
+                            slot_sampled.shape[1] if slot_sampled is not None else 16,
+                        )
+                        per_rank = [0] * host.topology.world
+                        locations = []
+                        for request in step.requests:
+                            rank = request.partition
+                            slot_idx = per_rank[rank]
+                            if slot_idx >= logit_rows_cap:
+                                raise ValueError(
+                                    f"full prefill supports at most {logit_rows_cap} output requests per rank"
+                                )
+                            per_rank[rank] = slot_idx + 1
+                            locations.append((rank, slot_idx))
+                        staged_locations = tuple(locations)
+                        staged_sampling = self._stage_slot_output_sampling(
+                            host, step, staged_locations,
+                        )
                 if pre_staged:
                     if self.engram_host is not None:
                         if engram_commits is not None:
@@ -2307,10 +2284,8 @@ class V41ResidentResources:
                             if not isinstance(exc, ExecutorFatalError):
                                 raise ExecutorFatalError(f"V4.1 draft slot clear failed: {exc}") from exc
                             raise
-                    slot_sampled = host.fields.get("full_sampled_ids")
                     if slot_sampled is not None:
                         slot_sampled.fill_(-1)
-                    active_prefills[prefill_slot] = step
                     active_locs = getattr(self, "_active_prefill_output_locations", None)
                     if active_locs is None:
                         active_locs = {}
@@ -2319,35 +2294,13 @@ class V41ResidentResources:
                     if active_sampling is None:
                         active_sampling = {}
                         self._active_prefill_sampling_inputs = active_sampling
-                    if step.sampling_params:
-                        if self._prefill_fwd is None or not all(
-                            name in self._prefill_fwd.arguments for name in _SAMPLING_INPUTS
-                        ):
-                            raise MissingCompositeInterface(
-                                "V4.1 pipelined terminal prefill requires lib sampling inputs"
-                            )
-                        logit_rows_cap = getattr(
-                            host, "_full_logit_rows_cap",
-                            slot_sampled.shape[1] if slot_sampled is not None else 16,
-                        )
-                        per_rank = [0] * host.topology.world
-                        locations = []
-                        for request in step.requests:
-                            rank = request.partition
-                            slot_idx = per_rank[rank]
-                            if slot_idx >= logit_rows_cap:
-                                raise ValueError(
-                                    f"full prefill supports at most {logit_rows_cap} output requests per rank"
-                                )
-                            per_rank[rank] = slot_idx + 1
-                            locations.append((rank, slot_idx))
-                        active_locs[prefill_slot] = tuple(locations)
-                        active_sampling[prefill_slot] = self._stage_slot_output_sampling(
-                            host, step, locations,
-                        )
+                    if staged_locations is not None:
+                        active_locs[prefill_slot] = staged_locations
+                        active_sampling[prefill_slot] = staged_sampling
                     else:
                         active_locs.pop(prefill_slot, None)
                         active_sampling.pop(prefill_slot, None)
+                    active_prefills[prefill_slot] = step
                     return state
                 if self._draft_slot_reset is not None:
                     try:
@@ -3084,11 +3037,17 @@ class V41ResidentResources:
                 "serving must bind target decode, acceptance, draft/Markov outputs "
                 "and return DecodeResult"
             )
-        if self.dspark_buffers is not None and self.dspark_host_resources is not None:
-            self.dspark_buffers.stage_dirty_slots_into(self.dspark_host_resources.decode_slot(0))
         arguments = self._dspark_decode_arguments(lowered)
+        staged_slots: tuple[tuple[int, int], ...] = ()
+        if self.dspark_buffers is not None and self.dspark_host_resources is not None:
+            staged_slots = self.dspark_buffers.stage_dirty_slots_into(self.dspark_host_resources.decode_slot(0))
         try:
             self._run_dspark_orchestrator(arguments, phase="decode")
+        except Exception:
+            if staged_slots and self.dspark_buffers is not None and not self.failed:
+                self.dspark_buffers.restore_dirty_slots(staged_slots)
+            raise
+        try:
             self._record_first_dispatch("DSpark decode")
             counts_tensor = self._read_dspark_output(lowered, "accepted_counts")
             accepted_tensor = self._read_dspark_output(lowered, "accepted_ids")

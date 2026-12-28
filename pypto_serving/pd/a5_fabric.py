@@ -247,9 +247,14 @@ class FabricStore:
         except Exception:
             for descriptor in tuple(targets):
                 if descriptor not in existing:
-                    mapping = targets.pop(descriptor, None)
+                    mapping = targets.get(descriptor)
                     if mapping is not None:
-                        self.native.close_mapping(mapping[2])
+                        try:
+                            self.native.close_mapping(mapping[2])
+                        except Exception:
+                            self.uncertain = True
+                            raise
+                        targets.pop(descriptor, None)
             raise
         mapped = perf_counter()
 
@@ -274,13 +279,22 @@ class FabricStore:
             raise TransferError("Fabric data process is gated", uncertain=True)
         peer_keys = [key for key in self.remote if key[0] == peer]
         peer_descriptors = {self.remote[key].handle["fabric"] for key in peer_keys}
+        still_used = {
+            region.handle["fabric"]
+            for key, region in self.remote.items()
+            if key[0] != peer
+        }
+        for descriptor in tuple(peer_descriptors - still_used):
+            mapping = self.target_maps.get(descriptor)
+            if mapping is not None:
+                try:
+                    self.native.close_mapping(mapping[2])
+                except Exception:
+                    self.uncertain = True
+                    raise
+                self.target_maps.pop(descriptor, None)
         for key in peer_keys:
             del self.remote[key]
-        still_used = {region.handle["fabric"] for region in self.remote.values()}
-        for descriptor in tuple(peer_descriptors - still_used):
-            mapping = self.target_maps.pop(descriptor, None)
-            if mapping is not None:
-                self.native.close_mapping(mapping[2])
 
     def release(self):
         self.native.require_clean_rollback()

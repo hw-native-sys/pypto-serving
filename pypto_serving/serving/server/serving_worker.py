@@ -639,7 +639,9 @@ class WorkerProcess:
                 continue
             try:
                 split_decode = self._can_split_decode_output(cmd, prepared)
-                defer_finished_release = self._can_defer_finished_release(cmd, prepared)
+                defer_finished_release = bool(
+                    split_decode and self._can_defer_finished_release_for_batch(cmd, prepared)
+                )
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
                         and not split_decode):
                     with self._pending_decode_condition:

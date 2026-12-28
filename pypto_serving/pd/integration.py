@@ -182,12 +182,7 @@ class Server(ServingServer):
     async def _reset_prefix_cache(self):
         if not self.service.is_ready():
             return JSONResponse(dict(status="unavailable"), status_code=503)
-        if (
-            self.service.requests
-            or self.service.pins.active
-            or self.service.gated
-            or self.service.chunks
-        ):
+        if self.service.requests or self.service.pins.active or self.service.chunks:
             return JSONResponse(
                 dict(status="busy", error="Cannot reset prefix cache while PD requests are active"),
                 status_code=409,
@@ -311,8 +306,8 @@ class Server(ServingServer):
                     yield chunk
         except Exception as exc:
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
-            yield "data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}).decode("utf-8") + "\n\n"
-            yield "data: [DONE]\n\n"
+            yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
+            yield b"data: [DONE]\n\n"
 
 
 class Application:

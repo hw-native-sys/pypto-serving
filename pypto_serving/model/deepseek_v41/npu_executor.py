@@ -508,16 +508,13 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
         sampled_token_ids,
         sampling_params=None,
         *,
-        defer_device_copy: bool = False,
+        defer_device_copy: bool = True,
     ) -> None:
+        del defer_device_copy
         model_id = model.config.model_id
         extension = self._pd_extensions.get(model_id)
         if extension is not None:
             extension.prefill_complete(request_ids)
-        elif defer_device_copy:
-            self.runners[model_id].finalize_prefill(
-                request_ids, sampled_token_ids, sampling_params, defer_device_copy=True,
-            )
         else:
             self.runners[model_id].finalize_prefill(request_ids, sampled_token_ids, sampling_params)
 

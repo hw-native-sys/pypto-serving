@@ -146,11 +146,15 @@ class V41Extension:
         self.ranks, self.tp = runner.plan.placement.dp_size, 1
         self.use_dspark = runner.runtime.num_speculative_tokens in SUPPORTED_DRAFT_WIDTHS
         # Both reserve_state and commit_state touch only private, unscheduled slots
-        # via non-deferred control copies; drain lazily only when a partition's
-        # free list is exhausted while deferred resets are pending.
+        # in host memory (device slot headers are staged per step on decode); drain
+        # lazily only when a partition's free list is exhausted while deferred resets
+        # for that partition are pending.
         self.reserve_state_requires_drain = False
-        if getattr(settings, "role", "") == "decode":
+        role = getattr(settings, "role", "")
+        if role == "decode":
             runner._pd_decode_role = True
+        elif role == "prefill":
+            runner._pd_prefill_role = True
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
@@ -234,6 +238,9 @@ class V41Extension:
 
     def handle(self, operation, value):
         runner = self.runner
+        if operation == "discard_state":
+            runner.release_finished_requests((value,))
+            return None
         with runner._lock:
             ledger = runner._request_ledger()
             if operation == "reserve_state":
@@ -242,21 +249,31 @@ class V41Extension:
                 prompt_len = value["prompt_len"]
                 owner = ledger.reserve_import(request, partition, prompt_len)
                 if owner is None and self.use_dspark:
-                    # Only drain in-flight Decode if this partition has no free slot
-                    # and quarantined resets or in-flight deferred releases may free one.
-                    if getattr(runner, "_in_flight_decodes", 0) > 0:
-                        decode_cond = getattr(runner, "_decode_cond", None)
-                        if decode_cond is not None:
-                            while getattr(runner, "_in_flight_decodes", 0) > 0:
-                                decode_cond.wait()
-                    if getattr(runner, "_deferred_resets", None):
-                        runner._flush_deferred_resets_locked()
-                    owner = ledger.reserve_import(request, partition, prompt_len)
+                    # Only drain in-flight Decode if this partition actually has
+                    # quarantined deferred resets that draining can free.
+                    has_partition_deferred = any(
+                        o.partition == partition
+                        for _, o in (getattr(runner, "_deferred_resets", None) or ())
+                    )
+                    if has_partition_deferred:
+                        if getattr(runner, "_in_flight_decodes", 0) > 0:
+                            decode_cond = getattr(runner, "_decode_cond", None)
+                            if decode_cond is not None:
+                                while (
+                                    getattr(runner, "_in_flight_decodes", 0) > 0
+                                    and not runner.failed
+                                    and not runner.closed
+                                    and not ledger.free[partition]
+                                ):
+                                    decode_cond.wait()
+                        if getattr(runner, "_in_flight_decodes", 0) == 0 and getattr(runner, "_deferred_resets", None):
+                            runner._flush_deferred_resets_locked()
+                        owner = ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
                 # K0 receives a complete compressor slot before Decode. DSpark only needs
-                # host-side draft metadata reset here; device headers are flushed in a
-                # coalesced batch before the first decode step that schedules the slot.
+                # host-side draft metadata reset here; device headers are staged per step
+                # on the next decode dispatch.
                 if self.use_dspark:
                     try:
                         if getattr(runner.resources, "dspark_buffers", None) is not None:
@@ -286,14 +303,7 @@ class V41Extension:
                         request, tokens, prompt_length=prompt_len,
                     )
                 if self.use_dspark:
-                    runner.finalize_prefill(
-                        (request,),
-                        (value["first_token"],),
-                        defer_device_copy=getattr(runner.resources, "dspark_buffers", None) is not None,
-                    )
-                return None
-            if operation == "discard_state":
-                runner.release_finished_requests((value,))
+                    runner.finalize_prefill((request,), (value["first_token"],))
                 return None
         raise ValueError("unknown V4.1 model operation")
 

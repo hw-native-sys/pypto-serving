@@ -93,7 +93,7 @@ class PDCoordinator:
                               for offset in range(len(config.decode)) for i, p in enumerate(config.prefill))
         self.active = {}
         self._decode_limits = {}
-        self._slot_waiters = deque()
+        self._slot_waiters: dict[str | None, deque[asyncio.Event]] = {}
         self.reservations = ReservationQueue(config.capacity, config.reservation_retry_position,
             can_start=self._prefill_ready if config.prefill_inflight_limit is not None else None)
         self.closing = False
@@ -119,13 +119,30 @@ class PDCoordinator:
             return min(configured, reported)
         return configured if configured is not None else reported
 
-    def _wake_slot_waiter(self):
+    def _slot_queue(self, model: str | None) -> deque[asyncio.Event]:
+        queue = self._slot_waiters.get(model)
+        if queue is None:
+            queue = deque()
+            self._slot_waiters[model] = queue
+        return queue
+
+    def _slot_waiter_count(self) -> int:
+        return sum(len(q) for q in self._slot_waiters.values())
+
+    def _wake_slot_waiter(self, model: str | None = None):
         if self.closing:
-            for waiter in self._slot_waiters:
-                waiter.set()
+            for queue in self._slot_waiters.values():
+                for waiter in queue:
+                    waiter.set()
             return
-        if self._slot_waiters:
-            self._slot_waiters[0].set()
+        if model is not None:
+            queue = self._slot_waiters.get(model)
+            if queue:
+                queue[0].set()
+            return
+        for queue in self._slot_waiters.values():
+            if queue:
+                queue[0].set()
 
     def _probe_read_timed_out(self, name):
         """Return whether a timed-out probe read leaves the node routable.
@@ -260,7 +277,8 @@ class PDCoordinator:
             for pair in under_capacity
         )
         if has_decode_limit:
-            if self._slot_waiters and not from_slot_queue:
+            model_queue = self._slot_waiters.get(model or None)
+            if model_queue and not from_slot_queue:
                 raise _DecodeSlotFull()
             available = [
                 pair if (
@@ -475,14 +493,16 @@ class PDCoordinator:
     async def _admit_with_slot_wait(self, request, payload, deadline, *, has_reservation_waiter=False):
         """Admit a P/D pair or wait locally in FIFO order when Decode slots are full."""
         loop = asyncio.get_running_loop()
+        model_key = payload.get("model") or None
         slot_waiter = None
         try:
             while True:
                 try:
+                    model_queue = self._slot_waiters.get(model_key)
                     is_head = (
                         slot_waiter is not None
-                        and bool(self._slot_waiters)
-                        and self._slot_waiters[0] is slot_waiter
+                        and bool(model_queue)
+                        and model_queue[0] is slot_waiter
                     )
                     admission = self._admit(payload, from_slot_queue=is_head)
                     if admission is None:
@@ -496,12 +516,12 @@ class PDCoordinator:
                     if loop.time() >= deadline:
                         raise _reservation_timeout() from None
                     if slot_waiter is None:
-                        if len(self._slot_waiters) >= self.config.capacity:
+                        if self._slot_waiter_count() >= self.config.capacity:
                             raise RouterError(
                                 503, "capacity_exhausted", "Decode admission wait queue is full",
                             ) from None
                         slot_waiter = asyncio.Event()
-                        self._slot_waiters.append(slot_waiter)
+                        self._slot_queue(model_key).append(slot_waiter)
                     else:
                         slot_waiter.clear()
                     while True:
@@ -512,7 +532,8 @@ class PDCoordinator:
                                 raise RouterError(503, "router_closing", "Router is closing")
                             if loop.time() >= deadline:
                                 raise _reservation_timeout() from None
-                            if self._slot_waiters and self._slot_waiters[0] is slot_waiter:
+                            model_queue = self._slot_waiters.get(model_key)
+                            if model_queue and model_queue[0] is slot_waiter:
                                 break
                             slot_waiter.clear()
                         remaining = deadline - loop.time()
@@ -537,11 +558,15 @@ class PDCoordinator:
                             await asyncio.gather(ready_task, disconnected, return_exceptions=True)
         finally:
             if slot_waiter is not None:
-                try:
-                    self._slot_waiters.remove(slot_waiter)
-                except ValueError:
-                    pass
-                self._wake_slot_waiter()
+                model_queue = self._slot_waiters.get(model_key)
+                if model_queue is not None:
+                    try:
+                        model_queue.remove(slot_waiter)
+                    except ValueError:
+                        pass
+                    if not model_queue:
+                        self._slot_waiters.pop(model_key, None)
+                self._wake_slot_waiter(model_key)
 
     async def _attempt(self, request, path, owner, payload, session_id, waiter, admission_deadline):
         admission = await self._admit_with_slot_wait(

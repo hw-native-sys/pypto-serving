@@ -508,26 +508,34 @@ class Service:
         except Exception:
             logger.exception("PD control connection failed")
         finally:
-            await asyncio.gather(*tasks, return_exceptions=True)
-            # A connection close cannot prove that a remote native write stopped,
-            # but a request that never authorized a write cannot have one in flight.
-            for entry in tuple(self.requests.values()):
-                if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
-                    reservation = self.cache.group_cache_reservation(entry.binding.request)
-                    write_authorized = (
-                        (reservation is not None and reservation.write_authorized)
-                        or entry.pending is not None
-                        or entry.transfer_permit is not None
-                    )
-                    self.fail(entry, TransferError("peer control lost", uncertain=write_authorized))
-                    if not write_authorized and not entry.http.is_set():
-                        await self.abort(entry, stopped=True)
-            writer.close()
             try:
-                with suppress(OSError):
-                    await writer.wait_closed()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                # A connection close cannot prove that a remote native write stopped,
+                # but a request that never authorized a write cannot have one in flight.
+                to_abort = []
+                for entry in tuple(self.requests.values()):
+                    if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
+                        reservation = self.cache.group_cache_reservation(entry.binding.request)
+                        write_authorized = (
+                            (reservation is not None and reservation.write_authorized)
+                            or entry.pending is not None
+                            or entry.transfer_permit is not None
+                        )
+                        self.fail(entry, TransferError("peer control lost", uncertain=write_authorized))
+                        if not write_authorized and not entry.http.is_set():
+                            to_abort.append(entry)
+                for entry in to_abort:
+                    try:
+                        await self.abort(entry, stopped=True)
+                    except Exception:
+                        logger.exception("PD disconnect abort failed request=%s", entry.binding.request)
             finally:
-                self.connections.pop(writer)
+                writer.close()
+                try:
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                finally:
+                    self.connections.pop(writer, None)
 
     async def control(self, peer, geometry, operation, payload):
         binding = decode(payload["binding"], Binding)
@@ -595,6 +603,8 @@ class Service:
                 raise NodeUnavailable("PD node is unavailable")
             if entry.cancelled:
                 raise RequestCancelled("cancelled request cannot authorize new writes")
+            if entry.prefix is None or entry.reservation is None or not entry.normalized_digest:
+                raise ValueError("handoff is not prepared for transfer plan")
             if entry.validating or entry.pending is not None:
                 raise ValueError("invalid chunk sequence or final boundary")
             raw_plan = payload["plan"]
@@ -602,6 +612,8 @@ class Service:
             expected_chunk = entry.chunk
             expected_end = entry.end
             expected_reservation = entry.reservation
+            expected_prefix = entry.prefix
+            expected_p_hit = entry.p_hit
             peer_topology = peer.topology
 
             def _validate_and_digest():
@@ -609,7 +621,8 @@ class Service:
                           request=request, chunk=expected_chunk) as timing:
                     plan_obj = decode(raw_plan, Plan)
                     if (type(p_hit) is not int or not 0 <= p_hit <= plan_obj.end
-                            or p_hit % entry.prefix.alignment or (expected_chunk and p_hit != entry.p_hit)):
+                            or p_hit % expected_prefix.alignment
+                            or (expected_chunk and p_hit != expected_p_hit)):
                         raise ValueError("invalid source Prefix boundary")
                     with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
                         self.validate_plan(entry, plan_obj, geometry, p_hit, peer_topology)

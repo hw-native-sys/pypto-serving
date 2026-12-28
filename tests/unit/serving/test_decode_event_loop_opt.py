@@ -261,7 +261,16 @@ def test_freeze_startup_gc_respects_threshold_and_env(monkeypatch):
     monkeypatch.setenv("PYPTO_SERVING_GC_FREEZE", "1")
     assert core._freeze_startup_gc() is True
     assert called == ["collect", "freeze"]
-    assert set_calls == [(5_000, 10, 2_000)]
+    assert set_calls == [(50_000, 50, 50)]
+    # Repeated freeze is idempotent (no exponential Gen-2 blowup) and stop restores thresholds.
+    monkeypatch.setattr(gc, "get_threshold", lambda: (50_000, 50, 50))
+    unfrozen = []
+    monkeypatch.setattr(gc, "unfreeze", lambda: unfrozen.append(True))
+    assert core._freeze_startup_gc() is True
+    assert set_calls[-1] == (50_000, 50, 50)
+    core._unfreeze_startup_gc()
+    assert unfrozen == [True]
+    assert set_calls[-1] == (700, 10, 10)
 
 
 def test_decode_soft_skew_score_preserves_long_prefixes_and_sheds_short_turns():
@@ -297,3 +306,53 @@ def test_decode_soft_skew_score_preserves_long_prefixes_and_sheds_short_turns():
     assert direct(0, 12_288) == score(0, 12_288)
 
 
+def test_add_prefilled_request_pre_frees_only_when_finished():
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+
+    async def run():
+        seen = []
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._executor_fatal_error = None
+        core._request_contexts = {}
+        core._detok_registered_req_ids = set()
+        core._detok_pending_batches = 0
+        core.config = SimpleNamespace(resolve_min_tokens=lambda v: v)
+        core._detok_external_ready = lambda: SimpleNamespace(submit_batch=lambda _b: None)
+
+        def fake_admit(**kw):
+            rid = kw["request_id"]
+            req = SimpleNamespace(request_id=rid, eos_token_id=None, stop_strings=())
+            out = SimpleNamespace(
+                request_id=rid,
+                token_id=kw["first_token"],
+                finished=(rid == "r-fin"),
+            )
+            return req, out
+
+        core.scheduler = SimpleNamespace(admit_prefilled=fake_admit)
+
+        def fake_build(outputs, *, registered, pre_freed_ids):
+            seen.append((outputs[0].request_id, set(pre_freed_ids)))
+            return SimpleNamespace(items=()), {}
+
+        core._build_detok_batch = fake_build
+
+        async def empty_iter(_ctx):
+            if False:
+                yield None
+
+        core._iterate_request_output = empty_iter
+
+        for rid in ("r-cont", "r-fin"):
+            gen = core.add_prefilled_request(
+                reservation_id=rid,
+                request_id=rid,
+                prompt_token_ids=[1, 2],
+                first_token=10,
+                max_new_tokens=8,
+            )
+            async for _ in gen:
+                pass
+        assert seen == [("r-cont", set()), ("r-fin", {"r-fin"})]
+
+    asyncio.run(run())

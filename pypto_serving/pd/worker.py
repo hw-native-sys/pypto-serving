@@ -185,7 +185,7 @@ class WorkerRuntime:
             for index, owner in enumerate(self.owners):
                 owner.call("install", regions=regions)
         except Exception as exc:
-            if self.settings.provider != "hccs":
+            if self.settings.provider not in ("hccs", "fabric_v2", "mooncake"):
                 raise
             # No peer has been published. Retire every rank that accepted it.
             self.uncertain |= isinstance(exc, TransferError) and exc.uncertain
@@ -396,7 +396,11 @@ class WorkerRuntime:
     def close(self):
         with self.lock:
             self.accepting = False
-            if self.uncertain or self.jobs or self.gate.permits or any(o.retained for o in self.owners):
+            if (self.uncertain or self.jobs or self.gate.permits
+                    or any(
+                        o.retained or (isinstance(getattr(o, "exports", None), dict) and o.exports)
+                        for o in self.owners
+                    )):
                 raise RuntimeError("transfer must be safely drained before model shutdown")
         self.pool.shutdown(wait=True)
         if self.progress is not None:
@@ -499,8 +503,11 @@ class ProgressServer:
             frame = msgspec.msgpack.encode((sequence, result))
             with self._send_lock:
                 _send_frame(self.channel, frame, deadline)
-        except (EOFError, OSError, ValueError, TimeoutError):
-            pass
+        except Exception as exc:
+            if not self.stop.is_set() and not isinstance(exc, (EOFError, BrokenPipeError, ConnectionResetError)):
+                logger.exception("PD progress dispatch failed operation=%s sequence=%s", operation, sequence)
+            self.stop.set()
+            _shutdown(self.channel)
 
     def _run(self):
         try:
@@ -532,8 +539,7 @@ class Progress:
         self.channel, self.timeout, self.capacity = channel, timeout, capacity
         self.pending = {}
         self.task = None
-        self.lock = asyncio.Lock()
-        self.sequence = self.calls = 0
+        self.sequence = self.calls = self._active_calls = 0
         self.accepting = True
         self.closed = False
         self.error = None
@@ -590,15 +596,28 @@ class Progress:
             pending = tuple(self._inflight.values())
             self._inflight.clear()
         _shutdown(self.channel)
-        try:
-            self.channel.close()
-        except OSError:
-            pass
         for loop, future, _op in pending:
             try:
                 loop.call_soon_threadsafe(_set_future_exception, future, self.error)
             except RuntimeError:
                 pass
+
+    async def _finish_cancelled_reply(self, reply_future, operation):
+        while not reply_future.done():
+            try:
+                await asyncio.shield(reply_future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not reply_future.cancelled():
+            error = reply_future.exception()
+            if error is not None:
+                self._fail_channel(error)
+            elif operation == "submit" and not self.closed:
+                reply = msgspec.msgpack.decode(reply_future.result())
+                if "job" in reply:
+                    self._track(reply["job"])
 
     async def call(self, operation, payload):
         if self.closed or (not self.accepting and operation != "poll"):
@@ -609,6 +628,9 @@ class Progress:
         if counted and self.calls >= self.capacity:
             raise TransferError("transfer command capacity exceeded", uncertain=False)
         self.calls += counted
+        track_active = operation != "poll"
+        if track_active:
+            self._active_calls += 1
         self.sequence += 1
         sequence = self.sequence
         deadline = time.monotonic() + self.timeout
@@ -618,7 +640,10 @@ class Progress:
             packet = msgspec.msgpack.encode((sequence, operation, payload))
             if len(packet) > MAX_FRAME:
                 raise TransferError("transfer command exceeds frame limit", uncertain=False)
-            _remaining(deadline)  # Expiry before starting I/O is a known rejection.
+            try:
+                _remaining(deadline)  # Expiry before starting I/O is a known rejection.
+            except TimeoutError as exc:
+                raise TransferError("transfer command timed out before send", uncertain=False) from exc
             with self._state_lock:
                 if self.error is not None:
                     raise self.error
@@ -627,40 +652,61 @@ class Progress:
                 self._inflight[sequence] = (loop, reply_future, operation)
             self._ensure_reader()
             with span(logger, "pd.progress.roundtrip", log=False, operation=operation, command_id=sequence):
-                try:
-                    if len(packet) <= self._INLINE_SEND_BYTES:
-                        self._send_packet(packet, deadline)
-                    else:
-                        await asyncio.to_thread(self._send_packet, packet, deadline)
-                except Exception as exc:
-                    with self._state_lock:
-                        self._inflight.pop(sequence, None)
-                    self._fail_channel(exc)
-                    raise self.error from exc
+                sent_inline = False
+                if len(packet) <= self._INLINE_SEND_BYTES and self._send_lock.acquire(blocking=False):
+                    try:
+                        _send_frame(self.channel, packet, deadline)
+                        sent_inline = True
+                    except Exception as exc:
+                        with self._state_lock:
+                            self._inflight.pop(sequence, None)
+                        self._fail_channel(exc)
+                        raise self.error from exc
+                    finally:
+                        self._send_lock.release()
+                if not sent_inline:
+                    send_task = asyncio.create_task(
+                        asyncio.to_thread(self._send_packet, packet, deadline)
+                    )
+                    try:
+                        await asyncio.shield(send_task)
+                    except asyncio.CancelledError:
+                        while not send_task.done():
+                            try:
+                                await asyncio.shield(send_task)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not send_task.cancelled() and send_task.exception() is not None:
+                            with self._state_lock:
+                                self._inflight.pop(sequence, None)
+                            self._fail_channel(send_task.exception())
+                        else:
+                            await self._finish_cancelled_reply(reply_future, operation)
+                        raise
+                    except Exception as exc:
+                        with self._state_lock:
+                            self._inflight.pop(sequence, None)
+                        self._fail_channel(exc)
+                        raise self.error from exc
                 try:
                     return await asyncio.wait_for(asyncio.shield(reply_future), _remaining(deadline))
                 except asyncio.CancelledError:
                     # Keep waiting for our own in-flight reply until it finishes,
                     # including a late submit ack. Cancellation is not native completion.
-                    while not reply_future.done():
-                        try:
-                            await asyncio.shield(reply_future)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:
-                            break
-                    if not reply_future.cancelled():
-                        error = reply_future.exception()
-                        if error is not None:
-                            self._fail_channel(error)
-                        elif operation == "submit" and not self.closed:
-                            reply = msgspec.msgpack.decode(reply_future.result())
-                            if "job" in reply:
-                                self._track(reply["job"])
+                    await self._finish_cancelled_reply(reply_future, operation)
                     raise
                 except (asyncio.TimeoutError, TimeoutError) as exc:
-                    self._fail_channel(exc)
-                    raise TransferError("transfer command waited for channel", uncertain=False) from exc
+                    self._fail_channel(
+                        TransferError(
+                            str(exc) or "transfer progress request timed out",
+                            uncertain=True,
+                        ),
+                    )
+                    if reply_future.done() and not reply_future.cancelled():
+                        reply_future.exception()
+                    raise self.error from exc
                 except TransferError:
                     raise
                 except Exception as exc:
@@ -668,6 +714,8 @@ class Progress:
                     raise self.error from exc
         finally:
             self.calls -= counted
+            if track_active:
+                self._active_calls -= 1
 
     def _track(self, job):
         if self.closed or job in self.pending or len(self.pending) >= self.capacity:
@@ -719,11 +767,18 @@ class Progress:
                         future for (_, future, op) in self._inflight.values()
                         if op != "poll" and not future.done()
                     ]
-                if not pending_replies:
-                    break
-                await asyncio.gather(*pending_replies, return_exceptions=True)
-                # Let cancelled submit tasks run their post-reply _track() hook.
-                await asyncio.sleep(0)
+                if pending_replies:
+                    await asyncio.gather(
+                        *(asyncio.shield(f) for f in pending_replies),
+                        return_exceptions=True,
+                    )
+                    # Let cancelled submit tasks run their post-reply _track() hook.
+                    await asyncio.sleep(0)
+                    continue
+                if self._active_calls > 0:
+                    await asyncio.sleep(0.002)
+                    continue
+                break
             if self.task is not None:
                 await asyncio.shield(self.task)
         try:
