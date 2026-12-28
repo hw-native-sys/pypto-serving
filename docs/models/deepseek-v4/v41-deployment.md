@@ -31,7 +31,11 @@ Export the variables used in the command before submitting the job. Each role
 compiles only its own L3 phase (`l3_prefill_fwd` or `l3_decode_fwd`) through
 PyPTO's persistent JIT cache (`PYPTO_CACHE=1` / `PYPTO_CACHE_DIR`), or you can
 precompile on CPU via `python -m pypto_serving.model.deepseek_v41_a3.precompile`.
-Start the Router with the same PD configuration.
+For a two-host deployment, start the Router on the Decode host with the
+same PD configuration and direct clients to its listening port. This keeps
+the Decode-to-Router stream local. The final content delta may arrive
+before the release acknowledgement. Read through `[DONE]` to receive the
+finish reason and any requested usage, and to detect late errors.
 
 Native cache pages hold 128 stored rows: 256 source tokens for C2A (`ratio=2`)
 and 128 source tokens for C1A and SWA (`ratio=1`). Prefix reuse covers C2A and

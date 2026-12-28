@@ -1077,6 +1077,17 @@ class ReplicaEngineCore:
             async for output in outputs:
                 yield output
 
+    async def _wait_worker_release(self, ctx):
+        tiering = getattr(self, "_cache_tiering", None)
+        try:
+            await asyncio.wait_for(
+                tiering.wait_worker_release(ctx.worker_release_done) if tiering is not None
+                else ctx.worker_release_done.wait(),
+                timeout=self._step_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(f"worker request release timed out ({self._step_timeout:g}s)") from exc
+
     async def _iterate_request_output(self, ctx):
         request = ctx.request
         request_id = request.request_id
@@ -1091,16 +1102,19 @@ class ReplicaEngineCore:
                 output: TokenOutput = queued
                 if output.finished:
                     try:
-                        tiering = getattr(self, "_cache_tiering", None)
-                        await asyncio.wait_for(
-                            tiering.wait_worker_release(ctx.worker_release_done) if tiering is not None
-                            else ctx.worker_release_done.wait(),
-                            timeout=self._step_timeout,
-                        )
-                    except TimeoutError as exc:
-                        raise RuntimeError(
-                            f"worker request release timed out ({self._step_timeout:g}s)"
-                        ) from exc
+                        # PD can stream the final parsed delta while the worker drains.
+                        # Keep cumulative text for plain completions and clear only
+                        # deltas on the terminal frame so neither API repeats content.
+                        if (ctx.stream and not ctx.worker_release_done.is_set()
+                                and ctx.worker_release_ack is not None
+                                and output.finish_reason in ("FINISHED_LENGTH", "FINISHED_EOS", "FINISHED_STOP")
+                                and (output.text_delta or output.reasoning_delta or output.tool_call_deltas)):
+                            yield replace(output, finished=False, finish_reason="", token_ids=(), tool_calls=())
+                            output = replace(output, token_id=None, text_delta="", reasoning_delta="",
+                                             tool_call_deltas=())
+                    finally:
+                        # A disconnect at the early yield must still observe the FIFO receipt.
+                        await self._wait_worker_release(ctx)
                     finished_normally = True
                     self._request_contexts.pop(request_id, None)
                     self._completed_since_heap_trim = getattr(self, "_completed_since_heap_trim", 0) + 1

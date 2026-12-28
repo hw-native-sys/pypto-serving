@@ -2830,8 +2830,8 @@ def test_a3_can_defer_finished_release_guards():
     assert executor.can_defer_finished_release(["req_a"], batch_b) is False
 
 
-@pytest.mark.parametrize("pd_decode", [True, False])
-def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_decode):
+@pytest.mark.parametrize("pd_decode,joining", [(True, True), (True, False), (False, False)])
+def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_decode, joining):
     """Finished requests on A3 split decode release on the FIFO output lane without stalling step N+1."""
     from queue import Queue
     import threading
@@ -2989,6 +2989,19 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
     worker._last_tokens = {"req_a": [10], "req_b": [20]}
     worker._page_tables = {}
     worker._accepted_output_lengths = {"req_a": 1, "req_b": 1}
+    registrations = []
+    if joining:
+        from pypto_serving.pd.worker import Services
+
+        reg = worker._req_cache.pop("req_b")
+        reg.initialize_from_cache = True
+        reg.initial_output_tokens, reg.initial_output_token_ids = 1, (20,)
+        registrations.append(reg)
+        worker._last_tokens.pop("req_b")
+        worker._accepted_output_lengths.pop("req_b")
+        worker._batch_builder = Services.wrap_batch(
+            SimpleNamespace(lookup=worker._req_cache.__getitem__), worker._batch_builder)
+        st_b.stage_handoff_seed(20, 4, (8, 7, 6))
 
     tables = {"window": [0, 1], "c2a": [0], "c1a": [0, 1]}
     thread = threading.Thread(target=worker.busy_loop, daemon=True)
@@ -3002,7 +3015,7 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
                     decode_requests=[
                         DecodeRequest("req_a", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
                         DecodeRequest("req_b", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
-                    ],
+                    ][:1 if joining else 2],
                     finished_request_ids=[],
                     step_id=1,
                 )
@@ -3019,14 +3032,15 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
         batch.prefill_first_tokens = []
         assert not worker._can_overlap_decode_join(join, work)
 
-        # Step 2 finishes req_a while continuing req_b: MUST overlap with still-in-flight Step 1!
+        # The handoff must initialize req_b even when req_a is still being reclaimed.
         worker.input_queue.put(
             encode_command(
                 StepCommand(
-                    new_requests=[],
+                    new_requests=registrations,
                     prefill_requests=[],
                     decode_requests=[
-                        DecodeRequest("req_b", -1, 11, [], block_ids_by_group=tables, cache_partition=0),
+                        DecodeRequest("req_b", 20 if joining else -1, 5 if joining else 11, [],
+                                      block_ids_by_group=tables, cache_partition=0),
                     ],
                     finished_request_ids=["req_a"],
                     step_id=2,
@@ -3037,12 +3051,14 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
             "Step 2 stalled waiting for Step 1 reclaim instead of deferring req_a release"
         )
         assert dispatched_slots == [1, 0]
+        if joining:
+            assert worker._accepted_output_lengths["req_b"] == 1
         assert "req_a" in runner._requests  # Deferred until Step 1 completes on output lane.
 
         finish_step1.set()
         res1 = decode_result(worker.output_queue.get(timeout=5))
         assert isinstance(res1, StepResult) and res1.step_id == 1 and res1.error is None
-        assert res1.new_tokens == {"req_a": [101], "req_b": [201]}
+        assert res1.new_tokens == ({"req_a": [101]} if joining else {"req_a": [101], "req_b": [201]})
 
         rel = decode_result(worker.output_queue.get(timeout=5))
         assert isinstance(rel, ReleaseResult) and rel.step_id == 2
@@ -3060,6 +3076,8 @@ def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_
         res2 = decode_result(worker.output_queue.get(timeout=5))
         assert isinstance(res2, StepResult) and res2.step_id == 2 and res2.error is None
         assert res2.new_tokens == {"req_b": [202]}
+        if joining:
+            assert worker._accepted_output_lengths["req_b"] == 2
         if not pd_decode:
             assert runner._quarantined_slots == []
             assert state_resets == [(0, st_a.state_slot)]
