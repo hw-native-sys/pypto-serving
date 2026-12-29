@@ -8,7 +8,7 @@ milliseconds **per batch**. Each needed a different fix.
 
 This guide follows the W8A8 [DSpark](dspark.md) path from a single service to
 separate Prefill (P) and Decode (D) nodes. It covers Serving decisions and the
-interfaces to Lib that made them possible. See [V4.1 optimization](v41-optimization.md)
+interfaces to Lib that made them possible. See [V4.1 Flash on A3](v41-a3-optimization.md)
 for the separate V4.1 path. The [HBM-only section](#hbm-only-and-the-registration-barrier)
 identifies candidate changes from [#442](https://github.com/hw-native-sys/pypto-serving/pull/442).
 
@@ -502,12 +502,15 @@ include requests waiting for compute. Pages and state slots can bind earlier.
 4. **Service throughput.** Restart between settings. Warm communication with
    four concurrent requests using unrelated prefixes, verify all P groups,
    drain, run the original AgentX trace warmup, then measure 3,600 seconds
-   with detailed tracing off. The paired runs used the
-   `semianalysis_cc_traces_weka_062126` dataset (revision `23f152f6`),
+   with detailed tracing off. The historical paired runs used the
+   [WEKA traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/tree/23f152f6f0f9399a85901b89a6458def0ef16729)
+   (`semianalysis_cc_traces_weka_062126`),
    streaming chat, server token counts, `first_turn_prefix`, `ignore_eos`
    enabled, seed 20260707, a 1,048,576-token limit and thinking high. Memory
    utilization was 0.90 on P and 0.95 on D. C128 used a warmup cap of 96
-   and measured at 128. Match conversation turns as well as aggregate rates.
+   and measured at 128. The [V4.1 AgentX example](v41-a3-optimization.md#read-an-agentx-result)
+   shows a newer client invocation with its own model, sampling settings,
+   seed and warmup policy. Match conversation turns as well as aggregate rates.
 
 ### Read the trace without double counting
 

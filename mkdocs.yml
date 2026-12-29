@@ -112,6 +112,7 @@ nav:
           - V4 Flash Optimization on A3: models/deepseek-v4/v4-optimization.md
           - V4.1 Deployment: models/deepseek-v4/v41-deployment.md
           - V4.1 Optimization: models/deepseek-v4/v41-optimization.md
+          - V4.1 Flash Optimization on A3: models/deepseek-v4/v41-a3-optimization.md
           - MTP Deployment: models/deepseek-v4/mtp.md
           - DSpark Deployment: models/deepseek-v4/dspark.md
           - DSpark Tool Constraints: models/deepseek-v4/tool-constraints.md
