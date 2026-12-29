@@ -622,6 +622,23 @@ class V41PendingPrefill:
 
 
 @dataclass(frozen=True)
+class _PreparedPageCheck:
+    """Coverage of immutable page tables validated before dispatch, never ownership."""
+
+    requests: tuple
+    groups: tuple[KVCacheGroupSpec, ...]
+    ends: tuple[int, ...]
+
+    def covers(self, requests, groups, ends):
+        return (
+            requests is self.requests
+            and self.groups == tuple(groups)
+            and len(ends) == len(self.ends)
+            and all(type(end) is int and 0 < end <= limit for end, limit in zip(ends, self.ends))
+        )
+
+
+@dataclass(frozen=True)
 class V41PreparedDecode:
     """Prepared V4.1 DSpark decode plan owning one ping-pong Host buffer slot."""
 
@@ -636,6 +653,7 @@ class V41PreparedDecode:
     predecessor_upper_bounds: Mapping[str, int] = field(
         default_factory=lambda: MappingProxyType({}),
     )
+    _page_check: _PreparedPageCheck | None = field(default=None, repr=False, compare=False)
 
 
 class V41ModelRunner:
@@ -1862,14 +1880,18 @@ class V41ModelRunner:
             ends.append(min(ledger.max_seq_len, effective_start + 1 + count))
         if not changed:
             return prepared.requests, prepared.planned_drafts
-        validate_page_tables(
-            [pages for _, _, _, _, pages in rebased_requests],
-            [partition for _, partition, _, _, _ in rebased_requests],
-            ends,
-            self.bindings.cache_groups,
-            defer_ownership=True,
-            previous_pages=[ledger.owners[k].pages for k, _, _, _, _ in rebased_requests],
-        )
+        # A shorter rebase needs no new physical page checks. The ledger still
+        # verifies ownership at dispatch, including any intervening slot reuse.
+        check = prepared._page_check
+        if check is None or not check.covers(prepared.requests, self.bindings.cache_groups, ends):
+            validate_page_tables(
+                [pages for _, _, _, _, pages in rebased_requests],
+                [partition for _, partition, _, _, _ in rebased_requests],
+                ends,
+                self.bindings.cache_groups,
+                defer_ownership=True,
+                previous_pages=[ledger.owners[k].pages for k, _, _, _, _ in rebased_requests],
+            )
         return tuple(rebased_requests), MappingProxyType(rebased_drafts)
 
     def _prepare_dspark_decode_accepts_owner_states(self, prepare_fn) -> bool:
@@ -1977,10 +1999,11 @@ class V41ModelRunner:
                              if min_anchor + self.runtime.num_speculative_tokens < max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
                     ends.append(min(max_seq_len, start + 1 + count))
+            groups = tuple(self.bindings.cache_groups)
             validated_pages = validate_page_tables(
                 batch.block_ids_by_group, batch.cache_partitions,
                 ends,
-                self.bindings.cache_groups,
+                groups,
                 defer_ownership=True,
                 previous_pages=previous_pages,
             )
@@ -2002,6 +2025,7 @@ class V41ModelRunner:
             return V41PreparedDecode(
                 buffer_slot=buffer_slot,
                 request_ids=tuple(batch.request_ids),
+                _page_check=_PreparedPageCheck(requests, groups, tuple(ends)),
                 requests=requests,
                 planned_drafts=MappingProxyType(planned_drafts),
                 request_ranks=ranks,
