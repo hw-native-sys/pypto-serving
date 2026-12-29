@@ -418,14 +418,11 @@ their full retained rings, then derive verifiable per-role sidecars from the
 Router trace and the original peer traces:
 
 ```bash
-python tools/servingbench/servingbench_trace_align.py \
+python -m pypto_serving.observability.servingbench_trace \
   profile_out/servingbench/router-*/trace.json \
   profile_out/servingbench/prefill-*/trace.json \
   profile_out/servingbench/decode-*/trace.json
 ```
-
-The same helper is available as
-`python -m pypto_serving.observability.servingbench_trace`.
 
 Each sidecar is written next to its peer trace as
 `aligned-<router-run>.json`. Its metadata reports `selected_requests`,
@@ -515,50 +512,12 @@ worker queue. Poll before stopping the processes.
   `emit_mono_ns` and `wall_ns` together to align buffered events. Keep host
   clocks synchronized for cross-host views.
 
-#### Run the downstream tools
+#### Offline dashboards and collection tools
 
-All offline ServingBench assets live together under `tools/servingbench/`:
-the role scripts at its top level, example configuration in `config/` and the
-Grafana dashboards in `dashboards/`.
-
-Use a separate writable copy of `tools/servingbench/config` and a Linux
-ServingBench checkout containing `panel2-v4/v4.2/pd-diag-fetcher/pd_fetcher.py`.
-Set `SERVINGBENCH_ROOT` to the checkout root. Update `fetcher.json` with the
-three addresses (defaults P 17101, D 17102 and Router 17110). Keep the
-Router's configured input role `prefill` and `proxy_source.enabled=false`.
-The adapter forwards Router closure records to the upstream proxy parser.
-Keep `segments.json` next to the configuration.
-
-```bash
-cfg=$(mktemp -d)
-cp tools/servingbench/config/* "$cfg/"
-python tools/servingbench/pd_diag_fetcher.py --servingbench "$SERVINGBENCH_ROOT" --config "$cfg/fetcher.json"
-```
-
-Run these commands in another shell with the same `cfg` path. Configure
-`ingest.json` (Fetcher HTTP port 19300) and `clickhouse.env` first. Replace
-the demo password and provision a writer with insert, read and segment
-column creation rights. Keep credentials outside the repository. Use a
-dedicated database because init creates tables and updates retention.
-
-```bash
-python tools/servingbench/pd_ingest.py init --dir "$cfg"
-python tools/servingbench/pd_ingest.py check --dir "$cfg"
-python tools/servingbench/pd_ingest.py run --dir "$cfg"
-```
-
-Ingest resumes from the larger stored request/status sequence and exposes
-`/status` and `/metrics` on port 19400. Check `request_doc FINAL`, `status_doc`
-and `segment_def` in `pypto_pd`. In Grafana import the three supplied
-`tools/servingbench/dashboards/pypto-*.json` dashboards. Configure the ClickHouse plugin with datasource
-UID `pypto-clickhouse` and scrape both model servers' `/metrics` with Prometheus
-using datasource UID `pypto-prometheus`. Match the dashboard queries to
-your database name and scrape labels.
-
-For legacy text logs containing `[PD_DIAG] ` followed by version 2 JSON, run
-`python tools/servingbench/pd_metrics_report.py prefill.log -o report.html`. The report
-expects marked log records. Raw tab-separated pages need their JSON column
-prefixed with that marker. Missing measurements remain unavailable.
+Offline ServingBench dashboards and collection tools are distributed
+separately and are not part of this repository. The runtime
+`/pd_diag/v1/lines` route, `--servingbench-trace` export and trace alignment
+module above are the supported in-repository interfaces.
 
 ## Execution, extension and shutdown
 

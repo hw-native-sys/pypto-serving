@@ -9,9 +9,7 @@
 
 
 import asyncio
-from collections import Counter
 import json
-from pathlib import Path
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -26,11 +24,8 @@ from pypto_serving.observability.servingbench_trace import trace_session
 from pypto_serving.pd.integration import Server
 from pypto_serving.serving.engine.async_engine import TokenOutput
 from pypto_serving.serving.server.server import ServingServer
-from tools.servingbench import pd_diag_fetcher, pd_ingest
 from ..pd.test_coordination import Peers, config, request
 
-PROFILE = Path(__file__).resolve().parents[3] / "tools/servingbench/config"
-DASHBOARDS = PROFILE.parent / "dashboards"
 LINES = "/pd_diag/v1/lines"
 
 
@@ -145,48 +140,6 @@ def test_three_sources(monkeypatch, tmp_path, traced):
     assert {row["span"] for row in rows["router"]} == expected
     assert {row["span"] for row in rows["prefill"]} == {"router", "req_resolve", "tokenizer", "http_complete"}
     assert {row["span"] for row in rows["decode"]} == {"router", "req_resolve", "output_interval", "http_complete"}
-    check_downstream(rows)
-
-
-def check_downstream(rows):
-    """Use the actual adapter and ingest with a collector double and captured SQL writes."""
-    proxy = []
-    lines = []
-
-    def feed(source, side, role, seq, line, now):
-        assert role == "proxy"
-        proxy.append(json.loads(line.split("[PD_DIAG] ")[1]))
-
-    def add(rid, source, seq, kind, row, now, **kwargs):
-        lines.append(row)
-
-    rid = rows["router"][0]["request_id"]
-    collector = SimpleNamespace(feed=feed, emit_doc=Mock(), _add=add, c=Counter(), sides_of={},
-                                rules=SimpleNamespace(config_id="test"),
-                                reqs={rid: SimpleNamespace(data={"line": lines, "proxy": proxy})})
-    pd_diag_fetcher.adapt(collector)
-    for side, events in rows.items():
-        for seq, row in enumerate(events, 1):
-            collector.feed(side, "prefill" if side == "router" else side, "pypto", seq, json.dumps(row), 1)
-    doc = dict(request_id=rid, schema="vllm_pd.request.v2", seq=1, latency_ms={}, tokens={}, result={},
-               ttft={"p": {}, "d": {}}, tpot={"d": {}})
-    collector.emit_doc(doc, 1, True)
-    assert doc["latency_ms"]["ttft"] == proxy[0]["ttft_ms"] <= doc["latency_ms"]["e2e"]
-    assert doc["tokens"] == {"prompt": 2, "output": 1}
-    assert doc["result"]["finish_reason"] == "stop"
-    assert len(doc["pypto_spans"]) == len(lines)
-    ingest = pd_ingest.Ingest(PROFILE)
-    ingest.ch = Mock()
-    ingest.ch.scalar.return_value = "0"
-    ingest.get = Mock(return_value=(200, {}, json.dumps(doc).encode() + b'\n{"schema":"pd_diag.status.v1","seq":2}'))
-    ingest.round()
-    writes = ingest.ch.query.call_args_list
-    assert len(writes) == 2
-    assert "pypto_pd.request_doc" in writes[0].args[0] and json.loads(writes[0].kwargs["data"]) == doc
-    assert "pypto_pd.status_doc" in writes[1].args[0]
-    assert "pypto_pd.request_doc" in "\n".join(pd_ingest.schema_statements(30, "pypto_pd"))
-    boards = [json.loads(p.read_text(encoding="utf-8")) for p in DASHBOARDS.glob("pypto-*.json")]
-    assert len(boards) == 3 and all(board["panels"] for board in boards)
 
 
 @pytest.mark.parametrize("enabled", [True, False])

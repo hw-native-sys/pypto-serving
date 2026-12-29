@@ -10,12 +10,8 @@
 """Regression checks for diagnostic context and interval evidence."""
 
 import importlib.util
-import json
 import os
 from pathlib import Path
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -154,65 +150,6 @@ class TestDiagnosticContext(unittest.TestCase):
         events = [call.args[0] for call in emit.call_args_list]
         self.assertEqual([row["step_id"] for row in events if row["span"] == "forward"], [1, 2, 3])
         self.assertEqual([row["decode_step"] for row in events if row["span"] == "sampling"], [1, 2, 3])
-
-    def test_prefill_intervals_render_step_and_transfer_rows(self):
-        workspace = Path(__file__).resolve().parents[3]
-        request = "req-<test>"
-        with TemporaryDirectory() as directory:
-            log = Path(directory) / "prefill.log"
-            report = Path(directory) / "report.html"
-
-            def span(name, start, end, **fields):
-                record = {
-                    "version": 2, "event": "span", "role": "prefill", "host": "test", "pid": 1,
-                    "run_id": "test-run", "span": name, "start_ns": start * 1_000_000,
-                    "end_ns": end * 1_000_000, **fields,
-                }
-                return "[PD_DIAG] " + json.dumps(record) + "\n"
-
-            step = {"engine_index": 0, "step_id": 1, "request_ids": [request]}
-            chunk = {"request_id": request, "chunk": 0, "step_id": 1}
-            log.write_text("".join((
-                span("req_resolve", 0, 2, request_id=request),
-                span("tokenizer", 2, 4, request_id=request),
-                span("add_request", 4, 10, request_id=request),
-                span("schedule.queue_time", 10, 11, request_id=request, **step),
-                span("kv.ddr_restore", 10, 11, request_id=request),
-                span("schedule", 11, 14, **step),
-                span("schedule.dispatch", 14, 15, **step),
-                span("schedule.hash", 11, 12, **step),
-                span("schedule.lookup", 12, 13, **step),
-                span("worker.forward", 15, 20, pid=2, step_id=1, request_ids=[request]),
-                span("sampling", 18, 19, request_id=request, pid=2, step_id=1),
-                span("wait_for_save", 20, 29, **chunk),
-                span("wait_for_save.prepare", 20, 22, **chunk),
-                span("wait_for_save.put", 22, 29, **chunk),
-                span("wait_for_save.put.submit", 22, 23, **chunk),
-                span("wait_for_save.put.wait_for_transfer", 23, 28, **chunk),
-                span("wait_for_save.put.finalize", 28, 29, **chunk),
-                span("wait_for_save.put.finalize", 29, 31, **chunk),
-                span("prefill.ready", 0, 31, request_id=request),
-            )), encoding="utf-8")
-            subprocess.run([sys.executable, str(workspace / "tools/servingbench/pd_metrics_report.py"),
-                            str(log), "-o", str(report)], check=True, capture_output=True)
-            text = report.read_text(encoding="utf-8")
-            self.assertIn("req-&lt;test&gt;", text)
-            self.assertIn("Original step ID 1", text)
-            self.assertEqual(text.count('<tr data-request="1">'), 2)
-            self.assertIn('<td class="step">0</td>', text)
-            self.assertIn('<td class="step">1</td>', text)
-            request_row, worker_row = text.split('<tr data-request="1">')[1:]
-            self.assertNotIn('data-stage="schedule"', text)
-            self.assertIn('data-stage="lookup">1.000</td>', request_row)
-            self.assertIn('data-stage="put_wait">5.000</td>', worker_row)
-            self.assertIn('data-stage="put_finalize">3.000</td>', worker_row)
-            self.assertIn('data-stage="sampling">Host 1.000</td>', worker_row)
-            for key, value in (
-                ("req_resolve", "2.000"), ("add_request", "6.000"), ("queue_time", "1.000"),
-                ("hash", "1.000"), ("detokenizer", "-"),
-            ):
-                self.assertIn(f'data-stage="{key}">{value}</td>', text)
-            self.assertNotIn('data-stage="other"', text)
 
 
 if __name__ == "__main__":
