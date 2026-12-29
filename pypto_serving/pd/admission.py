@@ -15,8 +15,7 @@ class DFirst:
     def requirements(self, prompt_tokens, max_new_tokens, prefix):
         return dict(token_capacity=prompt_tokens + max_new_tokens,
                     prompt_token_count=prompt_tokens,
-                    prefix_block_hashes={name: [bytes.fromhex(value) for value in hashes]
-                                         for name, hashes in prefix.hashes.items()},
+                    prefix_block_hashes=prefix.hashes,
                     shareable_group_names=tuple(prefix.hashes))
 
     def accepts(self, active, limit):

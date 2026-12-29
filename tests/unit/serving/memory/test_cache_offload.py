@@ -395,6 +395,32 @@ def a3_history(tp, role=None):
     return cache, runtime, tokens
 
 
+@pytest.mark.parametrize("cancelled", ["full", "half"])
+def test_partial_join_only_keeps_the_requested_pages(cancelled):
+    cache, _, tokens = a3_history(1, "decode")
+    tier = cache.tiering
+    hashes = cache.compute_group_block_hashes(tokens)
+    tier.backend.hold = True
+    for rid, boundary in (("full", 512), ("half", 256)):
+        assert tier.prepare(rid, hashes, len(tokens), maximum=boundary, partition=0) == (False, None)
+    assert len(tier.loads) == len(tier.backend.waiting) == 6
+    half = set(tier.pending["half"].loads)
+    assert len(half) == 3
+    tier.cancel(cancelled)
+    survivor = "half" if cancelled == "full" else "full"
+    for key, load in tier.loads.items():
+        assert load.waiters == ({survivor} if survivor == "full" or key in half else set())
+        assert load.page.readers == 1 and load.block.ref_cnt
+    for future in reversed(tier.backend.waiting):
+        future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+    tier.progress()
+    assert not tier.pending[survivor].remaining
+    tier.cancel(survivor)
+    assert not tier.loads and not tier.pending
+    assert all(not page.readers for page in tier.tier.pages.values())
+    assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
+
+
 def test_decode_equal_load_prefers_resident_then_shared_over_fresh_restore():
     from pypto_serving.pd.load_balancing import decode_prefix_score
     from tests.unit.pd.test_service import warm as warm_history

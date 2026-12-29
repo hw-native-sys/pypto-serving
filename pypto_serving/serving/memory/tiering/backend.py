@@ -103,7 +103,7 @@ def endpoints(context, ranks):
     return tuple(result)
 
 
-@dataclass
+@dataclass(slots=True)
 class Storage:
     group: str
     size: int  # Payload bytes per rank, excluding extent padding.
@@ -119,9 +119,9 @@ class RestoreWindow:
     size: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Job:
-    future: Future
+    future: Future | None
     ranks: tuple
     operation: str
     handle: int
@@ -130,6 +130,15 @@ class Job:
     enqueued: int
     request: str | None
     work: bool = False
+    proof: dict | BaseException | None = None
+
+    def result(self):
+        """Queue consumers read this only after pop_completed has published the batch."""
+        if isinstance(self.proof, BaseException):
+            raise self.proof
+        if self.proof is None:
+            raise RuntimeError("cache LOAD has no completion proof")
+        return self.proof
 
 
 class SimplerBackend:
@@ -247,7 +256,7 @@ class SimplerBackend:
             self.records[handle] = Storage(source[0], size, extents)
             return True
 
-    def _submit(self, operation, copies, *, request=None):
+    def _submit(self, operation, copies, *, request=None, queued=False):
         with self.lock:
             if self.closing:
                 raise RuntimeError("cache backend is closing")
@@ -259,7 +268,7 @@ class SimplerBackend:
                         or (operation == "load" and not storage.complete)
                         or (operation == "store" and (storage.complete or storage.active))):
                     raise ValueError("cache storage layout or generation mismatch")
-                jobs.append(Job(Future(), ranks, operation, handle, source[2], storage, 0, request))
+                jobs.append(Job(None if queued else Future(), ranks, operation, handle, source[2], storage, 0, request))
             return self._enqueue(jobs)
 
     def _enqueue(self, jobs):
@@ -273,13 +282,18 @@ class SimplerBackend:
                     self.pending_bytes[job.ranks[0] // self.tp, job.operation] += job.storage.size
             self.queue.put_nowait(jobs)
             self.wake.set()
-        return tuple(job.future for job in jobs)
+        return tuple(job if job.future is None else job.future for job in jobs)
 
     def store(self, handle, source):
         return self._submit("store", ((handle, source),))[0]
 
     def load(self, copies, *, request=None):
         return self._submit("load", copies, request=request)
+
+    def load_queued(self, copies, *, request):
+        # Shared LOADs outlive individual waiters. The batch completion queue
+        # already synchronizes publication, so no per-page condition is needed.
+        return self._submit("load", copies, request=request, queued=True)
 
     def host_extent(self, handle):
         """Return the single DDR extent of a confirmed page held by the caller."""
@@ -334,8 +348,11 @@ class SimplerBackend:
                 with self.lock:
                     job.storage.active -= 1
                     job.storage.complete = True
-                job.future.set_result(dict(bytes=len(ranks) * job.storage.size,
-                                           stopped=True, native_completed=True))
+                proof = dict(bytes=len(ranks) * job.storage.size, stopped=True, native_completed=True)
+                if job.future is None:
+                    job.proof = proof
+                else:
+                    job.future.set_result(proof)
             logger.debug("kv_offload_batch direction=%s pages=%d owners=%d bytes=%d rpc_ms=%.3f",
                          jobs[0].operation, len(jobs), len(replies),
                          len(ranks) * sum(job.storage.size for job in jobs),
@@ -345,7 +362,9 @@ class SimplerBackend:
             self.work_unknown |= any(job.work for job in jobs)
             for job in jobs:
                 job.storage.uncertain = True
-                if not job.future.done():
+                if job.future is None:
+                    job.proof = error
+                elif not job.future.done():
                     job.future.set_exception(error)
             if self.trace is not None:
                 self.trace.emit("batch_failed", batch_id=batch_id, direction=jobs[0].operation,
@@ -438,7 +457,7 @@ class SimplerBackend:
                                      or descriptors + count > BATCH_SPANS):
                             queue.appendleft(job)
                             break
-                        if not job.future.set_running_or_notify_cancel():
+                        if job.future is not None and not job.future.set_running_or_notify_cancel():
                             with self.lock:
                                 job.storage.active -= 1
                                 if self.fanout > 1:

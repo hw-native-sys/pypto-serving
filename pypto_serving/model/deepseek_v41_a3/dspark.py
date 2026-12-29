@@ -17,7 +17,7 @@ import torch
 
 from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 
-from .device_views import resident_graph_argument, slice_device_tensor
+from .device_views import bind_program_args, slice_device_tensor, stack_shards
 from .weights import (
     AttentionFormat,
     Checkpoint,
@@ -453,16 +453,16 @@ def build_l3_context_tp(dspark_context_mod, tp_size: int):
 
     @pl.jit.host
     def l3_context_tp(
-        taps: pl.Tensor[[16, rows, tap_width], pl.BF16],
-        main_proj: pl.Tensor[[16, 1, tap_width, d], pl.BF16, pl.NZ],
-        main_norm: pl.Tensor[[16, d], pl.BF16],
-        wkv: pl.Tensor[[16, layers, d, k], pl.BF16, pl.NZ],
-        kv_norm_weight: pl.Tensor[[16, layers * k], pl.BF16],
+        taps: pl.Array[16, pl.Tensor[[rows, tap_width], pl.BF16]],
+        main_proj: pl.Array[16, pl.Tensor[[tap_width, d], pl.BF16, pl.NZ]],
+        main_norm: pl.Array[16, pl.Tensor[[d], pl.BF16]],
+        wkv: pl.Array[16, pl.Tensor[[layers, d, k], pl.BF16, pl.NZ]],
+        kv_norm_weight: pl.Array[16, pl.Tensor[[layers * k], pl.BF16]],
         rope_cos: pl.Tensor[[16, rows, rope], pl.FP32],
         rope_sin: pl.Tensor[[16, rows, rope], pl.FP32],
         slots: pl.Tensor[[16, rows], pl.INT64],
         count: pl.Tensor[[16, 1], pl.INT32],
-        cache: pl.InOut[pl.Tensor[[16, layers, cache_rows, k], pl.BF16]],
+        cache: pl.InOut[pl.Array[16, pl.Tensor[[layers, cache_rows, k], pl.BF16]]],
         active_mask: pl.Scalar[pl.INT32] = 1,
     ):
         for rank in pl.range(16):
@@ -472,7 +472,7 @@ def build_l3_context_tp(dspark_context_mod, tp_size: int):
             if bits % 2 != 0:
                 context_stage(
                     taps[rank],
-                    main_proj[rank, 0],
+                    main_proj[rank],
                     main_norm[rank],
                     wkv[rank],
                     kv_norm_weight[rank],
@@ -483,7 +483,6 @@ def build_l3_context_tp(dspark_context_mod, tp_size: int):
                     cache[rank],
                     device=rank,
                 )
-        return cache
 
     return l3_context_tp
 
@@ -501,11 +500,11 @@ def build_l3_markov_ep16(dspark_markov_mod):
 
     @pl.jit.host
     def l3_markov_ep16(
-        hidden: pl.Tensor[[16, cap, d], pl.BF16],
-        base_logits: pl.Tensor[[16, cap, v], pl.FP32],
-        embedding: pl.Tensor[[16, v, r], pl.BF16],
-        head: pl.Tensor[[16, 1, r, v], pl.BF16, pl.NZ],
-        confidence_weight: pl.Tensor[[16, 1, d + r], pl.FP32],
+        hidden: pl.Array[16, pl.Tensor[[cap, d], pl.BF16]],
+        base_logits: pl.Array[16, pl.Tensor[[cap, v], pl.FP32]],
+        embedding: pl.Array[16, pl.Tensor[[v, r], pl.BF16]],
+        head: pl.Array[16, pl.Tensor[[r, v], pl.BF16, pl.NZ]],
+        confidence_weight: pl.Array[16, pl.Tensor[[1, d + r], pl.FP32]],
         anchor: pl.Tensor[[16, 8], pl.INT32],
         draft_ids: pl.Out[pl.Tensor[[16, steps, 8], pl.INT32]],
         confidence: pl.Out[pl.Tensor[[16, steps, 8], pl.FP32]],
@@ -520,7 +519,7 @@ def build_l3_markov_ep16(dspark_markov_mod):
                     hidden[rank],
                     base_logits[rank],
                     embedding[rank],
-                    head[rank, 0],
+                    head[rank],
                     confidence_weight[rank],
                     anchor[rank],
                     draft_ids[rank],
@@ -724,24 +723,6 @@ def accept_verified_tokens(
     return VerifiedAcceptance(matched_drafts=len(drafts), emitted_ids=emitted, committed_rows=len(emitted))
 
 
-def _param_meta(program) -> dict[str, Any]:
-    get_metadata = getattr(program, "_get_metadata", None)
-    if callable(get_metadata):
-        param_infos, _, _ = get_metadata()
-        return {p.name.partition("__ssa_v")[0]: p for p in param_infos}
-    return {p.name.partition("__ssa_v")[0]: p for p in program.parameters}
-
-
-def _bind_program_args(callable_spec, bindings: dict[str, object]) -> tuple[object, ...]:
-    param_names = callable_spec.param_names
-    if not param_names:
-        raise RuntimeError(f"Compiled callable {callable_spec.name!r} has no param_names metadata")
-    missing = [name for name in param_names if name not in bindings]
-    if missing:
-        raise KeyError(f"Missing arguments for {callable_spec.name}: {missing}")
-    return tuple(bindings[name] for name in param_names)
-
-
 class A3DSparkEngine:
     """Own DSpark K=5 host buffers, resident weights, and device dispatches on an A3 runner."""
 
@@ -785,9 +766,6 @@ class A3DSparkEngine:
         self._context_resident: dict[str, object] = {}
         self._drafter_resident: dict[str, object] = {}
         self._markov_resident: dict[str, object] = {}
-        self._context_shards: dict[str, list] = {}
-        self._drafter_shards: dict[str, list] = {}
-        self._markov_shards: dict[str, list] = {}
         self._drafter_device_outputs: dict[str, object] = {}
 
     def inherited_host_tensors(self) -> list[torch.Tensor]:
@@ -859,7 +837,6 @@ class A3DSparkEngine:
 
         # Upload context weights (replicated across all 16 ranks in parallel).
         ctx_tensors = self.weights.build_context_tensors()
-        ctx_meta = _param_meta(self.programs["dspark_context"].compiled)
         with ThreadPoolExecutor(
             max_workers=min(self.ep_size, 16), thread_name_prefix="a3-dspark-bcast"
         ) as bcast_pool:
@@ -873,22 +850,19 @@ class A3DSparkEngine:
                 ]
                 for fut in futs:
                     fut.result()
-                self._context_shards[name] = shards
-                self._context_resident[name] = resident_graph_argument(shards, worker_ids, ctx_meta[name])
+                self._context_resident[name] = stack_shards(shards)
 
             if not self.include_drafter:
                 return
 
             # Upload drafter weights: read & NZ-pack shared TP-lane weights once per lane,
             # then upload EP-sharded routed experts in parallel across ranks.
-            drafter_meta = _param_meta(self.programs["dspark_drafter"].compiled)
             per_rank_shards: list[dict[str, Any]] = [{} for _ in range(self.ep_size)]
             for name, (shape, dtype) in self.weights.drafter_layouts.items():
                 shards = [worker.alloc_tensor(shape, dtype, worker_id=rank) for rank in range(self.ep_size)]
                 for rank, shard in enumerate(shards):
                     per_rank_shards[rank][name] = shard
-                self._drafter_shards[name] = shards
-                self._drafter_resident[name] = resident_graph_argument(shards, worker_ids, drafter_meta[name])
+                self._drafter_resident[name] = stack_shards(shards)
 
             for lane in range(self.tp_size):
                 lane_ranks = [r for r in range(self.ep_size) if r % self.tp_size == lane]
@@ -947,7 +921,6 @@ class A3DSparkEngine:
 
             # Upload Markov weights (replicated across ranks in parallel).
             markov_tensors = self.weights.build_markov_tensors()
-            markov_meta = _param_meta(self.programs["dspark_markov"].compiled)
             for name, host_tensor in markov_tensors.items():
                 shards = [worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, worker_id=rank) for rank in range(self.ep_size)]
                 futs = [
@@ -958,8 +931,15 @@ class A3DSparkEngine:
                 ]
                 for fut in futs:
                     fut.result()
-                self._markov_shards[name] = shards
-                self._markov_resident[name] = resident_graph_argument(shards, worker_ids, markov_meta[name])
+                self._markov_resident[name] = stack_shards(shards)
+
+    def fused_weights(self) -> dict[str, object]:
+        """Reuse the same rank arrays in standalone and fused DSpark graphs."""
+        return {
+            **{f"draft_{name}": value for name, value in self._drafter_resident.items()},
+            **{f"markov_{name}": value for name, value in self._markov_resident.items()},
+            **{f"ctx_{name}": value for name, value in self._context_resident.items()},
+        }
 
     def publish_context(
         self,
@@ -1067,7 +1047,7 @@ class A3DSparkEngine:
             "active_mask": int(active_mask),
         }
         spec = self.programs["dspark_context"]
-        args = _bind_program_args(spec, bindings)
+        args = bind_program_args(spec, bindings)
         self.worker.submit(spec.compiled, *args, config=self.run_config).result()
 
     def propose_wave(
@@ -1162,7 +1142,7 @@ class A3DSparkEngine:
             "execute_layers": 1,
         }
         drafter_spec = self.programs["dspark_drafter"]
-        drafter_args = _bind_program_args(drafter_spec, drafter_bindings)
+        drafter_args = bind_program_args(drafter_spec, drafter_bindings)
         self.worker.submit(drafter_spec.compiled, *drafter_args, config=self.run_config).result()
 
         # Run Markov chaining across all active DP owner ranks in one parallel EP16 dispatch.
@@ -1179,7 +1159,7 @@ class A3DSparkEngine:
             "base_logits": self._drafter_device_outputs["logits"],
             "active_mask": int(active_mask),
         }
-        markov_args = _bind_program_args(markov_spec, markov_bindings)
+        markov_args = bind_program_args(markov_spec, markov_bindings)
         self.worker.submit(markov_spec.compiled, *markov_args, config=self.run_config).result()
 
         drafts_by_rid: dict[str, list[int]] = {}

@@ -71,15 +71,32 @@ def test_hash_block_tokens_matches_struct_reference():
     assert hash_block_tokens(parent, ()) == hashlib.sha256(parent + struct.pack(">I", 0)).digest()
 
 
+def test_packed_group_hashes_keep_boundary_token_and_byte_order():
+    from pypto_serving.serving.memory.kv_cache import NONE_HASH, _packed_tokens
+
+    tokens = (0, -1, 2**40, 7, 8, 9, 10, 11)
+    for width in (2, 4):
+        for eagle in (False, True):
+            expected = []
+            parent = NONE_HASH
+            for i in range((len(tokens) - eagle) // width):
+                block = tokens[i * width:(i + 1) * width + eagle]
+                parent = hashlib.sha256(parent + struct.pack(f">I{len(block)}q", len(block), *block)).digest()
+                expected.append((i, parent))
+            for packed in (None, _packed_tokens(tokens)):
+                assert list(KvCacheManager._iter_token_block_hashes(
+                    tokens, width, packed=packed, eagle=eagle)) == expected
+
+
 def test_compute_group_block_hashes_deduplicates_identical_group_specs(monkeypatch):
     mgr = _make_grouped_manager()
     calls = 0
     orig = mgr._iter_token_block_hashes
 
-    def counting(token_ids, block_size):
+    def counting(token_ids, block_size, **kwargs):
         nonlocal calls
         calls += 1
-        return orig(token_ids, block_size)
+        return orig(token_ids, block_size, **kwargs)
 
     monkeypatch.setattr(mgr, "_iter_token_block_hashes", counting)
     hashes = mgr.compute_group_block_hashes(list(range(512)))

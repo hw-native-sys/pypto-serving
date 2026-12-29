@@ -22,6 +22,7 @@ class DeviceContext:
         initialized = self.acl.aclInit(None)
         if initialized not in (0, 100002):  # ACL_ERROR_REPEAT_INITIALIZE
             self.check(initialized)
+        self._owns_acl = initialized == 0
         self.check(self.acl.aclrtSetDevice(device_id))
         self.context = ctypes.c_void_p()
         self.check(self.acl.aclrtCreateContext(ctypes.byref(self.context), device_id))
@@ -37,6 +38,12 @@ class DeviceContext:
 
     def close(self):
         self.check(self.acl.aclrtDestroyContext(self.context))
+
+    def finalize(self):
+        """Release only the ACL runtime initialized by this process."""
+        if self._owns_acl:
+            self.check(self.acl.aclFinalize())
+            self._owns_acl = False
 
 
 def check_buffer_exports():

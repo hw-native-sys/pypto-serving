@@ -18,7 +18,7 @@ import threading
 from pypto_serving.pd.adapter import A3Adapter
 from pypto_serving.pd.load_balancing import decode_prefix_score
 from pypto_serving.pd.planner import rank_mapping
-from pypto_serving.pd.protocol import Component, Contract, Prefix, Topology, digest
+from pypto_serving.pd.protocol import Component, Contract, Topology, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import BLOCK_SIZE, C2A_BLOCK_TOKENS, HISTORY_FIELDS, REPLAY_TOKENS
@@ -83,7 +83,7 @@ class DeepSeekV41A3(A3Adapter):
             return {}, {}
         scheduling = {}
         if (
-            options.get("dp_size") == 4 and engine_config.max_num_running_reqs == 32
+            options.get("dp_size") == 4 and engine_config.max_num_running_reqs in (32, 64)
             and runtime.max_num_batched_tokens_per_partition == A3_MAX_PREFILL_TOKENS
             and runtime.max_prefill_tokens_per_request == A3_MAX_PREFILL_TOKENS
         ):
@@ -102,18 +102,19 @@ class DeepSeekV41A3(A3Adapter):
 
     @staticmethod
     def decode_score(cache, requests, config):
-        if (
-            (
-                (cache.group_partition_count == 16 and config.max_num_running_reqs == 64)
-                or (cache.group_partition_count == 8 and config.max_num_running_reqs in (64, 96, 128))
-            )
-            and cache.enable_prefix_cache and not cache.enable_dplb
-            and config.runtime_config.num_speculative_tokens == DSPARK_SPEC_TOKENS
+        runtime = config.runtime_config
+        if not cache.enable_prefix_cache or cache.enable_dplb or runtime.num_speculative_tokens != DSPARK_SPEC_TOKENS:
+            return None
+        width = runtime.max_decode_requests_per_partition
+        if cache.group_partition_count == 16 and (
+            width is not None or config.max_num_running_reqs in (64, 512)
         ):
-            # Cap TP2/DP8 prefix affinity at fused_dspark_max_reqs(80)=12 per partition
-            # so hot prefixes spill before pushing the whole node into synchronous fallback.
-            soft_cap = fused_dspark_max_reqs(80) if cache.group_partition_count == 8 else None
-            return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS, soft_cap=soft_cap)
+            return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS)
+        if cache.group_partition_count == 8:
+            if width is None and config.max_num_running_reqs in (64, 96, 128):
+                width = fused_dspark_max_reqs(80, tp_size=2)
+            if width:
+                return decode_prefix_score(cache, requests, A3_MAX_PREFILL_TOKENS, soft_cap=width)
         return None
 
     def contract(self, model, geometry):
@@ -178,16 +179,6 @@ class DeepSeekV41A3(A3Adapter):
     def state_ranges(groups, end):
         # State is a private slot outside the scheduler page groups.
         return {}
-
-    @staticmethod
-    def prefix_spec(tokens, cache):
-        hashes = (
-            cache.compute_group_block_hashes(list(tokens), group_names=("c2a", "c1a"))
-            if cache.enable_prefix_cache
-            else {}
-        )
-        alignment = getattr(cache, "group_prefix_cache_alignment", 256)
-        return Prefix(len(tokens), alignment, {k: tuple(h.hex() for h in v) for k, v in hashes.items()})
 
     @staticmethod
     def validate(config):
