@@ -24,7 +24,8 @@ from pypto_serving.tools.observe import record, span
 from .protocol import Completion, MAX_FRAME, Plan, Topology, decode, digest
 from .maintenance import TransferGate
 from .planner import inspect_copies
-from .transfer import Region, TransferError, TransferWorker
+from .transfer import Region, SubmitRejected, TransferError, TransferWorker
+from .link import PROBE, probe_regions, supports_link_probe
 
 logger = logging.getLogger(__name__)
 
@@ -143,8 +144,7 @@ class WorkerRuntime:
             regions = tuple(owner.register(self.model.worker(), tensor.shards[rank], name)
                             for rank, owner in enumerate(self.owners)
                             for name, tensor in tensors.items())
-            if self.settings.provider == "hccs":
-                from .hccs import probe_regions
+            if supports_link_probe(self.settings.provider):
                 regions += probe_regions(self.model.worker(), self.owners, self.settings)
             if self.settings.provider == "fabric_v2":
                 for owner in self.owners:
@@ -196,8 +196,7 @@ class WorkerRuntime:
         if len(self.peers) >= self.settings.peer_capacity:
             raise ValueError("peer registry capacity exhausted")
         names = set(self.model.regions())
-        if self.settings.provider == "hccs":
-            from .hccs import PROBE
+        if supports_link_probe(self.settings.provider):
             names.add(PROBE)
         if ({(r.rank, r.name) for r in regions} != {(i, n) for i in range(topology.ranks) for n in names}
                 or len(regions) != len(names) * topology.ranks):
@@ -285,8 +284,10 @@ class WorkerRuntime:
             if self.peer_fingerprints.get(peer) != expected_fp:
                 raise ValueError("destination registry not installed")
             self.gate.require("out:" + job)
-            if len(self.jobs) >= self.settings.capacity or job in self.jobs:
-                raise ValueError("transfer capacity exceeded or duplicate submission")
+            if job in self.jobs:
+                raise TransferError("duplicate submission for an active Plan", uncertain=True)
+            if len(self.jobs) >= self.settings.capacity:
+                raise SubmitRejected("transfer capacity exceeded before rank submission")
             # Every rank was validated before the first native task is enqueued.
             try:
                 futures = tuple(self.pool.submit(self.owners[rank].call, "write", peer=peer,
@@ -344,7 +345,7 @@ class WorkerRuntime:
             try:
                 result = self.install(value)
             except (TransferError, ValueError, KeyError) as exc:
-                if self.settings.provider != "hccs":
+                if not supports_link_probe(self.settings.provider):
                     raise
                 # The generic command channel otherwise flattens these errors
                 # to RuntimeError, indistinguishable from a lost worker reply.
@@ -411,7 +412,7 @@ class WorkerRuntime:
                 with self.lock:
                     self.uncertain = True
                     self.gate.leave(exc)
-            result = dict(error=str(exc), uncertain=uncertain)
+            result = dict(error=str(exc), uncertain=uncertain, rejected=isinstance(exc, SubmitRejected))
         return msgspec.msgpack.encode(result)
 
     def close(self):
@@ -668,7 +669,8 @@ class Progress:
             raise self.error
         counted = operation not in ("poll", "release_write", "detach", "reserve_state", "commit_state")
         if counted and self.calls >= self.capacity:
-            raise TransferError("transfer command capacity exceeded", uncertain=False)
+            error = SubmitRejected if operation == "submit" else TransferError
+            raise error("transfer command capacity exceeded")
         self.calls += counted
         track_active = operation != "poll"
         if track_active:

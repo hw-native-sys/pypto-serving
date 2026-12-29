@@ -19,6 +19,7 @@ import msgspec
 import pytest
 
 from pypto_serving.pd import hccs, hccs_control
+from pypto_serving.pd.link import PROBE, LinkVerifier, probe_regions
 from pypto_serving.pd.planner import rank_mapping
 from pypto_serving.pd.protocol import Component, Contract, Copy, Node, NodeUnavailable, Topology, digest
 from pypto_serving.pd.service import Service
@@ -157,7 +158,7 @@ def test_install_rolls_back_partial_registration(peers, rollback_fails):
     sender.service.core.call_worker = AsyncMock(side_effect=worker.handle)
     sender.service.progress.call = AsyncMock(side_effect=worker.handle_progress)
     registry = dict(topology=Topology.for_tp(1, 1),
-                    regions=[Region(d.boot, 0, name, 64, {}) for name in ("kv", hccs.PROBE)])
+                    regions=[Region(d.boot, 0, name, 64, {}) for name in ("kv", PROBE)])
     hccs_control.receive.return_value = {"detached": list(d.key)}
     asyncio.run(sender.offer(d))
     with worker.pool, pytest.raises(TransferError) as error:
@@ -184,6 +185,7 @@ def peers(monkeypatch, tmp_path):
         service.config.decode = (SimpleNamespace(node_id="decode"), SimpleNamespace(node_id="other"))
         service.endpoint = service.config.prefill[0]
         service.adapter.mapping = rank_mapping
+        service.links = LinkVerifier(service)
         service.fabric = hccs_control.FabricPeers(service)
         return service.fabric
 
@@ -332,7 +334,7 @@ def test_probe_slots_are_disjoint_for_mixed_sender_widths(peers):
     runtime = Mock()
     widths = []
     for count, role in [(8, "decode"), (16, "prefill")]:
-        hccs.probe_regions(runtime, [Mock(rank=n) for n in range(count)], Mock(role=role, peer_capacity=3))
+        probe_regions(runtime, [Mock(rank=n) for n in range(count)], Mock(role=role, peer_capacity=3))
         widths.append(runtime.alloc_tensor.call_args.args[0][0])
     assert widths[1] == 64
     asyncio.run(sender._probe(d.node))
