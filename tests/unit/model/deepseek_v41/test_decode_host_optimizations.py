@@ -1555,3 +1555,43 @@ def test_auto_hbm_budget_falls_back_cleanly_while_explicit_budget_raises():
             kv_memory_budget_bytes=1024,
             explicit_kv_budget=True,
         )
+
+
+def test_dirty_header_runs_preserve_holes_and_rebind_views():
+    from pypto_serving.model.deepseek_v41.dspark_resources import _STATE_HEADER_WIDTH
+    from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkBuffers
+
+    buffers = ResidentDSparkBuffers.__new__(ResidentDSparkBuffers)
+    state = SimpleNamespace(tokens=torch.arange(40).reshape(2, 5, 4),
+                            meta=torch.ones(2, 5, _STATE_HEADER_WIDTH + 1))
+    buffers.host = SimpleNamespace(state=state)
+
+    def target():
+        return SimpleNamespace(init_slot_mask=torch.zeros(2, 5),
+                               init_state_tokens=torch.full_like(state.tokens, -1),
+                               init_state_meta=torch.full_like(state.meta, -1))
+
+    a, b = target(), target()
+    buffers._dirty_slots = {(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)}
+    assert buffers.stage_dirty_slots_into(a, exclude={(0, 2)}) == ((0, 0), (0, 1), (0, 3), (1, 0))
+    assert buffers._dirty_slots == {(0, 2)}
+    assert a.init_slot_mask.tolist() == [[1, 1, 0, 1, 0], [1, 0, 0, 0, 0]]
+    assert torch.equal(a.init_state_tokens[0, :2], state.tokens[0, :2])
+    assert (a.init_state_tokens[0, 2] == -1).all()
+    assert (a.init_state_meta[..., -1] == -1).all()
+    buffers.stage_dirty_slots_into(b)
+    assert b.init_slot_mask.sum() == 1
+    assert torch.equal(b.init_state_tokens[0, 2], state.tokens[0, 2])
+    assert (a.init_state_tokens[0, 2] == -1).all()
+    cached = buffers._header_views[id(b), 0]
+    state.tokens.add_(7)
+    buffers.restore_dirty_slots([(0, 2)])
+    buffers.stage_dirty_slots_into(b)
+    assert buffers._header_views[id(b), 0] is cached
+    assert torch.equal(b.init_state_tokens[0, 2], state.tokens[0, 2])
+    state.tokens = torch.full_like(state.tokens, 99)
+    buffers.restore_dirty_slots([(0, 2)])
+    buffers.stage_dirty_slots_into(b)
+    assert (b.init_state_tokens[0, 2] == 99).all()
+    assert buffers.stage_dirty_slots_into(b) == ()
+    assert not b.init_slot_mask.any()

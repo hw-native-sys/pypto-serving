@@ -1263,6 +1263,7 @@ class ResidentDSparkBuffers:
         self.host = host_resources
         self._owned = []
         self._dirty_slots: set[tuple[int, int]] = set()
+        self._header_views = {}
         try:
             self.state = DSparkHostState(
                 slot_ids=host_resources.state.slot_ids,
@@ -1383,20 +1384,49 @@ class ResidentDSparkBuffers:
         if not self._dirty_slots:
             return ()
         host = self.host.state
-        staged = []
-        for rank, slot in sorted(self._dirty_slots):
-            if (rank, slot) in exclude:
-                continue
-            slot_buffers.init_state_tokens[rank, slot].copy_(host.tokens[rank, slot])
-            slot_buffers.init_state_meta[rank, slot, :_STATE_HEADER_WIDTH].copy_(
-                host.meta[rank, slot, :_STATE_HEADER_WIDTH]
-            )
-            slot_buffers.init_slot_mask[rank, slot] = 1
-            self._dirty_slots.discard((rank, slot))
-            staged.append((rank, slot))
-        return tuple(staged)
+        staged = tuple(sorted(self._dirty_slots.difference(exclude)))
+        if not staged:
+            return ()
+
+        # Each ping-pong buffer owns stable tensors. Keep only the last span
+        # per rank and buffer, and invalidate it when any binding is replaced.
+        if not hasattr(self, "_header_views"):
+            self._header_views = {}
+        bindings = (host.tokens, host.meta, slot_buffers.init_state_tokens,
+                    slot_buffers.init_state_meta, slot_buffers.init_slot_mask)
+        i = 0
+        while i < len(staged):
+            rank, first = staged[i]
+            end = first + 1
+            i += 1
+            while i < len(staged) and staged[i] == (rank, end):
+                end += 1
+                i += 1
+            key = (id(slot_buffers), rank)
+            if key not in self._header_views and len(self._header_views) >= 64:
+                self._header_views.clear()
+            cached = self._header_views.get(key)
+            if (cached is None or cached[:2] != (first, end)
+                    or any(a is not b for a, b in zip(bindings, cached[2]))):
+                span = slice(first, end)
+                views = (
+                    host.tokens[rank, span], host.meta[rank, span, :_STATE_HEADER_WIDTH],
+                    slot_buffers.init_state_tokens[rank, span],
+                    slot_buffers.init_state_meta[rank, span, :_STATE_HEADER_WIDTH],
+                    slot_buffers.init_slot_mask[rank, span],
+                )
+                self._header_views[key] = first, end, bindings, views
+            else:
+                views = cached[3]
+            tokens, meta, dst_tokens, dst_meta, mask = views
+            dst_tokens.copy_(tokens)
+            dst_meta.copy_(meta)
+            mask.fill_(1)
+        self._dirty_slots.difference_update(staged)
+        return staged
 
     def close(self):
+        self._header_views = {}
         for tensor in reversed(self._owned):
             self.worker.free_stacked_tensor(tensor)
         self._owned.clear()
