@@ -49,8 +49,15 @@ class ReplicaProxy:
             record(logger, "route", session=session_id, node=replica.name, policy="least_loaded_affinity",
                    reason=decision.reason, affinity=decision.affinity_hit, path=path)
             retirement = Retirement(self.active, owner, self.registry.acquire(replica.name))
-            upstream = retirement.response = await send(self.client, self.registry, replica, path,
+            upstream = await send(self.client, self.registry, replica, path,
                 headers=request_headers(request.headers), content=body)
+            # Shutdown can retire the reservation while send handles cancellation.
+            # Attach only to a live owner; otherwise cleanup may already have run.
+            if retirement.task is not None:
+                await asyncio.shield(upstream.aclose())
+                raise RouterError(503, "response_retired", "HTTP response arrived after retirement")
+            retirement.response = upstream
+
             async def relay():
                 try:
                     retirement.begin()
