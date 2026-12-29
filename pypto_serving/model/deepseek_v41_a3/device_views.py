@@ -69,45 +69,20 @@ def device_view(allocation, value, base_offset: int = 0):
     )
 
 
-def resident_graph_argument(shards, worker_ids, parameter):
-    """Bind a rank stack or rank-major NZ bank without copying its shards."""
+def stack_shards(shards):
+    """Keep each rank's physical layout, including the local matrix axis of NZ banks."""
     from pypto.runtime import StackedDeviceTensor
 
-    stacked = StackedDeviceTensor(shards, (len(shards), *shards[0].shape), worker_ids)
-    extent = getattr(parameter, "array_extent", None)
-    physical_shape = (extent, *parameter.shape) if extent is not None else tuple(parameter.shape)
-    if parameter.layout != "NZ" or physical_shape == stacked.full_shape:
-        return stacked
+    ranks = len(shards)
+    return StackedDeviceTensor(shards, (ranks, *shards[0].shape), range(ranks))
 
-    ranks, matrices, *tiles = stacked.full_shape
-    if len(tiles) != 4 or physical_shape != (ranks * matrices, *tiles):
-        raise ValueError(
-            f"Cannot bind resident NZ shape {stacked.full_shape} to graph shape {physical_shape}"
-        )
 
-    class RankMajorNZBank(StackedDeviceTensor):
-        def __getitem__(self, index):
-            if not isinstance(index, tuple) or len(index) != 5:
-                raise IndexError(f"Expected a whole NZ bank slice, got {index!r}")
-            head, *tail = index
-            if (
-                not isinstance(head, slice)
-                or head.step not in (None, 1)
-                or head.start is None
-                or head.start < 0
-                or head.start % matrices
-                or head.stop != head.start + matrices
-                or head.stop > ranks * matrices
-                or any(
-                    part not in (slice(None), slice(0, dim))
-                    for part, dim in zip(tail, tiles, strict=True)
-                )
-            ):
-                raise IndexError(f"Expected an aligned NZ slice for one rank, got {index!r}")
-            return self.shards[head.start // matrices]
-
-    bank = RankMajorNZBank(stacked.shards, stacked.full_shape, stacked.worker_ids)
-    # The runner validates the logical shape; orchestration indexes the flat physical bank.
-    n_blocks, m_blocks, m0, n0 = tiles
-    object.__setattr__(bank, "full_shape", (ranks, matrices, m_blocks * m0, n_blocks * n0))
-    return bank
+def bind_program_args(callable_spec, bindings: dict[str, object]) -> tuple[object, ...]:
+    """Order bound arguments strictly according to compiled L3Callable.param_names."""
+    param_names = callable_spec.param_names
+    if not param_names:
+        raise RuntimeError(f"Compiled callable {callable_spec.name!r} has no param_names metadata")
+    missing = [name for name in param_names if name not in bindings]
+    if missing:
+        raise KeyError(f"Missing arguments for {callable_spec.name}: {missing}")
+    return tuple(bindings[name] for name in param_names)

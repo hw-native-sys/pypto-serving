@@ -43,29 +43,36 @@ _NEEDS_BYTESWAP = sys.byteorder == "little"
 _ARRAY_Q_IS_8 = array.array("q").itemsize == 8
 
 
+def _packed_tokens(token_ids: Sequence[int]) -> memoryview | None:
+    if not _ARRAY_Q_IS_8:
+        return None
+    try:
+        buf = array.array("q", token_ids)
+    except (TypeError, OverflowError):
+        return None
+    if _NEEDS_BYTESWAP:
+        buf.byteswap()
+    return memoryview(buf)
+
+
+def _hash_payload(parent_hash, length, payload):
+    digest = hashlib.sha256(parent_hash)
+    digest.update(struct.pack(">I", length))
+    digest.update(payload)
+    return digest.digest()
+
+
 def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
     """Return a stable chained digest suitable for cross-process identity."""
     part = pd_diag.begin_schedule_part("hash") if pd_diag.ENABLED else None
-    digest = hashlib.sha256()
-    digest.update(parent_hash)
-    digest.update(struct.pack(">I", len(token_ids)))
-    if _ARRAY_Q_IS_8 and token_ids:
-        try:
-            buf = array.array("q", token_ids)
-            if _NEEDS_BYTESWAP:
-                buf.byteswap()
-            digest.update(buf.tobytes())
-            result = digest.digest()
-            if part is not None:
-                pd_diag.end_schedule_part(part)
-            return result
-        except (TypeError, OverflowError):
-            pass
-    digest.update(struct.pack(f">{len(token_ids)}q", *map(int, token_ids)))
-    result = digest.digest()
-    if part is not None:
-        pd_diag.end_schedule_part(part)
-    return result
+    try:
+        payload = _packed_tokens(token_ids)
+        if payload is None:
+            payload = struct.pack(f">{len(token_ids)}q", *map(int, token_ids))
+        return _hash_payload(parent_hash, len(token_ids), payload)
+    finally:
+        if part is not None:
+            pd_diag.end_schedule_part(part)
 
 
 @dataclass(slots=True)
@@ -541,31 +548,17 @@ class KvCacheManager:
             self.free_queue.append(block)
 
     @staticmethod
-    def _iter_token_block_hashes(token_ids: list[int], block_size: int):
-        """Yield chained hashes for full ``block_size`` token chunks."""
+    def _iter_token_block_hashes(token_ids: Sequence[int], block_size: int, *, packed=None, eagle=False):
+        """EAGLE/MTP pages also depend on the token following each full page."""
         parent_hash = NONE_HASH
-        num_full_blocks = len(token_ids) // block_size
+        width = block_size + int(eagle)
+        num_full_blocks = (len(token_ids) - int(eagle)) // block_size
         for i in range(num_full_blocks):
             start = i * block_size
-            block_tokens = tuple(token_ids[start : start + block_size])
-            parent_hash = hash_block_tokens(parent_hash, block_tokens)
-            yield i, parent_hash
-
-    @staticmethod
-    def _iter_eagle_token_block_hashes(token_ids: list[int], block_size: int):
-        """Yield hashes for shifted EAGLE/MTP pages with one-token look-ahead.
-
-        MTP page ``i`` stores rows whose embedding inputs end at token
-        ``(i + 1) * block_size``. Including that boundary token in the page
-        hash prevents two equal prompt pages with different following tokens
-        from deduplicating to incompatible physical MTP KV.
-        """
-        parent_hash = NONE_HASH
-        num_full_blocks = max(0, (len(token_ids) - 1) // block_size)
-        for i in range(num_full_blocks):
-            start = i * block_size
-            block_tokens = tuple(token_ids[start : start + block_size + 1])
-            parent_hash = hash_block_tokens(parent_hash, block_tokens)
+            if packed is None:
+                parent_hash = hash_block_tokens(parent_hash, tuple(token_ids[start:start + width]))
+            else:
+                parent_hash = _hash_payload(parent_hash, width, packed[start:start + width])
             yield i, parent_hash
 
     def _iter_block_hashes(self, token_ids: list[int]):
@@ -920,7 +913,7 @@ class KvCacheManager:
 
     def compute_group_block_hashes(
         self,
-        token_ids: list[int],
+        token_ids: Sequence[int],
         *,
         group_names: tuple[str, ...] | None = None,
     ) -> dict[str, list[bytes]]:
@@ -930,6 +923,8 @@ class KvCacheManager:
         if len(selected) != len(set(selected)) or set(selected) - set(self._group_pools):
             raise ValueError("prefix hash groups must be unique configured cache groups")
         hashes = {}
+        # All groups hash the same big-endian int64 stream at their own page boundaries.
+        packed = _packed_tokens(token_ids) if selected else None
         computed_by_kind: dict[tuple[bool, int], list[bytes]] = {}
         for name in selected:
             pool = self._group_pools[name]
@@ -938,16 +933,10 @@ class KvCacheManager:
             if cached is not None:
                 hashes[name] = list(cached)
                 continue
-            iterator = (
-                self._iter_eagle_token_block_hashes
-                if pool.spec.is_eagle_group
-                else self._iter_token_block_hashes
-            )
             group_hashes = [
                 block_hash
-                for _, block_hash in iterator(
-                    token_ids,
-                    pool.spec.spec.token_capacity,
+                for _, block_hash in self._iter_token_block_hashes(
+                    token_ids, pool.spec.spec.token_capacity, packed=packed, eagle=pool.spec.is_eagle_group,
                 )
             ]
             computed_by_kind[kind] = group_hashes

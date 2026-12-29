@@ -363,3 +363,6 @@ def serve_copy(device_id, channel, pool, retired):
         # Keep the context alive when the owner could not confirm retirement.
         logger.error("cache copy process has not safely retired")
         threading.Event().wait()
+    if service.stopped:
+        # Finish on the initializing thread before interpreter teardown unloads native libraries.
+        service.context.finalize()

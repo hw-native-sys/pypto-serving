@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import queue
 import sys
@@ -18,6 +19,32 @@ import threading
 import pytest
 
 from pypto_serving.serving.server import serving_worker
+from pypto_serving.serving.utils.gc_utils import defer_full_gc
+
+
+def test_engine_collects_only_after_quiet_interval_and_removes_callback(monkeypatch):
+    from unittest.mock import Mock
+
+    loop, collect = Mock(), Mock()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    monkeypatch.setattr(gc, "get_count", lambda: (0, 0, 11))
+    monkeypatch.setattr(gc, "get_threshold", lambda: (700, 10, 10))
+    monkeypatch.setattr(gc, "isenabled", lambda: True)
+    monkeypatch.setattr(gc, "set_threshold", Mock())
+    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(sys, "version_info", (3, 10, 18))
+    monkeypatch.setenv("PYPTO_SERVING_GC_DEBUG", "1")
+    callbacks = list(gc.callbacks)
+    with defer_full_gc(idle=Mock(side_effect=[True, False, True, True])):
+        poll = loop.call_later.call_args.args[1]
+        for _ in range(3):
+            poll()
+        collect.assert_not_called()
+        poll()
+        collect.assert_called_once_with(2)
+    loop.call_later.return_value.cancel.assert_called_once()
+    assert gc.callbacks == callbacks
+    gc.set_threshold.assert_called_with(700, 10, 10)
 
 
 def _make_bare_worker() -> serving_worker.WorkerProcess:

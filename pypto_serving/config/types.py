@@ -378,6 +378,8 @@ class RuntimeConfig:
     ring_heap: int | list[int] | None = None
     # Chip scheduler policy, independent of backend and onboard/simulation mode.
     chip_runtime: Literal["tensormap_and_ringbuffer", "host_build_graph"] = "tensormap_and_ringbuffer"
+    # Per-step Decode width, independent of resident KV slots and the token budget.
+    max_decode_requests_per_partition: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.bounded_decoder_replay) is not bool:

@@ -35,14 +35,14 @@ class RestorePins:
     remaining: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Load:
     page: Page | FilePage
     block: object
     partition: int
     pins: RestorePins
     future: object
-    waiters: set = field(default_factory=set)
+    waiters: frozenset[str]
     ready: bool = False
     request: str | None = None
     failed: bool = False
@@ -454,16 +454,19 @@ class TieredCache:
                 ordered[name] = tuple(reversed(tuple(self.cache._group_tail(
                     values, boundary // spec.spec.token_capacity))))
         self.touch_prefix(ordered)
-        missing = {(selected, *page.key): page for values in ordered.values()
-                   for page in values if isinstance(page, _OFFLOADED)}
+        resident, missing = {}, {}
+        for name, values in ordered.items():
+            local = resident[name] = []
+            for page in values:
+                if isinstance(page, _OFFLOADED):
+                    missing[(selected, *page.key)] = page
+                elif page is not None:
+                    local.append(page)
         if not missing:
             return True, selected
-        resident = {name: tuple(page for page in values if page is not None and not isinstance(page, _OFFLOADED))
-                    for name, values in ordered.items()}
+        shared = {key: self.loads[key] for key in missing.keys() & self.loads.keys()}
+        fresh = {key: page for key, page in missing.items() if key not in shared} if shared else missing
         source_pin = self.cache.pin_cached_group_blocks(resident, selected)
-        fresh = {key: page for key, page in missing.items() if key not in self.loads}
-        shared_with = ({self.loads[key].request for key in missing if key not in fresh}
-                       if self.trace is not None else set())
         targets, target_pin = {}, None
         diag_started = (
             pd_diag.now_ns()
@@ -473,15 +476,12 @@ class TieredCache:
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(
-                    tuple((key[1], key[2]) for key in fresh), selected,
+                    tuple(page.key for page in fresh.values()), selected,
                     headroom=headroom if reserve_step is None else 0)
             if reserve_step is not None:
-                targets_for_step = {
-                    page.key: targets[page.key] if key in fresh else self.loads[key].block
-                    for key, page in missing.items()
-                }
+                targets.update((load.page.key, load.block) for load in shared.values())
                 reserve_step({
-                    name: [targets_for_step[page.key] if isinstance(page, _OFFLOADED) else page for page in values]
+                    name: [targets[page.key] if isinstance(page, _OFFLOADED) else page for page in values]
                     for name, values in tables.items()
                 })
         except BaseException as error:
@@ -498,12 +498,13 @@ class TieredCache:
         try:
             if fresh:
                 self._start_loads(request, fresh, targets, selected, RestorePins(target_pin, len(fresh)))
-            for key in missing:
-                self.loads[key].waiters.add(request)
+            # Fresh loads have no completion until progress runs on this same loop.
+            for load in shared.values():
+                load.waiters |= {request}
             pending = self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
                 tuple(missing), started_ns=started_ns, diag_started_ns=diag_started,
-                remaining=sum(not self.loads[key].ready for key in missing), on_complete=on_complete,
-                failed=any(self.loads[key].failed for key in missing))
+                remaining=len(missing) - sum(load.ready for load in shared.values()), on_complete=on_complete,
+                failed=any(load.failed for load in shared.values()))
             if self.trace is not None:
                 counts = {}
                 for key in missing:
@@ -513,7 +514,8 @@ class TieredCache:
                     new_pages=len(fresh), groups=counts,
                     restore_bytes=sum(page.size for page in missing.values()) * self.fanout,
                     ssd_pages=sum(isinstance(self.loads[key].page, FilePage) for key in missing),
-                    shared_with=sorted(shared_with), prepare_ns=time.monotonic_ns()-started_ns)
+                    shared_with=sorted({load.request for load in shared.values()}),
+                    prepare_ns=time.monotonic_ns()-started_ns)
             logger.info("kv_offload_restore request_id=%s prefix_tokens=%d partition=%d pages=%d",
                         request, boundary, selected, len(missing))
             if pending.on_complete is not None and not pending.remaining:
@@ -529,6 +531,9 @@ class TieredCache:
             raise
 
     def _start_loads(self, request, fresh, targets, selected, pins):
+        # Share a single immutable waiter across the batch. Subset joins and
+        # cancellations replace the set only on the pages they affect.
+        waiters = frozenset((request,))
         ddr = []
         for key, page in fresh.items():
             name, _ = page.key
@@ -536,7 +541,7 @@ class TieredCache:
             destination = name, selected, self.cache._group_pools[name].local_block_id(block)
             if isinstance(page, FilePage):
                 future = self.archive.load(page, destination, request)
-                self.loads[key] = Load(page, block, selected, pins, future, request=request)
+                self.loads[key] = Load(page, block, selected, pins, future, waiters, request=request)
             else:
                 ddr.append((page, destination))
         if ddr:
@@ -544,7 +549,7 @@ class TieredCache:
             futures = self.tier.load(ddr, request=request)
             for (page, _), future in zip(ddr, futures, strict=True):
                 self.loads[(selected, *page.key)] = Load(page, targets[page.key], selected, pins, future,
-                                                         request=request)
+                                                         waiters, request=request)
 
     def _finish_load(self, key):
         load = self.loads.pop(key)
@@ -570,9 +575,10 @@ class TieredCache:
         for key in pending.loads:
             load = self.loads[key]
             remaining += not load.ready
-            load.waiters.discard(request)
-            if load.ready and not load.waiters:
+            if load.ready and len(load.waiters) == 1:
                 self._finish_load(key)
+            else:
+                load.waiters -= {request}
         if completed and pending.diag_started_ns is not None:
             pd_diag.interval("kv.ddr_restore", pending.diag_started_ns, rid=request,
                              pages=len(pending.loads), prefix_tokens=pending.boundary)

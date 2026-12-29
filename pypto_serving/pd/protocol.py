@@ -165,7 +165,7 @@ class Binding(msgspec.Struct, frozen=True):
 class Prefix(msgspec.Struct, frozen=True):
     tokens: int
     alignment: int
-    hashes: dict[str, tuple[str, ...]]
+    hashes: dict[str, list[bytes]]
 
 
 class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
