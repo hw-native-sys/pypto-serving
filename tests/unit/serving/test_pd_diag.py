@@ -193,7 +193,7 @@ class TestDiagnosticContext(unittest.TestCase):
                 span("wait_for_save.put.finalize", 29, 31, **chunk),
                 span("prefill.ready", 0, 31, request_id=request),
             )), encoding="utf-8")
-            subprocess.run([sys.executable, str(workspace / "tools/pd_metrics_report.py"),
+            subprocess.run([sys.executable, str(workspace / "tools/servingbench/pd_metrics_report.py"),
                             str(log), "-o", str(report)], check=True, capture_output=True)
             text = report.read_text(encoding="utf-8")
             self.assertIn("req-&lt;test&gt;", text)

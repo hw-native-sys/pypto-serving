@@ -26,10 +26,11 @@ from pypto_serving.observability.servingbench_trace import trace_session
 from pypto_serving.pd.integration import Server
 from pypto_serving.serving.engine.async_engine import TokenOutput
 from pypto_serving.serving.server.server import ServingServer
-from tools import pd_diag_fetcher, pd_ingest
+from tools.servingbench import pd_diag_fetcher, pd_ingest
 from ..pd.test_coordination import Peers, config, request
 
-PROFILE = Path(__file__).resolve().parents[3] / "examples/pd/servingbench"
+PROFILE = Path(__file__).resolve().parents[3] / "tools/servingbench/config"
+DASHBOARDS = PROFILE.parent / "dashboards"
 LINES = "/pd_diag/v1/lines"
 
 
@@ -184,7 +185,7 @@ def check_downstream(rows):
     assert "pypto_pd.request_doc" in writes[0].args[0] and json.loads(writes[0].kwargs["data"]) == doc
     assert "pypto_pd.status_doc" in writes[1].args[0]
     assert "pypto_pd.request_doc" in "\n".join(pd_ingest.schema_statements(30, "pypto_pd"))
-    boards = [json.loads(p.read_text(encoding="utf-8")) for p in PROFILE.glob("pypto-*.json")]
+    boards = [json.loads(p.read_text(encoding="utf-8")) for p in DASHBOARDS.glob("pypto-*.json")]
     assert len(boards) == 3 and all(board["panels"] for board in boards)
 
 

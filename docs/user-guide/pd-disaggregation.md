@@ -418,7 +418,7 @@ their full retained rings, then derive verifiable per-role sidecars from the
 Router trace and the original peer traces:
 
 ```bash
-python examples/servingbench_trace_align.py \
+python tools/servingbench/servingbench_trace_align.py \
   profile_out/servingbench/router-*/trace.json \
   profile_out/servingbench/prefill-*/trace.json \
   profile_out/servingbench/decode-*/trace.json
@@ -517,7 +517,11 @@ worker queue. Poll before stopping the processes.
 
 #### Run the downstream tools
 
-Use a separate writable copy of `examples/pd/servingbench` and a Linux
+All offline ServingBench assets live together under `tools/servingbench/`:
+the role scripts at its top level, example configuration in `config/` and the
+Grafana dashboards in `dashboards/`.
+
+Use a separate writable copy of `tools/servingbench/config` and a Linux
 ServingBench checkout containing `panel2-v4/v4.2/pd-diag-fetcher/pd_fetcher.py`.
 Set `SERVINGBENCH_ROOT` to the checkout root. Update `fetcher.json` with the
 three addresses (defaults P 17101, D 17102 and Router 17110). Keep the
@@ -527,8 +531,8 @@ Keep `segments.json` next to the configuration.
 
 ```bash
 cfg=$(mktemp -d)
-cp examples/pd/servingbench/* "$cfg/"
-python tools/pd_diag_fetcher.py --servingbench "$SERVINGBENCH_ROOT" --config "$cfg/fetcher.json"
+cp tools/servingbench/config/* "$cfg/"
+python tools/servingbench/pd_diag_fetcher.py --servingbench "$SERVINGBENCH_ROOT" --config "$cfg/fetcher.json"
 ```
 
 Run these commands in another shell with the same `cfg` path. Configure
@@ -538,21 +542,21 @@ column creation rights. Keep credentials outside the repository. Use a
 dedicated database because init creates tables and updates retention.
 
 ```bash
-python tools/pd_ingest.py init --dir "$cfg"
-python tools/pd_ingest.py check --dir "$cfg"
-python tools/pd_ingest.py run --dir "$cfg"
+python tools/servingbench/pd_ingest.py init --dir "$cfg"
+python tools/servingbench/pd_ingest.py check --dir "$cfg"
+python tools/servingbench/pd_ingest.py run --dir "$cfg"
 ```
 
 Ingest resumes from the larger stored request/status sequence and exposes
 `/status` and `/metrics` on port 19400. Check `request_doc FINAL`, `status_doc`
 and `segment_def` in `pypto_pd`. In Grafana import the three supplied
-`pypto-*.json` dashboards. Configure the ClickHouse plugin with datasource
+`tools/servingbench/dashboards/pypto-*.json` dashboards. Configure the ClickHouse plugin with datasource
 UID `pypto-clickhouse` and scrape both model servers' `/metrics` with Prometheus
 using datasource UID `pypto-prometheus`. Match the dashboard queries to
 your database name and scrape labels.
 
 For legacy text logs containing `[PD_DIAG] ` followed by version 2 JSON, run
-`python tools/pd_metrics_report.py prefill.log -o report.html`. The report
+`python tools/servingbench/pd_metrics_report.py prefill.log -o report.html`. The report
 expects marked log records. Raw tab-separated pages need their JSON column
 prefixed with that marker. Missing measurements remain unavailable.
 
