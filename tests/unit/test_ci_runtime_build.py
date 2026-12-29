@@ -152,11 +152,16 @@ def test_cached_ptoas_wheel_wins_over_same_version_on_pythonpath(tmp_path):
 def test_external_platform_selection_preserves_native_job_names(platform, ci_job):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     jobs = workflow["jobs"]
-    assert set(jobs) == {"pre-commit", "unit-tests", "v41-a5-smoke"}
+    assert set(jobs) == {"changes", "pre-commit", "unit-tests", "v41-a5-smoke"}
     job = jobs[ci_job]
     assert "name" not in job and "uses" not in job
+    assert jobs["changes"]["if"] == "inputs.platform == ''"
     assert jobs["pre-commit"]["if"] == "inputs.platform == ''"
-    assert job["if"] == f"inputs.platform == '' || inputs.platform == '{platform}'"
+    assert job["needs"] == ["changes"]
+    assert job["if"] == (
+        f"!cancelled() && (inputs.platform == '{platform}' || "
+        "(inputs.platform == '' && needs.changes.outputs.docs_only != 'true'))"
+    )
     call = workflow[True]["workflow_call"]
     assert call["inputs"]["runner-labels"]["type"] == "string"
     assert "inputs.runner-labels" in job["runs-on"]
@@ -427,3 +432,51 @@ def test_daily_v41_a5_resolves_pypto_pin_from_v41_smoke(tmp_path):
     result, lines = run_pin(missing)
     assert result.returncode != 0
     assert lines == []
+
+
+@pytest.mark.parametrize(
+    ("event_name", "pr_number", "gh_exit", "files", "expected"),
+    [
+        ("pull_request", "1", 0, ["docs/a.md", "mkdocs.yml", "AGENTS.md"], "true"),
+        ("pull_request", "1", 0, ["docs/a.md", "pypto_serving/cli/main.py"], "false"),
+        ("pull_request", "1", 0, [".github/workflows/ci.yml"], "false"),
+        ("workflow_dispatch", "", 0, ["docs/a.md"], "false"),
+        ("pull_request", "1", 1, [], "false"),
+    ],
+)
+def test_changes_job_classifies_docs_only_and_fails_open(
+    tmp_path, event_name, pr_number, gh_exit, files, expected
+):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    script = workflow["jobs"]["changes"]["steps"][0]["run"]
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    gh = tools / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "if os.environ['GH_EXIT'] != '0':\n"
+        "    sys.exit(int(os.environ['GH_EXIT']))\n"
+        "for line in os.environ['GH_FILES'].splitlines():\n"
+        "    if line:\n"
+        "        print(line)\n"
+    )
+    gh.chmod(0o755)
+    out = tmp_path / "github_output"
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        env={
+            "PATH": str(tools) + os.pathsep + os.defpath,
+            "GITHUB_OUTPUT": str(out),
+            "EVENT_NAME": event_name,
+            "PR_NUMBER": pr_number,
+            "REPO": "hw-native-sys/pypto-serving",
+            "GH_EXIT": str(gh_exit),
+            "GH_FILES": "\n".join(files),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert out.read_text().strip().splitlines() == [f"docs_only={expected}"]
