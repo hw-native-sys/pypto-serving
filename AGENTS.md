@@ -82,6 +82,11 @@ checkpoints, and per-model constraints) in the corresponding guide under
 shared mechanisms, configuration, and lifecycle, linking to `docs/models/` for
 per-model setup.
 
+Avoid introducing new environment variables unless necessary; prefer CLI flags
+or existing configuration fields. When adding or changing an operator-facing
+environment variable, update `docs/cli-reference/environment-variables.md` in
+the same PR.
+
 ## NPU Verification
 
 Device verification usually runs through `task-submit`. Preserve the runtime
