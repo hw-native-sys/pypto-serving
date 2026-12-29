@@ -133,7 +133,7 @@ def test_default_pd_client_reaches_nodes_despite_ambient_proxy(monkeypatch):
 def test_decode_retry_retires_the_attempt_before_requeue(outcome):
     async def run():
         cfg = config()
-        cfg.pd_options["reservation_retry_position"] = 1
+        cfg.pd_options.update(reservation_retry_position=1, capacity=4, prefill_inflight_limit=1)
         peers = Peers(cfg)
         peers.errors = {name: httpx.Response(503, json={"code": "capacity_exhausted", "stage": DECODE_RESERVATION})
                         for name in peers.nodes}
@@ -166,6 +166,24 @@ def test_decode_retry_retires_the_attempt_before_requeue(outcome):
     asyncio.run(run())
 
 
+def test_prefill_timeout_precedes_full_queue(monkeypatch):
+    from pypto_serving.pd.coordinator import _PrefillAtCapacity
+
+    async def run():
+        cfg = config()
+        proxy = Peers(cfg).router(cfg).proxy
+
+        async def blocked(request, path, owner, payload, session_id, waiter, deadline):
+            proxy.reservations.put(ReservationWaiter())
+            monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: deadline)
+            raise _PrefillAtCapacity
+
+        monkeypatch.setattr(proxy, "_attempt", blocked)
+        response = await proxy.forward(request({}), "/v1/completions")
+        assert json.loads(response.body)["message"] == "Timed out waiting for PD admission capacity"
+    asyncio.run(run())
+
+
 def test_retry_priority_advances_to_a_protected_head():
     async def run():
         queue = ReservationQueue(8, 5)
@@ -184,10 +202,32 @@ def test_retry_priority_advances_to_a_protected_head():
     asyncio.run(run())
 
 
+def test_full_prefill_window_only_blocks_retries_for_its_model():
+    async def run():
+        full = {"a"}
+        queue = ReservationQueue(4, 1, can_start=lambda model: model not in full)
+        head, other = ReservationWaiter(model="a"), ReservationWaiter(model="b")
+        queue.put(head, rejected=True)
+        retry = ReservationWaiter(model="a")
+        queue.put(retry, generation=queue.generation, rejected=True)
+        queue.put(other)
+        assert queue.take(other) and head.queued and retry.queued
+        full.clear()
+        queue.wake_next()
+        assert queue.take(head)
+        queue.leave(head)
+        queue.put(other)
+        assert not queue.take(other)  # The retry now has a free Prefill slot and retains priority.
+        queue.released()
+        assert queue.take(retry)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_json_and_sse_generation(stream):
     async def run():
         cfg = config()
+        cfg.pd_options.update(capacity=4, prefill_inflight_limit=1, handoff_timeout=1)
         peers = Peers(cfg)
         if stream:
             peers.p_hold = asyncio.Event()
@@ -198,7 +238,13 @@ def test_json_and_sse_generation(stream):
             if stream:
                 first = await anext(response.body_iterator)
                 assert "answer" in first and not peers.p_hold.is_set()
+                pending = asyncio.create_task(router.proxy.forward(request({}), "/v1/completions"))
+                while not router.proxy.reservations.pending and not pending.done():
+                    await asyncio.sleep(0)
+                assert not pending.done() and len(peers.requests) == 2
                 peers.p_hold.set()
+                assert (await asyncio.wait_for(pending, 2)).status_code == 200
+                assert [s.outstanding for s in router.registry.states] == [0, 1]
                 body = first + "".join([part async for part in response.body_iterator])
                 assert body.endswith("data: [DONE]\n\n")
             else:
@@ -340,5 +386,121 @@ def test_capacity_rejection_and_cancel_release():
             assert_idle(router)
             assert sum(path.endswith("abort") for _, path in peers.calls) == 2
             assert (await router.proxy.forward(request({}), "/v1/completions")).status_code == 200
+            assert_idle(router)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["header", "config"])
+def test_decode_concurrency_queues_locally_without_503_or_abort(source):
+    from pypto_serving.pd.protocol import MAX_RUNNING_HEADER
+
+    async def run():
+        cfg = config()
+        cfg.pd_options["capacity"] = 8
+        if source == "config":
+            cfg.pd_options["decode_concurrency"] = 2
+        peers = Peers(cfg)
+        release_first = asyncio.Event()
+        release_second = asyncio.Event()
+        active_decode = 0
+        max_active_decode = 0
+        dispatch_order = []
+
+        orig_handle = peers.handle
+
+        async def gated_handle(req):
+            nonlocal active_decode, max_active_decode
+            name, path = req.url.host, req.url.path
+            if path.endswith("descriptor"):
+                resp = await orig_handle(req)
+                if source == "header" and name == "d0":
+                    return httpx.Response(200, content=resp.content,
+                                          headers={**dict(resp.headers), MAX_RUNNING_HEADER: "2"})
+                return resp
+            if name == "d0" and path.endswith("/completions"):
+                seq = json.loads(req.content)["seq"]
+                dispatch_order.append(seq)
+                active_decode += 1
+                max_active_decode = max(max_active_decode, active_decode)
+                try:
+                    if seq in (0, 1):
+                        await release_first.wait()
+                    else:
+                        await release_second.wait()
+                    return await orig_handle(req)
+                finally:
+                    active_decode -= 1
+            return await orig_handle(req)
+
+        router = ServingRouter(cfg, client_factory=lambda _: httpx.AsyncClient(
+            transport=httpx.MockTransport(gated_handle), timeout=2))
+        async with router.app.router.lifespan_context(router.app):
+            tasks = [
+                asyncio.create_task(router.proxy.forward(request({"seq": i}), "/v1/completions"))
+                for i in range(4)
+            ]
+            while len(dispatch_order) < 2 or router.proxy._slot_waiter_count() < 2:
+                await asyncio.sleep(0)
+            assert max_active_decode == 2
+            assert len(dispatch_order) == 2
+            assert not any(path.endswith("abort") for _, path in peers.calls)
+
+            release_first.set()
+            while len(dispatch_order) < 4:
+                await asyncio.sleep(0)
+            assert max_active_decode == 2
+            release_second.set()
+            responses = await asyncio.gather(*tasks)
+            assert [r.status_code for r in responses] == [200, 200, 200, 200]
+            assert dispatch_order == [0, 1, 2, 3]
+            assert not any(path.endswith("abort") for _, path in peers.calls)
+            assert router.proxy._slot_waiter_count() == 0
+            assert_idle(router)
+    asyncio.run(run())
+
+
+def test_decode_slot_waiter_disconnect_wakes_next_and_avoids_backend_dispatch():
+    async def run():
+        cfg = config()
+        cfg.pd_options["capacity"] = 4
+        cfg.pd_options["decode_concurrency"] = 1
+        peers = Peers(cfg)
+        hold_d0 = asyncio.Event()
+        dispatched = []
+        orig_handle = peers.handle
+
+        async def gated_handle(req):
+            if req.url.host == "d0" and req.url.path.endswith("/completions"):
+                seq = json.loads(req.content)["seq"]
+                dispatched.append(seq)
+                if seq == 0:
+                    await hold_d0.wait()
+            return await orig_handle(req)
+
+        router = ServingRouter(cfg, client_factory=lambda _: httpx.AsyncClient(
+            transport=httpx.MockTransport(gated_handle), timeout=2))
+        async with router.app.router.lifespan_context(router.app):
+            disc1 = asyncio.Event()
+            t0 = asyncio.create_task(router.proxy.forward(request({"seq": 0}), "/v1/completions"))
+            while len(dispatched) < 1:
+                await asyncio.sleep(0)
+            t1 = asyncio.create_task(router.proxy.forward(request({"seq": 1}, disc1), "/v1/completions"))
+            while router.proxy._slot_waiter_count() < 1:
+                await asyncio.sleep(0)
+            t2 = asyncio.create_task(router.proxy.forward(request({"seq": 2}), "/v1/completions"))
+            while router.proxy._slot_waiter_count() < 2:
+                await asyncio.sleep(0)
+
+            # Cancel the head waiter before slot 0 frees; t2 must move to head and succeed cleanly.
+            disc1.set()
+            r1 = await asyncio.wait_for(t1, 2)
+            assert r1.status_code == 499
+            assert dispatched == [0]
+
+            hold_d0.set()
+            r0, r2 = await asyncio.gather(t0, t2)
+            assert r0.status_code == 200 and r2.status_code == 200
+            assert dispatched == [0, 2]
+            assert not any(path.endswith("abort") for _, path in peers.calls)
             assert_idle(router)
     asyncio.run(run())

@@ -9,8 +9,8 @@
 """A3 target-only handoff at compressed-page, zero-copy RDMA, and async boundaries."""
 
 import ctypes
-from collections import OrderedDict
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -55,10 +55,11 @@ def test_contract_rejects_inconsistent_native_components(component, change, erro
 
 
 @pytest.mark.parametrize("tokens", [0, 5])
-def test_a3_pd_deployment(tokens):
+@pytest.mark.parametrize("provider", ["mooncake", "hccs"])
+def test_a3_pd_deployment(tokens, provider):
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     engine = SimpleNamespace(runtime_config=SimpleNamespace(num_speculative_tokens=tokens))
-    config = SimpleNamespace(provider="mooncake")
+    config = SimpleNamespace(provider=provider)
     assert adapter.needs_prompt_history and adapter.partial_pages and not adapter.commit_received_state
     for role, expected in (("prefill", 0), ("decode", tokens)):
         count, kwargs = adapter.deployment(engine, config, role)
@@ -66,6 +67,16 @@ def test_a3_pd_deployment(tokens):
         assert kwargs["capture_prefill_tail"] == (role == "prefill" and tokens > 0)
     with pytest.raises(ValueError, match="Mooncake"):
         adapter.deployment(engine, SimpleNamespace(provider="fabric_v2"), "decode")
+
+
+def test_a3_pd_cache_model_ready_requires_offload():
+    ext = object.__new__(A3Extension)
+    ext.runner = SimpleNamespace(cache_offload=None)
+    with pytest.raises(RuntimeError, match="cache offload is not configured"):
+        ext.model_ready()
+    ext.runner.cache_offload = Mock()
+    ext.model_ready()
+    ext.runner.cache_offload.model_ready.assert_called_once_with()
 
 
 def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
@@ -79,9 +90,12 @@ def test_asymmetric_pd_mapping_tp4_prefill_to_tp1_decode():
             adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("length", [127, 128, 129, 255, 256, 385])
 @pytest.mark.parametrize("dp", range(4))
-def test_a3_partial_handoff(length, dp):
+def test_a3_partial_handoff(length, dp, native):
+    from pypto_serving.pd import hccs_native
+
     adapter = select_adapter("PyptoDeepSeekV41A3Executor")
     assert not adapter.requires_speculative_pd
     groups = (
@@ -113,6 +127,7 @@ def test_a3_partial_handoff(length, dp):
         ),
     )
     service = object.__new__(Service)
+    service.native = hccs_native.load() if native else None
     service.node, service.geometry, service.adapter = d, geometry, adapter
     service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
     mapping = adapter.mapping(topology, topology, (dp + 1) % 4, dp)
@@ -123,16 +138,28 @@ def test_a3_partial_handoff(length, dp):
         chunk = Chunk(rid, index, start, end, final, 17 if final else None, src, (dp + 1) % 4, {"state": 2})
         plan = plan_chunk(
             binding, chunk, placement, contract, groups, geometry, geometry, 0, mapping,
-            entry.normalized_digest, {}, partial_pages=True,
+            entry.normalized_digest, {}, partial_pages=True, native=service.native,
         )
         service.validate_plan(entry, plan, geometry, 0, topology)
         slices = [c for c in plan.copies if c.destination_rank == dp * 4]
         total_c2a_bytes += sum(c.length for c in slices if c.component == "c2a_payload")
         assert sum(c.length for c in slices if c.component == "state") == (32 if final else 0)
         if final:
+            assert plan.valid_from == {"window": max(0, length - 128) // 128 * 128}
             if length == 256:
-                assert plan.valid_from == {"window": 0}
+                # Older Prefill sent both pages even though Decode needs only the second.
+                old_groups = (replace(groups[0], prefix_cacheable=True), *groups[1:])
+                old = plan_chunk(binding, chunk, placement, contract, old_groups, geometry, geometry,
+                                 0, mapping, entry.normalized_digest, {}, partial_pages=True)
+                assert old.valid_from == {"window": 0}
+                service.validate_plan(entry, old, geometry, 0, topology)
+                with pytest.raises(ValueError, match="cover"):
+                    service.validate_plan(entry, msgspec.structs.replace(plan, valid_from=old.valid_from),
+                                          geometry, 0, topology)
             copy = next(c for c in slices if c.component == "c1a_payload")
+            with pytest.raises(ValueError, match="overlap|aliases"):
+                duplicate = msgspec.structs.replace(plan, copies=(*plan.copies, copy))
+                service.validate_plan(entry, duplicate, geometry, 0, topology)
             oversized = msgspec.structs.replace(copy, length=copy.length + 4)
             invalid = msgspec.structs.replace(
                 plan, copies=tuple(oversized if c == copy else c for c in plan.copies)
@@ -292,74 +319,17 @@ def test_partial_reset_writes_native_c2a_256_and_c1a_128_pages():
         assert torch.equal(c1a_stage[rank], exp_c1a)
 
 
-def test_prefill_checkpoint_restores_window_and_state_and_signals_eviction():
+def test_only_completed_prefills_publish_live_state_and_draft_slots():
     ext = object.__new__(A3Extension)
-    ext.tp = ext.ranks = 1
-    ext.checkpoints = OrderedDict()
     ext._state_lock = threading.Lock()
-    native = {
-        "window_cache": torch.zeros((2, 6, 2), dtype=torch.uint8),
-        "window_scales": torch.zeros((2, 6, 2), dtype=torch.uint8),
-        "state_cache": torch.zeros((2, 2, 2), dtype=torch.uint8),
-    }
-
-    def read(dst, src, size, *, worker_id, src_offset):
-        ctypes.memmove(dst, src + src_offset, size)
-
-    def write(dst, src, size, *, worker_id, dst_offset):
-        ctypes.memmove(dst + dst_offset, src, size)
-
-    layout = SimpleNamespace(
-        prefill_specs=lambda: {k: (tuple(v.shape), v.dtype) for k, v in native.items()}
-    )
-    pools = SimpleNamespace(
-        layout=layout,
-        prefill_shards={k: [SimpleNamespace(data_ptr=v.data_ptr())] for k, v in native.items()},
-        reset_templates={k: torch.zeros((2,), dtype=torch.uint8) for k in native},
-    )
-    engram = Mock()
-    ext.runner = SimpleNamespace(
-        worker=SimpleNamespace(copy_from=read, copy_to=write),
-        cache_pools=pools,
-        engram=engram,
-        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
-        prefix_alignment=256,
-        request_slots=1,
-    )
-    tables = {"window": [4, 1], "c1a": [4, 1]}
-    for name, tensor in native.items():
-        tensor[:, 1] = torch.tensor([[1, 2], [3, 4]], dtype=torch.uint8)
-
-    ext.runner.prefill_capacity = 8192
-    ext._publish_checkpoints_batch([(0, 1, tables, 128, 256, 256)])
-    tokens = tuple(range(256))
-    assert ext.restore_prefix("req-2", 0, 0, tokens, tables) is True
-    for name, tensor in native.items():
-        target_block = 0 if name == "state_cache" else 1
-        assert tensor[:, target_block].tolist() == [[1, 2], [3, 4]]
-    ext.runner.engram.hash_ids.assert_called_once_with(tokens, request_id="req-2")
-
-    # Reassigning a physical page invalidates its checkpoint -> restore returns False for replay.
-    ext._publish_checkpoints_batch([(0, 1, {"window": [1], "c1a": [1]}, 0, 1, 1)])
-    assert ext.restore_prefix("req-3", 0, 0, tokens, tables) is False
-
-
-@pytest.mark.parametrize("aligned", [False, True])
-def test_checkpoint_invalidation_follows_prefill_write_mask(aligned):
-    ext = A3Extension.__new__(A3Extension)
-    ext.aligned_replay = aligned
-    ext.cache_prefix = True
-    ext.runner = SimpleNamespace(
-        prefix_alignment=256, prefill_capacity=8192, request_slots=2,
-        request_state=lambda rid: SimpleNamespace(dp=0, state_slot=0),
-    )
-    ext.checkpoints = OrderedDict.fromkeys([(0, 1), (0, 3), (0, 5)], object())
-    # [256, 512) is read-only on aligned replay. [512, 768) is always overwritten.
-    ext.publish(SimpleNamespace(
-        request_ids=["branch"], chunk_starts=[256], seq_lens=[768], prompt_lens=[10240],
-        prefix_cache_hit_tokens=[512], block_ids_by_group=[{"c1a": range(6), "window": range(6)}],
-    ))
-    assert list(ext.checkpoints) == ([(0, 1), (0, 3)] if aligned else [(0, 1)])
+    ext.ready_states, ext.pending = {}, {}
+    ext.runner = SimpleNamespace(has_draft_cache=True, request_state=Mock(return_value=SimpleNamespace(state_slot=2)))
+    ext.publish(SimpleNamespace(request_ids=["mid", "last"], seq_lens=[256, 384], prompt_lens=[8192, 384]))
+    ext.runner.request_state.assert_called_once_with("last")
+    assert ext.ready_states == {"last": 2}
+    assert ext.source_state("last") == {"state": 2, "draft_kv": 2}
+    ext.release_request("last")
+    assert not ext.ready_states
 
 
 def test_async_decode_two_slot_ping_pong_and_release_drain():
@@ -525,75 +495,138 @@ def test_a3_dspark_12_component_pd_contract_and_draft_kv_handoff():
     assert draft_copies[0].destination_offset == 7 * DSPARK_DRAFT_KV_ROWS * 1024
 
 
-def test_a3_extension_checkpoints_include_draft_cache_when_enabled():
-    ext = object.__new__(A3Extension)
-    ext.tp = 2
-    ext.ranks = 16
-    ext.cache_prefix = True
-    ext.checkpoints = OrderedDict()
-    ext._state_lock = threading.Lock()
-    ext.ready_states = {"req": 1}
-    ext.pending = {}
+def test_asymmetric_pd_mapping_tp4_prefill_to_tp2_decode_and_dspark_handoff():
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import DSPARK_COMPONENTS, DSPARK_DRAFT_KV_ROWS
 
-    copied = []
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+    p_topo = Topology.for_tp(16, 4)
+    d_topo = Topology.for_tp(16, 2)
+    for p_part in range(4):
+        for d_part in range(8):
+            mapping = adapter.mapping(p_topo, d_topo, p_part, d_part)
+            d0, d1 = d_part * 2, d_part * 2 + 1
+            assert mapping == (
+                (p_part * 4 + (d0 % 4), d0),
+                (p_part * 4 + (d1 % 4), d1),
+            )
+            adapter.validate_mapping(p_topo, d_topo, SimpleNamespace(partition=d_part), mapping)
 
-    class FakeWorker:
-        def copy_from(self, dst_ptr, src_ptr, nbytes, *, worker_id, src_offset=0):
-            copied.append(("from", worker_id, src_ptr, src_offset, nbytes))
-
-        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
-            copied.append(("to", worker_id, dst_ptr, dst_offset, nbytes))
-
-    fake_worker = FakeWorker()
-    ext.worker = lambda: fake_worker
-    specs = {
-        "window_cache": ((2, 4, 128, 1, 512), torch.uint8),
-        "window_scales": ((2, 4, 128, 1, 16), torch.bfloat16),
-        "state_cache": ((3, 4, 8, 1024), torch.float32),
-        "draft_cache": ((1, 4, 1152, 512), torch.bfloat16),
+    groups = (
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16, 1), 4, sliding_window=128),
+        KVCacheGroupSpec("c2a", (0,), KVCacheSpec(256, 16, 2), 4),
+        KVCacheGroupSpec("c1a", (0,), KVCacheSpec(128, 16, 1), 4),
+    )
+    rows = {"window": 128, "c1a": 128, "c2a": 128, "state": 8, "draft_kv": DSPARK_DRAFT_KV_ROWS}
+    dtypes = {
+        c.name: ("torch.bfloat16" if c.group == "draft_kv" else "torch.uint8")
+        for c in DSPARK_COMPONENTS
     }
-    templates = {k: torch.zeros(shape[2:], dtype=dtype) for k, (shape, dtype) in specs.items()}
-    shards = {
-        k: [SimpleNamespace(data_ptr=1000 * (idx + 1) + r) for r in range(16)]
-        for idx, k in enumerate(specs)
-    }
-    engram = SimpleNamespace(hash_ids=Mock())
-    ext.runner = SimpleNamespace(
-        has_draft_cache=True,
-        prefix_alignment=256,
-        request_slots=4,
-        engram=engram,
-        _commit_engram_history=lambda toks, start, rid: engram.hash_ids(toks, request_id=rid),
-        cache_pools=SimpleNamespace(
-            layout=SimpleNamespace(prefill_specs=lambda: specs),
-            reset_templates=templates,
-            prefill_shards=shards,
+    row_bytes = {c.name: (1024 if c.group == "draft_kv" else 4) for c in DSPARK_COMPONENTS}
+    p_geom = tuple(
+        Geometry(c.name, (0,), 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    d_geom = tuple(
+        Geometry(c.name, (0,), 8, rows[c.group], row_bytes[c.name], dtypes[c.name])
+        for c in DSPARK_COMPONENTS
+    )
+    p_contract = adapter.contract("1017", p_geom)
+    d_contract = adapter.contract("1017", d_geom)
+    assert p_contract == d_contract
+
+    p_node = Node("p", "prefill", "p", p_contract, "prefill", p_topo)
+    d_node = Node("d", "decode", "d", d_contract, "decode", d_topo)
+    binding = Binding.create(p_node, d_node, {})
+    rid = binding.request
+    dst = {"window": (1, 2), "c2a": (1,), "c1a": (1, 2)}
+    src = {"window": (3, 4), "c2a": (3,), "c1a": (3, 4)}
+    placement = Placement(rid, 0, 5, dst, {"state": 6, "draft_kv": 6})
+    continuation = Continuation(tuple(range(200)), {}, None, None)
+    entry = Request(
+        binding,
+        continuation=continuation,
+        normalized_digest=digest(continuation),
+        state_slots=placement.state_slots,
+        reservation=SimpleNamespace(
+            partition=5,
+            block_ids_by_group=dst,
+            writable_block_ids_by_group=dst,
+            prefix_hit_tokens=0,
         ),
     )
+    service = object.__new__(Service)
+    service.node, service.geometry, service.adapter = d_node, d_geom, adapter
+    service.cache = SimpleNamespace(group_specs=groups, group_prefix_cache_alignment=256)
+    mapping = adapter.mapping(p_topo, d_topo, 2, 5)
+    chunk = Chunk(rid, 0, 0, 200, True, 42, src, 2, {"state": 3, "draft_kv": 3})
+    plan = plan_chunk(
+        binding,
+        chunk,
+        placement,
+        p_contract,
+        groups,
+        p_geom,
+        d_geom,
+        0,
+        mapping,
+        entry.normalized_digest,
+        {},
+        partial_pages=True,
+    )
+    service.validate_plan(entry, plan, d_geom, 0, p_topo)
+    # Both TP peers in DP partition 5 (ranks 10 and 11) must receive draft_kv and state copies.
+    draft_copies = sorted(
+        (c for c in plan.copies if c.component == "draft_kv"),
+        key=lambda c: c.destination_rank,
+    )
+    assert [c.destination_rank for c in draft_copies] == [10, 11]
+    assert [c.source_rank for c in draft_copies] == [10, 11]
+    for copy in draft_copies:
+        assert copy.length == DSPARK_DRAFT_KV_ROWS * 1024
+        assert copy.source_offset == 3 * DSPARK_DRAFT_KV_ROWS * 1024
+        assert copy.destination_offset == 6 * DSPARK_DRAFT_KV_ROWS * 1024
 
-    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
-    tables = {"window": (0, 1, 2), "c2a": (0,), "c1a": (0, 1)}
-    ext.runner.prefill_capacity = 8192
-    ext._publish_checkpoints_batch([(1, 2, tables, 0, 256, 256)])
-    saved_keys = set(ext.checkpoints[(1, 1)].keys())
-    assert (2, "draft_cache") in saved_keys and (3, "draft_cache") in saved_keys
 
-    copied.clear()
-    assert ext.restore_prefix("req2", dp_rank=1, state_slot=3, tokens=tuple(range(256)), tables=tables) is True
-    assert any(op == "to" and nbytes == templates["draft_cache"].nbytes for op, _w, _p, _o, nbytes in copied)
+def test_a3_decode_score_supports_tp2_dp8_and_tp1_dp16():
+    adapter = select_adapter("PyptoDeepSeekV41A3Executor")
 
-    # An aligned P restart needs just the SWA page at each boundary, not the terminal state.
-    ext.aligned_replay = True
-    tables = {"window": (0, 1, 2, 3), "c1a": (0, 1, 2, 3)}
-    ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-    expected = {(rank, part) for rank in (2, 3) for part in ("window_cache", "window_scales")}
-    assert list(ext.checkpoints) == [(1, 3), (1, 1)]
-    assert all(set(images) == expected for images in ext.checkpoints.values())
-    assert ext.restore_prefix_partial("next", 1, 3, range(256), tables) == 256
-    assert ext.source_state("req") == {"state": 1, "draft_kv": 1}
-    ext.checkpoints.clear()
-    fake_worker.copy_from = Mock(side_effect=RuntimeError("copy failed"))
-    with pytest.raises(RuntimeError, match="copy failed"):
-        ext._publish_checkpoints_batch([(1, 2, tables, 0, 512, 512)])
-    assert not ext.checkpoints
+    def _cache(partitions: int):
+        return SimpleNamespace(
+            group_partition_count=partitions,
+            enable_prefix_cache=True,
+            enable_dplb=False,
+            _next_group_partition=0,
+            _group_request_partitions={},
+            reservations=SimpleNamespace(_group_reservations={}),
+            iter_group_load=lambda: (),
+        )
+
+    def _cfg(max_reqs: int, width=None):
+        return SimpleNamespace(
+            max_num_running_reqs=max_reqs,
+            runtime_config=SimpleNamespace(num_speculative_tokens=5, max_decode_requests_per_partition=width),
+        )
+
+    # TP1 keeps its scoring order with or without the dedicated Decode step limit.
+    for max_reqs, width in ((64, None), (512, None), (128, 5), (256, 5), (320, 5)):
+        scorer = adapter.decode_score(_cache(16), {}, _cfg(max_reqs, width))
+        assert scorer is not None and scorer.soft_cap is None
+    # TP=2 / DP=8 with C64, C96, C128 applies soft_cap=12 to avoid >12-req sync fallback.
+    for max_reqs in (64, 96, 128):
+        scorer = adapter.decode_score(_cache(8), {}, _cfg(max_reqs))
+        assert scorer is not None
+        assert len(scorer.loads) == 8
+        assert scorer.soft_cap == 12
+    for max_reqs, width in ((16, 2), (32, 4), (512, 12)):
+        assert adapter.decode_score(_cache(8), {}, _cfg(max_reqs, width)).soft_cap == width
+    # Hot-prefix overflow: a DP partition at >=12 assigned requests must lose to a <12 partition.
+    congested = _cache(8)
+    congested.iter_group_load = lambda: [(f"r{i}", 0, 1024) for i in range(12)]
+    congested._group_request_partitions = {f"r{i}": 0 for i in range(12)}
+    c128_scorer = adapter.decode_score(congested, {}, _cfg(128))
+    assert c128_scorer is not None
+    assert c128_scorer(1, 0) < c128_scorer(0, 65536)
+    # Without a fused width, the legacy TP1 gate still applies.
+    assert adapter.decode_score(_cache(4), {}, _cfg(64)) is None
+    assert adapter.decode_score(_cache(16), {}, _cfg(128)) is None
 

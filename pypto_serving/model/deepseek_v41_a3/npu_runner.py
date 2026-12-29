@@ -23,15 +23,18 @@ import torch
 from pypto_serving.config.types import (
     DecodeBatch,
     DecodeResult,
+    ExecutorFatalError,
     PrefillBatch,
     PrefillResult,
     RuntimeConfig,
     StaleDecodeMetadata,
 )
+from pypto_serving.model.common.runner.l3_dispatch import _bind_l3_array_args
+from pypto_serving.model.deepseek_v41.topology import SAMPLING_EPS, _encode_sampling_seed
 from pypto_serving.tools.profile import profile_span
 
-from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE
-from .device_views import await_all_results, resident_graph_argument, slice_device_tensor
+from .cache_pools import A3CacheLayout, A3CachePools, BLOCK_SIZE, C2A_BLOCK_TOKENS, PREFILL_TAIL_PAGES, REPLAY_TOKENS
+from .device_views import await_all_results, bind_program_args, slice_device_tensor, stack_shards
 from .dspark import (
     A3DSparkEngine,
     DSPARK_CONTEXT_ROWS,
@@ -41,20 +44,26 @@ from .dspark import (
     accept_verified_tokens,
 )
 from .engram import EngramWindowSources, HostEngram
-from .lib_loader import build_a3_run_config, compile_a3_programs, load_w8a8_modules
+from .lib_loader import (
+    build_a3_run_config,
+    compile_a3_programs,
+    fused_dspark_max_reqs,
+    load_w8a8_modules,
+    select_fused_dspark_capacity,
+    supports_fused_dspark,
+)
 from .timing import A3StepTimingTracker
 from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
 
 logger = logging.getLogger(__name__)
 
+# First dispatch takes another ~1.3 GiB on A3. Allow for PD registration and VMM alignment too.
+PREFILL_RESERVE_BYTES = 2 * 1024**3
 PIPELINE_SLOTS = 2
-PREFILL_REPLAY_SLOT = PIPELINE_SLOTS
-PREFILL_HOST_SLOTS = PIPELINE_SLOTS + 1
 MAX_LOGIT_ROWS = 16
 SAMPLED_IDS_PAD = 8
 PREFILL_CAPACITY = 8192
 PREFILL_MOE_TOKENS = 2048
-C2A_BLOCK_TOKENS = BLOCK_SIZE * 2
 INDEX_TOPK = 512
 CANDIDATE_TOPK_BLOCKS = 2048
 TAP_WIDTH = 15360
@@ -72,6 +81,7 @@ class RequestState:
     generation: int = 1
     device_seeded: bool = False
     engram_tail: tuple[int, ...] = ()
+    window_tail: int | None = None
     last_anchor_token: int | None = None
     optimistic_committed: int = 0
     in_flight_steps: int = 0
@@ -144,7 +154,6 @@ class PreparedPrefillSlot:
     dp_groups: dict[int, list[tuple[str, int, int, int, tuple[int, ...], dict[str, tuple[int, ...]], bool]]]
     row_to_selection: list[tuple[int, int] | None]  # (owner_rank, logit_slot) or None for intermediate
     dense_engram_uploads: dict[int, torch.Tensor]
-    prefix_restores: tuple[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]], ...]
     tap_plans: tuple[tuple[str, int, int, tuple[int, ...]], ...] = ()
     host_prepare_ms: float = 0.0
     total_tokens: int = 0
@@ -170,6 +179,7 @@ class PreparedFusedDSparkSlot:
     requires_host_token: bool = False
     assumed_seeded_rids: frozenset[str] = frozenset()
     host_prepare_ms: float = 0.0
+    index_views: tuple[torch.Tensor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -294,24 +304,87 @@ def _window_slots_and_indices(
     return slots, indices.masked_fill(~valid, -1).to(torch.int32)
 
 
-def _prefill_window_indices(positions, query_ends, window_tables):
+def _prefill_budget(samples: list[tuple[int, int]], limit: float) -> tuple[int, int]:
+    """Use the same page geometry on all TP peers, even with asymmetric available HBM."""
+    budgets = [int(total * limit) - (total - free) - PREFILL_RESERVE_BYTES for free, total in samples]
+    return min(enumerate(budgets), key=lambda pair: pair[1])
+
+
+def _chunk_window(ring, start, count, prompt, scratch):
+    """Map this chunk's transient rows into a disjoint slice of the DP workspace."""
+    if start % BLOCK_SIZE or (start + count < prompt and (start + count) % C2A_BLOCK_TOKENS):
+        raise ValueError("A3 shared SWA requires a window-aligned start and a full nonterminal C2A page")
+    first = start // BLOCK_SIZE
+    stop = (start + count + BLOCK_SIZE - 1) // BLOCK_SIZE
+    keep = (prompt + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES
+    # Only the preceding page is read. Dispatch patches the two live boundaries
+    # once the previous step has completed.
+    table = [-1] * (stop - first + 1)
+    for page in range(max(0, first - 1), stop):
+        table[page % len(table)] = (scratch + page - first if first <= page < keep
+                                    else ring[page % len(ring)])
+    return tuple(table)
+
+
+def _bind_window_edges(bufs, peers, offset, state, start, count, base, *, origin=0, bounded=False):
+    """Patch at most 127 read rows and 128 write rows without redoing the 8K lookup."""
+    keep = ((state.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE - PREFILL_TAIL_PAGES) * BLOCK_SIZE
+    end = start + count
+    reads = bufs["window_indices"]
+    slots = bufs["window_slots"]
+    # Packed decoder rows use their own offsets and stay in the private tail.
+    stages = slice(1) if bounded else slice(None)
+    if start > origin and start <= keep:
+        if state.window_tail is None:
+            raise ValueError("A3 continuation has no live SWA page")
+        rows = min(count, BLOCK_SIZE - 1)
+        target = reads[peers, stages, offset:offset + rows]
+        # Each successive row reads one fewer column of the preceding page.
+        indices = torch.arange(1, BLOCK_SIZE + rows).unfold(0, BLOCK_SIZE, 1)
+        torch.where(indices < BLOCK_SIZE, indices.int() + state.window_tail * BLOCK_SIZE, target, out=target)
+    if end <= keep:
+        first = base + 2 * state.state_slot
+        page = first + int(state.window_tail == first)
+        target = reads[peers, stages, offset + count - BLOCK_SIZE:offset + count]
+        if start == origin and count == BLOCK_SIZE:
+            # The first window is left-aligned even for a replay-only chunk.
+            indices = torch.arange(BLOCK_SIZE, dtype=torch.int32)
+            torch.where(target >= 0, indices + page * BLOCK_SIZE, target, out=target)
+        else:
+            indices = torch.arange(1 - BLOCK_SIZE, BLOCK_SIZE).unfold(0, BLOCK_SIZE, 1)
+            torch.where(indices >= 0, indices.int() + page * BLOCK_SIZE, target, out=target)
+        slots[peers, stages, offset + count - BLOCK_SIZE:offset + count].copy_(
+            torch.arange(BLOCK_SIZE) + page * BLOCK_SIZE
+        )
+        state.window_tail = page
+    else:
+        state.window_tail = None
+
+
+def _prefill_window_indices(positions, query_ends, window_tables, *, origins=None):
     """Map each contiguous prompt segment once, then slide a causal view over its physical slots."""
     slots = torch.empty(len(positions), dtype=torch.int64)
     reads = torch.empty((len(positions), BLOCK_SIZE), dtype=torch.int32)
     begin = 0
-    for end, ring in zip(query_ends, window_tables, strict=True):
+    if origins is None:
+        origins = [0] * len(query_ends)
+    for end, ring, origin in zip(query_ends, window_tables, origins, strict=True):
         if end == begin:
             continue
         if not ring:
             raise ValueError("A3 window block table must not be empty")
         start, count = positions[begin], end - begin
-        absolute = torch.arange(max(0, start - BLOCK_SIZE + 1), start + count)
+        if start < origin:
+            raise ValueError("A3 prefill row precedes the replay window")
+        absolute = torch.arange(max(origin, start - BLOCK_SIZE + 1), start + count)
         blocks = torch.tensor(ring, dtype=torch.int64)[(absolute // BLOCK_SIZE) % len(ring)]
         if (blocks < 0).any():
             raise ValueError("A3 window block has no physical allocation")
         stream = blocks * BLOCK_SIZE + absolute % BLOCK_SIZE
         slots[begin:end].copy_(stream[-count:])
         # Rows before the first full window have valid columns on the left.
+        # Clip reads at the absolute replay origin even on a continuation chunk.
+        start -= origin
         short = min(count, max(0, BLOCK_SIZE - 1 - start))
         if short:
             width = start + short
@@ -377,15 +450,69 @@ def _select_decode_capacity(request_slots: int) -> int:
     raise ValueError(f"request_slots={request_slots} exceeds A3 decode capacity")
 
 
-def _bind_program_args(callable_spec, bindings: dict[str, object]) -> tuple[object, ...]:
-    """Order bound arguments strictly according to compiled L3Callable.param_names."""
-    param_names = callable_spec.param_names
-    if not param_names:
-        raise RuntimeError(f"Compiled callable {callable_spec.name!r} has no param_names metadata")
-    missing = [name for name in param_names if name not in bindings]
-    if missing:
-        raise KeyError(f"Missing arguments for {callable_spec.name}: {missing}")
-    return tuple(bindings[name] for name in param_names)
+def _reset_sampling_buffers(bufs: dict[str, torch.Tensor]) -> None:
+    """Reset per-slot device sampling inputs to fast greedy defaults."""
+    if "sampling_temperatures" in bufs:
+        bufs["sampling_temperatures"].zero_()
+    if "sampling_top_ks" in bufs:
+        bufs["sampling_top_ks"].fill_(-1)
+    if "sampling_top_ps" in bufs:
+        bufs["sampling_top_ps"].fill_(1.0)
+    if "sampling_seeds" in bufs:
+        bufs["sampling_seeds"].zero_()
+    if "sampling_positions" in bufs:
+        bufs["sampling_positions"].zero_()
+
+
+def _stage_sampling_row(
+    bufs: dict[str, torch.Tensor],
+    rank: int | slice,
+    slot_idx: int,
+    *,
+    request_id: str,
+    params,
+    position: int,
+    vocab_size: int,
+) -> None:
+    """Populate one row of device sampling tensors from SamplingParams."""
+    if "sampling_temperatures" not in bufs:
+        return
+    if "sampling_positions" in bufs:
+        bufs["sampling_positions"][rank, slot_idx] = int(position)
+    if params is None or float(getattr(params, "temperature", 0.0) or 0.0) < SAMPLING_EPS:
+        bufs["sampling_temperatures"][rank, slot_idx] = 0.0
+        if "sampling_top_ks" in bufs:
+            bufs["sampling_top_ks"][rank, slot_idx] = -1
+        if "sampling_top_ps" in bufs:
+            bufs["sampling_top_ps"][rank, slot_idx] = 1.0
+        if "sampling_seeds" in bufs:
+            bufs["sampling_seeds"][rank, slot_idx] = 0
+        return
+    bufs["sampling_temperatures"][rank, slot_idx] = float(params.temperature)
+    if "sampling_top_ks" in bufs:
+        raw_k = getattr(params, "top_k", None)
+        top_k = int(raw_k) if raw_k is not None else -1
+        bufs["sampling_top_ks"][rank, slot_idx] = min(top_k, vocab_size) if top_k > 0 else -1
+    if "sampling_top_ps" in bufs:
+        bufs["sampling_top_ps"][rank, slot_idx] = float(getattr(params, "top_p", 1.0) or 1.0)
+    if "sampling_seeds" in bufs:
+        bufs["sampling_seeds"][rank, slot_idx] = _encode_sampling_seed(
+            request_id, getattr(params, "seed", None)
+        )
+
+
+def _sampling_params_by_request(batch) -> dict[str, object]:
+    """Normalize dict- or sequence-form batch.sampling_params to {request_id: params}."""
+    raw = getattr(batch, "sampling_params", None)
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    return {
+        rid: sp
+        for rid, sp in zip(batch.request_ids, raw, strict=False)
+        if sp is not None
+    }
 
 
 def _extract_outputs(
@@ -479,16 +606,19 @@ class A3ModelRunner:
         self.phases: tuple[str, ...] = (
             ("prefill", "decode") if execution_role == "mixed" else (execution_role,)
         )
-        self.fused_dspark = bool(
-            self.speculative and "decode" in self.phases and tp_size == 1 and self.device_engram_forward
+        self.fused_dspark = supports_fused_dspark(
+            speculative=self.speculative,
+            has_decode="decode" in self.phases,
+            tp_size=tp_size,
+            engram_storage=self.engram_storage,
         )
         if self.fused_dspark:
-            self.decode_capacity = 16 if self.request_slots <= 2 else 32
+            self.decode_capacity = select_fused_dspark_capacity(self.request_slots, tp_size=tp_size)
         elif self.speculative:
             self.decode_capacity = 80
         else:
             self.decode_capacity = _select_decode_capacity(self.request_slots)
-        self.fused_dspark_max_reqs = 2 if self.decode_capacity <= 16 else 4
+        self.fused_dspark_max_reqs = fused_dspark_max_reqs(self.decode_capacity, tp_size=tp_size)
         self.prefill_capacity = PREFILL_CAPACITY
         self._prefill_tap_rows = self.request_slots * DSPARK_CONTEXT_ROWS if self.has_draft_cache else 1
         self._decode_tap_slots = min(self.request_slots, MAX_LOGIT_ROWS)
@@ -497,7 +627,6 @@ class A3ModelRunner:
             if self.speculative
             else 1
         )
-        self.prefix_alignment = math.lcm(*(g.spec.token_capacity for g in runtime.kv_cache_groups))
 
         self.attention_format = AttentionFormat.read(self.model_path)
         self._modules = load_w8a8_modules(
@@ -568,10 +697,19 @@ class A3ModelRunner:
             self.engram_window_sources = None
 
         # Cache layout & block table widths.
+        # Private terminal pages are scheduler-owned. Intermediate pages are only
+        # live during one forward. Two pages per slot bridge adjacent forwards.
+        self.shared_window = (
+            execution_role == "prefill" and self.groups["window"].max_blocks_per_seq == PREFILL_TAIL_PAGES
+            and self.groups["c1a"].max_blocks_per_seq > PREFILL_TAIL_PAGES
+            and runtime.max_prefill_tokens_per_request == PREFILL_CAPACITY
+        )
         self.cache_layout = A3CacheLayout.from_groups(
             self.groups,
             request_slots=self.request_slots,
             include_draft_cache=self.has_draft_cache,
+            compact_history=execution_role == "prefill",
+            window_scratch=self.prefill_capacity // BLOCK_SIZE + 2 * self.request_slots if self.shared_window else 0,
         )
         self.window_table_pages = self.groups["window"].max_blocks_per_seq
         self.c2a_table_pages = self.groups["c2a"].max_blocks_per_seq
@@ -592,15 +730,13 @@ class A3ModelRunner:
             else None
         )
 
-        # Pre-allocate shared-memory host buffers BEFORE DistributedWorker forks:
-        # 2 ping-pong pipeline slots plus 1 dedicated prefill prefix-replay slot.
+        # Allocate shared-memory ping-pong slots before DistributedWorker forks.
         self._prefill_host_slots: list[dict[str, torch.Tensor]] = []
-        self._prefill_replay_slot = PREFILL_REPLAY_SLOT
         self._decode_host_slots: list[dict[str, torch.Tensor]] = []
         self._fused_dspark_host_slots: list[dict[str, torch.Tensor]] = []
         inherited: list[torch.Tensor] = []
         if "prefill" in self.phases:
-            for _ in range(PREFILL_HOST_SLOTS):
+            for _ in range(PIPELINE_SLOTS):
                 slot_bufs = self._alloc_prefill_host_slot()
                 self._prefill_host_slots.append(slot_bufs)
                 inherited.extend(slot_bufs.values())
@@ -644,14 +780,6 @@ class A3ModelRunner:
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
 
-            # Allocate exportable native KV/index/state/draft cache pools directly on DistributedWorker.
-            self.cache_pools = A3CachePools(
-                self.worker,
-                self.cache_layout,
-                ranks=self.ep_size,
-                exportable=True,
-            )
-
             # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
             self._resident_args: dict[str, object] = {}
             self._prefill_scratch_args: dict[str, object] = {}
@@ -667,6 +795,8 @@ class A3ModelRunner:
             self._draft_embedding_arg: object = None
             self._decode_x_hc_device_slots: list[object] = []
             self._decode_pre_mix_device_slots: list[object] = []
+            self._prefill_device_logits: object = None
+            self._decode_device_logits_slots: list[object] = []
             self._state_tokens_shards: list = []
             self._state_meta_shards: list = []
             self._fused_device_args: dict[str, object] = {}
@@ -674,7 +804,9 @@ class A3ModelRunner:
 
             # Pre-bind per-slot L3 argument tuples.
             self._prefill_bound_args: list[tuple[object, ...]] = []
+            self._prefill_device_logits_bound_args: list[tuple[object, ...]] = []
             self._decode_bound_args: list[tuple[object, ...]] = []
+            self._decode_device_logits_bound_args: list[tuple[object, ...]] = []
             self._input_pack_bound_args: list[tuple[object, ...]] = []
             self._fused_dspark_bound_args: list[tuple[object, ...]] = []
             self._engram_device_bound_args: dict[str, list[tuple[object, ...]]] = {
@@ -683,7 +815,12 @@ class A3ModelRunner:
             if "prefill" in self.phases:
                 for slot in range(len(self._prefill_host_slots)):
                     bindings = self._build_phase_bindings("prefill", self._prefill_host_slots[slot])
-                    self._prefill_bound_args.append(_bind_program_args(self.programs["prefill"], bindings))
+                    self._prefill_bound_args.append(self._bind_phase_args("prefill", bindings))
+                    if self._prefill_device_logits is not None:
+                        dev_bindings = dict(bindings, logits=self._prefill_device_logits)
+                        self._prefill_device_logits_bound_args.append(
+                            self._bind_phase_args("prefill", dev_bindings)
+                        )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["prefill"].append(
                             self._build_engram_device_args("prefill", self._prefill_host_slots[slot])
@@ -697,7 +834,7 @@ class A3ModelRunner:
                         bindings["x_hc"] = self._decode_x_hc_device_slots[slot]
                         bindings["pre_mix"] = self._decode_pre_mix_device_slots[slot]
                         self._input_pack_bound_args.append(
-                            _bind_program_args(
+                            bind_program_args(
                                 self.programs["input_pack"],
                                 {
                                     "input_ids": self._decode_host_slots[slot]["token_ids"],
@@ -707,7 +844,12 @@ class A3ModelRunner:
                                 },
                             )
                         )
-                    self._decode_bound_args.append(_bind_program_args(self.programs["decode"], bindings))
+                    self._decode_bound_args.append(self._bind_phase_args("decode", bindings))
+                    if slot < len(self._decode_device_logits_slots):
+                        dev_bindings = dict(bindings, logits=self._decode_device_logits_slots[slot])
+                        self._decode_device_logits_bound_args.append(
+                            self._bind_phase_args("decode", dev_bindings)
+                        )
                     if self.device_engram_forward:
                         self._engram_device_bound_args["decode"].append(
                             self._build_engram_device_args("decode", self._decode_host_slots[slot], slot)
@@ -716,7 +858,7 @@ class A3ModelRunner:
                     for slot in range(PIPELINE_SLOTS):
                         fused_bindings = self._build_fused_dspark_bindings(self._fused_dspark_host_slots[slot])
                         self._fused_dspark_bound_args.append(
-                            _bind_program_args(self.programs["decode_dspark"], fused_bindings)
+                            bind_program_args(self.programs["decode_dspark"], fused_bindings)
                         )
         except BaseException:
             engram_domain = getattr(self, "_engram_domain", None)
@@ -748,6 +890,7 @@ class A3ModelRunner:
         self._prefill_engram_last_counts = torch.zeros((self.ep_size,), dtype=torch.int32)
         self._timing = A3StepTimingTracker(role=execution_role)
         self.extension = None
+        self.cache_offload = None
 
     def _alloc_prefill_host_slot(self) -> dict[str, torch.Tensor]:
         ranks = self.ep_size
@@ -786,6 +929,11 @@ class A3ModelRunner:
             ).share_memory_(),
             "state_block_table": torch.full((ranks, slots, 1), -1, dtype=torch.int32).share_memory_(),
             "logit_rows": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int64).share_memory_(),
+            "sampling_positions": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int32).share_memory_(),
             "tap_row_indices": torch.full(
                 (ranks, getattr(self, "_prefill_tap_rows", 1)), -1, dtype=torch.int32
             ).share_memory_(),
@@ -829,6 +977,11 @@ class A3ModelRunner:
             "moe_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "attention_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "logit_row_indices": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, MAX_LOGIT_ROWS), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, MAX_LOGIT_ROWS), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int64).share_memory_(),
+            "sampling_positions": torch.zeros((ranks, MAX_LOGIT_ROWS), dtype=torch.int32).share_memory_(),
             "tap_row_indices": torch.full(
                 (ranks, getattr(self, "_decode_tap_rows", 1)), -1, dtype=torch.int32
             ).share_memory_(),
@@ -875,6 +1028,10 @@ class A3ModelRunner:
             "propose_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "moe_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
             "attention_num_tokens": torch.zeros((ranks,), dtype=torch.int32).share_memory_(),
+            "sampling_temperatures": torch.zeros((ranks, max_reqs), dtype=torch.float32).share_memory_(),
+            "sampling_top_ks": torch.full((ranks, max_reqs), -1, dtype=torch.int32).share_memory_(),
+            "sampling_top_ps": torch.ones((ranks, max_reqs), dtype=torch.float32).share_memory_(),
+            "sampling_seeds": torch.zeros((ranks, max_reqs), dtype=torch.int64).share_memory_(),
             "active_widths": torch.zeros((ranks, max_reqs), dtype=torch.int32).share_memory_(),
             "draft_ids": torch.zeros((ranks, max_reqs, DSPARK_SPEC_TOKENS), dtype=torch.int32).share_memory_(),
             "accepted_ids": torch.full(
@@ -903,7 +1060,7 @@ class A3ModelRunner:
             ]
             for rank, shard in enumerate(shards):
                 per_rank_weights[rank][name] = shard
-            self._resident_args[name] = shards
+            self._resident_args[name] = stack_shards(shards)
 
         t_weights0 = time.perf_counter()
         self.weights.upload_all(self.worker, per_rank_weights)
@@ -1032,17 +1189,51 @@ class A3ModelRunner:
                 self._prefill_scratch_args[name] = StackedDeviceTensor(
                     shards, (self.ep_size, *shape), worker_ids
                 )
+            prefill_logits_shards = [
+                self.worker.alloc_tensor((MAX_LOGIT_ROWS, self.vocab_size), torch.float32, worker_id=rank)
+                for rank in range(self.ep_size)
+            ]
+            self._prefill_device_logits = StackedDeviceTensor(
+                prefill_logits_shards, (self.ep_size, MAX_LOGIT_ROWS, self.vocab_size), worker_ids
+            )
+
+        if "decode" in self.phases:
+            for _slot in range(PIPELINE_SLOTS):
+                decode_logits_shards = [
+                    self.worker.alloc_tensor((MAX_LOGIT_ROWS, self.vocab_size), torch.float32, worker_id=rank)
+                    for rank in range(self.ep_size)
+                ]
+                self._decode_device_logits_slots.append(
+                    StackedDeviceTensor(
+                        decode_logits_shards, (self.ep_size, MAX_LOGIT_ROWS, self.vocab_size), worker_ids
+                    )
+                )
 
         if self.dspark is not None:
             t_dspark0 = time.perf_counter()
             self.dspark.attach(
                 self.worker,
-                self.cache_pools,
                 rope_cos_cpu=rope_cos,
                 rope_sin_cpu=rope_sin,
             )
             logger.info("[a3-startup] dspark weights uploaded in %.2fs", time.perf_counter() - t_dspark0)
 
+        if self.execution_role == "prefill":
+            # Simpler prewarms the ring arena at worker creation. It is already in device usage.
+            samples = [self.worker.device_memory_info(i) for i in range(self.ep_size)]
+            limit = self.runtime_config.npu_memory_utilization
+            rank, budget = _prefill_budget(samples, limit)
+            self.cache_layout = self.cache_layout.fit_history(budget, self.c2a_table_pages)
+            logger.info(
+                "[a3-prefill] rank=%d free=%d total=%d utilization=%s reserve=%d budget=%d "
+                "cache_bytes=%d pages=%s history_tokens_per_dp=%d",
+                rank, *samples[rank], limit, PREFILL_RESERVE_BYTES, budget,
+                self.cache_layout.allocation_bytes(), self.cache_group_sizes(),
+                self.cache_layout.c1a_usable_blocks * BLOCK_SIZE,
+            )
+        self.cache_pools = A3CachePools(self.worker, self.cache_layout, ranks=self.ep_size, exportable=True)
+        if self.dspark is not None:
+            self.dspark.cache_pools = self.cache_pools
         if self.fused_dspark:
             self._init_fused_dspark_resources()
 
@@ -1111,95 +1302,36 @@ class A3ModelRunner:
         self._fused_device_args["engram_lookup"] = self._decode_engram_device_slots[0]
         self._fused_device_args["target_hidden"] = self._decode_scratch_args["target_hidden"]
 
+    def _bind_phase_args(self, phase: str, bindings: dict[str, object]) -> tuple[object, ...]:
+        # CPU fallbacks (embedding, Engram, logits) share the runner's long-lived host slots.
+        program = self.programs[phase]
+        args = bind_program_args(program, bindings)
+        bound, _ = _bind_l3_array_args(self.worker, program.compiled, args)
+        return bound
+
+    def _resident_bindings(self, phase: str) -> dict[str, object]:
+        caches = self.cache_pools.prefill_shards if phase == "prefill" else self.cache_pools.decode_shards
+        return {
+            **self._resident_args,
+            **{name: stack_shards(caches[name]) for name in self.programs[phase].param_names if name in caches},
+        }
+
     def _build_fused_dspark_bindings(self, host_slot: dict[str, torch.Tensor]) -> dict[str, object]:
-        from pypto.runtime import StackedDeviceTensor
-
-        worker_ids = list(range(self.ep_size))
-        callable_spec = self.programs["decode_dspark"]
-        program = callable_spec.compiled
-        get_metadata = getattr(program, "_get_metadata", None)
-        if callable(get_metadata):
-            param_infos, _, _ = get_metadata()
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in param_infos}
-        else:
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in program.parameters}
-        bindings: dict[str, object] = {}
-
-        # Target weights + RoPE.
-        for name, value in self._resident_args.items():
-            if name not in param_meta:
-                continue
-            if isinstance(value, list):
-                bindings[name] = resident_graph_argument(value, worker_ids, param_meta[name])
-            else:
-                bindings[name] = value
-
-        # Embeddings and Host-window Engram domain tensors.
-        bindings["target_embedding_weight"] = self._target_embedding_arg
-        bindings["draft_embedding_weight"] = self._draft_embedding_arg
-        bindings["engram_payload"] = self._engram_payload
-        bindings["engram_scales"] = self._engram_scales
-
-        # Drafter, Markov, and Context weights (zero-copy reuse of A3DSparkEngine shards).
         assert self.dspark is not None
-        for name, shards in self.dspark._drafter_shards.items():
-            param_name = f"draft_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-        for name, shards in self.dspark._markov_shards.items():
-            param_name = f"markov_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-        for name, shards in self.dspark._context_shards.items():
-            param_name = f"ctx_{name}"
-            if param_name in param_meta:
-                bindings[param_name] = resident_graph_argument(shards, worker_ids, param_meta[param_name])
-
-        # Target KV/index/state caches.
-        for name, shards in self.cache_pools.decode_shards.items():
-            if name in param_meta:
-                bindings[name] = StackedDeviceTensor(shards, (self.ep_size, *shards[0].shape), worker_ids)
-
-        bindings.update(self._fused_device_args)
-        bindings.update(host_slot)
-        return bindings
+        return {
+            **self._resident_bindings("decode_dspark"),
+            **self.dspark.fused_weights(),
+            "target_embedding_weight": self._target_embedding_arg,
+            "draft_embedding_weight": self._draft_embedding_arg,
+            "engram_payload": self._engram_payload,
+            "engram_scales": self._engram_scales,
+            **self._fused_device_args,
+            **host_slot,
+        }
 
     def _build_phase_bindings(self, phase: str, host_slot: dict[str, torch.Tensor]) -> dict[str, object]:
-        from pypto.runtime import StackedDeviceTensor
-
-        worker_ids = list(range(self.ep_size))
-        callable_spec = self.programs[phase]
-        program = callable_spec.compiled
-        get_metadata = getattr(program, "_get_metadata", None)
-        if callable(get_metadata):
-            param_infos, _, _ = get_metadata()
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in param_infos}
-        else:
-            param_meta = {p.name.partition("__ssa_v")[0]: p for p in program.parameters}
-        bindings: dict[str, object] = {}
-
-        # Weights (bound as NZ banks where required by compiled parameter metadata).
-        for name, value in self._resident_args.items():
-            if name not in param_meta:
-                continue
-            if isinstance(value, list):
-                bindings[name] = resident_graph_argument(value, worker_ids, param_meta[name])
-            else:
-                bindings[name] = value
-
-        # Exportable native caches (5D/4D for prefill, flattened views for decode).
-        cache_map = (
-            self.cache_pools.prefill_shards if phase == "prefill" else self.cache_pools.decode_shards
-        )
-        for name, shards in cache_map.items():
-            if name in param_meta:
-                bindings[name] = StackedDeviceTensor(shards, (self.ep_size, *shards[0].shape), worker_ids)
-
-        if phase == "prefill":
-            bindings.update(self._prefill_scratch_args)
-        else:
-            bindings.update(self._decode_scratch_args)
-
+        bindings = self._resident_bindings(phase)
+        bindings.update(self._prefill_scratch_args if phase == "prefill" else self._decode_scratch_args)
         bindings.update({
             name: value
             for name, value in host_slot.items()
@@ -1225,7 +1357,7 @@ class A3ModelRunner:
             "active_counts": host_slot["engram_active_counts"],
             "previous_counts": host_slot["engram_previous_counts"],
         }
-        return _bind_program_args(self.programs["engram_device"], bindings)
+        return bind_program_args(self.programs["engram_device"], bindings)
 
     def _run_device_engram(self, phase: str, buffer_slot: int) -> object | None:
         """Queue BF16 lookup rows before the phase forward dispatch.
@@ -1316,7 +1448,7 @@ class A3ModelRunner:
         """Seed one request's persistent device state_tokens and state_meta header (128 bytes)."""
         if not getattr(self, "fused_dspark", False) or not getattr(self, "_state_tokens_shards", None):
             return
-        rank = state.dp * self.tp_size
+        owner = state.dp * self.tp_size
         tok_row = torch.zeros((8,), dtype=torch.int64)
         tok_row[0] = int(anchor_token)
         meta_row = torch.zeros((16,), dtype=torch.int32)
@@ -1329,20 +1461,21 @@ class A3ModelRunner:
         for idx in range(3):
             meta_row[6 + idx] = int(engram_tail[idx]) if idx < len(engram_tail) else -1
         with self.device_control():
-            self.worker.copy_to(
-                self._state_tokens_shards[rank].data_ptr,
-                tok_row.data_ptr(),
-                tok_row.nbytes,
-                worker_id=rank,
-                dst_offset=state.state_slot * tok_row.nbytes,
-            )
-            self.worker.copy_to(
-                self._state_meta_shards[rank].data_ptr,
-                meta_row.data_ptr(),
-                meta_row.nbytes,
-                worker_id=rank,
-                dst_offset=state.state_slot * meta_row.nbytes,
-            )
+            for rank in range(owner, owner + self.tp_size):
+                self.worker.copy_to(
+                    self._state_tokens_shards[rank].data_ptr,
+                    tok_row.data_ptr(),
+                    tok_row.nbytes,
+                    worker_id=rank,
+                    dst_offset=state.state_slot * tok_row.nbytes,
+                )
+                self.worker.copy_to(
+                    self._state_meta_shards[rank].data_ptr,
+                    meta_row.data_ptr(),
+                    meta_row.nbytes,
+                    worker_id=rank,
+                    dst_offset=state.state_slot * meta_row.nbytes,
+                )
         state.mark_seeded(anchor_token, engram_tail)
 
     def record_pending_partial_reset(
@@ -1393,29 +1526,43 @@ class A3ModelRunner:
         if getattr(self, "has_draft_cache", False):
             self.cache_pools.reset_draft_slot(dp, slot, tp_size=self.tp_size)
         if getattr(self, "fused_dspark", False) and getattr(self, "_state_meta_shards", None):
-            rank = dp * self.tp_size
-            self.worker.copy_to(
-                self._state_meta_shards[rank].data_ptr,
-                zero_meta.data_ptr(),
-                zero_meta.nbytes,
-                worker_id=rank,
-                dst_offset=slot * zero_meta.nbytes,
-            )
+            owner = dp * self.tp_size
+            for rank in range(owner, owner + self.tp_size):
+                self.worker.copy_to(
+                    self._state_meta_shards[rank].data_ptr,
+                    zero_meta.data_ptr(),
+                    zero_meta.nbytes,
+                    worker_id=rank,
+                    dst_offset=slot * zero_meta.nbytes,
+                )
 
-    def _flush_quarantined_slots(self, *, drain_if_needed: bool = False) -> None:
-        """Reset quarantined hardware slots once no in-flight decode touches the NPU."""
+    def _flush_quarantined_slots(
+        self, *, drain_if_needed: bool = False, raise_on_error: bool = True
+    ) -> None:
+        """Reset quarantined hardware slots once no in-flight work touches the NPU."""
         quarantined = getattr(self, "_quarantined_slots", None)
         if not quarantined:
             return
         with self._lock:
-            has_in_flight = bool(self._in_flight_decode)
-        if has_in_flight:
-            if not drain_if_needed:
-                return
-            self._drain_in_flight_decode()
-        with self.device_control():
+            has_in_flight = (
+                bool(self._in_flight_decode)
+                or getattr(self, "_in_flight_prefill", None) is not None
+            )
+        if has_in_flight and not drain_if_needed:
+            return
+        io_lock = getattr(self, "_device_io_lock", None)
+        control_ctx = (
+            self.device_control()
+            if drain_if_needed
+            else (io_lock if io_lock is not None else nullcontext())
+        )
+        with control_ctx:
             with self._lock:
-                if self._in_flight_decode or not self._quarantined_slots:
+                if (
+                    self._in_flight_decode
+                    or getattr(self, "_in_flight_prefill", None) is not None
+                    or not self._quarantined_slots
+                ):
                     return
                 pending_resets = list(self._quarantined_slots)
                 self._quarantined_slots.clear()
@@ -1423,9 +1570,18 @@ class A3ModelRunner:
             for idx, (dp, slot) in enumerate(pending_resets):
                 try:
                     self._reset_slot_hardware(dp, slot, zero_meta)
-                except BaseException:
+                except BaseException as exc:
                     with self._lock:
                         self._quarantined_slots[:0] = pending_resets[idx:]
+                    if isinstance(exc, ExecutorFatalError):
+                        raise
+                    if not raise_on_error and isinstance(exc, Exception):
+                        logger.warning(
+                            "Deferred quarantine slot reset failed; leaving %d slot(s) quarantined",
+                            len(pending_resets) - idx,
+                            exc_info=True,
+                        )
+                        return
                     raise
                 with self._lock:
                     self._free_slots[dp].append(slot)
@@ -1510,13 +1666,41 @@ class A3ModelRunner:
                     pending_prefill.scratch_released.set()
         self._drain_in_flight_decode(request_ids=request_ids)
 
+    def can_defer_finished_release(self, finished_request_ids, batch: DecodeBatch) -> bool:
+        """Return whether ``finished_request_ids`` can be released on the FIFO output lane."""
+        active_ids = set(batch.request_ids)
+        if any(rid in active_ids for rid in finished_request_ids):
+            return False
+        with self._lock:
+            can_recycle_nonblocking = (
+                getattr(self, "_quarantined_slots", None) is not None
+                or (getattr(self, "phases", None) == ("decode",) and self.extension is not None)
+            )
+            if not can_recycle_nonblocking:
+                return False
+            finished_slots = {
+                (state.dp, state.state_slot)
+                for rid in finished_request_ids
+                if (state := self._requests.get(rid)) is not None
+            }
+            if not finished_slots:
+                return True
+            for rid in active_ids:
+                state = self._requests.get(rid)
+                if state is not None and (state.dp, state.state_slot) in finished_slots:
+                    return False
+        return True
+
     def release(self, request_ids) -> None:
         ids = tuple(request_ids)
         if not ids:
             return
-        # When fused 2-slot async decode is active, wait only for in-flight steps touching `ids`
-        # and quarantine released slots instead of stalling unrelated in-flight decodes.
-        defer_quarantine = bool(getattr(self, "fused_dspark", False))
+        # When 2-slot async decode is active, wait only for in-flight steps touching `ids`
+        # and recycle/quarantine released slots instead of stalling unrelated in-flight decodes.
+        defer_quarantine = bool(getattr(self, "fused_dspark", False)) or (
+            getattr(self, "_quarantined_slots", None) is not None
+            and "decode" in getattr(self, "phases", ())
+        )
         self._drain_in_flight(request_ids=ids if defer_quarantine else None)
         pd_decode_direct_recycle = (
             defer_quarantine
@@ -1574,10 +1758,15 @@ class A3ModelRunner:
             dp_groups: dict[int, list] = {dp: [] for dp in range(self.dp_size)}
             row_to_selection: list[tuple[int, int] | None] = [None] * len(batch.request_ids)
             logit_counts = [0] * self.dp_size
-            prefix_restores: list[tuple[str, int, int, tuple[int, ...], dict[str, tuple[int, ...]]]] = []
             tap_plans: list[tuple[str, int, int, tuple[int, ...]]] = []
-            aligned_replay = getattr(getattr(self, "extension", None), "aligned_replay", False)
-            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if aligned_replay else ()
+            runtime = getattr(self, "runtime_config", None)
+            bounded = getattr(runtime, "bounded_decoder_replay", False)
+            replay_prefix = getattr(runtime, "prefix_cache_replay_before_hit", False)
+            if replay_prefix and runtime.speculative_prefix_cache_replay_tokens != REPLAY_TOKENS:
+                raise ValueError(f"A3 requires speculative_prefix_cache_replay_tokens={REPLAY_TOKENS} for replay")
+            prefix_hits = getattr(batch, "prefix_cache_hit_tokens", ()) if replay_prefix else ()
+            if prefix_hits and len(prefix_hits) != len(batch.request_ids):
+                raise ValueError("A3 prefix_cache_hit_tokens must have one entry per request")
 
             for row_idx, (rid, chunk, start, prompt_len, tables, dp) in enumerate(
                 zip(
@@ -1594,10 +1783,12 @@ class A3ModelRunner:
                     state = self._requests.get(rid)
                     dp = state.dp if state is not None else (row_idx % self.dp_size)
                 is_terminal = start + len(chunk) >= prompt_len
-                prefix = batch.prefix_token_ids.get(rid)
-                existing = self._requests.get(rid)
-                if prefix and (existing is None or existing.committed == 0):
-                    prefix_restores.append((rid, dp, prompt_len, tuple(prefix), tables))
+                if prefix_hits:
+                    hit = prefix_hits[row_idx]
+                    if hit % C2A_BLOCK_TOKENS or hit > start + len(chunk):
+                        raise ValueError("A3 Prefill requires a page-aligned hit covered by the first chunk")
+                    if start and start == hit - REPLAY_TOKENS and len(batch.prefix_token_ids.get(rid, ())) != start:
+                        raise ValueError("A3 bounded prefix replay requires matching prefix history")
                 dp_groups[dp].append((rid, row_idx, start, prompt_len, chunk, tables, is_terminal))
                 if is_terminal:
                     slot_idx = logit_counts[dp]
@@ -1615,6 +1806,10 @@ class A3ModelRunner:
                 peers = range(owner, owner + self.tp_size)
                 if not group:
                     for rank in peers:
+                        # Clear the last live rows before losing this slot's counts.
+                        for stage, previous in enumerate(bufs["counts"][rank].tolist()):
+                            if previous:
+                                bufs["window_indices"][rank, stage, :previous].fill_(-1)
                         bufs["counts"][rank].zero_()
                         bufs["logit_rows"][rank].fill_(-1)
                         bufs["tap_row_indices"][rank].fill_(-1)
@@ -1638,31 +1833,47 @@ class A3ModelRunner:
                 c1a_bt = torch.full((self.request_slots, self.c1a_table_pages), -1, dtype=torch.int32)
 
                 shared_history = []
+                encoder_origins = []
+                decoder_origins = []
+                decoder_ends = []
+                replay_rows = []
                 for local_req, (rid, row_idx, start, prompt_len, chunk, tables, is_terminal) in enumerate(group):
                     req_row_start = len(all_tokens)
                     chunk_len = len(chunk)
-                    if prefix_hits and prefix_hits[row_idx] > start:
-                        cached = min(chunk_len, prefix_hits[row_idx] - start)
+                    hit = prefix_hits[row_idx] if prefix_hits else 0
+                    encoder_origins.append(max(0, hit - REPLAY_TOKENS) if replay_prefix else 0)
+                    if hit > start:
+                        cached = min(chunk_len, hit - start)
                         shared_history.append(slice(req_row_start, req_row_start + cached))
                     all_tokens.extend(chunk)
                     positions.extend(range(start, start + chunk_len))
                     owners.extend([local_req] * chunk_len)
                     query_ends.append(len(all_tokens))
-                    window_tables.append(tuple(tables["window"]))
+                    ring = tuple(tables["window"])
+                    if getattr(self, "shared_window", False) and chunk_len:
+                        scratch = self.cache_layout.window_usable_blocks + 2 * self.request_slots + req_row_start // BLOCK_SIZE
+                        ring = _chunk_window(ring, start, chunk_len, prompt_len, scratch)
+                    window_tables.append(ring)
                     c2a_t = tuple(tables["c2a"])
                     c1a_t = tuple(tables["c1a"])
                     c2a_tables.append(c2a_t)
                     c1a_tables.append(c1a_t)
                     c2a_bt[local_req, : len(c2a_t)] = torch.tensor(c2a_t, dtype=torch.int32)
                     c1a_bt[local_req, : len(c1a_t)] = torch.tensor(c1a_t, dtype=torch.int32)
+                    # Publish every encoder row. Only pack the overlap with the
+                    # final SWA window into the decoder's independent row space.
+                    origin = max(0, prompt_len - BLOCK_SIZE) if bounded else encoder_origins[-1]
+                    decoder_origins.append(origin)
+                    skip = min(chunk_len, max(0, origin - start))
+                    replay_rows.extend(range(req_row_start + skip, len(all_tokens)))
+                    decoder_ends.append(len(replay_rows))
                     if is_terminal:
-                        logit_rows[logit_idx] = len(all_tokens) - 1
+                        logit_rows[logit_idx] = len(replay_rows) - 1
                         logit_idx += 1
-                    # A short terminal chunk still needs the previous chunk's part of the final window.
-                    needs_taps = not aligned_replay or start + chunk_len > prompt_len - DSPARK_CONTEXT_ROWS
-                    if getattr(self, "has_draft_cache", False) and chunk_len > 0 and needs_taps:
-                        tail_len = min(chunk_len, DSPARK_CONTEXT_ROWS)
-                        tail_row_start = req_row_start + (chunk_len - tail_len)
+                    needs_taps = start + chunk_len > prompt_len - DSPARK_CONTEXT_ROWS
+                    tail_len = min(chunk_len - skip, DSPARK_CONTEXT_ROWS)
+                    if getattr(self, "has_draft_cache", False) and tail_len and needs_taps:
+                        tail_row_start = len(replay_rows) - tail_len
                         tap_offset = local_req * DSPARK_CONTEXT_ROWS
                         tap_rows[tap_offset : tap_offset + tail_len] = torch.arange(
                             tail_row_start, tail_row_start + tail_len, dtype=torch.int32
@@ -1679,10 +1890,9 @@ class A3ModelRunner:
                 token_tensor = torch.tensor(all_tokens, dtype=torch.int64)
                 use_device_embed = bool(getattr(self, "device_embedding", False))
                 emb = None if use_device_embed else self.weights.lookup_rows(token_tensor)
-                if aligned_replay:
-                    w_slots, w_indices = _prefill_window_indices(positions, query_ends, window_tables)
-                else:
-                    w_slots, w_indices = _window_slots_and_indices(positions, owners, window_tables)
+                w_slots, w_indices = _prefill_window_indices(
+                    positions, query_ends, window_tables, origins=encoder_origins
+                )
                 c2a_slots = _compressed_slots(
                     positions, owners, c2a_tables, ratio=2, publish_only_complete=True
                 )
@@ -1701,6 +1911,21 @@ class A3ModelRunner:
                 )
                 order = torch.arange(count, dtype=torch.int32)
 
+                decoder_count = len(replay_rows)
+                selection = torch.tensor(replay_rows, dtype=torch.int32)
+                encoder = (pos_tensor, w_slots, w_indices, owner_tensor, q_starts)
+                decoder = encoder
+                if bounded:
+                    dec_positions = [positions[i] for i in replay_rows]
+                    dec_slots, dec_indices = _prefill_window_indices(
+                        dec_positions, decoder_ends, window_tables, origins=decoder_origins
+                    )
+                    dec_starts = torch.tensor(
+                        [0, *decoder_ends, *([decoder_count] * (self.request_slots - len(group)))],
+                        dtype=torch.int32,
+                    )
+                    decoder = (pos_tensor[selection], dec_slots, dec_indices, owner_tensor[selection], dec_starts)
+
                 for rank in peers:
                     if use_device_embed:
                         bufs["embedding_ids"][rank, :count].copy_(token_tensor)
@@ -1713,23 +1938,25 @@ class A3ModelRunner:
                     if count < self.prefill_capacity:
                         bufs["embedding_ids"][rank, count:].zero_()
                     bufs["identity_rows"][rank, :count].copy_(order)
-                    bufs["replay_rows"][rank, :count].copy_(order)
-                    if count < self.prefill_capacity:
-                        bufs["identity_rows"][rank, count:].fill_(-1)
-                        bufs["replay_rows"][rank, count:].fill_(-1)
-                    bufs["counts"][rank, 0] = count
-                    bufs["counts"][rank, 1] = count
-                    for stage in (0, 1):
-                        bufs["position_ids"][rank, stage, :count].copy_(pos_tensor)
-                        bufs["window_slots"][rank, stage, :count].copy_(w_slots)
-                        bufs["window_indices"][rank, stage, :count].copy_(w_indices)
-                        bufs["token_to_req_indices"][rank, stage, :count].copy_(owner_tensor)
-                        if count < self.prefill_capacity:
-                            bufs["position_ids"][rank, stage, count:].fill_(-1)
-                            bufs["window_slots"][rank, stage, count:].fill_(-1)
-                            bufs["window_indices"][rank, stage, count:].fill_(-1)
-                            bufs["token_to_req_indices"][rank, stage, count:].fill_(-1)
-                        bufs["query_start_loc"][rank, stage].copy_(q_starts)
+                    bufs["identity_rows"][rank, count:].fill_(-1)
+                    bufs["replay_rows"][rank, :decoder_count].copy_(selection)
+                    bufs["replay_rows"][rank, decoder_count:].fill_(-1)
+                    previous_counts = bufs["counts"][rank].tolist()
+                    for stage, (pos, slots, indices, reqs, starts) in enumerate((encoder, decoder)):
+                        size = pos.numel()
+                        window = bufs["window_indices"][rank, stage]
+                        window[:size].copy_(indices)
+                        if size < previous_counts[stage]:
+                            window[size:previous_counts[stage]].fill_(-1)
+                        bufs["counts"][rank, stage] = size
+                        for key, values in (
+                            ("position_ids", pos), ("window_slots", slots),
+                            ("token_to_req_indices", reqs),
+                        ):
+                            target = bufs[key][rank, stage]
+                            target[:size].copy_(values)
+                            target[size:].fill_(-1)
+                        bufs["query_start_loc"][rank, stage].copy_(starts)
                     bufs["c2a_compressed_slots"][rank, :count].copy_(c2a_slots)
                     bufs["c1a_compressed_slots"][rank, :count].copy_(c1a_slots)
                     if count < self.prefill_capacity:
@@ -1748,7 +1975,6 @@ class A3ModelRunner:
                 dp_groups=dp_groups,
                 row_to_selection=row_to_selection,
                 dense_engram_uploads=dense_engram_uploads,
-                prefix_restores=tuple(prefix_restores),
                 tap_plans=tuple(tap_plans),
                 host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
                 total_tokens=total_tokens,
@@ -1789,43 +2015,9 @@ class A3ModelRunner:
                     engram_last_counts = torch.zeros((self.ep_size,), dtype=torch.int32)
                     self._prefill_engram_last_counts = engram_last_counts
 
-            # Handle optional PD or standalone prefix checkpoint restore or incremental replay fallback.
-            replay_slot = getattr(self, "_prefill_replay_slot", PREFILL_REPLAY_SLOT)
-            for rid, dp, prompt_len, prefix_tokens, tables in prepared.prefix_restores:
-                state = self._admit_or_get(rid, dp, prompt_len)
-                if state.committed >= len(prefix_tokens):
-                    continue
-                restored_tokens = 0
-                # K5 caps the hit at least 256 tokens before the prompt ends and
-                # starts replay another 256 tokens before the hit. A nonzero start
-                # thus leaves >=512 tokens to rebuild compressor state and the draft tail.
-                can_restore = (
-                    not getattr(self.extension, "aligned_replay", False)
-                    or prompt_len - len(prefix_tokens) >= 2 * self.prefix_alignment
-                )
-                if self.extension is not None and can_restore:
-                    restored_tokens = int(
-                        self.extension.restore_prefix_partial(rid, dp, state.state_slot, prefix_tokens, tables)
-                    )
-                if restored_tokens > 0:
-                    state.committed = restored_tokens
-                    tail = tuple(
-                        int(t) for t in reversed(prefix_tokens[max(0, restored_tokens - 3) : restored_tokens])
-                    )
-                    state.engram_tail = (tail + state.engram_tail)[:3]
-                if restored_tokens < len(prefix_tokens):
-                    # Missing exact-boundary checkpoint or standalone prefix hit: replay only the
-                    # uncached tail [restored_tokens .. len(prefix_tokens)) in the dedicated slot.
-                    self._replay_prefix_chunks(
-                        rid,
-                        dp,
-                        prefix_tokens,
-                        tables,
-                        start_pos=restored_tokens,
-                        replay_slot=replay_slot,
-                        prompt_len=prompt_len,
-                    )
-
+            runtime = getattr(self, "runtime_config", None)
+            bounded = getattr(runtime, "bounded_decoder_replay", False)
+            prefix_hits = batch.prefix_cache_hit_tokens if getattr(runtime, "prefix_cache_replay_before_hit", False) else ()
             for dp, group in prepared.dp_groups.items():
                 owner = dp * self.tp_size
                 peers = range(owner, owner + self.tp_size)
@@ -1848,14 +2040,28 @@ class A3ModelRunner:
                 hash_tokens: list[tuple[int, ...]] = []
                 hash_starts: list[int] = []
                 hash_requests: list[str] = []
-                for local_req, (rid, _row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
+                offset = 0
+                for local_req, (rid, row_idx, start, prompt_len, chunk, _tables, _term) in enumerate(group):
                     state = self._admit_or_get(rid, dp, prompt_len)
+                    origin = max(0, prefix_hits[row_idx] - REPLAY_TOKENS) if prefix_hits else 0
+                    if start and start == origin and not state.committed:
+                        # Only Engram needs the older token history. This forward rebuilds SWA and C2A.
+                        prefix = batch.prefix_token_ids[rid]
+                        self._commit_engram_history(prefix, 0, rid)
+                        state.engram_tail = tuple(reversed(prefix[-3:]))
+                        state.committed = start
                     if start > 0 and state.committed != start:
                         raise ValueError(
                             f"A3 Prefill chunk start mismatch for {rid!r}: "
                             f"committed={state.committed} start={start}"
                         )
                     state_bt[local_req, 0] = state.state_slot
+                    if chunk and getattr(self, "shared_window", False):
+                        _bind_window_edges(
+                            bufs, slice(owner, owner + self.tp_size), offset, state, start, len(chunk),
+                            self.cache_layout.window_usable_blocks, origin=origin, bounded=bounded,
+                        )
+                        offset += len(chunk)
                     if chunk:
                         tail = tuple(int(t) for t in reversed(chunk[-3:]))
                         state.engram_tail = (tail + state.engram_tail)[:3]
@@ -1894,6 +2100,29 @@ class A3ModelRunner:
                             dst = self._prefill_engram_device_shards[rank]
                             self.worker.copy_to(dst.data_ptr, lookup.data_ptr(), lookup.nbytes, worker_id=rank)
 
+            _reset_sampling_buffers(bufs)
+            allow_device_sampled = bool(batch.allow_device_greedy_sampling)
+            if allow_device_sampled:
+                params_by_rid = _sampling_params_by_request(batch)
+                if params_by_rid:
+                    for dp, group in prepared.dp_groups.items():
+                        owner = dp * self.tp_size
+                        logit_idx = 0
+                        for rid, _row_idx, start, prompt_len, chunk, _tables, is_terminal in group:
+                            if not is_terminal:
+                                continue
+                            pos = max(0, int(prompt_len) - 1) if prompt_len > 0 else max(0, start + len(chunk) - 1)
+                            _stage_sampling_row(
+                                bufs,
+                                owner,
+                                logit_idx,
+                                request_id=rid,
+                                params=params_by_rid.get(rid),
+                                position=pos,
+                                vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                            )
+                            logit_idx += 1
+
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
             timing = getattr(self, "_timing", None)
@@ -1901,7 +2130,11 @@ class A3ModelRunner:
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 producer_handle = self._run_device_engram("prefill", prepared.buffer_slot)
-                args = self._prefill_bound_args[prepared.buffer_slot]
+                dev_args = getattr(self, "_prefill_device_logits_bound_args", None)
+                if allow_device_sampled and dev_args and prepared.buffer_slot < len(dev_args):
+                    args = dev_args[prepared.buffer_slot]
+                else:
+                    args = self._prefill_bound_args[prepared.buffer_slot]
                 try:
                     handle = self.worker.submit(self.programs["prefill"].compiled, *args, config=self.run_config)
                 except BaseException:
@@ -1947,63 +2180,6 @@ class A3ModelRunner:
                     self._prefill_target_hidden_shards,
                     window_rows=DSPARK_CONTEXT_ROWS,
                 )
-
-    def _replay_prefix_chunks(
-        self,
-        request_id: str,
-        dp: int,
-        prefix_tokens: tuple[int, ...],
-        tables: dict[str, tuple[int, ...]],
-        *,
-        start_pos: int = 0,
-        replay_slot: int = PREFILL_REPLAY_SLOT,
-        prompt_len: int | None = None,
-    ) -> None:
-        """Recompute missing rolling window/state/draft_cache by replaying prefix tail chunks synchronously."""
-        if replay_slot < PIPELINE_SLOTS or replay_slot >= len(self._prefill_host_slots):
-            raise ValueError(
-                f"A3 prefix replay requires a dedicated host slot outside ping-pong slots "
-                f"0..{PIPELINE_SLOTS - 1}, got replay_slot={replay_slot} "
-                f"(allocated={len(self._prefill_host_slots)})"
-            )
-        total = len(prefix_tokens)
-        if start_pos < 0 or start_pos >= total:
-            raise ValueError(f"A3 prefix replay start_pos={start_pos} out of bounds for total={total}")
-        for start in range(start_pos, total, self.prefill_capacity):
-            chunk = prefix_tokens[start : start + self.prefill_capacity]
-            replay_batch = PrefillBatch(
-                request_ids=[request_id],
-                token_ids=torch.tensor(chunk, dtype=torch.int64),
-                input_embeddings=None,
-                seq_lens=[start + len(chunk)],
-                chunk_starts=[start],
-                chunk_lens=[len(chunk)],
-                chunk_offsets=[0],
-                # The synthetic non-terminal length alone cannot locate the actual draft tail.
-                prompt_lens=[max(total + 1, prompt_len or 0)],
-                prefix_cache_hit_tokens=[total],
-                block_ids=[],
-                block_ids_by_group=[tables],
-                cache_partitions=[dp],
-            )
-            prepared = self.prepare_prefill(replay_batch, buffer_slot=replay_slot)
-            pending = self.dispatch_prepared_prefill(replay_batch, prepared)
-            try:
-                _wait_ordered_handles(pending.handle, pending.producer_handle)
-                self._publish_prefill_taps(prepared)
-                self.mark_committed(request_id, start + len(chunk))
-            except BaseException as exc:
-                pending.reclaim_error = exc
-                raise
-            finally:
-                with self._lock:
-                    if self._in_flight_prefill is pending:
-                        self._in_flight_prefill = None
-                pending.scratch_released.set()
-        self.mark_committed(request_id, total)
-        if self.extension is not None:
-            state = self._requests[request_id]
-            self.extension.save_prefix_checkpoint(dp, state.state_slot, tables, total)
 
     def reclaim_prepared_prefill(self, pending: PendingPrefill) -> PrefillResult:
         """Wait for prefill completion, project DSpark tail taps, extract outputs, and publish PD metadata."""
@@ -2071,18 +2247,30 @@ class A3ModelRunner:
     # --- Decode 2-slot async pipeline ---
 
     @staticmethod
-    def _is_greedy_sampling_param(sp) -> bool:
+    def _supports_device_dspark_sampling_param(sp) -> bool:
         if sp is None:
             return True
-        if float(getattr(sp, "temperature", 0.0)) > 0.0:
-            return False
-        if float(getattr(sp, "top_p", 1.0)) < 1.0:
-            return False
-        if int(getattr(sp, "top_k", 0) or 0) > 0:
-            return False
         if float(getattr(sp, "repetition_penalty", 1.0)) != 1.0:
             return False
+        if bool(getattr(sp, "forbidden_token_ids", ())):
+            return False
         return True
+
+    def _decode_index_views(self, bufs, groups):
+        """Narrow only dynamic index dimensions, using the owned slot's contiguous storage."""
+        if (self.c1a_table_pages, self.c2a_table_pages) != (8192, 4096):
+            return ()
+        # Preserve the 1M scoring and tie-breaking branches. The C1A selector
+        # changes at 512K. Six C2A verify rows must exceed the 128.25 MiB
+        # expanded-key limit. Non-speculative single rows retain full width.
+        def view(name, minimum):
+            table = bufs[name + "_index_block_table"]
+            used = max((len(row[3][name]) for group in groups.values() for row in group), default=0)
+            pages = max(minimum, (used + 127) // 128 * 128)
+            shape = (*table.shape[:-1], pages)
+            return table.view(-1)[:math.prod(shape)].view(shape)
+
+        return view("c1a", 4224), view("c2a", 768)
 
     def _prepare_fused_dspark_decode(
         self, batch: DecodeBatch, *, buffer_slot: int, t_prep0: float
@@ -2099,7 +2287,7 @@ class A3ModelRunner:
             not bool(batch.allow_device_greedy_sampling)
             or bool(batch.stop_token_masks)
             or bool(batch.constraint_states)
-            or any(not self._is_greedy_sampling_param(sp) for sp in batch.sampling_params)
+            or any(not self._supports_device_dspark_sampling_param(sp) for sp in batch.sampling_params)
         ):
             return PreparedFallbackSpeculativeSlot(
                 buffer_slot=buffer_slot,
@@ -2115,7 +2303,13 @@ class A3ModelRunner:
         }
         all_seeded = True
         assumed_seeded: set[str] = set()
-        pending_handoffs = getattr(self.extension, "pending", None) or ()
+        pending_handoffs: frozenset[str] = frozenset()
+        if self.extension is not None:
+            ext_pending = getattr(self.extension, "pending", None)
+            if ext_pending is not None:
+                state_lock = getattr(self.extension, "_state_lock", None)
+                with state_lock if state_lock is not None else nullcontext():
+                    pending_handoffs = frozenset(ext_pending)
         with self._lock:
             for row_idx, (rid, raw_tables, dp) in enumerate(
                 zip(batch.request_ids, batch.block_ids_by_group, partitions, strict=True)
@@ -2150,65 +2344,80 @@ class A3ModelRunner:
                     )
 
         bufs = self._fused_dspark_host_slots[buffer_slot]
+        views = self._decode_index_views(bufs, dp_groups)
+        if views and views[1].size(-1) < self.c2a_table_pages:
+            for group in dp_groups.values():
+                if len(group) != 1:
+                    continue
+                idx, _, state, tables = group[0]
+                pos = max(state.committed, state.optimistic_committed, int(seq_lens[idx]) - 1)
+                if not self._can_speculate(pos, tables):
+                    views = ()
+                    break
+        if views:
+            bufs = dict(bufs, c1a_index_block_table=views[0], c2a_index_block_table=views[1])
         row_map: list[tuple[int, str, int, int, bool]] = []
-        max_reqs = self.fused_dspark_max_reqs
-        for dp in range(self.dp_size):
-            group = dp_groups[dp]
+        bufs["slot_ids"].fill_(-1)
+        bufs["generations"].zero_()
+        bufs["can_speculate"].zero_()
+        bufs["window_ring_lens"].zero_()
+        for dp, group in dp_groups.items():
+            owner = dp * self.tp_size
+            peers = owner if self.tp_size == 1 else slice(owner, owner + self.tp_size)
             if not group:
-                bufs["slot_ids"][dp].fill_(-1)
-                bufs["generations"][dp].zero_()
-                bufs["can_speculate"][dp].zero_()
-                bufs["window_ring_lens"][dp].zero_()
-                bufs["propose_num_tokens"][dp] = 0
-                bufs["moe_num_tokens"][dp] = 0
-                bufs["attention_num_tokens"][dp] = 0
+                bufs["propose_num_tokens"][peers] = 0
+                bufs["moe_num_tokens"][peers] = 0
+                bufs["attention_num_tokens"][peers] = 0
                 continue
 
-            bufs["slot_ids"][dp].fill_(-1)
-            bufs["generations"][dp].zero_()
-            bufs["can_speculate"][dp].zero_()
-            bufs["window_ring_lens"][dp].zero_()
-            bufs["window_table"][dp].fill_(-1)
-            bufs["c2a_index_block_table"][dp].fill_(-1)
-            bufs["c1a_index_block_table"][dp].fill_(-1)
+            bufs["window_table"][peers].fill_(-1)
+            bufs["c2a_index_block_table"][peers].fill_(-1)
+            bufs["c1a_index_block_table"][peers].fill_(-1)
 
             last_spec_idx = -1
             for req_idx, (row_idx, rid, state, tables) in enumerate(group):
-                bufs["slot_ids"][dp, req_idx] = state.state_slot
-                bufs["generations"][dp, req_idx] = state.generation
+                bufs["slot_ids"][peers, req_idx] = state.state_slot
+                bufs["generations"][peers, req_idx] = state.generation
                 # Optimistically validate block coverage at upper-bound committed position
                 # (including seq_len - 1 so PD handoff requests validate before restore()).
                 est_pos = max(state.committed, state.optimistic_committed, max(0, int(seq_lens[row_idx]) - 1))
                 spec_ok = self._can_speculate(est_pos, tables)
-                bufs["can_speculate"][dp, req_idx] = 1 if spec_ok else 0
+                bufs["can_speculate"][peers, req_idx] = 1 if spec_ok else 0
                 if spec_ok:
                     last_spec_idx = req_idx
                 win_t = tables["window"]
                 c2a_t = tables["c2a"]
                 c1a_t = tables["c1a"]
-                bufs["window_ring_lens"][dp, req_idx] = len(win_t)
+                bufs["window_ring_lens"][peers, req_idx] = len(win_t)
                 if win_t:
-                    bufs["window_table"][dp, req_idx, : len(win_t)] = torch.tensor(win_t, dtype=torch.int32)
+                    bufs["window_table"][peers, req_idx, : len(win_t)] = torch.tensor(win_t, dtype=torch.int32)
                 if c2a_t:
-                    bufs["c2a_index_block_table"][dp, req_idx, : len(c2a_t)] = torch.tensor(c2a_t, dtype=torch.int32)
+                    bufs["c2a_index_block_table"][peers, req_idx, : len(c2a_t)] = torch.tensor(
+                        c2a_t, dtype=torch.int32
+                    )
                 if c1a_t:
-                    bufs["c1a_index_block_table"][dp, req_idx, : len(c1a_t)] = torch.tensor(c1a_t, dtype=torch.int32)
+                    bufs["c1a_index_block_table"][peers, req_idx, : len(c1a_t)] = torch.tensor(
+                        c1a_t, dtype=torch.int32
+                    )
                 row_map.append((row_idx, rid, dp, req_idx, spec_ok))
 
-            bufs["propose_num_tokens"][dp] = (last_spec_idx + 1) * DSPARK_SPEC_TOKENS if last_spec_idx >= 0 else 0
+            bufs["propose_num_tokens"][peers] = (
+                (last_spec_idx + 1) * DSPARK_SPEC_TOKENS if last_spec_idx >= 0 else 0
+            )
             # Verify rows use fixed stride VERIFY_ROWS (6) per request slot.
             if len(group) == 1 and last_spec_idx < 0:
                 verify_rows = 1
             else:
                 verify_rows = len(group) * DSPARK_VERIFY_ROWS
-            bufs["moe_num_tokens"][dp] = verify_rows
-            bufs["attention_num_tokens"][dp] = verify_rows
+            bufs["moe_num_tokens"][peers] = verify_rows
+            bufs["attention_num_tokens"][peers] = verify_rows
 
         return PreparedFusedDSparkSlot(
             buffer_slot=buffer_slot,
             row_map=tuple(row_map),
             requires_host_token=not all_seeded,
             assumed_seeded_rids=frozenset(assumed_seeded),
+            index_views=views,
             host_prepare_ms=(time.perf_counter() - t_prep0) * 1000.0,
         )
 
@@ -2335,16 +2544,17 @@ class A3ModelRunner:
                 not bool(batch.allow_device_greedy_sampling)
                 or bool(batch.stop_token_masks)
                 or bool(batch.constraint_states)
-                or any(not self._is_greedy_sampling_param(sp) for sp in batch.sampling_params)
+                or any(not self._supports_device_dspark_sampling_param(sp) for sp in batch.sampling_params)
             )
         ):
             raise StaleDecodeMetadata(
                 f"Fused DSpark decode slot {prepared.buffer_slot} cannot serve late-bound "
-                "constrained, stop-masked, or non-greedy batch; re-prepare via fallback path."
+                "constrained, stop-masked, or host-only sampling batch; re-prepare via fallback path."
             )
         with profile_span("a3.dispatch_fused_dspark", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
-            prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
+            with self._lock:
+                prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
             if prior is not None and prior.handle is not None:
                 _wait_ordered_handles(prior.handle, prior.producer_handle)
             t_disp0 = time.perf_counter()
@@ -2394,7 +2604,8 @@ class A3ModelRunner:
             for dp, req_idx, state, seed_info in seeds_to_stage:
                 anchor_tok, anchor_pos, engram_tail = seed_info
                 if seed_buf is not None:
-                    row = seed_buf[dp, req_idx]
+                    owner = dp * self.tp_size
+                    row = seed_buf[owner, req_idx]
                     row[0] = 1
                     row[1] = int(anchor_tok)
                     row[2] = int(state.generation)
@@ -2423,15 +2634,34 @@ class A3ModelRunner:
                         if c1a_tail and "c1a" in tail_blocks:
                             row[12] = int(tail_blocks["c1a"])
                             row[13] = int(c1a_tail)
+                    for rank in range(owner + 1, owner + self.tp_size):
+                        seed_buf[rank, req_idx].copy_(row)
                     in_graph_seeded.append((state, int(anchor_tok), tuple(int(t) for t in engram_tail[:3])))
                 else:
                     self._seed_device_slot(state, anchor_tok, anchor_pos, engram_tail)
+
+            _reset_sampling_buffers(bufs)
+            params_by_rid = _sampling_params_by_request(batch)
+            if params_by_rid:
+                for _row_idx, rid, dp, req_idx, _spec in prepared.row_map:
+                    owner = dp * self.tp_size
+                    peers = owner if self.tp_size == 1 else slice(owner, owner + self.tp_size)
+                    _stage_sampling_row(
+                        bufs, peers, req_idx, request_id=rid, params=params_by_rid.get(rid), position=0,
+                        vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                    )
 
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
             timing = getattr(self, "_timing", None)
             submit_ts_ms = timing.now_ms() if timing is not None else 0.0
             args = self._fused_dspark_bound_args[prepared.buffer_slot]
+            if prepared.index_views:
+                names = self.programs["decode_dspark"].param_names
+                dynamic = list(args)
+                for name, view in zip(("c1a", "c2a"), prepared.index_views, strict=True):
+                    dynamic[names.index(name + "_index_block_table")] = view
+                args = tuple(dynamic)
             io_lock = getattr(self, "_device_io_lock", None)
             with io_lock if io_lock is not None else nullcontext():
                 handle = self.worker.submit(self.programs["decode_dspark"].compiled, *args, config=self.run_config)
@@ -2485,7 +2715,8 @@ class A3ModelRunner:
 
         with profile_span("a3.dispatch_decode", args={"slot": prepared.buffer_slot}):
             t_wait0 = time.perf_counter()
-            prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
+            with self._lock:
+                prior = self._in_flight_decode.pop(prepared.buffer_slot, None)
             if prior is not None and prior.handle is not None:
                 _wait_ordered_handles(prior.handle, prior.producer_handle)
             t_disp0 = time.perf_counter()
@@ -2607,6 +2838,22 @@ class A3ModelRunner:
                     engram_previous_counts[peer_slice].copy_(engram_active_counts[peer_slice])
                     engram_active_counts[peer_slice] = 0
 
+            _reset_sampling_buffers(bufs)
+            allow_device_sampled = bool(batch.allow_device_greedy_sampling)
+            if allow_device_sampled:
+                params_by_rid = _sampling_params_by_request(batch)
+                if params_by_rid:
+                    for rid, _dp, pos, owner, slot_idx in prepared.rows:
+                        _stage_sampling_row(
+                            bufs,
+                            owner,
+                            slot_idx,
+                            request_id=rid,
+                            params=params_by_rid.get(rid),
+                            position=pos,
+                            vocab_size=getattr(self, "vocab_size", V41_A3_DEFAULTS.vocab_size),
+                        )
+
             t_sub0 = time.perf_counter()
             host_dispatch_ms = (t_sub0 - t_disp0) * 1000.0
             timing = getattr(self, "_timing", None)
@@ -2622,7 +2869,11 @@ class A3ModelRunner:
                             self.programs["input_pack"].compiled, *embed_args, config=self.run_config
                         )
                     producer_handle = self._run_device_engram("decode", prepared.buffer_slot)
-                    args = self._decode_bound_args[prepared.buffer_slot]
+                    dev_args = getattr(self, "_decode_device_logits_bound_args", None)
+                    if allow_device_sampled and dev_args and prepared.buffer_slot < len(dev_args):
+                        args = dev_args[prepared.buffer_slot]
+                    else:
+                        args = self._decode_bound_args[prepared.buffer_slot]
                     handle = self.worker.submit(self.programs["decode"].compiled, *args, config=self.run_config)
                 except BaseException:
                     try:
@@ -2646,7 +2897,8 @@ class A3ModelRunner:
                     host_submit_ms=host_submit_ms,
                     submit_ts_ms=submit_ts_ms,
                 )
-                self._in_flight_decode[prepared.buffer_slot] = pending
+                with self._lock:
+                    self._in_flight_decode[prepared.buffer_slot] = pending
             return pending
 
     def _commit_decoded_engram_state(
@@ -2686,9 +2938,10 @@ class A3ModelRunner:
             total_drafts = 0
 
             for row_idx, rid, dp, req_idx, spec_requested in pending.prepared.row_map:
-                acc_count = int(bufs["accepted_counts"][dp, req_idx].item())
-                width = int(bufs["active_widths"][dp, req_idx].item())
-                emitted = [int(bufs["accepted_ids"][dp, req_idx, i].item()) for i in range(acc_count)]
+                owner = dp * self.tp_size
+                acc_count = int(bufs["accepted_counts"][owner, req_idx].item())
+                width = int(bufs["active_widths"][owner, req_idx].item())
+                emitted = [int(bufs["accepted_ids"][owner, req_idx, i].item()) for i in range(acc_count)]
                 draft_cnt = max(0, width - 1)
                 accepted_by_row[row_idx] = emitted
                 draft_counts_by_row[row_idx] = draft_cnt
@@ -2709,7 +2962,7 @@ class A3ModelRunner:
                             next_anchor_token=emitted[-1],
                         )
 
-            self._flush_quarantined_slots(drain_if_needed=False)
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
@@ -2752,7 +3005,9 @@ class A3ModelRunner:
                 _wait_ordered_handles(pending.handle, pending.producer_handle, pending.embed_handle)
             t_wait_done = time.perf_counter()
             wait_done_ts_ms = timing.now_ms() if timing is not None else 0.0
-            self._in_flight_decode.pop(pending.buffer_slot, None)
+            with self._lock:
+                if self._in_flight_decode.get(pending.buffer_slot) is pending:
+                    self._in_flight_decode.pop(pending.buffer_slot, None)
             selections: list[tuple[int, int] | None] = [
                 (owner, slot_idx) for _rid, _dp, _pos, owner, slot_idx in pending.prepared.rows
             ]
@@ -2764,6 +3019,7 @@ class A3ModelRunner:
                 self.vocab_size,
                 allow_device_greedy=pending.allow_device_greedy,
             )
+            self._flush_quarantined_slots(drain_if_needed=False, raise_on_error=False)
             t_done = time.perf_counter()
             if timing is not None:
                 timing.record(
@@ -3177,6 +3433,7 @@ class A3ModelRunner:
                         else:
                             bufs["logit_row_indices"][rank].fill_(-1)
 
+                _reset_sampling_buffers(bufs)
                 embed_handle = None
                 producer_handle = None
                 try:
@@ -3287,7 +3544,12 @@ class A3ModelRunner:
         timing = getattr(self, "_timing", None)
         if timing is not None:
             _run_cleanup(timing.close)
-        if getattr(self, "extension", None) is not None:
+        if getattr(self, "cache_offload", None) is not None:
+            # Both consumers must stop accessing the allocation before its owner can close.
+            self.cache_offload.close()
+            if self.extension is not None:
+                self.extension.transfer.close()
+        elif getattr(self, "extension", None) is not None:
             _run_cleanup(self.extension.transfer.close)
         engram_domain = getattr(self, "_engram_domain", None)
         if engram_domain is not None:

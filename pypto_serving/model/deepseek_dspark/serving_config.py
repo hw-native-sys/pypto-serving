@@ -24,6 +24,12 @@ from pypto_serving.model.serving_config import ModelServingConfig, ServingOption
 def configure(options: ServingOptions) -> ModelServingConfig:
     parallel = options.parallel_config("overlapped", model_local_attention=True)
     runtime = options.runtime
+    if runtime.chip_runtime == "host_build_graph":
+        runtime = replace(
+            runtime,
+            ring_heap=runtime.ring_heap if runtime.ring_heap is not None else [8 << 30, 0, 0, 0],
+            ring_task_window=runtime.ring_task_window if runtime.ring_task_window is not None else 65536,
+        )
     tokens = runtime.num_speculative_tokens
     lm_head_tp = 4 if options.lm_head_tp is None else options.lm_head_tp
     layout = DSparkCacheLayout.for_ranks(

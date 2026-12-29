@@ -235,7 +235,7 @@ source-pin/destination-reservation retirement, and tests subsequent generation.
 The disabled and combined asymmetric controls passed the bounded check and
 four longer workload comparisons; active D cancellation also passed.
 The broader role/topology and failure/timing matrix is pending. See the commands in the
-[deployment guide](../user-guide/pd-disaggregation.md#expert-load-balancing).
+[deployment guide](../models/deepseek-v4/dspark.md#pd-eplb).
 
 Acceptance still requires physical output/acceptance comparisons across different
 P/D layouts and generations, prefix reuse, cancellation and recovery; the disabled,

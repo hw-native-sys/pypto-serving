@@ -268,3 +268,55 @@ def test_prefill_leaves_pages_for_existing_continuation():
         confirm(sched, output)
     step, = sched.schedule().scheduled_requests
     assert step.request is later
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("length", [128, 256])
+def test_prefill_window_margin_respects_private_rings(shared, length):
+    cache = KvCacheManager()
+    cache.init_groups((
+        KVCacheGroupSpec("history", (0,), KVCacheSpec(128, 1), 4),
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 1), 1, num_blocks=2,
+                         sliding_window=128, prefix_cacheable=shared),
+    ), max_batch_size=2)
+    sched = scheduler(cache)
+    first = add(sched, "first", prompt(0, 384))
+    second = add(sched, "next", prompt(1, length))
+    batch = sched.schedule()
+    sched.prepare_after_dispatch()
+    assert (second.request_id in sched._prepared) is not shared
+    if not shared:
+        assert first.allocated_group_block_ids["window"] != second.allocated_group_block_ids["window"]
+    confirm(sched, batch)
+
+
+def test_short_turns_yield_only_to_hits_and_bound_bypasses():
+    cache = KvCacheManager()
+    cache.init_groups((KVCacheGroupSpec("kv", (0,), KVCacheSpec(128, 1), 4096, num_blocks=8192,
+                                       max_requests_per_partition=8),), max_batch_size=8)
+    config = replace(_prefill_scheduler(cache, asynchronous=True).config, max_seq_len=4096 * 128,
+                     long_prefill_token_threshold=8192, max_prefill_tokens_per_request=8192)
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, short_turns=True)
+
+    def run(*expected):
+        batch = sched.schedule()
+        assert [s.request.request_id for s in batch.scheduled_requests] == list(expected)
+        sched.advance_after_schedule(batch)
+        sched.prepare_after_dispatch()
+        confirm(sched, batch)
+
+    tokens = prompt(1, 2048)
+    add(sched, "seed", tokens)
+    run("seed")
+    add(sched, "long", prompt(2, 40 * 8192))
+    add(sched, "cold", prompt(3, 512))
+    for i in range(9):
+        add(sched, f"hit{i}", tokens)
+        for _ in range(4):
+            run("long")
+        if i < 8:
+            run(f"hit{i}")
+    run("long")
+    sched.abort_request("long")
+    run("cold", "hit8")
+    assert not sched.has_work() and not sched._progress

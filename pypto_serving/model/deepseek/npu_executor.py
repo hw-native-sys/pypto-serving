@@ -14,7 +14,8 @@ import importlib
 import os
 import sys
 from collections.abc import Iterable, Sequence
-from functools import lru_cache
+from dataclasses import replace
+from functools import lru_cache, partial
 from pathlib import Path
 
 import torch
@@ -27,6 +28,7 @@ from pypto_serving.model.common.runner.model_runner import ModelRunner
 from pypto_serving.model.deepseek.npu_runner import (
     DEEPSEEK_V4_FWD_NUM_LAYERS,
     DEEPSEEK_V4_LM_HEAD_TP_SIZE,
+    DEEPSEEK_V4_RANKS,
     DeepSeekV4CacheLayout,
     DeepSeekV4CompiledKernels,
     DeepSeekV4L3Callable,
@@ -181,21 +183,29 @@ def _deepseek_v4_import_context(
     lm_head_tp: int | None = None,
     moe_shape: str | None = None,
     num_layers: int | None = None,
+    experts_per_rank: int | None = None,
 ):
     """Import DeepSeekV4 kernels with fixed EP and LM-head TP arguments."""
     old_argv = list(sys.argv)
     old_path = list(sys.path)
     missing = object()
+    # CP exchange, compressor and other leaf modules also capture EP at import.
+    module_names = _DEEPSEEK_V4_IMPORT_MODULES
+    if experts_per_rank is not None:
+        extra_modules = {path.stem for path in kernel_dir.glob("*.py")}.difference(module_names)
+        module_names = (*module_names, *extra_modules)
     old_modules = {
         module_name: sys.modules.get(module_name, missing)
-        for module_name in _DEEPSEEK_V4_IMPORT_MODULES
+        for module_name in module_names
     }
-    for module_name in _DEEPSEEK_V4_IMPORT_MODULES:
+    for module_name in module_names:
         module = sys.modules.get(module_name)
         module_file = getattr(module, "__file__", None)
         if module_file is not None and _is_deepseek_v4_module_file(Path(module_file), kernel_dir):
             sys.modules.pop(module_name, None)
     sys.argv = ["pypto-serving-deepseek-v4", "--ep", str(int(ep))]
+    if experts_per_rank is not None:
+        sys.argv.extend(["--experts-per-rank", str(int(experts_per_rank))])
     if lm_head_tp is not None:
         # pypto-lib names this kernel-local LM-head sharding argument ``--tp``;
         # it is independent of pypto-serving's model-level CLI TP setting.
@@ -233,7 +243,11 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         pypto_build_dir: str | None = None,
         compile_kernels: bool = False,
         num_speculative_tokens: int = 0,
+        moe_offload_expert_slots: int = 0,
     ) -> None:
+        if type(moe_offload_expert_slots) is not int or moe_offload_expert_slots < 0:
+            raise ValueError("moe_offload_expert_slots must be a nonnegative integer")
+        self._moe_offload_expert_slots = moe_offload_expert_slots
         worker_device_ids = tuple(device_ids) if device_ids is not None else (int(device_id),)
         super().__init__(
             kv_cache_manager,
@@ -241,32 +255,27 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             device_ids=worker_device_ids,
             pypto_build_dir=pypto_build_dir,
         )
-        self._kernel_dir = _find_pypto_lib_deepseek_v4_dir()
-        self._kernel_contract = load_deepseek_v4_serving_contract()
-        self._compile_kernels = bool(compile_kernels)
+        self._ranks = len(self._device_ids) if moe_offload_expert_slots else DEEPSEEK_V4_RANKS
         self._num_speculative_tokens = int(num_speculative_tokens)
         if self._num_speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be non-negative")
+        if self._moe_offload_expert_slots and self._num_speculative_tokens:
+            raise ValueError("DeepSeekV4 MoE offload supports AR only and cannot be combined with MTP")
+        self._kernel_dir = _find_pypto_lib_deepseek_v4_dir()
+        self._kernel_contract = load_deepseek_v4_serving_contract()
+        self._compile_kernels = bool(compile_kernels)
         self._embedding_cache: dict[str, torch.Tensor] = {}
-        # Shared JIT-compile core; DeepSeek wraps each compile in a per-kernel
-        # profile span (see _compile_l3_callable). The persistent JIT cache is
-        # resolved by PyPTO through the run config policy; an explicit build dir
-        # stays a diagnostic/output request and bypasses reuse.
-        self._compiler = KernelCompiler(
-            run_config=build_pypto_run_config(
-                platform=self._platform,
-                device_ids=self._device_ids,
-                pypto_build_dir=self._pypto_build_dir,
-            ),
+        # Resident programs use the shared JIT compiler. Rewritten offload IR
+        # uses the same target configuration for direct compilation.
+        self._run_config = build_pypto_run_config(
+            platform=self._platform, device_ids=self._device_ids, pypto_build_dir=self._pypto_build_dir,
         )
+        self._compiler = KernelCompiler(run_config=self._run_config)
 
     @property
     def max_prefill_batch_size(self) -> int:
         """Return the global DP width: one local prefill request per EP rank."""
-        return (
-            DeepSeekV4CacheLayout().ranks
-            * self._kernel_contract.max_prefill_requests_per_partition
-        )
+        return self._ranks * self._kernel_contract.max_prefill_requests_per_partition
 
     @property
     def supports_device_sampling(self) -> bool:
@@ -328,6 +337,10 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         """Create the DeepSeekV4 runtime runner."""
         if not isinstance(compiled, DeepSeekV4CompiledKernels):
             raise TypeError("DeepSeekV4PyptoExecutor requires DeepSeekV4 compiled metadata.")
+        if compiled.offload is not None:
+            from pypto_serving.model.deepseek.offload.runner import DeepSeekV4OffloadRunner
+
+            return DeepSeekV4OffloadRunner(compiled=compiled)
         return DeepSeekV4ModelRunner(compiled=compiled)
 
     def _compile_model(self, model: RuntimeModel) -> DeepSeekV4CompiledKernels:
@@ -349,10 +362,27 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
                 f"executor={self._num_speculative_tokens}, "
                 f"runtime={model.runtime.num_speculative_tokens}"
             )
+        config_data = metadata.get("config_data", {})
+        n_routed_experts = int(config_data.get("n_routed_experts", 256)) if isinstance(config_data, dict) else 256
+        offload = None
+        if self._moe_offload_expert_slots:
+            from pypto_serving.model.deepseek.offload.config import ExpertOffloadPlan
+
+            offload = ExpertOffloadPlan.resolve(
+                ranks=self._ranks, num_hidden_layers=model.config.num_hidden_layers,
+                n_routed_experts=n_routed_experts,
+                expert_slots=self._moe_offload_expert_slots,
+            )
+            if self._compile_kernels:
+                from pypto_serving.model.deepseek.offload import ir_pass
+
+                ir_pass.require_offload_capabilities()
+
         # Autoregressive decode keeps the established eight-token tile. MTP uses
         # a 16-token specialization and the smallest power-of-two request-local
         # sequence that can cover one target-verification chunk.
-        layout = deepseek_v4_decode_layout(self._num_speculative_tokens)
+        lm_head_tp = min(self._ranks, DEEPSEEK_V4_LM_HEAD_TP_SIZE)
+        layout = replace(deepseek_v4_decode_layout(self._num_speculative_tokens), ranks=self._ranks)
         if layout.prefill_seq != int(self._kernel_contract.prefill_tile_tokens):
             raise ValueError(
                 "DeepSeekV4 serving/kernel prefill tile mismatch: "
@@ -374,8 +404,6 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             raise ValueError(
                 "DeepSeekV4 compress_ratios must include hidden layers plus a draft/final entry"
             )
-        config_data = metadata.get("config_data", {})
-        n_routed_experts = int(config_data.get("n_routed_experts", 256)) if isinstance(config_data, dict) else 256
         num_hash_layers = int(config_data.get("num_hash_layers", 3)) if isinstance(config_data, dict) else 3
         layer_plan = build_deepseek_v4_layer_plan(
             compress_ratios=compress_ratios,
@@ -408,7 +436,21 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
         mtp_decode = None
         mtp_prefill = None
         freqs_cos = freqs_sin = None
-        if self._compile_kernels:
+        expert_cache = None
+        if self._compile_kernels and offload is not None:
+            from pypto_serving.model.deepseek.offload.expert_pool import ExpertCache
+
+            modules = self._load_kernel_modules(
+                layout, experts_per_rank=offload.local_experts, lm_head_tp=lm_head_tp,
+            )
+            expert_cache = ExpertCache.from_module(modules["expert_cache"], offload)
+            compile_phase = partial(
+                ir_pass.compile_offload_callable, modules=modules, plan=offload,
+                expert_cache=expert_cache, run_config=self._run_config,
+            )
+            prefill = compile_phase("deepseek_v4_prefill", modules["prefill_fwd"].l3_prefill_fwd)
+            decode = compile_phase("deepseek_v4_decode", modules["decode_fwd"].l3_decode_fwd)
+        elif self._compile_kernels:
             modules = self._load_kernel_modules(layout)
             prefill = self._compile_l3_callable(
                 "deepseek_v4_prefill",
@@ -442,6 +484,7 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
                         layout=layout,
                         runtime_scalar_names=frozenset({"num_tokens"}),
                     )
+        if self._compile_kernels:
             freqs_cos, freqs_sin = self._build_rope_tables(
                 modules["utils"],
                 modules["config"],
@@ -470,9 +513,15 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             n_routed_experts=n_routed_experts,
             num_hash_layers=num_hash_layers,
             num_speculative_tokens=self._num_speculative_tokens,
+            lm_head_tp=lm_head_tp,
+            offload=offload,
+            expert_cache=expert_cache,
         )
 
-    def _load_kernel_modules(self, layout: DeepSeekV4CacheLayout) -> dict[str, object]:
+    def _load_kernel_modules(
+        self, layout: DeepSeekV4CacheLayout, *, experts_per_rank: int | None = None,
+        lm_head_tp: int = DEEPSEEK_V4_LM_HEAD_TP_SIZE,
+    ) -> dict[str, object]:
         """Import DeepSeekV4 pypto-lib modules with EP fixed to the serving world size."""
         pypto_lib_root = self._kernel_dir.parents[1]
         ranks = layout.ranks
@@ -481,18 +530,24 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             self._kernel_dir,
             pypto_lib_root=pypto_lib_root,
             ep=ranks,
-            lm_head_tp=DEEPSEEK_V4_LM_HEAD_TP_SIZE,
+            experts_per_rank=experts_per_rank,
+            lm_head_tp=lm_head_tp,
             moe_shape="prefill",
             num_layers=fwd_layers,
         ):
             prefill_layer = importlib.import_module("prefill_layer")
             prefill_fwd = importlib.import_module("prefill_fwd")
-            prefill_mtp = importlib.import_module("prefill_mtp")
+            modules = {}
+            if experts_per_rank is not None:
+                modules["prefill_moe"] = importlib.import_module("prefill_moe")
+            else:
+                prefill_mtp = importlib.import_module("prefill_mtp")
         with _deepseek_v4_import_context(
             self._kernel_dir,
             pypto_lib_root=pypto_lib_root,
             ep=ranks,
-            lm_head_tp=DEEPSEEK_V4_LM_HEAD_TP_SIZE,
+            experts_per_rank=experts_per_rank,
+            lm_head_tp=lm_head_tp,
             moe_shape="decode",
         ):
             config = importlib.import_module("config")
@@ -506,7 +561,12 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             config.MOE_TOKENS = layout.decode_tokens
             config.DECODE_RECV_MAX = ranks * layout.decode_tokens
             config.RECV_MAX = config.DECODE_RECV_MAX
-            modules = {"config": config}
+            modules["config"] = config
+            if experts_per_rank is not None:
+                # decode_moe sets config.EP_WORLD_SIZE before the attention
+                # modules freeze their rank dimensions.
+                modules["decode_moe"] = importlib.import_module("decode_moe")
+                modules["expert_cache"] = importlib.import_module("expert_cache")
             decode_module_names = ["decode_layer", "decode_fwd", "lm_head", "utils"]
             if self._num_speculative_tokens:
                 decode_module_names.append("decode_mtp")
@@ -520,7 +580,8 @@ class DeepSeekV4PyptoExecutor(CorePyptoExecutor):
             )
         modules["prefill_layer"] = prefill_layer
         modules["prefill_fwd"] = prefill_fwd
-        modules["prefill_mtp"] = prefill_mtp
+        if experts_per_rank is None:
+            modules["prefill_mtp"] = prefill_mtp
         return modules
 
     def _compile_l3_callable(

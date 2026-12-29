@@ -26,15 +26,20 @@ from fastapi import Request as HTTPRequest
 from fastapi.responses import JSONResponse, StreamingResponse
 import msgspec
 
-from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, ReplicaEngineCore
+from pypto_serving.serving.engine.async_engine import (
+    _TOKENIZE_POOL_MAX_WORKERS,
+    AsyncLLMEngine,
+    ReplicaEngineCore,
+)
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
 from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
 from pypto_serving.serving.server.serving_worker import spawn_worker
+from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, Binding, CapacityExhausted, Continuation, Node,
-                       NodeUnavailable, RequestCancelled, decode)
+from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExhausted, Continuation, Node,
+                       NodeUnavailable, RequestCancelled, decode, digest)
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
@@ -51,6 +56,7 @@ class Chunk:
     blocks: dict[str, tuple[int, ...]]
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
+    prefix_hit: int | None = None
 
 
 class PrefillCore(ReplicaEngineCore):
@@ -91,14 +97,20 @@ class PrefillCore(ReplicaEngineCore):
 
 
 class Server(ServingServer):
-    def __init__(self, service, engine, generate):
+    def __init__(self, service, engine, generate, *, chat_default_max_new_tokens=None):
         self.service, self.real_engine = service, engine
         facade = SimpleNamespace(config=engine.config, tokenizer=engine.tokenizer, metrics=engine.metrics,
                                  add_request=service.outputs, start_profile=engine.start_profile,
                                  stop_profile=engine.stop_profile)
-        super().__init__(facade, engine.config.model_id, generate)
+        super().__init__(
+            facade,
+            engine.config.model_id,
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
         service.preflight = self._preflight_constraint
-        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-input")
+        self._tokenizer_pool = (ThreadPoolExecutor(max_workers=_TOKENIZE_POOL_MAX_WORKERS,
+                                                   thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
     async def close_inputs(self):
@@ -114,6 +126,16 @@ class Server(ServingServer):
         self.service.adapter.validate(config)
         tokens = tuple(await asyncio.get_running_loop().run_in_executor(
             self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+        explicit_limit = (
+            (public.max_completion_tokens is not None or public.max_tokens is not None)
+            if kind == "chat"
+            else public.max_tokens is not None
+        )
+        runtime_cfg = getattr(self.real_engine.config, "runtime_config", None)
+        max_seq_len = getattr(runtime_cfg, "max_seq_len", 0) or 0
+        remaining = max_seq_len - len(tokens)
+        if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
+            config = replace(config, max_new_tokens=remaining)
         continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
                                     constraint.to_wire() if constraint else None)
         await self.service.prefill(entry, continuation, peer)
@@ -158,13 +180,42 @@ class Server(ServingServer):
         healthy = self.service.is_ready()
         return JSONResponse(dict(status="ok" if healthy else "unavailable"), status_code=200 if healthy else 503)
 
+    async def _reset_prefix_cache(self):
+        if not self.service.is_ready():
+            return JSONResponse(dict(status="unavailable"), status_code=503)
+        if self.service.requests or self.service.pins.active or self.service.chunks:
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while PD requests are active"),
+                status_code=409,
+            )
+        try:
+            cleared = self.real_engine.reset_prefix_cache()
+        except RuntimeError as exc:
+            return JSONResponse(dict(status="error", error=str(exc)), status_code=400)
+        if cleared is None:
+            return JSONResponse(
+                dict(status="busy", error="Cannot reset prefix cache while engine requests are active"),
+                status_code=409,
+            )
+        logging.getLogger(__name__).info(
+            "PD %s prefix cache reset: cleared %d cached block entries", self.service.role, cleared
+        )
+        return JSONResponse(dict(status="ok", role=self.service.role, cleared_blocks=cleared), status_code=200)
+
     async def descriptor(self):
         node = self.service.node
-        headers = {CLOSING_HEADER: "1"} if self.service.closing else None
+        headers = {}
+        if self.service.closing:
+            headers[CLOSING_HEADER] = "1"
+        if self.service.role == "decode":
+            max_running = getattr(getattr(self.service.core, "config", None), "max_num_running_reqs", None)
+            if type(max_running) is int and max_running > 0:
+                headers[MAX_RUNNING_HEADER] = str(max_running)
+        response_headers = headers or None
         if node is None:
-            return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
+            return JSONResponse(dict(error="node initializing"), status_code=503, headers=response_headers)
         return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(
-            node, healthy=self.service.is_ready())), headers=headers)
+            node, healthy=self.service.is_ready())), headers=response_headers)
 
     async def abort(self, request: HTTPRequest):
         binding = decode(await request.json(), Binding)
@@ -180,15 +231,24 @@ class Server(ServingServer):
     async def handle(self, request, kind):
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
-        raw = await request.json()
         context = json.loads(request.headers.get("x-pd-context", "{}"))
         if set(context) != {"binding", "peer"}:
             raise ValueError("generation requires Router PD context")
         binding, peer = decode(context["binding"], Binding), decode(context["peer"], Node)
         if not peer.compatible(self.service.node) or getattr(binding, peer.role) != peer.key:
             raise ValueError("HTTP peer differs from route binding")
-        public = (CompletionRequest if kind == "completion" else ChatCompletionRequest).model_validate(raw)
-        entry = self.service.register_http(binding, raw)
+        body = await request.body()
+        model_cls = CompletionRequest if kind == "completion" else ChatCompletionRequest
+        if len(body) >= 32768:
+            def _parse_and_digest():
+                parsed = json.loads(body)
+                return parsed, model_cls.model_validate(parsed), digest(parsed)
+            raw, public, input_digest = await asyncio.to_thread(_parse_and_digest)
+        else:
+            raw = json.loads(body)
+            public = model_cls.model_validate(raw)
+            input_digest = digest(raw)
+        entry = self.service.register_http(binding, raw, input_digest=input_digest)
         if self.service.role == "prefill":
             try:
                 entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
@@ -200,6 +260,8 @@ class Server(ServingServer):
                 try:
                     await entry.transferred.wait()
                     if entry.error is not None:
+                        if isinstance(entry.error, CapacityExhausted):
+                            return await self.capacity_exhausted(request, entry.error)
                         raise entry.error
                     if entry.task.done():
                         await entry.task
@@ -216,9 +278,12 @@ class Server(ServingServer):
                 if (entry.task is None or entry.task.done()) and binding.request not in self.service.pins.active:
                     self.service.finish(entry)
                 raise
+        accepted = False
         try:
             await asyncio.wait_for(entry.prepared.wait(), self.service.config.handoff_timeout)
             if entry.error is not None:
+                if isinstance(entry.error, CapacityExhausted):
+                    return await self.capacity_exhausted(request, entry.error)
                 raise entry.error
             if entry.cancelled:
                 raise RequestCancelled("request cancelled")
@@ -232,11 +297,12 @@ class Server(ServingServer):
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
                 response.body_iterator = self.stream(response.body_iterator)
+            accepted = True
             return response
-        except BaseException:
-            entry.response_closed = True
-            await self.service.abort(entry)
-            raise
+        finally:
+            if not accepted:
+                entry.response_closed = True
+                await self.service.abort(entry)
 
     @staticmethod
     async def stream(iterator):
@@ -247,12 +313,14 @@ class Server(ServingServer):
                     yield chunk
         except Exception as exc:
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
-            yield "data: " + json.dumps({"error": {"message": str(exc), "type": kind}}) + "\n\n"
-            yield "data: [DONE]\n\n"
+            yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
+            yield b"data: [DONE]\n\n"
 
 
 class Application:
-    def __init__(self, engine_config, config, role, endpoint, tokenizer, generate):
+    def __init__(
+        self, engine_config, config, role, endpoint, tokenizer, generate, *, chat_default_max_new_tokens=None
+    ):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
         tokens, deployment_kwargs = self.adapter.deployment(engine_config, config, role)
@@ -280,7 +348,12 @@ class Application:
         if role == "prefill":
             self.core.service = self.service
             self.core.publish = self.wrap_results()
-        self.server = Server(self.service, self.engine, generate)
+        self.server = Server(
+            self.service,
+            self.engine,
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
         self.app = self.server.app
         self.app.router.lifespan_context = self.lifespan
 
@@ -288,7 +361,10 @@ class Application:
     async def lifespan(self, app):
         await self.start()
         try:
-            yield
+            tier = self.service.cache.tiering
+            with defer_full_gc(enabled=self.service.role == "decode" and tier is not None,
+                               idle=lambda: not self.service.requests and not tier.loads):
+                yield
         finally:
             await self.stop()
 
@@ -316,7 +392,7 @@ class Application:
                         raise RuntimeError("Prefill has no cache partition")
                     result = Chunk(rid, entry.produced_chunks, scheduled.num_computed_tokens,
                         end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                        scheduled.cache_partition)
+                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens)
                     self.service.pins.retain(result, snapshot=scheduled.group_block_snapshot)
                     scheduled.group_block_snapshot = None
                     results.append((entry, result))
@@ -364,27 +440,36 @@ class Application:
         self.logs.__exit__(None, None, None)
 
 
-def run(args, engine_config, generate):
+def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     import uvicorn
     from pypto_serving.tools.profile import configure_profiler
-    from pypto_serving.serving.utils.env import configure_runtime_logging
+    from pypto_serving.serving.utils.env import configure_runtime_logging, v41_mock_sim_enabled
     from .transfer import provider_class
     from pypto_serving.model.tokenizer import load_tokenizer
     if args.prompt or not args.pd_config:
         raise ValueError("PD requires --pd-config and online serving")
     config = Config.load(args.pd_config)
-    if config.provider == "mooncake":
-        from pypto_serving.serving.utils.native_buffers import check_buffer_exports
-        if not hasattr(os, "pidfd_open"):
-            raise ValueError("Mooncake transfer processes require Linux Python with os.pidfd_open")
-        check_buffer_exports()
-    provider_class(config.provider).check_available()
+    if not v41_mock_sim_enabled():
+        if config.provider in ("mooncake", "hccs"):
+            from pypto_serving.serving.utils.native_buffers import check_buffer_exports
+            if not hasattr(os, "pidfd_open"):
+                raise ValueError("A3 transfer processes require Linux Python with os.pidfd_open")
+            check_buffer_exports()
+        provider_class(config.provider).check_available()
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()
     configure_profiler(engine_config.profile_config, process_name="pd-api", initially_active=False)
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(engine_config, config, args.pd_role, endpoint,
-                              load_tokenizer(engine_config.model_dir), generate)
-    uvicorn.run(application.app, host=args.host, port=args.port)
+    application = Application(
+        engine_config,
+        config,
+        args.pd_role,
+        endpoint,
+        load_tokenizer(engine_config.model_dir),
+        generate,
+        chat_default_max_new_tokens=chat_default_max_new_tokens,
+    )
+    access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
+    uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)

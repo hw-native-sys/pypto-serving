@@ -8,12 +8,58 @@
 # -----------------------------------------------------------------------------------------------------------
 """Unit tests for CPU-only DeepSeek V4 DSpark precompilation and cache reuse."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from pypto_serving.model.deepseek_dspark import npu_executor as dspark_executor
 from pypto_serving.model.deepseek_dspark import precompile as dspark_precompile
+
+
+@pytest.mark.parametrize("limits", [(0, 256), (256, 0), (256, 4096)])
+def test_kernel_loads_freeze_their_own_runtime_config(tmp_path, monkeypatch, limits):
+    kernels = tmp_path / "models" / "deepseek_v4_flash_dspark"
+    kernels.mkdir(parents=True)
+    layout = dspark_executor.DSparkCacheLayout.for_ranks(8, tp_size=4, lm_head_tp_size=4)
+    (kernels / "config.py").write_text("HBG_PROGRAM_CONTEXT_LIMIT = 0\n")
+    (kernels / "moe_common.py").write_text("from config import HBG_PROGRAM_CONTEXT_LIMIT as limit\n")
+    for phase in ("decode", "prefill"):
+        (kernels / f"{phase}_moe.py").write_text("from moe_common import limit\ndef moe(): return limit\n")
+        (kernels / f"{phase}_fwd.py").write_text(
+            f"from {phase}_moe import moe\n"
+            "from config import MOE_TOKENS\n"
+            f"MAX_LOGIT_ROWS = {layout.max_logit_rows}\nLM_HEAD_TP_SIZE = {layout.lm_head_tp_size}\n"
+        )
+    for name in ("utils", "prefill_state", "prefill_bootstrap", "prefill_bootstrap_metadata", "eplb"):
+        (kernels / f"{name}.py").touch()
+    for name in ("moe_common", "decode_moe", "prefill_moe"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    loaded = [
+        dspark_executor.load_dspark_kernel_modules(kernels, layout, hbg_program_context_limit=limit)
+        for limit in limits
+    ]
+    for modules, limit in zip(loaded, limits, strict=True):
+        assert modules["decode_fwd"].moe() == modules["prefill_fwd"].moe() == limit
+    assert not {"moe_common", "decode_moe", "prefill_moe"}.intersection(sys.modules)
+
+
+def test_kernel_import_failure_restores_shadowed_modules(tmp_path, monkeypatch):
+    kernels = tmp_path / "models" / "deepseek_v4_flash_dspark"
+    kernels.mkdir(parents=True)
+    (kernels / "config.py").write_text("import moe_common\nraise RuntimeError(moe_common.origin)\n")
+    (kernels / "moe_common.py").write_text("from prefill_metadata import origin\n")
+    (kernels / "prefill_metadata.py").write_text("origin = 'dspark'\n")
+    previous = SimpleNamespace(origin="previous model")
+    monkeypatch.setitem(sys.modules, "moe_common", previous)
+    monkeypatch.delitem(sys.modules, "prefill_metadata", raising=False)
+    argv, path = list(sys.argv), list(sys.path)
+    with pytest.raises(RuntimeError, match="dspark"):
+        dspark_executor.load_dspark_kernel_modules(kernels, dspark_executor.DSparkCacheLayout.for_ranks(8))
+    assert sys.modules["moe_common"] is previous
+    assert "prefill_metadata" not in sys.modules
+    assert sys.argv == argv and sys.path == path
 
 
 def _fake_dspark_modules() -> dict[str, object]:

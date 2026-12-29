@@ -153,6 +153,10 @@ def test_clear_prefix_resets_pools_and_group_checkpoints():
         v41.clear_prefix(core)
 
 
+def test_daily_measurement_windows():
+    assert v41.CASES == ((8000, 24, 96, 300), (131072, 24, 96, 2700), (1048448, 1, 1, 900))
+
+
 def test_measure_caps_concurrency_and_handles_deadline_cancellation():
     async def run_test():
         active = 0
@@ -419,6 +423,8 @@ def test_main_defers_report_on_startup_error_and_records_full_metadata(tmp_path,
     assert manifest["prepacked_weights"] == "/dp8/sidecar.safetensors"
     assert "config.json" in manifest["model_asset_sha256"]
     assert set(manifest["package_versions"]) == {"torch", "pypto", "simpler", "ptoas"}
+    for flag in ("--max-num-batched-tokens", "--long-prefill-token-threshold"):
+        assert captured_argv[-1][captured_argv[-1].index(flag) + 1] == "4096"
     spec_idx = captured_argv[-1].index("--speculative-config")
     assert json.loads(captured_argv[-1][spec_idx + 1]) == {
         "method": "dspark",
@@ -434,6 +440,10 @@ def test_main_defers_report_on_startup_error_and_records_full_metadata(tmp_path,
     assert case_json["acceptance_rate"] == pytest.approx(0.5)
 
     report = (ok_out / "report.md").read_text(encoding="utf-8")
+    assert "chunk=4096" in report
+    assert case_json["budget_s"] == 1
+    assert 0 < case_json["elapsed_s"] <= 1
+    assert f"{case_json['elapsed_s']:.2f} / 1 |" in report
     assert "DSpark K3" in report
     assert "CANN-9.3.0-test" in report
     assert "/dp8/sidecar.safetensors" in report

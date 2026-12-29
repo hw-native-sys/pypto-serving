@@ -40,6 +40,8 @@ class ServingOptions:
     eplb: EplbConfig | None
     max_requests_explicit: bool = True
     engram_storage: str = "host"
+    moe_offload_expert_slots: int = 0
+    moe_offload_cache_bytes: int = 0
 
     def parallel_config(self, placement_mode: str, *, model_local_attention: bool = False) -> ParallelConfig:
         # DSpark and V4.1 manage attention DP/TP inside one EP-wide worker.
@@ -71,6 +73,10 @@ class SelectedModel:
     default_token_budget: int = 4096
     default_max_requests: int = 16
     supports_eplb: bool = False
+    default_prefill_chunk_threshold: int | None = 2048
+    default_temperature: float = 0.0
+    default_chat_max_new_tokens_to_max_len: bool = False
+    supports_moe_offload: bool = False
 
 
 def _configure_qwen(options: ServingOptions) -> ModelServingConfig:
@@ -87,11 +93,27 @@ def select_model(
             from pypto_serving.model.deepseek_v41_a3.serving_config import configure, resolve_draft_tokens
 
             tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-            return SelectedModel(configure, tokens, default_token_budget=4096, default_max_requests=16)
+            return SelectedModel(
+                configure,
+                tokens,
+                default_token_budget=4096,
+                default_max_requests=16,
+                default_prefill_chunk_threshold=None,
+                default_temperature=1.0,
+                default_chat_max_new_tokens_to_max_len=True,
+            )
         from pypto_serving.model.deepseek_v41.serving_config import configure, resolve_draft_tokens
 
         tokens = resolve_draft_tokens(speculative_config, legacy_tokens)
-        return SelectedModel(configure, tokens, default_token_budget=1024, default_max_requests=16)
+        return SelectedModel(
+            configure,
+            tokens,
+            default_token_budget=4096,
+            default_max_requests=16,
+            default_prefill_chunk_threshold=None,
+            default_temperature=1.0,
+            default_chat_max_new_tokens_to_max_len=True,
+        )
     if family == "deepseek_v4":
         from pypto_serving.model.deepseek.serving_config import configure, resolve_speculation
 
@@ -105,6 +127,7 @@ def select_model(
         return SelectedModel(
             configure, tokens,
             default_max_requests=deepseek_v4_decode_layout(tokens).decode_batch,
+            supports_moe_offload=tokens == 0,
         )
     if speculative_config is not None or legacy_tokens:
         raise ValueError("--speculative-config/--num-speculative-tokens is only supported for DeepSeek V4")
@@ -112,7 +135,7 @@ def select_model(
         from pypto_serving.model.glm53.kernel_api import configure_serving
 
         return SelectedModel(configure_serving)
-    if family == "qwen3_8_27b":
+    if family in ("qwen3_5_0_8b", "qwen3_8_27b"):
         from pypto_serving.model.qwen3_8_27b.serving_config import configure
 
         return SelectedModel(configure)

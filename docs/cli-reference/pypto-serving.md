@@ -51,7 +51,7 @@ PYPTO_CACHE=1 PYPTO_CACHE_DIR=/path/to/shared-jit-cache pypto-serving \
   --model /path/to/Qwen3-14B --platform a2a3
 ```
 
-Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build output and bypasses the cache. See [JIT Cache](../developer-guide/jit-cache.md) for precedence, startup behavior, and inspection commands. Use `--show-startup-logs` to see compilation progress.
+Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build output and bypasses the cache. DeepSeek V4 AR MoE expert offload (`--moe-offload-expert-slots` / `--moe-offload-cache-bytes`) also bypasses the persistent JIT cache for rewritten IR and recompiles prefill and decode at each startup. See [JIT Cache](../developer-guide/jit-cache.md) for precedence, startup behavior, and inspection commands. Use `--show-startup-logs` to see compilation progress.
 
 ## Parallelism Arguments
 
@@ -73,10 +73,11 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 | `--max-model-len` | `1024` | Maximum prompt plus generated token length. |
 | `--block-size` | `128` | KV cache block size. |
 | `--npu-memory-utilization` | `0.90` | Fraction of NPU memory available to the server. |
-| `--max-num-seqs` | `16`; V4.1: `12`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
-| `--max-num-batched-tokens` | `4096`; V4.1: `1024` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
-| `--long-prefill-token-threshold` | `2048` | Chunked-prefill threshold in serving mode. |
+| `--max-num-seqs` | `16`; V4.1: `16`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
+| `--max-num-batched-tokens` | `4096` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
+| `--long-prefill-token-threshold` | `2048`; V4.1: per-DP `--max-num-batched-tokens` | Chunked-prefill threshold in serving mode. When unset, DeepSeek V4.1 follows its per-DP `--max-num-batched-tokens` (`4096` by default). |
 | `--prefix-cache-retention-interval` | `8192` | DSpark sparse checkpoint cadence in source tokens, independent of chunk size. Must align to the common cache-page boundary (128 tokens); `0` retains only replay/shared boundaries. |
+| `--chip-runtime` | model default | PROGRAM chip runtime. Accepts `tensormap_and_ringbuffer` or `host_build_graph`. |
 | `--ring-dep-pool` | runtime default | Simpler ring dependency-edge pool capacity. A single integer broadcasts to all scope-depth rings; a comma-separated four-integer list sizes rings 0..3, with `0` leaving that ring at its default. |
 | `--ring-task-window` | runtime default | Simpler ring task-slot window capacity. Accepts the same single integer or four-entry list form as `--ring-dep-pool`. |
 | `--ring-heap` | runtime default | Simpler per-ring output-heap size in bytes. Accepts the same single integer or four-entry list form as `--ring-dep-pool`. |
@@ -104,16 +105,16 @@ Server defaults and offline generate mode use `--generate-config`. HTTP request 
 
 | Field or option | Meaning |
 | --- | --- |
-| `max_tokens` / `max_new_tokens` | Maximum generated tokens. |
+| `max_tokens` / `max_new_tokens` | Maximum generated tokens (default: `256`; DeepSeek V4.1 `/v1/chat/completions` defaults to `--max-model-len` when omitted from both `--generate-config` and the request, while `/v1/completions` keeps `256`). |
 | `min_tokens` | Minimum generated tokens before EOS can be sampled on supported model paths. |
-| `temperature` | Sampling temperature. |
-| `top_p` | Nucleus sampling cutoff. |
-| `top_k` | Top-k sampling cutoff. |
+| `temperature` | Sampling temperature (default: `1.0` for DeepSeek V4.1; `0.0` otherwise). |
+| `top_p` | Nucleus sampling cutoff (default: `1.0`). |
+| `top_k` | Top-k sampling cutoff (not supported for DeepSeek V4.1). |
 | `stop` | Stop strings. |
 | `stream` | Stream text deltas. |
 | `ignore_eos` | EOS handling; chat requests can override the server default. |
 
-The HTTP completion path always ignores EOS. Chat requests can set `max_completion_tokens`, `min_tokens`, and `ignore_eos` as described in the [HTTP API Reference](../api-reference/http.md#chat-fields).
+The HTTP completion path always ignores EOS. Chat requests can set `max_completion_tokens`, `min_tokens`, and `ignore_eos` as described in the [HTTP API Reference](../api-reference/http.md#chat-fields). DeepSeek V4.1 chat requests default to thinking mode (`reasoning_effort: "high"`, budget 75) unless disabled via `thinking`, `enable_thinking`, `thinking_mode`, or `reasoning_effort: "none"`.
 
 ## Feature Flags
 
@@ -122,7 +123,7 @@ The HTTP completion path always ignores EOS. Chat requests can set `max_completi
 | `--enable-dplb` / `--no-enable-dplb` | disabled | Balance grouped DP admission by request count and logical KV length. In PD mode, Prefill can wait briefly for a reusable prefix and Decode weighs runnable and arriving requests. |
 | `--enable-prefix-caching` / `--no-enable-prefix-caching` | enabled | Enable or disable prefix caching for supported paths. |
 | `--enable-chunked-prefill` / `--no-enable-chunked-prefill` | enabled | Enable or disable chunked prefill. |
-| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; currently supported by DeepSeek V4. |
+| `--speculative-config JSON` | unset | Model-specific speculative decoding configuration; supported by DeepSeek V4 and V4.1. |
 | `--num-speculative-tokens K` | unset | Deprecated alias for the DeepSeek V4 MTP draft-token count. |
 
 ### Feature Flag Semantics
@@ -131,7 +132,25 @@ Chunked prefill breaks long prompts into scheduler-visible chunks when a prompt 
 
 Prefix caching reuses KV cache state for repeated prompt prefixes when the model executor supports it. The flag is enabled by default, but model-specific decoding modes may disable caching or require an explicit choice; consult the model guide.
 
-`--speculative-config` selects a model-supported decoding method and its parameters. Currently only DeepSeek V4 accepts this option; see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+`--speculative-config` selects a model-supported decoding method and its parameters. For DeepSeek V4, see its [MTP](../models/deepseek-v4/mtp.md#8-device-dpep-serving) and [DSpark](../models/deepseek-v4/dspark.md) guides for supported values and constraints. The deprecated `--num-speculative-tokens` flag remains a DeepSeek V4 MTP compatibility alias.
+
+For DeepSeek V4.1 Flash on A5, use
+`--speculative-config '{"method":"dspark","num_speculative_tokens":3}'`
+and set `num_speculative_tokens` (K) to an integer from 1 to 7.
+Omitting the option keeps target-only decoding. The existing K=3 command
+works with a legacy K=3 library. For other widths, set `PYPTO_LIB_ROOT` to
+a pypto-lib checkout that lists the selected K in `DSPARK_SUPPORTED_K`.
+
+Use the same K for CPU precompilation (`--num-speculative-tokens` on the
+V4.1 precompile command), prefill and decode. Configure K on both PD
+workers. The cache handoff checks layout compatibility and cannot
+distinguish different nonzero K values. Each worker sets
+`PYPTO_V41_DSPARK_K` before importing the model. If supplied,
+`PYPTO_V41_DECODE_SEQ` must equal K + 1. Empty environment values are
+ignored. Conflicting settings raise an error. Restart workers and use
+separate graph artifacts when changing K. At 16 requests per rank,
+verification reserves 16 × (K + 1) rows, from 32 to 128.
+
 
 ## Profiling Arguments
 

@@ -53,7 +53,7 @@ def test_direct_delivery_suppresses_whitespace_between_calls(stream):
         else:
             events = [
                 json.loads(chunk[6:]) async for chunk in response.body_iterator
-                if chunk != "data: [DONE]\n\n"
+                if chunk not in ("data: [DONE]\n\n", b"data: [DONE]\n\n")
             ]
             choices = [event["choices"][0] for event in events if event.get("choices")]
             assert "".join(choice["delta"]["content"] or "" for choice in choices) == ""
@@ -85,7 +85,7 @@ def test_direct_delivery_omits_trailing_tool_whitespace(stream):
         else:
             events = [
                 json.loads(chunk[6:]) async for chunk in response.body_iterator
-                if chunk != "data: [DONE]\n\n"
+                if chunk not in ("data: [DONE]\n\n", b"data: [DONE]\n\n")
             ]
             choices = [event["choices"][0] for event in events if event.get("choices")]
             assert "".join(choice["delta"]["content"] or "" for choice in choices) == ""
@@ -113,7 +113,7 @@ def test_direct_delivery_rejects_invalid_function_name(stream):
             response = await server._chat_completions(request)
             events = [
                 json.loads(chunk[6:]) async for chunk in response.body_iterator
-                if chunk != "data: [DONE]\n\n"
+                if chunk not in ("data: [DONE]\n\n", b"data: [DONE]\n\n")
             ]
             assert any("Qwen3 tool call requires" in event.get("error", {}).get("message", "")
                        for event in events)

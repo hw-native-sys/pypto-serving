@@ -620,13 +620,14 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
         include_tid2eid: bool = False,
         include_gate_bias: bool = False,
         destinations: Mapping[str, torch.Tensor] | None = None,
+        include_routed: bool = True,
     ) -> DeepSeekV4PackedLayerWeights:
         """Load and pack one layer into the tensor names expected by pypto-lib kernels.
 
         When ``destinations`` is provided, packing writes directly into those
         final-layout tensor views instead of allocating rank-expanded outputs.
         """
-        all_experts = range(n_routed_experts)
+        all_experts = range(n_routed_experts) if include_routed else ()
         raw = self.load_layer_weights(
             layer_id,
             n_routed_experts=n_routed_experts,
@@ -644,6 +645,7 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
             include_tid2eid=include_tid2eid,
             include_gate_bias=include_gate_bias,
             destinations=destinations,
+            include_routed=include_routed,
         )
 
     def packed_stacked_layer_weights_fingerprint(
@@ -771,8 +773,12 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
         compress_ratios: Sequence[int],
         num_hash_layers: int,
         use_prepacked: bool = True,
+        include_routed: bool = True,
     ) -> DeepSeekV4StackedLayerWeights:
         """Load every hidden layer once and stack weights on the layer axis.
+
+        With ``include_routed=False``, leave routed fields out of both checkpoint reads
+        and the stacked allocation.
 
         FWD weights are concatenated across all hidden layers in order; CSA-group
         weights across the compress_ratio==4 layers in order; HCA-group weights
@@ -790,7 +796,7 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
         num_hidden_layers = len(compress_ratios)
         if num_hidden_layers <= 0:
             raise ValueError("compress_ratios must include at least one entry per hidden layer")
-        if use_prepacked:
+        if use_prepacked and include_routed:
             prepacked = self.load_prepacked_stacked_layer_weights(
                 ranks=ranks,
                 n_routed_experts=n_routed_experts,
@@ -806,6 +812,7 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
             compress_ratio=int(compress_ratios[0]),
             include_tid2eid=num_hash_layers > 0,
             include_gate_bias=num_hash_layers <= 0,
+            include_routed=include_routed,
         )
         from pypto_serving.model.common.weights.stacker import stack_layers  # noqa: PLC0415
 
@@ -826,6 +833,7 @@ class DeepSeekV4WeightStore(LazySafetensorsStore):
                 include_tid2eid=layer_id < num_hash_layers,
                 include_gate_bias=layer_id >= num_hash_layers,
                 destinations=destinations,
+                include_routed=include_routed,
             )
 
         def log_progress(layer_id: int) -> None:
@@ -929,6 +937,7 @@ def pack_deepseek_v4_layer_weights(
     include_gate_bias: bool,
     destinations: Mapping[str, torch.Tensor] | None = None,
     prefix: str | None = None,
+    include_routed: bool = True,
 ) -> DeepSeekV4PackedLayerWeights:
     """Pack raw checkpoint tensors into new buffers or final-layout destinations.
 
@@ -950,6 +959,7 @@ def pack_deepseek_v4_layer_weights(
     from .weight_spec import (  # noqa: PLC0415
         DEEPSEEK_V4_EXPERT_MISSING_ERROR,
         DEEPSEEK_V4_LAYER_RULES,
+        DEEPSEEK_V4_RESIDENT_LAYER_RULES,
         DEEPSEEK_V4_SOURCE_MISSING_ERROR,
         deepseek_v4_expert_parallel,
         deepseek_v4_factories,
@@ -966,7 +976,7 @@ def pack_deepseek_v4_layer_weights(
         include_gate_bias=bool(include_gate_bias),
     )
     tensors = pack_layer(
-        DEEPSEEK_V4_LAYER_RULES,
+        DEEPSEEK_V4_LAYER_RULES if include_routed else DEEPSEEK_V4_RESIDENT_LAYER_RULES,
         raw,
         context,
         policy=deepseek_v4_replicate(int(ranks)),

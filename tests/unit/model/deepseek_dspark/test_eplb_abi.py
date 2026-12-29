@@ -81,7 +81,7 @@ def test_identity_capacity_cannot_hide_a_disabled_routing_specialization():
 
 
 def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monkeypatch, tmp_path):
-    from pypto_serving.config.types import EplbConfig
+    from pypto_serving.config.types import EplbConfig, RuntimeConfig
     from pypto_serving.model.deepseek_dspark import npu_executor as executor_module
 
     placement = Placement.initial(layers=43, logical_experts=256, ranks=16, redundant_experts=16)
@@ -105,7 +105,7 @@ def test_executor_rejects_incompatible_exports_before_compiling_any_kernel(monke
         config=SimpleNamespace(hidden_size=4096, num_hidden_layers=43, num_attention_heads=64,
                                num_key_value_heads=1, head_dim=512, vocab_size=129280,
                                max_position_embeddings=1_048_576),
-        runtime=SimpleNamespace(max_batch_size=1, page_size=32, max_seq_len=1024),
+        runtime=RuntimeConfig(max_batch_size=1, page_size=32, max_seq_len=1024),
         extra={"family": "deepseek_v4", "checkpoint_format": "w8a8-compressed-tensors",
                "compress_ratios": (0,) * 44, "weight_map": {}, "model_dir": "unused",
                "config_data": {"n_routed_experts": 256, "moe_intermediate_size": 2048}},

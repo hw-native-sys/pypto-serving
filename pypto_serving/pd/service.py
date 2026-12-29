@@ -10,7 +10,7 @@
 
 import asyncio
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 import logging
 
@@ -24,7 +24,7 @@ from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
 from .load_balancing import decode_partition_load
-from .planner import (Geometry, SourcePins, merge_ranges, page_indices, page_ranges, physical,
+from .planner import (Geometry, SourcePins, inspect_copies, merge_ranges, page_indices, physical,
                       plan_chunk, rolling_bounds)
 from .protocol import (DECODE_RESERVATION, Binding, CapacityExhausted, Completion, Continuation,
                        Node, NodeUnavailable, Placement, Plan, RequestCancelled, Topology, decode, digest,
@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # One confirmed chunk can be queued ahead of the two pending compute results.
 PREFILL_CHUNK_QUEUE_CAPACITY = 3
+_SLOW_WORKER_RPC_MS = 50.0
 
 
 class ExecutionError(RuntimeError):
@@ -59,6 +60,7 @@ class Request:
     reservation: object = None
     pending: object = None
     pending_digest: str | None = None
+    deferred_commit: tuple[dict, str] | None = None
     error: Exception | None = None
     chunk: int = 0
     produced_chunks: int = 0
@@ -70,6 +72,7 @@ class Request:
     normalized_digest: str = ""
     state_task: object = None
     completing: bool = False
+    validating: bool = False
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
@@ -78,6 +81,8 @@ class Request:
 
 
 class Service:
+    native = None
+
     def __init__(self, config, endpoint, role, adapter, core, progress):
         self.config, self.endpoint, self.role = config, endpoint, role
         self.adapter, self.core, self.progress = adapter, core, progress
@@ -95,20 +100,56 @@ class Service:
         self.gated = False
         self.closing = False
         self.listener = None
-        self.connections = set()
+        self.connections = {}
+        self._installed_peers = {}
+        self._retired_peers = set()
+        self._install_locks = {}
         self.preflight = None
+        self.fabric = None
+        if getattr(config, "provider", None) == "hccs":
+            from .hccs_control import FabricPeers
+            from .hccs_native import load
+            self.fabric = FabricPeers(self)
+            self.native = load()
 
     async def worker(self, operation, value=None):
         with span(logger, "pd.worker.encode", log=False, thread_cpu=True, operation=operation) as timing:
             payload = msgspec.msgpack.encode(value) if value is not None else b""
-        with span(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
-                  encode_thread_cpu_ms=timing["thread_cpu_ms"]):
-            independent = operation in ("submit", "source_state", "reserve_write", "release_write")
-            response = (await self.progress.call(operation, payload) if independent
-                        else await self.core.call_worker(operation, payload))
-            result = msgspec.msgpack.decode(response)
-        if independent:
+        outcome = "completed"
+        op_timing = {}
+        try:
+            with span(logger, "pd.worker." + operation, log=False, encode_ms=timing["duration_ms"],
+                      encode_thread_cpu_ms=timing["thread_cpu_ms"]) as op_timing:
+                state_ops = (
+                    getattr(self.adapter, "independent_state_operations", ())
+                    if self.progress is not None and operation in ("reserve_state", "commit_state")
+                    else ()
+                )
+                independent_state = (
+                    isinstance(state_ops, (tuple, list, set, frozenset))
+                    and operation in state_ops
+                )
+                independent = independent_state or operation in (
+                    "detach", "submit", "source_state", "reserve_write", "release_write",
+                )
+                response = (await self.progress.call(operation, payload) if independent
+                            else await self.core.call_worker(operation, payload))
+                result = msgspec.msgpack.decode(response)
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            if (
+                outcome != "completed"
+                or op_timing.get("duration_ms", 0.0) >= _SLOW_WORKER_RPC_MS
+                or logger.isEnabledFor(logging.DEBUG)
+            ):
+                record(logger, "pd.worker." + operation, encode_ms=timing["duration_ms"],
+                       encode_thread_cpu_ms=timing["thread_cpu_ms"], **op_timing, outcome=outcome)
+        if independent or operation == "install":
             if isinstance(result, dict) and "error" in result:
+                if independent_state:
+                    raise RuntimeError(result["error"])
                 raise TransferError(result["error"], uncertain=result["uncertain"])
         if operation == "submit":
             return result["job"]
@@ -127,7 +168,9 @@ class Service:
                          topology, self.config.provider, self.cache.enable_prefix_cache)
         if self.role == "decode":
             self.state_slot_capacity = self.adapter.state_slot_capacity(self.geometry)
-            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port)
+        if self.role == "decode" or self.fabric:
+            self.listener = await asyncio.start_server(self._accept, "0.0.0.0", self.endpoint.control_port,
+                                                       ssl=self.fabric.server if self.fabric else None)
         logger.info("ready node=%s role=%s boot=%s prefix=%s", self.node.node_id, self.role,
                     boot, self.node.prefix)
 
@@ -192,8 +235,9 @@ class Service:
             raise ValueError("request binding changed")
         return entry
 
-    def register_http(self, binding, payload):
-        if digest(payload) != binding.input_digest:
+    def register_http(self, binding, payload, *, input_digest=None):
+        actual_digest = digest(payload) if input_digest is None else input_digest
+        if actual_digest != binding.input_digest:
             raise ValueError("HTTP input differs from routed request")
         entry = self.entry(binding, create=True)
         if entry.cancelled:
@@ -256,14 +300,30 @@ class Service:
             if not self.is_ready():
                 raise NodeUnavailable("PD node is unavailable")
             if requirements is None:
-                entry.prefix = self.adapter.prefix_spec(entry.continuation.tokens, self.cache)
+                tokens = entry.continuation.tokens
+                if len(tokens) >= 4096:
+                    entry.prefix = await asyncio.to_thread(self.adapter.prefix_spec, tokens, self.cache)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled during prefix hashing")
+                    if not self.is_ready():
+                        raise NodeUnavailable("PD node is unavailable")
+                    partitions = self._decode_partitions(excluded)
+                    if not partitions:
+                        break
+                else:
+                    entry.prefix = self.adapter.prefix_spec(tokens, self.cache)
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
+            score = (getattr(self.adapter, "decode_score", None)
+                     if getattr(self.config, "decode_prefix_balance", False) else None)
             restored_partition = None
-            if self.cache.tiering is not None:
+            tier = self.cache.tiering
+            overlap = tier is not None and self.adapter.overlap_decode_restore
+            if tier is not None and not overlap:
                 try:
                     restored_partition = await self.cache.tiering.restore(
                         request, requirements["prefix_block_hashes"], prompt_tokens, maximum=prompt_tokens,
                         groups=requirements["shareable_group_names"], partitions=partitions,
+                        placement_score=score(self.cache, self.requests, self.core.config) if score else None,
                         cancelled=lambda: entry.cancelled or not self.is_ready())
                 except RestoreCancelled as exc:
                     if not entry.cancelled and not self.is_ready():
@@ -280,9 +340,14 @@ class Service:
                 if restored_partition is not None and restored_partition not in partitions:
                     excluded.add(restored_partition)
                     continue
+            if score is not None:
+                requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
-                reservation = self.cache.reserve_group_cache(
-                    request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
+                if overlap:
+                    reservation = tier.reserve_decode(request, partitions, **requirements)
+                else:
+                    reservation = self.cache.reserve_group_cache(
+                        request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
             except KVCacheCapacityError as exc:
                 raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
             entry.reservation = reservation
@@ -312,6 +377,8 @@ class Service:
                 return reservation
             # The Worker explicitly confirmed no lease was taken. No source
             # has received this allocation or been authorized to write to it.
+            if overlap:
+                tier.cancel(request)
             self.cache.release_group_cache(request)
             self.cache.retire_group_cache_reservation(request)
             entry.reservation = entry.state_task = None
@@ -319,13 +386,44 @@ class Service:
         raise CapacityExhausted("Decode has no eligible reservation group. Retry later.", stage=DECODE_RESERVATION)
 
     async def connect(self, node):
+        if self.fabric:
+            async with self.fabric.locks[node.node_id]:
+                if self.closing:
+                    raise NodeUnavailable("Prefill is stopping")
+                return await self._connect(node)
+        return await self._connect(node)
+
+    async def _install_peer_registry(self, peer, registry):
+        lock = self._install_locks.setdefault(peer.node_id, asyncio.Lock())
+        async with lock:
+            previous = self._installed_peers.get(peer.node_id)
+            if previous is not None and previous != peer.key:
+                self._retired_peers.add(previous)
+            for old in tuple(self._retired_peers):
+                try:
+                    await self.worker("detach", old)
+                except TransferError as exc:
+                    if not exc.uncertain and "active writes" in str(exc):
+                        continue
+                    raise
+                self._retired_peers.discard(old)
+                if self._installed_peers.get(old[0]) == old:
+                    self._installed_peers.pop(old[0], None)
+            await self.worker("install", registry)
+            self._installed_peers[peer.node_id] = peer.key
+
+    async def _connect(self, node):
         endpoint = self.config.endpoint("decode", node.node_id)
         writer = None
 
         async def exchange():
             nonlocal writer
-            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port)
-            await send(writer, dict(node=self.node, registry=self.registry))
+            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.control_port,
+                                                           ssl=self.fabric.client if self.fabric else None)
+            hello = dict(node=self.node, registry=self.registry)
+            if self.fabric:
+                hello.update(await self.fabric.offer(node))
+            await send(writer, hello)
             return reader, await receive(reader)
 
         try:
@@ -335,33 +433,54 @@ class Service:
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer identity/contract changed before handshake")
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
-            await self.worker("install", hello["registry"])
+            if self.fabric:
+                await self.fabric.install(peer, hello["registry"], reader, writer)
+            else:
+                await self._install_peer_registry(peer, hello["registry"])
             session = Session(reader, writer, self.config.capacity * 2)
             session.geometry = geometry
             return session
         except BaseException:
             if writer is not None:
-                writer.transport.abort()  # Setup has not authorized any writes.
+                writer.transport.abort()  # Closing the socket does not retire a Fabric probe.
             raise
 
     async def _accept(self, reader, writer):
-        self.connections.add(writer)
+        self.connections[writer] = asyncio.current_task()
         tasks = set()
         write_lock = asyncio.Lock()
         slots = asyncio.Semaphore(self.config.capacity * 2)
+        connected = False
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
-            self.config.endpoint("prefill", peer.node_id)
             if not peer.compatible(self.node):
-                raise ValueError("incompatible Prefill peer")
+                raise ValueError("incompatible PD peer")
+            if self.fabric:
+                self.fabric.authenticate(peer, writer)
+                if "detach" in hello:
+                    proof = {"retired": hello["retired"]} if "retired" in hello else {}
+                    await self.fabric.detach(peer, hello["detach"], **proof)
+                    await send(writer, dict(detached=hello["detach"], **proof))
+                    return
+            if self.role != "decode" or self.closing:
+                raise NodeUnavailable("Decode is not accepting handoffs")
+            self.config.endpoint("prefill", peer.node_id)
             geometry = tuple(decode(g, Geometry) for g in hello["registry"]["geometry"])
             if (digest(hello["registry"]) != peer.registry
                     or decode(hello["registry"]["topology"], Topology) != peer.topology):
                 raise ValueError("peer registry fingerprint mismatch")
             if getattr(provider_class(self.node.provider), "authorize_receiver", False):
-                await self.worker("install", hello["registry"])
-            await send(writer, dict(node=self.node, registry=self.registry))
+                if self.fabric:
+                    await self.worker("install", hello["registry"])
+                else:
+                    await self._install_peer_registry(peer, hello["registry"])
+            if self.fabric:
+                if not await self.fabric.lend(peer, reader, writer, hello):
+                    return
+            else:
+                await send(writer, dict(node=self.node, registry=self.registry))
+            connected = True
             async def dispatch(message):
                 try:
                     async with slots:
@@ -389,14 +508,34 @@ class Service:
         except Exception:
             logger.exception("PD control connection failed")
         finally:
-            await asyncio.gather(*tasks, return_exceptions=True)
-            # A connection close cannot prove that a remote native write stopped.
-            for entry in tuple(self.requests.values()):
-                if 'peer' in locals() and entry.binding.prefill == peer.key and not entry.source_done.is_set():
-                    self.fail(entry, TransferError("peer control lost", uncertain=True))
-            writer.close()
-            await writer.wait_closed()
-            self.connections.discard(writer)
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                # A connection close cannot prove that a remote native write stopped,
+                # but a request that never authorized a write cannot have one in flight.
+                to_abort = []
+                for entry in tuple(self.requests.values()):
+                    if connected and entry.binding.prefill == peer.key and not entry.source_done.is_set():
+                        reservation = self.cache.group_cache_reservation(entry.binding.request)
+                        write_authorized = (
+                            (reservation is not None and reservation.write_authorized)
+                            or entry.pending is not None
+                            or entry.transfer_permit is not None
+                        )
+                        self.fail(entry, TransferError("peer control lost", uncertain=write_authorized))
+                        if not write_authorized and not entry.http.is_set():
+                            to_abort.append(entry)
+                for entry in to_abort:
+                    try:
+                        await self.abort(entry, stopped=True)
+                    except Exception:
+                        logger.exception("PD disconnect abort failed request=%s", entry.binding.request)
+            finally:
+                writer.close()
+                try:
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                finally:
+                    self.connections.pop(writer, None)
 
     async def control(self, peer, geometry, operation, payload):
         binding = decode(payload["binding"], Binding)
@@ -429,7 +568,18 @@ class Service:
                 await asyncio.gather(http, stopped, return_exceptions=True)
             if entry.cancelled:
                 raise RequestCancelled("request cancelled before resource reservation")
-            continuation = decode(payload["continuation"], Continuation)
+            raw_continuation = payload["continuation"]
+            raw_tokens = raw_continuation.get("tokens") if isinstance(raw_continuation, dict) else None
+            if isinstance(raw_tokens, (list, tuple)) and len(raw_tokens) >= 4096:
+                def _decode_and_digest_continuation():
+                    cont = decode(raw_continuation, Continuation)
+                    return cont, digest(cont)
+                continuation, normalized_digest = await asyncio.to_thread(_decode_and_digest_continuation)
+                if entry.cancelled:
+                    raise RequestCancelled("request cancelled before resource reservation")
+            else:
+                continuation = decode(raw_continuation, Continuation)
+                normalized_digest = digest(continuation)
             config = GenerateConfig(**continuation.config)
             self.adapter.validate(config)
             if not continuation.tokens or config.max_new_tokens <= 0:
@@ -439,7 +589,7 @@ class Service:
             entry.continuation = continuation
             try:
                 reservation = await self._reserve_decode(entry, len(continuation.tokens), config.max_new_tokens)
-                entry.normalized_digest = digest(continuation)
+                entry.normalized_digest = normalized_digest
                 entry.prepared.set()
                 self.observe("reservation", entry, state=reservation.state.value,
                              partition=reservation.partition, d_hit=reservation.prefix_hit_tokens)
@@ -453,17 +603,47 @@ class Service:
                 raise NodeUnavailable("PD node is unavailable")
             if entry.cancelled:
                 raise RequestCancelled("cancelled request cannot authorize new writes")
-            plan = decode(payload["plan"], Plan)
+            if entry.prefix is None or entry.reservation is None or not entry.normalized_digest:
+                raise ValueError("handoff is not prepared for transfer plan")
+            if entry.validating or entry.pending is not None:
+                raise ValueError("invalid chunk sequence or final boundary")
+            raw_plan = payload["plan"]
             p_hit = payload["p_hit"]
-            if (type(p_hit) is not int or not 0 <= p_hit <= plan.end
-                    or p_hit % entry.prefix.alignment or (entry.chunk and p_hit != entry.p_hit)):
-                raise ValueError("invalid source Prefix boundary")
-            with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
-                      request=request, chunk=plan.chunk) as timing:
-                with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
-                    self.validate_plan(entry, plan, geometry, p_hit, peer.topology)
-                with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
-                    plan_digest = digest(plan)
+            expected_chunk = entry.chunk
+            expected_end = entry.end
+            expected_reservation = entry.reservation
+            expected_prefix = entry.prefix
+            expected_p_hit = entry.p_hit
+            peer_topology = peer.topology
+
+            def _validate_and_digest():
+                with span(logger, "pd.plan.validate", log=False, thread_cpu=True,
+                          request=request, chunk=expected_chunk) as timing:
+                    plan_obj = decode(raw_plan, Plan)
+                    if (type(p_hit) is not int or not 0 <= p_hit <= plan_obj.end
+                            or p_hit % expected_prefix.alignment
+                            or (expected_chunk and p_hit != expected_p_hit)):
+                        raise ValueError("invalid source Prefix boundary")
+                    with span(logger, "pd.plan.check", log=False, thread_cpu=True) as check_timing:
+                        self.validate_plan(entry, plan_obj, geometry, p_hit, peer_topology)
+                    with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="decode") as digest_timing:
+                        plan_dig = digest(plan_obj)
+                return plan_obj, plan_dig, timing, check_timing, digest_timing
+
+            entry.validating = True
+            try:
+                plan, plan_digest, timing, check_timing, digest_timing = await asyncio.to_thread(
+                    _validate_and_digest,
+                )
+            finally:
+                entry.validating = False
+            if entry.cancelled:
+                raise RequestCancelled("cancelled request cannot authorize new writes")
+            if not self.is_ready():
+                raise NodeUnavailable("PD node is unavailable")
+            if (entry.pending is not None or entry.chunk != expected_chunk
+                    or entry.end != expected_end or entry.reservation is not expected_reservation):
+                raise ValueError("invalid chunk sequence or final boundary")
             if plan.copies:
                 key = "in:" + plan_digest
                 decision = await self.worker("reserve_write", dict(key=key))
@@ -499,9 +679,26 @@ class Service:
                 await self.release_transfer_permit(entry)
                 if plan.final and not entry.cancelled and entry.error is None and self.adapter.commit_received_state:
                     try:
-                        entry.state_task = asyncio.create_task(self.worker("commit_state", dict(
-                            request=request, tokens=entry.continuation.tokens, first_token=plan.first_token,
-                            pages=entry.reservation.block_ids_by_group, hit=entry.reservation.prefix_hit_tokens)))
+                        tail_limit = getattr(self.adapter, "commit_state_tail_tokens", None)
+                        prompt_tokens = entry.continuation.tokens
+                        if tail_limit is not None and len(prompt_tokens) > tail_limit:
+                            commit_payload = dict(
+                                request=request,
+                                prompt_len=len(prompt_tokens),
+                                tokens=prompt_tokens[-tail_limit:],
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        else:
+                            commit_payload = dict(
+                                request=request,
+                                tokens=prompt_tokens,
+                                first_token=plan.first_token,
+                                pages=entry.reservation.block_ids_by_group,
+                                hit=entry.reservation.prefix_hit_tokens,
+                            )
+                        entry.state_task = asyncio.create_task(self.worker("commit_state", commit_payload))
                         await asyncio.shield(entry.state_task)
                     except Exception as exc:
                         self.fail(entry, exc)
@@ -521,13 +718,14 @@ class Service:
                     # cancellation can retire the reservation and state.
                     await self.abort(entry, stopped=True)
                     return {}
-                self.cache.commit_group_cache(request, valid_from=plan.valid_from)
-                # Final coverage and definitive native completion close this
-                # binding's write sequence; P-local retirement is independent.
+                # The sender can retire immediately. A late local LOAD belongs to the
+                # receiver and must not hold a source pin or block the control channel.
+                if self.cache.tiering is not None and self.cache.group_cache_reservation(request).restore_pending:
+                    entry.deferred_commit = plan.valid_from, completion.plan_digest
+                else:
+                    self._commit_decode(entry, plan.valid_from, completion.plan_digest)
                 entry.source_done.set()
                 self.observe("source_done", entry, confirmation_source="final_completion")
-                self.observe("commit", entry, plan_digest=completion.plan_digest, end=entry.end,
-                             state=self.cache.group_cache_reservation(request).state.value)
                 try:
                     if entry.continuation.constraint is not None:
                         await self.preflight(ConstraintSpec.from_wire(entry.continuation.constraint),
@@ -574,7 +772,8 @@ class Service:
             raise ValueError("invalid rolling publication groups")
         for name, group in rolling.items():
             floor = plan.valid_from[name]
-            lower, upper = rolling_bounds(group, p_hit, plan.end, self.cache.group_prefix_cache_alignment)
+            lower, upper = rolling_bounds(group, p_hit, plan.end, self.cache.group_prefix_cache_alignment,
+                                          accept_legacy_tail=self.adapter.partial_pages)
             page = group.spec.token_capacity
             table = entry.reservation.block_ids_by_group[name]
             lower = max(lower, max(0, (plan.end + page - 1) // page - len(table)) * page)
@@ -582,31 +781,19 @@ class Service:
                 raise ValueError("invalid rolling publication floor")
         geo = {g.name: g for g in self.geometry}
         sources = {g.name: g for g in geometry}
-        component_group = {c.name: c.group for c in self.node.contract.components}
         partial = self.adapter.partial_pages
-        occupied, writable_sets = {}, {}
-        for copy in plan.copies:
-            if ((copy.destination_rank, copy.component) not in expected
-                    or not 0 <= copy.source_rank < source_topology.ranks):
+
+        def limits(sr, dr, name):
+            if (dr, name) not in expected or not 0 <= sr < source_topology.ranks:
                 raise ValueError("copy outside rank/component mapping")
-            if (copy.source_rank, copy.destination_rank) not in plan.mapping:
+            if (sr, dr) not in plan.mapping:
                 raise ValueError("copy outside request rank mapping")
-            g, src = geo[copy.component], sources[copy.component]
-            if (g.layout != src.layout or min(copy.source_offset, copy.destination_offset) < 0
-                    or copy.length <= 0 or copy.length % (g.row_bytes if partial else g.page_bytes)
-                    or copy.destination_offset % g.page_bytes or copy.source_offset % src.page_bytes
-                    or copy.destination_offset + copy.length > g.extent
-                    or copy.source_offset + copy.length > src.extent):
+            g, src = geo[name], sources[name]
+            if g.layout != src.layout:
                 raise ValueError("copy outside compatible physical layout")
-            group_name = component_group[copy.component]
-            if group_name not in writable_sets:
-                writable = (entry.reservation.writable_block_ids_by_group[group_name]
-                            if group_name in entry.reservation.writable_block_ids_by_group
-                            else (entry.state_slots[group_name],))
-                writable_sets[group_name] = frozenset(writable)
-            begin = copy.destination_offset
-            end = begin + copy.length
-            occupied.setdefault((copy.destination_rank, copy.component), []).append((begin, end))
+            return src.extent, g.extent, g.page_bytes, g.row_bytes if partial else g.page_bytes
+
+        occupied = inspect_copies(plan.copies, limits, split=False, native=self.native)
         required, local_ranges = {}, {}
         groups = {group.name: group for group in self.cache.group_specs}
         state_ranges = self.adapter.state_ranges(self.cache.group_specs, plan.end) if plan.final else {}
@@ -625,24 +812,46 @@ class Service:
                                 group, component, plan.start, plan.end, plan.final,
                                 table, p_hit, entry.reservation.prefix_hit_tokens, plan.valid_from, state_ranges)
                             spans = [(physical(group, table, logical), rows) for logical, rows in indexed]
+                            writable = entry.reservation.writable_block_ids_by_group[component.group]
+                            writable_set = writable if isinstance(writable, (set, frozenset)) else frozenset(writable)
+                            if spans and any(block not in writable_set for block, _ in spans):
+                                raise ValueError("write aliases shared Prefix or another write")
                         else:
-                            spans = [(entry.state_slots[component.group], None)]
-                        blocks = frozenset(block for block, _ in spans)
-                        # Exact coverage below makes authorization of required
-                        # local pages sufficient for every layer and rank.
-                        if not blocks.issubset(writable_sets.get(component.group, ())):
-                            raise ValueError("write aliases shared Prefix or another write")
-                        if partial:
-                            local_ranges[key] = [(block * g.rows, block * g.rows + (rows or g.rows))
-                                                 for block, rows in spans]
+                            spans = [(entry.state_slots[component.group], g.rows)]
+                        # Only the assigned slot or the exact writable page rows may be covered.
+                        local_ranges[key] = merge_ranges(
+                            (block * g.rows, block * g.rows + (rows if partial else g.rows))
+                            for block, rows in spans)
+                    lr = local_ranges[key]
+                    num_layers = len(g.layers)
+                    if not lr or num_layers == 0:
+                        required[component.name] = ()
+                    else:
+                        row_bytes = g.row_bytes
+                        layer_bytes = g.blocks * g.rows * row_bytes
+                        byte_ranges = [(s * row_bytes, e * row_bytes) for s, e in lr]
+                        if byte_ranges[0][0] == 0 and byte_ranges[-1][1] == layer_bytes:
+                            if len(byte_ranges) == 1:
+                                required[component.name] = ((0, num_layers * layer_bytes),)
+                            else:
+                                expanded = []
+                                for layer in range(num_layers):
+                                    base = layer * layer_bytes
+                                    for s, e in byte_ranges:
+                                        start_b, end_b = base + s, base + e
+                                        if expanded and start_b == expanded[-1][1]:
+                                            expanded[-1] = (expanded[-1][0], end_b)
+                                        else:
+                                            expanded.append((start_b, end_b))
+                                required[component.name] = tuple(expanded)
                         else:
-                            local_ranges[key] = [(start * g.rows, end * g.rows)
-                                                 for start, end in page_ranges(blocks)]
-                    required[component.name] = merge_ranges(
-                        ((layer * g.blocks * g.rows + start) * g.row_bytes,
-                         (layer * g.blocks * g.rows + end) * g.row_bytes)
-                        for layer in range(len(g.layers)) for start, end in local_ranges[key])
-                actual = merge_ranges(occupied.get((rank, component.name), ()), reject_overlap=True)
+                            required[component.name] = tuple(
+                                (base + s, base + e)
+                                for layer in range(num_layers)
+                                for base in (layer * layer_bytes,)
+                                for s, e in byte_ranges
+                            )
+                actual = occupied.get((rank, component.name), ())
                 if actual != required[component.name]:
                     raise ValueError("copy plan does not cover the required destination pages")
 
@@ -651,7 +860,10 @@ class Service:
             entry.cancelled = True
             if entry.error is not None:
                 return  # A late abort must not hide an earlier failure or uncertain transfer.
-        entry.error = error
+        # The control exception's traceback owns the begin frame and its long prompt.
+        # Only keep the retry status for the HTTP waiter.
+        entry.error = (CapacityExhausted(str(error), stage=error.stage)
+                       if isinstance(error, CapacityExhausted) else error)
         entry.prepared.set()
         entry.transferred.set()
         if isinstance(error, TransferError) and error.uncertain:
@@ -675,6 +887,9 @@ class Service:
             if queue is not None and queue.empty():
                 queue.put_nowait(None)  # Wake the sender; this is not native stop proof.
             return
+        # A deferred commit already has the final sender receipt. Only the
+        # independently pinned local LOAD may still be writing.
+        stopped = stopped or entry.deferred_commit is not None
         if stopped:
             entry.source_done.set()
         entry.prepared.set()
@@ -777,7 +992,8 @@ class Service:
                     if chunk is None:
                         raise RequestCancelled("request cancelled")
                     if p_hit is None:
-                        p_hit = chunk.start
+                        # The compute cursor may precede the complete shared prefix by a replay window.
+                        p_hit = chunk.start if chunk.prefix_hit is None else chunk.prefix_hit
                         entry.p_hit = p_hit
                     if inflight is not None:
                         await inflight
@@ -785,21 +1001,34 @@ class Service:
                         raise RequestCancelled("request cancelled")
                     if chunk.final:
                         chunk = replace(chunk, state_slots=await self.worker("source_state", request))
-                    with span(logger, "pd.plan.build", log=False, thread_cpu=True,
-                              request=request, chunk=chunk.chunk) as plan_timing:
-                        with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as construct_timing:
-                            plan = plan_chunk(entry.binding, chunk, placement, self.node.contract,
-                                              self.cache.group_specs, self.geometry, peer_geometry, p_hit,
-                                              self.adapter.mapping(self.node.topology, peer.topology,
-                                                                   chunk.partition, placement.partition),
-                                              entry.normalized_digest,
-                                              self.adapter.state_ranges(self.cache.group_specs, chunk.end)
-                                              if chunk.final else {}, partial_pages=self.adapter.partial_pages)
-                        with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as digest_timing:
-                            plan_digest = digest(plan)
-                    plan_timing.update(construct_ms=construct_timing["duration_ms"],
-                        construct_thread_cpu_ms=construct_timing["thread_cpu_ms"],
-                        digest_ms=digest_timing["duration_ms"], digest_thread_cpu_ms=digest_timing["thread_cpu_ms"])
+                    mapping = self.adapter.mapping(self.node.topology, peer.topology,
+                                                   chunk.partition, placement.partition)
+                    state_ranges = (self.adapter.state_ranges(self.cache.group_specs, chunk.end)
+                                    if chunk.final else {})
+
+                    def _build_and_digest():
+                        with span(logger, "pd.plan.build", log=False, thread_cpu=True,
+                                  request=request, chunk=chunk.chunk) as p_timing:
+                            with span(logger, "pd.plan.construct", log=False, thread_cpu=True) as c_timing:
+                                plan_obj = plan_chunk(
+                                    entry.binding, chunk, placement, self.node.contract,
+                                    self.cache.group_specs, self.geometry, peer_geometry, p_hit,
+                                    mapping, entry.normalized_digest, state_ranges,
+                                    partial_pages=self.adapter.partial_pages, native=self.native,
+                                )
+                            with span(logger, "pd.plan.digest", log=False, thread_cpu=True, role="prefill") as d_timing:
+                                plan_dig = digest(plan_obj)
+                        p_timing.update(
+                            construct_ms=c_timing["duration_ms"],
+                            construct_thread_cpu_ms=c_timing["thread_cpu_ms"],
+                            digest_ms=d_timing["duration_ms"],
+                            digest_thread_cpu_ms=d_timing["thread_cpu_ms"],
+                        )
+                        return plan_obj, plan_dig, p_timing
+
+                    plan, plan_digest, plan_timing = await asyncio.to_thread(_build_and_digest)
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled")
                     entry.pending = plan
                     entry.pending_digest = plan_digest
                     submitted = False
@@ -879,18 +1108,44 @@ class Service:
                     self.gated = True
                     if self.cache.tiering is not None:
                         self.cache.tiering.wake()
+                if drain is None and isinstance(exc, CapacityExhausted):
+                    # The control future also holds this exception. It must not keep
+                    # the P task and its prompt alive after the rejection is consumed.
+                    exc.__traceback__ = None
+                    return
                 raise
             finally:
                 if request not in self.pins.active:
                     self.finish(entry)
+
+    def _commit_decode(self, entry, valid_from, plan_digest):
+        lease = self.cache.commit_group_cache(entry.binding.request, valid_from=valid_from)
+        self.observe("commit", entry, plan_digest=plan_digest, end=entry.end, state=lease.state.value)
+
+    async def _wait_for_handoff(self, entry):
+        await entry.transferred.wait()
+        if entry.error is not None or entry.cancelled or entry.deferred_commit is None:
+            return
+        try:
+            await self.cache.tiering.wait_restore(entry.binding.request)
+        except RestoreCancelled as exc:
+            if entry.error is not None:
+                return
+            raise RequestCancelled(str(exc)) from exc
+        if entry.error is not None or entry.cancelled:
+            return
+        self._commit_decode(entry, *entry.deferred_commit)
+        entry.deferred_commit = None
 
     async def outputs(self, request, *args, **kwargs):
         entry = self.requests[request]
         terminal = False
         try:
             try:
-                await asyncio.wait_for(entry.transferred.wait(), self.config.request_timeout)
+                await asyncio.wait_for(self._wait_for_handoff(entry), self.config.request_timeout)
             except asyncio.TimeoutError as exc:
+                if entry.deferred_commit is not None and entry.transferred.is_set():
+                    raise TimeoutError("Decode cache restore did not finish within request_timeout") from exc
                 raise TimeoutError("Prefill data did not arrive within request_timeout") from exc
             if entry.error is not None:
                 raise entry.error
@@ -962,14 +1217,23 @@ class Service:
                                        self.config.handoff_timeout)
         if self.requests or self.pins.active or self.gated:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
+        if self.fabric:
+            await self.fabric.close()
         if self.role == "prefill":
-            await self.worker("release")
+            if not self.fabric:
+                await self.worker("release")
             # Session close tells D that every sender owner is unregistered.
             await self.peers.close()
         else:
-            if self.connections:
+            if self.connections and not self.fabric:
                 raise RuntimeError("stop Prefill senders before Decode receivers")
             await self.worker("release")
-            if self.listener is not None:
-                self.listener.close()
-                await self.listener.wait_closed()
+        if self.listener is not None:
+            self.listener.close()
+            if self.fabric and self.connections:
+                # A listener can close before the last accepted handler has
+                # retired. Only close these sessions after confirmed unmap.
+                for writer in self.connections:
+                    writer.close()
+                await asyncio.gather(*self.connections.values())
+            await self.listener.wait_closed()

@@ -67,6 +67,20 @@ def test_cli_keeps_dspark_chunk_sizes_under_its_kernel_contract(dspark_args):
     assert config.runtime_config.max_prefill_tokens_per_request == 128
 
 
+@pytest.mark.parametrize(("flags", "runtime", "heap", "window"), [
+    ([], "tensormap_and_ringbuffer", None, None),
+    (["--chip-runtime", "host_build_graph"], "host_build_graph", [8 << 30, 0, 0, 0], 65536),
+    (["--chip-runtime", "host_build_graph", "--ring-heap", "4096", "--ring-task-window", "512"],
+     "host_build_graph", 4096, 512),
+])
+def test_dspark_chip_runtime_and_ring_settings(dspark_args, flags, runtime, heap, window):
+    config = cli.build_serving_engine_config(dspark_args(*flags, ep=8, tokens=7))
+    resolved = config.resolve_runtime_config()
+    assert resolved.chip_runtime == runtime
+    assert resolved.ring_heap == heap
+    assert resolved.ring_task_window == window
+
+
 def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
     config = cli.build_serving_engine_config(dspark_args(ep=8, tokens=7))
     assert config.runtime_config.num_speculative_tokens == config.executor_kwargs["num_speculative_tokens"] == 7
@@ -76,7 +90,9 @@ def test_dspark_checks_requested_draft_width_before_worker_start(dspark_args):
 
 
 @pytest.mark.parametrize(("flags", "tokens", "budget", "head_tp"), [
-    ([], 0, 1024, 4),
+    ([], 0, 4096, 4),
+    *((["--speculative-config", json.dumps({"method": "dspark", "num_speculative_tokens": k})], k, 4096, 4)
+      for k in range(1, 8)),
     (["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}',
       "--num-speculative-tokens", "0", "--max-num-batched-tokens", "512", "--lm-head-tp", "2"], 3, 512, 2),
 ])
@@ -84,6 +100,8 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
     from pypto_serving.model.deepseek_v41 import npu_runner
 
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
     model = tmp_path / "checkpoint"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
@@ -98,7 +116,9 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     alias = tmp_path / "served-alias"
     alias.symlink_to(model, target_is_directory=True)
     group = KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16), 8, num_partitions=4)
-    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology.for_decode(dp=4))
+    bindings = Mock(cache_groups=(group,), segment_topology=npu_runner.SegmentTopology(
+        dp=4, lm_head_tp=head_tp, local_capacity=16 * ((tokens or 3) + 1),
+    ))
     load = Mock(return_value=bindings)
     monkeypatch.setattr(npu_runner, "load_composite_bindings", load)
 
@@ -116,7 +136,20 @@ def test_v41_uses_shared_engine_settings_and_composite_cache(tmp_path, monkeypat
     assert config.runtime_config.num_speculative_tokens == tokens
     assert config.runtime_config.max_num_batched_tokens_per_partition == budget
     assert config.runtime_config.max_num_batched_tokens == config.max_num_scheduled_tokens == budget * 4
-    assert config.async_scheduling is (tokens == 3)
+    assert config.long_prefill_token_threshold == budget
+    assert config.async_scheduling is (tokens > 0)
+    if tokens == 5:
+        bindings.segment_topology = npu_runner.SegmentTopology.for_decode(dp=4)
+        with pytest.raises(ValueError, match="decode capacity"):
+            cli.build_serving_engine_config(args)
+
+
+@pytest.mark.parametrize("k", [None, False, True, -1, 0, 8, 1.0, "3"])
+def test_v41_rejects_invalid_draft_count(k):
+    from pypto_serving.model.deepseek_v41.serving_config import resolve_draft_tokens
+
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        resolve_draft_tokens({"method": "dspark", "num_speculative_tokens": k}, None)
 
 
 def test_build_serving_engine_config_rejects_unsupported_deepseek_chunk_size(
@@ -229,6 +262,54 @@ def test_generate_config_defaults_to_greedy(options):
     config = cli._build_generate_config(options)
 
     assert config.temperature == 0.0
+
+
+def test_default_generate_config_for_engine_aligns_v41_with_official_defaults():
+    from pypto_serving.config.types import GenerateConfig
+    from pypto_serving.model.deepseek_v41.pd import V41Adapter
+    from pypto_serving.model.serving_config import select_model
+    from pypto_serving.serving.sampling.capabilities import sampling_capabilities
+
+    cases = (
+        ("deepseek_v41", "a5", 1.0, True),
+        ("deepseek_v41", "a3", 1.0, True),
+        ("deepseek_v4", "a2a3", 0.0, False),
+        ("qwen", "a2a3", 0.0, False),
+    )
+    for family, platform, expected_temp, expected_chat_max_len in cases:
+        selected = select_model(family, None, None, platform=platform)
+        assert selected.default_temperature == expected_temp, (family, platform)
+        assert selected.default_chat_max_new_tokens_to_max_len is expected_chat_max_len, (family, platform)
+        cfg_none = cli._build_generate_config(None, default_temperature=selected.default_temperature)
+        assert cfg_none.temperature == expected_temp
+        assert cfg_none.max_new_tokens == 256
+        cfg_partial = cli._build_generate_config(
+            {"max_new_tokens": 8}, default_temperature=selected.default_temperature
+        )
+        assert cfg_partial.temperature == expected_temp
+        assert cfg_partial.max_new_tokens == 8
+        cfg_explicit = cli._build_generate_config(
+            {"temperature": 0.0}, default_temperature=selected.default_temperature
+        )
+        assert cfg_explicit.temperature == 0.0
+        assert cfg_explicit.max_new_tokens == 256
+
+    for executor_cls, expects_top_k in (
+        ("PyptoDeepSeekV41Executor", False),
+        ("PyptoDeepSeekV41A3Executor", False),
+        ("PyptoQwen14BExecutor", True),
+    ):
+        caps = sampling_capabilities(executor_cls, 0)
+        assert caps.supports_top_k is expects_top_k
+        if expects_top_k:
+            caps.validate(GenerateConfig(top_k=32))
+        else:
+            with pytest.raises(ValueError, match="top_k is not supported"):
+                caps.validate(GenerateConfig(top_k=32))
+
+    V41Adapter.validate(GenerateConfig(temperature=1.0, top_p=0.9))
+    with pytest.raises(ValueError, match="top_k is not supported"):
+        V41Adapter.validate(GenerateConfig(temperature=1.0, top_p=1.0, top_k=32))
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])

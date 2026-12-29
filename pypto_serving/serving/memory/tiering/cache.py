@@ -33,14 +33,14 @@ class RestorePins:
     remaining: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Load:
     page: Page | FilePage
     block: object
     partition: int
     pins: RestorePins
     future: object
-    waiters: set = field(default_factory=set)
+    waiters: frozenset[str]
     ready: bool = False
     request: str | None = None
     failed: bool = False
@@ -64,6 +64,7 @@ class PendingPrefix:
 class TieredCache:
     def __init__(self, cache, backend, capacity, *, trace=None, notify=None):
         self.cache, self.backend = cache, backend
+        self.fanout = getattr(backend, "fanout", 1)
         self.trace = trace
         self.tier = CacheTier(capacity, backend, cache.release_group_block_snapshot, trace=trace, notify=notify)
         self.archive = None
@@ -84,8 +85,46 @@ class TieredCache:
         pin = self.cache.pin_cached_group_blocks({name: (block,)}, partition)
         self.tier.capture(key, source, self.backend.size(source), pin, charge=self.backend.footprint(source))
 
+    def reserve_decode(self, request, partitions, **requirements):
+        """Claim the exact LOAD targets and remote suffix in one scheduler turn."""
+        hashes = requirements["prefix_block_hashes"]
+        tokens = requirements["prompt_token_count"]
+        match = self.match_prefix(hashes, tokens, groups=requirements["shareable_group_names"],
+                                  partitions=partitions, token_count=tokens, load_tokens=tokens,
+                                  placement_score=requirements.get("placement_score"))
+        _, hit, owner = match
+        reservation = None
+
+        def claim(tables):
+            nonlocal reservation
+            reservation = self.cache.reserve_group_cache(
+                request, request, partitions=partitions, restoring_prefix=(tables, hit, owner), **requirements)
+
+        self.start_restore(request, hashes, tokens, match, reserve_step=claim,
+                           on_complete=self.cache.reservations.finish_restore)
+        if reservation is not None:
+            return reservation
+        return self.cache.reserve_group_cache(
+            request, request, partitions=partitions, preferred_partition=owner, **requirements)
+
+    async def wait_restore(self, request):
+        """Join the LOAD already promised to a remote sender. Never rematch on cancellation."""
+        pending = self.pending.get(request)
+        if pending is not None:
+            while pending.remaining and self.pending.get(request) is pending:
+                if self.tier.error:
+                    raise RuntimeError("DDR work is quarantined") from self.tier.error
+                pending.changed.clear()
+                await pending.changed.wait()
+            if pending.failed:
+                raise RuntimeError("promised prefix could not be restored")
+        lease = self.cache.group_cache_reservation(request)
+        if lease is None or lease.restore_pending:
+            raise RestoreCancelled("request cancelled during cache restore")
+
     async def restore(
         self, request, hashes, tokens, *, maximum, groups=None, partitions=None, cancelled=lambda: False,
+        placement_score=None,
     ) -> int | None:
         try:
             while True:
@@ -93,7 +132,7 @@ class TieredCache:
                     raise RestoreCancelled("request cancelled during cache restore")
                 ready, destination = self.prepare(
                     request, hashes, tokens, maximum=maximum, groups=groups, partitions=partitions,
-                    allocation_tokens=tokens if self.cache.enable_dplb else None)
+                    allocation_tokens=tokens if self.cache.enable_dplb else None, placement_score=placement_score)
                 if ready:
                     return destination
                 pending = self.pending[request]
@@ -154,7 +193,7 @@ class TieredCache:
             if load is None or load.ready:
                 continue
             try:
-                self.tier.completed(load.future, load.page.size)
+                self.tier.completed(load.future, load.page.size * self.fanout)
             except FileReadError:
                 # The reader stopped before H2D. Any intact HBM prefix remains usable.
                 load.failed = True
@@ -169,14 +208,14 @@ class TieredCache:
                 published_pages += 1
             if not load.failed:
                 self.tier.counters["loads"] += 1
-                self.tier.counters["loaded_bytes"] += load.page.size
+                self.tier.counters["loaded_bytes"] += load.page.size * self.fanout
             if isinstance(load.page, Page):
                 self.tier.release((load.page,))
             load.ready = True
             if self.trace is not None:
                 reaped_pages += 1
                 if not load.failed:
-                    reaped_bytes += load.page.size
+                    reaped_bytes += load.page.size * self.fanout
                 requests.update(load.waiters)
             for request in load.waiters:
                 pending = self.pending[request]
@@ -211,7 +250,7 @@ class TieredCache:
         return self.archive.lookup(key) if page is None and self.archive is not None else page
 
     def _restore_score(self, selected, tables, pressure, shared_cost=None, *, boundary=0,
-                       token_count=None, capacity_checked=False, ranks=None):
+                       token_count=None, capacity_checked=False, ranks=None, placement=False):
         resident_free = Counter()
         if shared_cost is None:
             total = 0
@@ -235,6 +274,8 @@ class TieredCache:
         elif not capacity_checked and any(self.cache._group_pools[name].num_free_blocks_in(selected) <
                  count + resident_free[name] + 1 for name, count in fresh_pages.items()):
             return None
+        if placement:
+            return total, fresh_bytes
         if ranks is not None:
             return total, fresh_bytes, ranks[selected]
         return (
@@ -262,9 +303,10 @@ class TieredCache:
         return remaining
 
     def _select(self, hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None):
+                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter=None, placement_score=None):
         pressure = Counter(self.cache._group_request_partitions.values())
-        pressure.update(value.partition for value in self.pending.values())
+        pressure.update(value.partition for rid, value in self.pending.items()
+                        if rid not in self.cache._group_request_partitions)
         allocation_tokens = token_count if self.cache.enable_dplb else None
         capacity_checked = prefill_target is not None or allocation_tokens is not None
         ddr_only = (self._ddr_only_partitions(hashes, maximum, partitions)
@@ -280,16 +322,14 @@ class TieredCache:
 
         def score(selected, tables, boundary):
             nonlocal shared_cost
-            if selected not in ddr_only or selected in loading:
-                return self._restore_score(selected, tables, pressure, boundary=boundary,
-                                           token_count=token_count, capacity_checked=capacity_checked, ranks=ranks)
-            if shared_cost is None:
+            shared = selected in ddr_only and selected not in loading
+            if shared and shared_cost is None:
                 shared_cost = (sum(page.size for pages in tables.values() for page in pages if page is not None),
                                {name: sum(page is not None for page in pages)
                                 for name, pages in tables.items() if any(page is not None for page in pages)})
-            return self._restore_score(selected, tables, pressure, shared_cost,
-                                       boundary=boundary, token_count=token_count,
-                                       capacity_checked=capacity_checked, ranks=ranks)
+            return self._restore_score(selected, tables, pressure, shared_cost if shared else None,
+                                       boundary=boundary, token_count=token_count, ranks=ranks,
+                                       capacity_checked=capacity_checked, placement=placement_score is not None)
 
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
@@ -298,7 +338,7 @@ class TieredCache:
             allocation_tokens=allocation_tokens, prefill_target=prefill_target,
             page_needs_block=self._page_needs_block,
             probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
-            candidate_filter=candidate_filter,
+            candidate_filter=candidate_filter, placement_score=placement_score,
         )
 
     def _page_needs_block(self, partition, page):
@@ -306,7 +346,7 @@ class TieredCache:
 
     def prepare(self, request, hashes, tokens, *, maximum, groups=None, partition=None,
                 partitions=None, allocation_tokens=None, prefill_target=None,
-                probe_slot_blocked_prefixes=False, candidate_filter=None) -> tuple[bool, int | None]:
+                probe_slot_blocked_prefixes=False, candidate_filter=None, placement_score=None) -> tuple[bool, int | None]:
         """Report readiness and the partition of a completed restore, if any."""
         started_ns = time.monotonic_ns() if self.trace is not None else 0
         if self.tier.error:
@@ -322,7 +362,7 @@ class TieredCache:
                                   token_count=tokens if partitions is not None else allocation_tokens,
                                   prefill_target=prefill_target,
                                   probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
-                                  candidate_filter=candidate_filter)
+                                  candidate_filter=candidate_filter, placement_score=placement_score)
         return self.start_restore(
             request, hashes, tokens, match, started_ns=started_ns,
             headroom=int(partitions is None and prefill_target is None and allocation_tokens is None),
@@ -344,7 +384,7 @@ class TieredCache:
     def match_prefix(self, hashes, maximum, *, groups=None, partition=None, score=True,
                      partitions=None, token_count=None, checkpoint_boundaries=None,
                      load_tokens=None, prefill_target=None, probe_slot_blocked_prefixes=False,
-                     candidate_filter=None):
+                     candidate_filter=None, placement_score=None):
         """Read a candidate, reusing DDR boundaries only within the same selection pass."""
         if maximum <= 0 or not self.has_offloaded_pages:
             return {}, 0, None
@@ -352,7 +392,8 @@ class TieredCache:
                       if checkpoint_boundaries is None else checkpoint_boundaries)
         if score:
             return self._select(hashes, maximum, groups, partition, boundaries, partitions, token_count,
-                                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter)
+                                load_tokens, prefill_target, probe_slot_blocked_prefixes, candidate_filter,
+                                placement_score)
         return self.cache.select_group_prefix_blocks(
             hashes, max_cache_hit_tokens=maximum, shareable_group_names=groups, partition=partition,
             lookup=self._lookup, shared_checkpoint_boundaries=boundaries, partitions=partitions,
@@ -409,29 +450,29 @@ class TieredCache:
                 ordered[name] = tuple(reversed(tuple(self.cache._group_tail(
                     values, boundary // spec.spec.token_capacity))))
         self.touch_prefix(ordered)
-        missing = {(selected, *page.key): page for values in ordered.values()
-                   for page in values if isinstance(page, _OFFLOADED)}
+        resident, missing = {}, {}
+        for name, values in ordered.items():
+            local = resident[name] = []
+            for page in values:
+                if isinstance(page, _OFFLOADED):
+                    missing[(selected, *page.key)] = page
+                elif page is not None:
+                    local.append(page)
         if not missing:
             return True, selected
-        resident = {name: tuple(page for page in values if page is not None and not isinstance(page, _OFFLOADED))
-                    for name, values in ordered.items()}
+        shared = {key: self.loads[key] for key in missing.keys() & self.loads.keys()}
+        fresh = {key: page for key, page in missing.items() if key not in shared} if shared else missing
         source_pin = self.cache.pin_cached_group_blocks(resident, selected)
-        fresh = {key: page for key, page in missing.items() if key not in self.loads}
-        shared_with = ({self.loads[key].request for key in missing if key not in fresh}
-                       if self.trace is not None else set())
         targets, target_pin = {}, None
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(
-                    tuple((key[1], key[2]) for key in fresh), selected,
+                    tuple(page.key for page in fresh.values()), selected,
                     headroom=headroom if reserve_step is None else 0)
             if reserve_step is not None:
-                targets_for_step = {
-                    page.key: targets[page.key] if key in fresh else self.loads[key].block
-                    for key, page in missing.items()
-                }
+                targets.update((load.page.key, load.block) for load in shared.values())
                 reserve_step({
-                    name: [targets_for_step[page.key] if isinstance(page, _OFFLOADED) else page for page in values]
+                    name: [targets[page.key] if isinstance(page, _OFFLOADED) else page for page in values]
                     for name, values in tables.items()
                 })
         except BaseException as error:
@@ -448,12 +489,13 @@ class TieredCache:
         try:
             if fresh:
                 self._start_loads(request, fresh, targets, selected, RestorePins(target_pin, len(fresh)))
-            for key in missing:
-                self.loads[key].waiters.add(request)
+            # Fresh loads have no completion until progress runs on this same loop.
+            for load in shared.values():
+                load.waiters |= {request}
             pending = self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
                 tuple(missing), started_ns=started_ns,
-                remaining=sum(not self.loads[key].ready for key in missing), on_complete=on_complete,
-                failed=any(self.loads[key].failed for key in missing))
+                remaining=len(missing) - sum(load.ready for load in shared.values()), on_complete=on_complete,
+                failed=any(load.failed for load in shared.values()))
             if self.trace is not None:
                 counts = {}
                 for key in missing:
@@ -461,9 +503,10 @@ class TieredCache:
                 self.trace.emit("restore_start", request_id=request, prompt_tokens=tokens,
                     prefix_tokens=boundary, partition=selected, pages=len(missing),
                     new_pages=len(fresh), groups=counts,
-                    restore_bytes=sum(page.size for page in missing.values()),
+                    restore_bytes=sum(page.size for page in missing.values()) * self.fanout,
                     ssd_pages=sum(isinstance(self.loads[key].page, FilePage) for key in missing),
-                    shared_with=sorted(shared_with), prepare_ns=time.monotonic_ns()-started_ns)
+                    shared_with=sorted({load.request for load in shared.values()}),
+                    prepare_ns=time.monotonic_ns()-started_ns)
             logger.info("kv_offload_restore request_id=%s prefix_tokens=%d partition=%d pages=%d",
                         request, boundary, selected, len(missing))
             if pending.on_complete is not None and not pending.remaining:
@@ -479,6 +522,9 @@ class TieredCache:
             raise
 
     def _start_loads(self, request, fresh, targets, selected, pins):
+        # Share a single immutable waiter across the batch. Subset joins and
+        # cancellations replace the set only on the pages they affect.
+        waiters = frozenset((request,))
         ddr = []
         for key, page in fresh.items():
             name, _ = page.key
@@ -486,7 +532,7 @@ class TieredCache:
             destination = name, selected, self.cache._group_pools[name].local_block_id(block)
             if isinstance(page, FilePage):
                 future = self.archive.load(page, destination, request)
-                self.loads[key] = Load(page, block, selected, pins, future, request=request)
+                self.loads[key] = Load(page, block, selected, pins, future, waiters, request=request)
             else:
                 ddr.append((page, destination))
         if ddr:
@@ -494,7 +540,7 @@ class TieredCache:
             futures = self.tier.load(ddr, request=request)
             for (page, _), future in zip(ddr, futures, strict=True):
                 self.loads[(selected, *page.key)] = Load(page, targets[page.key], selected, pins, future,
-                                                         request=request)
+                                                         waiters, request=request)
 
     def _finish_load(self, key):
         load = self.loads.pop(key)
@@ -520,9 +566,10 @@ class TieredCache:
         for key in pending.loads:
             load = self.loads[key]
             remaining += not load.ready
-            load.waiters.discard(request)
-            if load.ready and not load.waiters:
+            if load.ready and len(load.waiters) == 1:
                 self._finish_load(key)
+            else:
+                load.waiters -= {request}
         if self.trace is not None:
             event = "restore_ready" if completed else "restore_fallback" if pending.failed else "restore_cancelled"
             self.trace.emit(event,

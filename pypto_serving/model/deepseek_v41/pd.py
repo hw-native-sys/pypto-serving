@@ -13,15 +13,17 @@ from functools import cached_property
 from math import prod
 from threading import Lock
 
+from pypto_serving.pd.a5_fabric import native_fabric_export_available, overlay_fabric_available
 from pypto_serving.pd.a5_owner import A5Owner
 from pypto_serving.pd.adapter import ModelAdapter, cache_prefix
+from pypto_serving.pd.load_balancing import decode_soft_skew_score
 from pypto_serving.pd.planner import Geometry
 from pypto_serving.pd.protocol import Component, Contract, digest
 from pypto_serving.pd.worker import WorkerRuntime
 
 from .cache_pools import HISTORY_BACKINGS, packed_source_span
 from .dspark_resources import DSPARK_DRAFT_PAGES_PER_SLOT, DSPARK_DRAFT_WINDOW
-from .dspark_runtime import DSPARK_SPECULATIVE_TOKENS
+from .dspark_runtime import SUPPORTED_DRAFT_WIDTHS
 
 
 STATE = "compressor"
@@ -72,7 +74,20 @@ DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, Tru
 
 class V41Adapter(ModelAdapter):
     commit_received_state = True
+    commit_state_tail_tokens = 16
+    independent_state_operations = ("reserve_state", "commit_state")
     prefix_spec = staticmethod(cache_prefix)
+
+    def prefill_options(self, engine_config):
+        if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
+            return dict(prefer_hbm=True), {}
+        return {}, {}
+
+    @staticmethod
+    def decode_score(cache, requests, config):
+        if cache.group_partition_count > 1 and cache.enable_prefix_cache and not cache.enable_dplb:
+            return decode_soft_skew_score(cache, requests, max_skew=4, penalty_tokens_per_excess=8192)
+        return None
 
     @staticmethod
     def state_slot_capacity(geometry):
@@ -86,16 +101,20 @@ class V41Adapter(ModelAdapter):
 
     @staticmethod
     def validate(config):
-        if config.temperature != 0.0 or config.top_p != 1.0 or config.top_k is not None:
-            raise ValueError("V4.1 PD currently requires greedy sampling")
+        if not 0 <= config.temperature < float("inf") or not 0 < config.top_p <= 1:
+            raise ValueError("V4.1 PD sampling needs a finite nonnegative temperature and top_p in (0, 1]")
+        if config.top_k is not None:
+            raise ValueError("top_k is not supported for DeepSeek V4.1")
 
     @staticmethod
     def deployment(engine, config, role):
         if engine.platform != "a5" or len(engine.worker_device_ids()) not in (4, 8):
             raise ValueError("V4.1 PD requires four or eight A5 devices per node")
         runtime = engine.runtime_config
-        if runtime.num_speculative_tokens not in (0, DSPARK_SPECULATIVE_TOKENS):
-            raise ValueError("V4.1 PD requires K0 or DSpark K3")
+        if type(runtime.num_speculative_tokens) is not int or runtime.num_speculative_tokens not in (
+            0, *SUPPORTED_DRAFT_WIDTHS,
+        ):
+            raise ValueError("V4.1 PD requires target-only decoding or DSpark K from 1 to 7")
         if runtime.kv_offload_bytes and not engine.enable_prefix_cache:
             raise ValueError("DDR offload requires prefix caching")
         if config.provider != "fabric_v2":
@@ -116,6 +135,10 @@ class V41Adapter(ModelAdapter):
 
     @staticmethod
     def worker_factory(**kwargs):
+        if getattr(kwargs.get("runner"), "is_timed_mock", False):
+            from .mock_sim import V41MockPDExtension
+
+            return V41MockPDExtension(**kwargs)
         return V41Extension(**kwargs)
 
 
@@ -125,8 +148,17 @@ class V41Extension:
     def __init__(self, *, settings, runner, progress_channel=None):
         self.runner = runner
         self.ranks, self.tp = runner.plan.placement.dp_size, 1
-        self.use_dspark = runner.runtime.num_speculative_tokens == DSPARK_SPECULATIVE_TOKENS
-        self.reserve_state_requires_drain = self.use_dspark
+        self.use_dspark = runner.runtime.num_speculative_tokens in SUPPORTED_DRAFT_WIDTHS
+        # Both reserve_state and commit_state touch only private, unscheduled slots
+        # in host memory (device slot headers are staged per step on decode); drain
+        # lazily only when a partition's free list is exhausted while deferred resets
+        # for that partition are pending.
+        self.reserve_state_requires_drain = False
+        role = getattr(settings, "role", "")
+        if role == "decode":
+            runner._pd_decode_role = True
+        elif role == "prefill":
+            runner._pd_prefill_role = True
         if self.use_dspark:
             self.exportable_cache_fields = self.exportable_cache_fields | {DSPARK_DRAFT_WINDOW}
         self.transfer = WorkerRuntime(settings, self, progress_channel)
@@ -144,8 +176,13 @@ class V41Extension:
         self.cache_offload.model_ready()
 
     def chip_service_factories(self):
-        self.transfer.owners = tuple(A5Owner(self.transfer.settings, rank, device)
-                                     for rank, device in enumerate(self.runner.device_ids))
+        use_native = native_fabric_export_available() and not overlay_fabric_available()
+        self.transfer.owners = tuple(
+            A5Owner(self.transfer.settings, rank, device, native_export=use_native)
+            for rank, device in enumerate(self.runner.device_ids)
+        )
+        if use_native:
+            return None
         return {owner.rank: owner.factory for owner in self.transfer.owners}
 
     @cached_property
@@ -200,38 +237,77 @@ class V41Extension:
             for request in request_ids:
                 self._source_slots.pop(request, None)
 
+    def is_host_only_command(self, operation):
+        return operation in ("reserve_state", "commit_state")
+
     def handle(self, operation, value):
         runner = self.runner
+        if operation == "discard_state":
+            runner.release_finished_requests((value,))
+            return None
         with runner._lock:
             ledger = runner._request_ledger()
             if operation == "reserve_state":
-                if self.use_dspark:
-                    # The K3 control barrier has drained Decode, just like a local Prefill boundary.
-                    runner._flush_deferred_resets_locked()
                 request = value["request"]
-                owner = ledger.reserve_import(request, value["partition"], value["prompt_len"])
+                partition = value["partition"]
+                prompt_len = value["prompt_len"]
+                owner = ledger.reserve_import(request, partition, prompt_len)
+                if owner is None and self.use_dspark:
+                    # Only drain in-flight Decode if this partition actually has
+                    # quarantined deferred resets that draining can free.
+                    has_partition_deferred = any(
+                        o.partition == partition
+                        for _, o in (getattr(runner, "_deferred_resets", None) or ())
+                    )
+                    if has_partition_deferred:
+                        if getattr(runner, "_in_flight_decodes", 0) > 0:
+                            decode_cond = getattr(runner, "_decode_cond", None)
+                            if decode_cond is not None:
+                                while (
+                                    getattr(runner, "_in_flight_decodes", 0) > 0
+                                    and not runner.failed
+                                    and not runner.closed
+                                    and not ledger.free[partition]
+                                ):
+                                    decode_cond.wait()
+                        if getattr(runner, "_in_flight_decodes", 0) == 0 and getattr(runner, "_deferred_resets", None):
+                            runner._flush_deferred_resets_locked()
+                        owner = ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
-                # K0 receives a complete compressor slot before Decode. Only K3 needs a draft reset.
+                # K0 receives a complete compressor slot before Decode. DSpark only needs
+                # host-side draft metadata reset here; device headers are staged per step
+                # on the next decode dispatch.
                 if self.use_dspark:
                     try:
-                        runner._reset_request(request, owner)
+                        if getattr(runner.resources, "dspark_buffers", None) is not None:
+                            preview_tails = getattr(runner, "_engram_preview_tails", None)
+                            if preview_tails is not None:
+                                preview_tails.pop(request, None)
+                            runner.resources.reset_request_host_only(request, owner)
+                        else:
+                            runner._reset_request(request, owner)
                     except Exception:
                         ledger.poisoned = True
                         raise
                 return {STATE: owner.slot}
             if operation == "commit_state":
                 request, tokens = value["request"], value["tokens"]
+                prompt_len = value.get("prompt_len")
                 if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                     raise ValueError("imported V4.1 pages must match all cache groups")
-                ledger.commit_import(request, tokens, value["pages"], value["hit"])
+                ledger.commit_import(
+                    request,
+                    prompt_len if prompt_len is not None else tokens,
+                    value["pages"],
+                    value["hit"],
+                )
                 if runner.resources.engram_host is not None:
-                    runner.resources.engram_host.host.seed_continuation(request, tokens)
+                    runner.resources.engram_host.host.seed_continuation(
+                        request, tokens, prompt_length=prompt_len,
+                    )
                 if self.use_dspark:
                     runner.finalize_prefill((request,), (value["first_token"],))
-                return None
-            if operation == "discard_state":
-                runner.release_finished_requests((value,))
                 return None
         raise ValueError("unknown V4.1 model operation")
 

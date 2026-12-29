@@ -83,26 +83,127 @@ def _options(
     )
 
 
-def test_pd_prefill_options_require_aligned_k5_and_local_hbm(caplog):
+@pytest.mark.parametrize("capacity", [32, 64])
+def test_pd_prefill_options_require_aligned_k5(caplog, capacity):
     from dataclasses import replace
+    from pypto_serving.model.deepseek_v41_a3.cache_offload import history_regions
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
-    options = _options(pd_role="prefill", max_batch_size=32, max_num_batched_tokens=8192,
+    options = _options(pd_role="prefill", max_batch_size=capacity, max_num_batched_tokens=8192,
                        long_prefill_token_threshold=8192, enable_prefix_caching=True)
     cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
-    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs)
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs,
+                          max_num_running_reqs=capacity)
     settings = select_adapter(cfg.executor_cls).prefill_options
     with caplog.at_level("INFO"):
-        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True), dict(aligned_replay=True))
-    assert "binding_limit=16 prefer_hbm=True aligned_replay=True" in caplog.text
+        assert settings(engine) == (dict(binding_limit=16, prefer_hbm=True, short_turns=True), {})
+    assert "binding_limit=16 prefer_hbm=True short_turns=True" in caplog.text
+    groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
+    assert groups["window"].max_blocks_per_seq == 5
+    assert groups["window"].max_requests_per_partition == capacity // 4
+    layout = A3CacheLayout.from_groups(groups, request_slots=capacity // 4, compact_history=True)
+    regions = history_regions(layout)
+    assert {name: len(spans) for name, spans in regions.items()} == {"c2a": 4, "c1a": 4}
+    for c2a, c1a in zip(regions["c2a"], regions["c1a"], strict=True):
+        assert c1a == (c2a[0], 1, layout.c1a_pages, c2a[3], 3 * layout.history_pages * c2a[3])
+    floor = groups["c2a"].max_blocks_per_seq
+    fitted = layout.fit_history(layout.allocation_bytes() - 1, floor)
+    assert fitted.c2a_usable_blocks == layout.c2a_usable_blocks - 1
+    assert fitted.c1a_usable_blocks == 2 * fitted.c2a_usable_blocks
+    with pytest.raises(RuntimeError, match="maximum-length"):
+        layout.fit_history(0, floor)
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
+    ddr = configure(replace(options, runtime=replace(cfg.runtime, kv_offload_bytes=1 << 30)))
+    assert ddr.runtime.kv_cache_groups == cfg.runtime.kv_cache_groups
+    enabled = replace(engine, runtime_config=ddr.runtime)
+    policy, worker = settings(enabled)
+    assert "binding_limit" not in policy and policy["short_turns"] and callable(policy["tiered_score"])
+    assert not worker
     for opt in (replace(engine, enable_dplb=True), replace(engine, enable_prefix_cache=False),
-                replace(engine, runtime_config=replace(cfg.runtime, kv_offload_bytes=1024)),
+                replace(enabled, enable_dplb=True),
+                replace(enabled, executor_kwargs=dict(cfg.executor_kwargs, tp_size=2)),
                 replace(engine, runtime_config=replace(cfg.runtime, num_speculative_tokens=0)),
                 replace(engine, runtime_config=replace(cfg.runtime, speculative_prefix_cache_replay_tokens=0))):
         assert settings(opt) == ({}, {})
+
+
+@pytest.mark.parametrize("tp, slots, width", [(1, 32, 5), (2, 64, 12)])
+def test_pd_decode_residency_and_rotation(tp, slots, width):
+    from dataclasses import replace
+    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
+    from pypto_serving.pd.adapter import select_adapter
+
+    opt = _options(pd_role="decode", tp=tp, dp=16 // tp, max_batch_size=512, max_num_batched_tokens=256 * tp,
+                   max_seq_len=16384, enable_prefix_caching=True)
+    opt = replace(opt, engram_storage="device", runtime=replace(opt.runtime, num_speculative_tokens=5))
+    cfg = configure(opt)
+    assert cfg.runtime.max_num_batched_tokens == 4096
+    assert configure(replace(opt, max_requests_explicit=False)).runtime.max_batch_size == 256 // tp
+    for invalid in (replace(opt, engram_storage="host"), replace(opt, pd_role=None),
+                    replace(opt, runtime=replace(opt.runtime, max_batch_size=513))):
+        with pytest.raises(ValueError):
+            configure(invalid)
+    engine = EngineConfig(runtime_config=cfg.runtime, executor_cls=cfg.executor_cls, executor_kwargs=cfg.executor_kwargs,
+                          max_num_running_reqs=512, max_num_scheduled_tokens=4096, async_scheduling=True)
+    core = ReplicaEngineCore(engine, tokenizer=None)
+    cache, sched = core.kv_cache_manager, core.scheduler
+    cache.init_groups(cfg.runtime.kv_cache_groups, max_batch_size=512)
+    assert select_adapter(cfg.executor_cls).decode_score(cache, {}, engine) is not None
+    assert sched.config.max_decode_requests_per_partition == width
+    assert cfg.supports_async_scheduling
+    window, c2a, c1a = cfg.runtime.kv_cache_groups
+    assert window.num_blocks == 3 * slots
+    assert c1a.num_blocks == 2 * c2a.num_blocks == 2 * tp * (16384 // 128)
+    for i in range(slots + 1):
+        rid = str(i)
+        cache.reserve_group_cache(rid, rid, 512, prompt_token_count=128, partition=i // slots)
+        cache.authorize_group_cache_write(rid)
+        cache.commit_group_cache(rid)
+        sched.admit_prefilled(reservation_id=rid, request_id=rid, prompt_token_ids=[i] * 128,
+                              first_token=1, max_new_tokens=256)
+    pending = []
+    for step in range(slots):
+        out = sched.schedule()
+        assert not out.rejected_requests and not out.preempted_requests
+        ids = [int(s.request.request_id) for s in out.scheduled_requests]
+        assert [i for i in ids if i < slots] == [(step * width + j) % slots for j in range(width)]
+        assert ids.count(slots) == 1
+        sched.advance_after_schedule(out)
+        pending.append(out)
+        if len(pending) == 2:
+            old = pending.pop(0)
+            sched.update_from_output(old, {s.request.request_id: [2, 3] for s in old.scheduled_requests})
+    sched.update_from_output(out, {s.request.request_id: [2, 3] for s in out.scheduled_requests})
+    assert all(len(sched.requests[str(i)].output_token_ids) == 1 + 2 * width for i in range(slots))
+    sched.hold_request("0")
+    sched.abort_request("1")
+    next_batch = sched.schedule()
+    assert {s.request.request_id for s in next_batch.scheduled_requests} == {str(i) for i in range(2, width + 2)} | {str(slots)}
+    sched.advance_after_schedule(next_batch)
+    sched.update_from_output(next_batch, {s.request.request_id: [4] for s in next_batch.scheduled_requests})
+    for i in range(slots + 1):
+        sched.abort_request(str(i))
+        cache.retire_group_cache_reservation(str(i))
+    assert not sched.has_work()
+    assert all(b.ref_cnt == 0 for pool in cache._group_pools.values() for b in pool.blocks)
+
+
+@pytest.mark.parametrize("length,pages", [(128, 1), (129, 2), (8192, 3), (1048576, 3)])
+def test_tp2_decode_window_is_independent_of_batch_budget(length, pages):
+    from dataclasses import replace
+
+    for budget in (512, 4096, 8192):
+        opt = _options(pd_role="decode", tp=2, dp=8, max_batch_size=512, max_seq_len=length,
+                       max_num_batched_tokens=budget, long_prefill_token_threshold=budget)
+        runtime = replace(opt.runtime, num_speculative_tokens=5)
+        cfg = configure(replace(opt, engram_storage="device", runtime=runtime))
+        window, c2a, c1a = cfg.runtime.kv_cache_groups
+        assert window.max_blocks_per_seq == pages
+        assert window.num_blocks == 64 * pages
+        assert c2a.num_blocks == 4 * c2a.max_blocks_per_seq
+        assert c1a.num_blocks == 4 * c1a.max_blocks_per_seq
 
 
 def test_select_model_a3_raises_default_token_budget():
@@ -130,6 +231,7 @@ def test_serving_config_enables_async_and_8192_prefill_and_256_c2a(pd_role):
     groups = {g.name: g for g in cfg.runtime.kv_cache_groups}
     assert groups["window"].spec.block_size == 128
     assert groups["window"].sliding_window == 128
+    assert groups["window"].max_blocks_per_seq == (3 if pd_role == "decode" else 66)
     assert groups["c2a"].spec.block_size == 256
     assert groups["c2a"].spec.compress_ratio == 2
     assert groups["c2a"].spec.storage_block_size == 128
@@ -184,6 +286,27 @@ def test_nz_packers_preserve_shapes():
     assert pack_bf16_nz(w_bf16).shape == (32, 64)
     w_i8 = torch.randint(-8, 8, (32, 64), dtype=torch.int8)
     assert pack_projection_int8_nz(w_i8).shape == (2, 2, 16, 32)
+
+
+@pytest.mark.parametrize("tail", [1, 257, 8192])
+def test_shared_window_preserves_causal_reads_across_chunks(tail):
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState, _bind_window_edges, _chunk_window
+
+    ring = (12, 5, 10, 1, 7)
+    state = RequestState("r", 0, 2, 16384 + tail)
+    previous = None
+    for start, count in ((0, 8192), (8192, 8192), (16384, tail)):
+        table = _chunk_window(ring, start, count, state.prompt_len, 56)
+        writes, reads = _prefill_window_indices(range(start, start + count), [count], [table])
+        bufs = {"window_slots": writes[None, None], "window_indices": reads[None, None]}
+        _bind_window_edges(bufs, slice(None), 0, state, start, count, 40)
+        assert writes.unique().numel() == count
+        if previous is not None:
+            assert not torch.isin(writes, previous).any()
+            assert torch.equal(reads, torch.cat([previous[-127:], writes]).unfold(0, 128, 1))
+        previous = writes[-128:]
+    page, offset = divmod(state.prompt_len - 1, 128)
+    assert state.window_tail is None and writes[-1] == ring[page % len(ring)] * 128 + offset
 
 
 def test_window_and_compressed_slots_handle_cyclic_rings_and_c2a_pairs():
@@ -453,14 +576,37 @@ def test_executor_async_and_device_sampling_capabilities():
     assert mixed.supports_async_prefill_reclaim is True
     assert mixed.supports_async_decode_prepare is True
     assert mixed.supports_async_decode_reclaim is True
+    assert mixed.supports_async_finished_release is True
 
     prefill = DeepSeekV41A3PyptoExecutor(execution_role="prefill")
     assert prefill.supports_async_prefill_reclaim is True
     assert prefill.supports_async_decode_prepare is False
+    assert prefill.supports_async_finished_release is False
 
     decode = DeepSeekV41A3PyptoExecutor(execution_role="decode")
     assert decode.supports_async_prefill_reclaim is False
     assert decode.supports_async_decode_prepare is True
+    assert decode.supports_async_finished_release is True
+
+    dspark_device = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    assert dspark_device.supports_async_decode_reclaim is True
+    assert dspark_device.supports_async_finished_release is True
+
+    dspark_host = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="host",
+    )
+    assert dspark_host.supports_async_decode_reclaim is False
+    assert dspark_host.supports_async_finished_release is False
     assert _select_decode_capacity(12) == 16
     assert _select_decode_capacity(24) == 32
     assert _select_decode_capacity(32) == 32
@@ -473,13 +619,25 @@ def test_resolve_w8a8_dir_uses_repo_submodule(monkeypatch):
     assert (path / "config.py").is_file()
 
 
-def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
+@pytest.mark.parametrize("pages, widths", [(1, (4224, 768)), (4225, (4352, 2176)), (8192, (8192, 4096))])
+def test_decode_index_views_keep_slot_storage(pages, widths):
+    runner = _make_stub_a3_runner(c1a_table_pages=8192, c2a_table_pages=4096)
+    tables = {k + "_index_block_table": torch.empty(2, 4, n, dtype=torch.int32)
+              for k, n in (("c1a", 8192), ("c2a", 4096))}
+    groups = {1: [(0, "r", None, {"c1a": range(pages), "c2a": range((pages + 1) // 2)})]}
+    views = runner._decode_index_views(tables, groups)
+    for view, base, width in zip(views, tables.values(), widths, strict=True):
+        assert view.shape == (2, 4, width) and view.is_contiguous() and view.data_ptr() == base.data_ptr()
+
+
+def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch, caplog):
     import inspect
     from pypto_serving.model.deepseek_v41_a3.cache_pools import DECODE_CACHE_NAMES
     from pypto_serving.model.deepseek_v41_a3.lib_loader import load_w8a8_modules
     from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
 
     monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "1")
     mods = load_w8a8_modules(
         attention_format=AttentionFormat(),
         tp_size=4,
@@ -488,6 +646,8 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch):
         request_slots=4,
         decode_capacity=16,
     )
+    assert not mods["config"].FUSED_MOE
+    assert "Ignoring PYPTO_V41_A3_FUSED_MOE=1" in caplog.text
     prefill_params = [
         name
         for name, param in inspect.signature(mods["prefill_fwd"].l3_prefill_fwd._func).parameters.items()
@@ -595,10 +755,11 @@ def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
         )
         cfg = configure(opts)
         assert cfg.runtime.num_speculative_tokens == 5
+        assert cfg.executor_kwargs["num_speculative_tokens"] == 5
         assert cfg.supports_async_scheduling is expected_async
         assert cfg.supports_prefix_cache is True
         assert cfg.runtime.prefill_chunk_alignment == 256
-        assert cfg.runtime.speculative_prefix_cache_replay_tokens == 256
+        assert cfg.runtime.speculative_prefix_cache_replay_tokens == 128
         assert cfg.runtime.prefix_cache_replay_before_hit is True
 
 
@@ -760,10 +921,9 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     runner.run_config = None
     runner.programs = {"decode": SimpleNamespace(compiled="decode_prog"), "prefill": SimpleNamespace(compiled="prefill_prog")}
     runner._decode_host_slots = [runner._alloc_decode_host_slot()]
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_replay_slot = 2
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     runner._decode_bound_args = [(0,)]
-    runner._prefill_bound_args = [(0,), (1,), (2,)]
+    runner._prefill_bound_args = [(0,), (1,)]
     runner._decode_target_hidden_shards = ["dec_tap"] * 16
     runner._prefill_target_hidden_shards = ["pre_tap"] * 16
     runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16))
@@ -845,8 +1005,7 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     published_ctx.clear()
     runner.c1a_table_pages = 80
     runner.c2a_table_pages = 40
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_replay_slot = 2
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     long_tables = {
         "window": tuple(range(66)),
         "c2a": tuple(range(40)),
@@ -885,33 +1044,34 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
     r_c2 = runner.run_prefill_in_slot(chunk2, buffer_slot=1)
     assert r_c2.sampled_token_ids.tolist() == [0]
     assert runner._requests["long_req"].committed == 9000
-    # Chunk 1 published tail [8064..8191] (128 rows); chunk 2 published tail [8872..8999] (128 rows).
-    assert published_ctx[0] == (1, 0, 0, list(range(8064, 8192)), 128)
-    assert published_ctx[1] == (1, 0, 0, list(range(8872, 9000)), 128)
+    # Only the second chunk intersects the final draft context.
+    assert published_ctx == [(1, 0, 0, list(range(8872, 9000)), 128)]
 
-    # 3) Verify standalone prefix hit replay (>8192 prefix = 8448 tokens) reconstructs draft_cache & commits suffix.
+    # A long prefix needs one scheduled replay plus the actual suffix.
     published_ctx.clear()
+    runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
+    hit = 8448
+    start = hit - runner.runtime_config.speculative_prefix_cache_replay_tokens
     suffix_batch = PrefillBatch(
         request_ids=["prefix_req"],
-        token_ids=torch.ones(100, dtype=torch.int64),
+        token_ids=torch.ones(9000 - start, dtype=torch.int64),
         input_embeddings=None,
-        seq_lens=[8548],
-        chunk_starts=[8448],
-        chunk_lens=[100],
+        seq_lens=[9000],
+        chunk_starts=[start],
+        chunk_lens=[9000 - start],
         chunk_offsets=[0],
-        prompt_lens=[8548],
+        prompt_lens=[9000],
         block_ids=[],
         block_ids_by_group=[long_tables],
         cache_partitions=[2],
-        prefix_token_ids={"prefix_req": [5] * 8448},
+        prefix_token_ids={"prefix_req": (5,) * start},
+        prefix_cache_hit_tokens=[hit],
         allow_device_greedy_sampling=True,
     )
     r_pref = runner.run_prefill_in_slot(suffix_batch, buffer_slot=0)
     assert r_pref.sampled_token_ids.tolist() == [0]
-    assert runner._requests["prefix_req"].committed == 8548
-    # Two replayed prefix chunks (0..8191, 8192..8447) + suffix chunk (8448..8547) all published tail taps.
-    assert [entry[3][0] for entry in published_ctx] == [8064, 8320, 8448]
-    assert [len(entry[3]) for entry in published_ctx] == [128, 128, 100]
+    assert runner._requests["prefix_req"].committed == 9000
+    assert [entry[3] for entry in published_ctx] == [list(range(8872, 9000))]
 
 
 def test_decode_dispatch_batches_embedding_and_engram_across_dp_partitions():
@@ -995,8 +1155,7 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
     from unittest.mock import Mock
     from pypto_serving.model.deepseek_v41_a3.npu_runner import (
         A3ModelRunner,
-        PREFILL_HOST_SLOTS,
-        PREFILL_REPLAY_SLOT,
+        PIPELINE_SLOTS,
     )
 
     runner = object.__new__(A3ModelRunner)
@@ -1021,9 +1180,8 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
     runner.extension = None
     runner.run_config = None
     runner.programs = {"prefill": SimpleNamespace(compiled="prefill_prog")}
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(PREFILL_HOST_SLOTS)]
-    runner._prefill_replay_slot = PREFILL_REPLAY_SLOT
-    runner._prefill_bound_args = [(slot,) for slot in range(PREFILL_HOST_SLOTS)]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(PIPELINE_SLOTS)]
+    runner._prefill_bound_args = [(slot,) for slot in range(PIPELINE_SLOTS)]
     runner._prefill_target_hidden_shards = ["pre_tap"] * 4
     runner.weights = SimpleNamespace(
         lookup_rows=lambda ids: ids.to(torch.bfloat16).unsqueeze(-1).expand(-1, 5120).contiguous()
@@ -1034,6 +1192,196 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
         release=Mock(),
     )
     return runner
+
+
+def _replay_batch(rows):
+    from pypto_serving.config.types import PrefillBatch
+
+    tables = [
+        dict(window=tuple(range(4 * i, 4 * i + 4)), c1a=tuple(range(8)), c2a=tuple(range(4)))
+        for i in range(len(rows))
+    ]
+    starts, lengths, prompts = zip(*rows, strict=True)
+    return PrefillBatch(
+        request_ids=[f"r{i}" for i in range(len(rows))],
+        token_ids=torch.arange(sum(lengths)), input_embeddings=None,
+        seq_lens=[s + n for s, n, _ in rows], chunk_starts=list(starts), chunk_lens=list(lengths),
+        chunk_offsets=[sum(lengths[:i]) for i in range(len(rows))], prompt_lens=list(prompts),
+        block_ids=[], block_ids_by_group=tables, cache_partitions=[0] * len(rows),
+    )
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+def test_a3_decoder_replay_crosses_chunks_and_retains_encoder_publication(bounded):
+    runner = _make_lightweight_prefill_runner()
+    runner.runtime_config = RuntimeConfig(bounded_decoder_replay=bounded)
+    buf = runner._prefill_host_slots[0]
+    for start, length, kept in [(0, 256, 0), (256, 256, 120), (512, 8, 8)]:
+        plan = runner.prepare_prefill(_replay_batch([(start, length, 520)]), buffer_slot=0)
+        n = kept if bounded else length
+        assert buf["counts"].tolist() == [[length, n], [length, n], [0, 0], [0, 0]]
+        for rank in (0, 1):
+            assert buf["replay_rows"][rank, :n].tolist() == list(range(length - n, length))
+            assert buf["replay_rows"][rank, n:].eq(-1).all()
+            assert buf["position_ids"][rank, 1, :n].tolist() == list(range(start + length - n, start + length))
+            assert buf["window_indices"][rank, 1, n:].eq(-1).all()
+            assert buf["c1a_compressed_slots"][rank, :length].ge(0).all()
+        assert bool(plan.tap_plans) == bool(kept)
+        if not kept:
+            assert buf["tap_row_indices"].eq(-1).all()
+        if bounded and n:
+            assert plan.tap_plans[0][-1] == tuple(range(start + length - n, start + length))
+            assert buf["tap_row_indices"][0, :n].tolist() == list(range(n))
+            first = buf["window_indices"][0, 1, 0]
+            assert first[first >= 0].tolist() == [p % 512 for p in range(392, start + length - n + 1)]
+    assert buf["logit_rows"][0, 0] == 7
+    assert buf["logit_rows"][1].eq(-1).all()
+
+
+def test_a3_decoder_replay_mixed_requests_keep_owner_and_packed_offsets():
+    runner = _make_lightweight_prefill_runner()
+    runner.runtime_config = RuntimeConfig(bounded_decoder_replay=True)
+    batch = _replay_batch([(0, 32, 600), (0, 150, 150), (0, 4, 4)])
+    plan = runner.prepare_prefill(batch, buffer_slot=0)
+    buf = runner._prefill_host_slots[0]
+    assert buf["query_start_loc"][0, 1].tolist() == [0, 0, 128, 132, 132]
+    assert buf["replay_rows"][0, :132].tolist() == list(range(54, 186))
+    assert buf["token_to_req_indices"][0, 1, :132].tolist() == [1] * 128 + [2] * 4
+    assert buf["logit_rows"][0, :2].tolist() == [127, 131]
+    assert buf["tap_row_indices"][0, :128].eq(-1).all()
+    assert buf["tap_row_indices"][0, 128:260].tolist() == list(range(132))
+    assert plan.row_to_selection == [None, (0, 0), (0, 1)]
+
+
+def test_a3_prefill_window_indices_survive_slot_reuse_and_idle_ranks():
+    runner = _make_lightweight_prefill_runner()
+    runner.runtime_config = RuntimeConfig(bounded_decoder_replay=True)
+    buf = runner._prefill_host_slots[0]["window_indices"]
+    runner.prepare_prefill(_replay_batch([(0, 256, 256)]), buffer_slot=0)
+    assert buf[:2, 1, 127].ge(0).any()
+    runner.prepare_prefill(_replay_batch([(0, 64, 512)]), buffer_slot=0)
+    assert buf[:2, 0, 64:].eq(-1).all()
+    assert buf[:2, 1].eq(-1).all()
+    other = _replay_batch([(0, 128, 128)])
+    other.cache_partitions = [1]
+    runner.prepare_prefill(other, buffer_slot=0)
+    runner.prepare_prefill(_replay_batch([(0, 8, 8)]), buffer_slot=0)
+    assert buf[:2, :, 8:].eq(-1).all()
+    assert buf[:2, :, :8, 0].ge(0).all()
+
+
+def test_a3_prefix_hit_rejects_inconsistent_replay_metadata():
+    runner = _make_lightweight_prefill_runner()
+    batch = _replay_batch([(0, 256, 512)])
+    runner.runtime_config = RuntimeConfig(prefix_cache_replay_before_hit=True)
+    with pytest.raises(ValueError, match="speculative_prefix_cache_replay_tokens"):
+        runner.prepare_prefill(batch, buffer_slot=0)
+    runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
+    batch.prefix_cache_hit_tokens = [256, 256]
+    with pytest.raises(ValueError, match="prefix_cache_hit_tokens"):
+        runner.prepare_prefill(batch, buffer_slot=0)
+
+
+def test_a3_prefix_hit_seeds_engram_and_preserves_shared_pages():
+    from unittest.mock import Mock
+
+    runner = _make_lightweight_prefill_runner(prefill_capacity=512)
+    runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
+    assert runner.runtime_config.prefix_cache_replay_before_hit
+    assert runner.runtime_config.speculative_prefix_cache_replay_tokens == 128
+    runner.engram.commit_tokens = Mock()
+    runner.worker = Mock()
+    batch = _replay_batch([(384, 384, 768)])
+    batch.prefix_cache_hit_tokens = [512]
+    batch.prefix_token_ids = {"r0": tuple(range(384))}
+    plan = runner.prepare_prefill(batch, buffer_slot=0)
+    buf = runner._prefill_host_slots[0]
+    assert buf["counts"][0].tolist() == [384, 128]
+    for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
+        assert buf[key][:2, :128].eq(-1).all()
+        assert buf[key][:2, 129:384:2].ge(0).all()
+    assert buf["c2a_compressed_slots"][0, 129] == 256
+    assert buf["c1a_compressed_slots"][0, 128] == 512
+    assert buf["window_indices"][0, 0, 0, 0] == 384
+    assert buf["window_indices"][0, 0, 0, 1:].eq(-1).all()
+    pending = runner.dispatch_prepared_prefill(batch, plan)
+    runner.engram.commit_tokens.assert_called_once_with(tuple(range(384)), start_pos=0, request_id="r0")
+    runner.reclaim_prepared_prefill(pending)
+    assert runner.request_state("r0").committed == 768
+
+
+def test_a3_prefix_hit_continuation_prepared_before_reclaim():
+    from unittest.mock import Mock
+
+    runner = _make_lightweight_prefill_runner(has_draft_cache=False)
+    options = _options(enable_prefix_caching=True, long_prefill_token_threshold=256)
+    runner.runtime_config = configure(options).runtime
+    runner.worker = Mock()
+    runner.engram.commit_tokens = Mock()
+    first = _replay_batch([(128, 128, 512)])
+    first.prefix_token_ids = {"r0": tuple(range(128))}
+    second = _replay_batch([(256, 256, 512)])
+    first.prefix_cache_hit_tokens = second.prefix_cache_hit_tokens = [256]
+    second.prefix_token_ids = {"r0": tuple(range(256))}
+
+    pending = runner.dispatch_prepared_prefill(first, runner.prepare_prefill(first, buffer_slot=0))
+    assert runner.request_state("r0").committed == 128
+    plan = runner.prepare_prefill(second, buffer_slot=1)
+    runner.reclaim_prepared_prefill(pending)
+    runner.reclaim_prepared_prefill(runner.dispatch_prepared_prefill(second, plan))
+    runner.engram.commit_tokens.assert_called_once_with(tuple(range(128)), start_pos=0, request_id="r0")
+    assert runner.request_state("r0").committed == 512
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_shared_replay_clips_the_first_window_and_preserves_packed_decoder_rows(bounded):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    runner = _make_lightweight_prefill_runner(prefill_capacity=768)
+    runner.shared_window = True
+    runner.cache_layout = SimpleNamespace(window_usable_blocks=40)
+    runner.runtime_config = replace(configure(_options(enable_prefix_caching=True)).runtime,
+                                    bounded_decoder_replay=bounded)
+    runner.worker = Mock()
+    previous = None
+    for index, (start, count) in enumerate(((128, 384), (512, 768), (1280, 1))):
+        batch = _replay_batch([(start, count, 1281)])
+        batch.block_ids_by_group = [dict(window=(4, 2, 3, 0, 1), c1a=tuple(range(11)), c2a=tuple(range(6)))]
+        batch.prefix_cache_hit_tokens = [256]
+        if not index:
+            batch.prefix_token_ids = {"r0": tuple(range(start))}
+        slot = index % 2
+        plan = runner.prepare_prefill(batch, buffer_slot=slot)
+        buf = runner._prefill_host_slots[slot]
+        decoder = buf["window_indices"][0, 1].clone()
+        pending = runner.dispatch_prepared_prefill(batch, plan)
+        if bounded:
+            assert torch.equal(buf["window_indices"][0, 1], decoder)
+            assert buf["counts"][0, 1] == (0, 127, 1)[index]
+        else:
+            assert torch.equal(buf["window_indices"][0, 1], buf["window_indices"][0, 0])
+        reads, writes = buf["window_indices"][0, 0], buf["window_slots"][0, 0, :count]
+        if previous is None:
+            assert reads[0, 0] == writes[0] and reads[0, 1:].eq(-1).all()
+        else:
+            assert torch.equal(reads[:count], torch.cat([previous[-127:], writes]).unfold(0, 128, 1))
+        previous = writes.clone()
+        runner.reclaim_prepared_prefill(pending)
+    assert runner.worker.submit.call_count == 3
+    assert runner.request_state("r0").committed == 1281
+
+
+def test_a3_prefix_hit_requires_the_scheduled_replay_page():
+    runner = _make_lightweight_prefill_runner()
+    runner.runtime_config = configure(_options(enable_prefix_caching=True)).runtime
+    batch = _replay_batch([(512, 256, 768)])
+    batch.prefix_cache_hit_tokens = [512]
+    batch.prefix_token_ids = {"r0": tuple(range(512))}
+    plan = runner.prepare_prefill(batch, buffer_slot=0)
+    with pytest.raises(ValueError, match="Prefill chunk start mismatch"):
+        runner.dispatch_prepared_prefill(batch, plan)
 
 
 def test_contiguous_prefill_indexing_preserves_causal_rows_across_owners():
@@ -1053,7 +1401,7 @@ def test_pd_prefill_projects_all_and_only_chunks_intersecting_draft_tail(tail):
     from pypto_serving.config.types import PrefillBatch
 
     runner = _make_lightweight_prefill_runner()
-    runner.extension = SimpleNamespace(aligned_replay=True)
+    runner.extension = SimpleNamespace()
     length = 512 + tail
     tables = dict(window=(2, 0, 1), c1a=tuple(range(6)), c2a=(1, 2, 3))
     projected = set()
@@ -1119,9 +1467,6 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     runner.worker = SimpleNamespace(submit=fake_submit)
     runner.dspark = SimpleNamespace(publish_context_wave=delayed_publish_wave)
     runner.extension = SimpleNamespace(
-        restore_prefix=lambda *a, **kw: False,
-        restore_prefix_partial=lambda *a, **kw: 0,
-        save_prefix_checkpoint=lambda *a, **kw: None,
         publish=lambda batch: events.append(f"ext_publish_{batch.chunk_starts[0]}"),
     )
 
@@ -1229,109 +1574,31 @@ def test_async_two_chunk_prefill_waits_for_reclaim_commit_and_dspark_tap():
     assert not t_err.is_alive()
 
 
-def test_prefix_replay_uses_dedicated_slot_without_clobbering_prepared_peer_slot():
+def test_phase_array_binding_preserves_rank_order_and_host_slot_storage(monkeypatch):
     from types import SimpleNamespace
-    import pytest
-    from pypto_serving.config.types import PrefillBatch
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import PREFILL_REPLAY_SLOT
 
-    runner = _make_lightweight_prefill_runner(has_draft_cache=True, prefill_capacity=128)
-    submitted_slots: list[int] = []
-    published_ctx: list[tuple[int, int, int, list[int], int]] = []
+    runtime = pytest.importorskip("pypto.runtime.distributed_runner")
+    from pypto.runtime import DeviceTensor
+    from pypto_serving.model.deepseek_v41_a3.device_views import stack_shards
 
-    class ImmediateHandle:
-        def result(self):
-            return None
-
-    def fake_submit(prog, slot_id, *, config):
-        submitted_slots.append(slot_id)
-        return ImmediateHandle()
-
-    def fake_publish_wave(wave_map, shards, window_rows=128):
-        for dp, (slot, offset, positions) in wave_map.items():
-            published_ctx.append((dp, slot, offset, list(positions), window_rows))
-
-    runner.worker = SimpleNamespace(submit=fake_submit)
-    runner.dspark = SimpleNamespace(publish_context_wave=fake_publish_wave)
-    runner.extension = SimpleNamespace(
-        restore_prefix=lambda *a, **kw: False,
-        restore_prefix_partial=lambda *a, **kw: 0,
-        save_prefix_checkpoint=lambda *a, **kw: None,
-        publish=lambda batch: None,
+    monkeypatch.setattr(runtime, "bind_host_tensors", lambda worker, tensors: tensors)
+    params = [SimpleNamespace(array_extent=extent) for extent in (2, None, 2)]
+    spec = SimpleNamespace(
+        param_names=("engram_wkv", "counts", "logits"),
+        compiled=SimpleNamespace(_get_metadata=lambda: (params, (), ())),
     )
-
-    tables_a = {"window": (0, 1, 2, 3), "c2a": (0, 1), "c1a": (0, 1, 2, 3)}
-    tables_b = {"window": (4, 5, 6, 7), "c2a": (4, 5), "c1a": (8, 9, 10, 11)}
-    batch_a = PrefillBatch(
-        request_ids=["req_a"],
-        token_ids=torch.full((16,), 11, dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[144],
-        chunk_starts=[128],
-        chunk_lens=[16],
-        chunk_offsets=[0],
-        prompt_lens=[144],
-        block_ids=[],
-        block_ids_by_group=[tables_a],
-        cache_partitions=[0],
-        prefix_token_ids={"req_a": [7] * 128},
-        allow_device_greedy_sampling=True,
-    )
-    batch_b = PrefillBatch(
-        request_ids=["req_b"],
-        token_ids=torch.arange(20, 44, dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[24],
-        chunk_starts=[0],
-        chunk_lens=[24],
-        chunk_offsets=[0],
-        prompt_lens=[24],
-        block_ids=[],
-        block_ids_by_group=[tables_b],
-        cache_partitions=[0],
-        allow_device_greedy_sampling=True,
-    )
-
-    # Simulate 2-slot async pipeline: prepare batch_a into slot 0 and batch_b into peer slot 1
-    # BEFORE batch_a is dispatched and triggers prefix replay.
-    prep_a = runner.prepare_prefill(batch_a, buffer_slot=0)
-    prep_b = runner.prepare_prefill(batch_b, buffer_slot=1)
-
-    tracked_keys = (
-        "embedding",
-        "position_ids",
-        "window_slots",
-        "window_indices",
-        "c2a_compressed_slots",
-        "c1a_compressed_slots",
-        "c2a_index_block_table",
-        "c1a_index_block_table",
-        "counts",
-    )
-    slot1_snapshot = {k: runner._prefill_host_slots[1][k].clone() for k in tracked_keys}
-
-    pending_a = runner.dispatch_prepared_prefill(batch_a, prep_a)
-    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0]
-
-    # Peer slot 1 prepared for batch_b must remain completely untouched after replay.
-    for key in tracked_keys:
-        assert torch.equal(runner._prefill_host_slots[1][key], slot1_snapshot[key]), (
-            f"Replay clobbered prepared peer slot 1 tensor {key!r}"
-        )
-
-    res_a = runner.reclaim_prepared_prefill(pending_a)
-    assert res_a.sampled_token_ids.tolist() == [0]
-    assert runner._requests["req_a"].committed == 144
-
-    pending_b = runner.dispatch_prepared_prefill(batch_b, prep_b)
-    res_b = runner.reclaim_prepared_prefill(pending_b)
-    assert submitted_slots == [PREFILL_REPLAY_SLOT, 0, 1]
-    assert res_b.sampled_token_ids.tolist() == [0]
-    assert runner._requests["req_b"].committed == 24
-
-    # Guard against accidentally targeting either ping-pong slot for replay.
-    with pytest.raises(ValueError, match="dedicated host slot"):
-        runner._replay_prefix_chunks("req_a", 0, (7,) * 16, tables_a, replay_slot=1)
+    runner = _make_stub_a3_runner(programs={"prefill": spec}, worker=SimpleNamespace(_w=object()))
+    weights = torch.zeros(2, 2, 1, 1, 16, 16, dtype=torch.bfloat16)
+    bank = stack_shards([DeviceTensor(t.data_ptr(), t.shape, t.dtype) for t in weights])
+    counts = torch.ones(2, 2, dtype=torch.int32)
+    slots = [torch.zeros(2, 3).share_memory_() for _ in range(2)]
+    for i, logits in enumerate(slots):
+        args = runner._bind_phase_args("prefill", dict(logits=logits, counts=counts, engram_wkv=bank))
+        assert args[0] is bank and args[1] is counts
+        assert bank.shards[i].data_ptr == weights[i].data_ptr()
+        args[2][i].fill_(i + 1)
+    assert slots[0].tolist() == [[1] * 3, [0] * 3]
+    assert slots[1].tolist() == [[0] * 3, [2] * 3]
 
 
 def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engram_counts():
@@ -1346,8 +1613,8 @@ def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engr
     # alternating host slots sharing one device engram_lookup buffer.
     runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
     runner.device_engram_forward = True
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._engram_device_bound_args = {"prefill": [(0,), (1,), (2,)], "decode": []}
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
+    runner._engram_device_bound_args = {"prefill": [(0,), (1,)], "decode": []}
     runner.programs["engram_device"] = SimpleNamespace(compiled="engram_prog")
 
     class ImmediateHandle:
@@ -1462,7 +1729,7 @@ def test_prefill_device_embedding_writes_raw_token_ids_and_skips_host_slab():
 
     runner = _make_lightweight_prefill_runner(has_draft_cache=False, prefill_capacity=64)
     runner.device_embedding = True
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(2)]
     assert "embedding" not in runner._prefill_host_slots[0]
 
     def fail_lookup(_ids):
@@ -1935,153 +2202,6 @@ def test_resident_weights_upload_all_broadcasts_shared_once():
     assert sorted(w for w, ptr in copied if ptr >= 200) == list(range(16))
 
 
-@pytest.mark.parametrize("aligned_replay,remaining", [(False, 4), (True, 512), (True, 4)])
-def test_prefix_partial_checkpoint_fallback_and_incremental_replay(aligned_replay, remaining):
-    import threading
-    from collections import OrderedDict
-    from types import SimpleNamespace
-    from pypto_serving.config.types import PrefillBatch
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner
-    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
-
-    # 1. Verify A3Extension.restore_prefix_partial falls back to nearest earlier checkpoint
-    # and _publish_checkpoints_batch skips intermediate chunks far from prompt end.
-    saved_images: list[tuple[int, int, int, bool]] = []
-    committed_engram: list[tuple[tuple[int, ...], int, str]] = []
-
-    ext = A3Extension.__new__(A3Extension)
-    ext.ranks = 16
-    ext.tp = 4
-    ext.cache_prefix = True
-    ext.checkpoints = OrderedDict()
-    ext._checkpoint_pool = None
-    ext.runner = SimpleNamespace(
-        prefix_alignment=256,
-        prefill_capacity=8192,
-        request_slots=16,
-        _commit_engram_history=lambda toks, start, rid: committed_engram.append((tuple(toks), start, rid)),
-    )
-
-    def fake_ckpt_images(dp_rank, state_slot, window_block, images=None):
-        saved_images.append((dp_rank, state_slot, window_block, images is None))
-        return {"dp": dp_rank, "window_block": window_block} if images is None else images
-
-    ext._checkpoint_images = fake_ckpt_images
-    tables = {
-        "window": tuple(range(16)),
-        "c2a": tuple(range(64)),
-        "c1a": tuple(range(128)),
-    }
-
-    # Multi-chunk prompt of length 17000: chunk1 (0->8192) is >= 8192 away from end -> skipped;
-    # chunk2 (8192->16384) is 616 < 8192 away from end -> saved!
-    ext._publish_checkpoints_batch([(0, 0, tables, 0, 8192, 17000)])
-    assert len(ext.checkpoints) == 0
-    ext._publish_checkpoints_batch([(0, 0, tables, 8192, 16384, 17000)])
-    assert (0, tables["c1a"][16384 // 128 - 1]) in ext.checkpoints
-    assert ext._checkpoint_limit() >= 512
-
-    # Next turn hits p_hit = 16896 (divisible by 256, not 8192): restores 16384, NOT 0!
-    restored = ext.restore_prefix_partial("req_turn2", 0, 1, tuple(range(16896)), tables)
-    assert restored == 16384
-    assert len(committed_engram) == 1
-    assert len(committed_engram[0][0]) == 16384
-    assert committed_engram[0][2] == "req_turn2"
-
-    # 2. Verify runner.dispatch_prepared_prefill only replays [restored .. p_hit) and saves p_hit checkpoint.
-    runner = A3ModelRunner.__new__(A3ModelRunner)
-    runner.dp_size = 1
-    runner.tp_size = 1
-    runner.ep_size = 1
-    runner.request_slots = 4
-    runner.prefill_capacity = 1024
-    runner.prefix_alignment = 256
-    runner.vocab_size = 64
-    runner.c2a_table_pages = 16
-    runner.c1a_table_pages = 32
-    runner.device_embedding = True
-    runner.device_engram_forward = False
-    runner.has_draft_cache = False
-    runner._requests = {}
-    runner._free_slots = {0: [0, 1, 2, 3]}
-    runner._in_flight_prefill = None
-    runner._in_flight_decode = {}
-    runner._lock = threading.RLock()
-    runner._device_io_lock = threading.RLock()
-    runner._prefill_replay_slot = 2
-    runner.run_config = None
-    runner.programs = {"prefill": SimpleNamespace(compiled=object())}
-    runner._prefill_host_slots = [runner._alloc_prefill_host_slot() for _ in range(3)]
-    runner._prefill_bound_args = [() for _ in range(3)]
-    runner.engram = SimpleNamespace(
-        hash_batch=lambda toks, starts, rids, commit=True: torch.zeros((2, sum(len(t) for t in toks), 16), dtype=torch.int64),
-        prepare_wave=lambda hashes, cap: {"engram_inverse": torch.zeros((cap,), dtype=torch.int32)},
-    )
-
-    replayed_ranges: list[tuple[int, int]] = []
-    saved_ckpts: list[tuple[int, int, int]] = []
-
-    class FakeHandle:
-        def result(self):
-            return None
-
-    def fake_submit(_compiled, *_args, **_kwargs):
-        return FakeHandle()
-
-    orig_prepare = runner.prepare_prefill
-
-    def spy_prepare(batch, *, buffer_slot):
-        prepared = orig_prepare(batch, buffer_slot=buffer_slot)
-        if buffer_slot == 2:
-            replayed_ranges.append((batch.chunk_starts[0], batch.seq_lens[0]))
-            if aligned_replay:
-                bufs = runner._prefill_host_slots[buffer_slot]
-                for key in ("c1a_compressed_slots", "c2a_compressed_slots"):
-                    assert bufs[key].eq(-1).all()
-                assert bufs["window_slots"][0, 0, 0] >= 0
-        return prepared
-
-    runner.prepare_prefill = spy_prepare
-    runner.worker = SimpleNamespace(submit=fake_submit)
-    runner.extension = SimpleNamespace(
-        aligned_replay=aligned_replay,
-        restore_prefix_partial=lambda rid, dp, slot, toks, tbl: 1024,
-        save_prefix_checkpoint=lambda dp, slot, tbl, end: saved_ckpts.append((dp, slot, end)),
-        publish=lambda batch: None,
-    )
-
-    small_tables = {"window": tuple(range(8)), "c2a": tuple(range(16)), "c1a": tuple(range(32))}
-    prefix = tuple(range(1536))  # p_hit=1536, nearest cached checkpoint=1024 -> replay only 1024..1536!
-    batch = PrefillBatch(
-        request_ids=["req_t2"],
-        token_ids=torch.tensor([5, 6, 7, 8], dtype=torch.int64),
-        input_embeddings=None,
-        seq_lens=[1540],
-        chunk_starts=[1536],
-        chunk_lens=[4],
-        chunk_offsets=[0],
-        prompt_lens=[1536 + remaining],
-        prefix_cache_hit_tokens=[1792 if remaining >= 512 else 1536],
-        block_ids=[],
-        block_ids_by_group=[small_tables],
-        cache_partitions=[0],
-        prefix_token_ids={"req_t2": list(prefix)},
-    )
-    prepared = runner.prepare_prefill(batch, buffer_slot=0)
-    pending = runner.dispatch_prepared_prefill(batch, prepared)
-    expected = [(1024, 1536)]
-    if aligned_replay and remaining < 512:
-        expected.insert(0, (0, 1024))
-    assert replayed_ranges == expected
-    outer = runner._prefill_host_slots[0]
-    shared = aligned_replay and remaining >= 512
-    assert outer["c1a_compressed_slots"][0, 1].item() == (-1 if shared else 1537)
-    assert outer["c2a_compressed_slots"][0, 1].item() == (-1 if shared else 768)
-    assert saved_ckpts == [(0, 0, 1536)]
-    assert runner._requests["req_t2"].committed == 1536
-    assert pending.buffer_slot == 0
-
-
 def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
     """Fallback decode updates engram_tail/anchor and async stale device_seeded triggers StaleDecodeMetadata."""
     import threading
@@ -2356,7 +2476,7 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.config.types import DecodeBatch, ExecutorFatalError, SamplingParams
     from pypto_serving.model.deepseek_v41_a3 import engram as engram_mod
     from pypto_serving.model.deepseek_v41_a3.npu_runner import (
         A3ModelRunner,
@@ -2428,6 +2548,10 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
         if calls["n"] == 1:
             raise RuntimeError("transient reset error")
 
+    runner.cache_pools = SimpleNamespace(reset_state_slot=Mock(side_effect=ExecutorFatalError("fatal")))
+    with pytest.raises(ExecutorFatalError):
+        runner._flush_quarantined_slots(raise_on_error=False)
+    assert runner._quarantined_slots == [(0, 0), (0, 1)]
     runner.cache_pools = SimpleNamespace(reset_state_slot=flaky_reset)
     with pytest.raises(RuntimeError, match="transient reset error"):
         runner._flush_quarantined_slots(drain_if_needed=False)
@@ -2560,7 +2684,7 @@ def _make_stub_a3_runner(**overrides):
     import threading
     from types import SimpleNamespace
 
-    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY, PREFILL_REPLAY_SLOT
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY
 
     runner = object.__new__(A3ModelRunner)
     defaults = {
@@ -2591,7 +2715,6 @@ def _make_stub_a3_runner(**overrides):
         "packed_routed_weights": False,
         "_decode_device_embed": False,
         "context_capacity": 2048,
-        "prefix_alignment": 256,
         "checkpoint": None,
         "attention_format": None,
         "groups": {},
@@ -2607,6 +2730,7 @@ def _make_stub_a3_runner(**overrides):
         "engram_window_sources": None,
         "cache_layout": None,
         "window_table_pages": 4,
+        "shared_window": False,
         "c2a_table_pages": 4,
         "c1a_table_pages": 4,
         "_prefill_tap_rows": 128,
@@ -2614,7 +2738,6 @@ def _make_stub_a3_runner(**overrides):
         "_decode_tap_slots": 2,
         "_prefill_engram_last_counts": torch.zeros((1,), dtype=torch.int32),
         "_prefill_host_slots": [],
-        "_prefill_replay_slot": PREFILL_REPLAY_SLOT,
         "_decode_host_slots": [],
         "_fused_dspark_host_slots": [],
         "dspark": SimpleNamespace(),
@@ -2637,11 +2760,15 @@ def _make_stub_a3_runner(**overrides):
         "_draft_embedding_arg": None,
         "_decode_x_hc_device_slots": [],
         "_decode_pre_mix_device_slots": [],
+        "_prefill_device_logits": None,
+        "_decode_device_logits_slots": [],
         "_state_tokens_shards": [],
         "_state_meta_shards": [],
         "_fused_device_args": {},
         "_prefill_bound_args": [],
+        "_prefill_device_logits_bound_args": [],
         "_decode_bound_args": [],
+        "_decode_device_logits_bound_args": [],
         "_input_pack_bound_args": [],
         "_fused_dspark_bound_args": [],
         "_engram_device_bound_args": {"prefill": [], "decode": []},
@@ -2655,11 +2782,89 @@ def _make_stub_a3_runner(**overrides):
         "_in_flight_decode": {},
         "_timing": None,
         "extension": None,
+        "cache_offload": None,
     }
     defaults.update(overrides)
     for key, val in defaults.items():
         setattr(runner, key, val)
     return runner
+
+
+def test_fused_dspark_fifth_row_and_resident_slot_are_independent():
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import fused_dspark_max_reqs, select_fused_dspark_capacity
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot, RequestState
+
+    capacity = select_fused_dspark_capacity(32, tp_size=1)
+    runner = _make_stub_a3_runner(request_slots=32, decode_capacity=capacity,
+                                  fused_dspark_max_reqs=fused_dspark_max_reqs(capacity, tp_size=1))
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+    ids = [str(i) for i in (2, 7, 13, 21, 31)]
+    runner._requests = {i: RequestState(i, 0, int(i), 4, committed=4, device_seeded=True) for i in ids}
+    for count in (5, 1):
+        batch = DecodeBatch(request_ids=ids[:count], token_ids=torch.ones(count, dtype=torch.int64),
+                            hidden_states=None, seq_lens=torch.full((count,), 5), block_ids=[],
+                            block_ids_by_group=[{"window": (0, 1), "c2a": (0,), "c1a": (0,)}] * count,
+                            cache_partitions=[0] * count, allow_device_greedy_sampling=True)
+        assert isinstance(runner.prepare_decode(batch, buffer_slot=0), PreparedFusedDSparkSlot)
+        buf = runner._fused_dspark_host_slots[0]
+        assert buf["slot_ids"][0].tolist() == list(map(int, ids[:count])) + [-1] * (5 - count)
+        assert buf["attention_num_tokens"][0] == 6 * count
+        assert buf["propose_num_tokens"][0] == 5 * count
+
+
+@pytest.mark.parametrize("slots,rows,width", [(2, 16, 2), (4, 32, 4), (64, 80, 12)])
+def test_tp2_fused_decode_stages_both_peers_and_commits_once(slots, rows, width):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import fused_dspark_max_reqs, select_fused_dspark_capacity
+
+    assert select_fused_dspark_capacity(slots, tp_size=2) == rows
+    assert fused_dspark_max_reqs(rows, tp_size=2) == width
+    runner = _make_stub_a3_runner(
+        tp_size=2, dp_size=8, ep_size=16, request_slots=slots, decode_capacity=rows,
+        fused_dspark_max_reqs=width, vocab_size=129280, worker=Mock(), cache_pools=Mock(),
+        _free_slots=[list(reversed(range(slots))) for _ in range(8)], _slot_generations=[[2] * slots for _ in range(8)],
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")}, _fused_dspark_bound_args=[("slot0",)],
+    )
+    buf = runner._alloc_fused_dspark_host_slot()
+    runner._fused_dspark_host_slots = [buf]
+    ids = [str(i) for i in range(width)]
+    for rid in ids:
+        runner.reserve_request(rid, 7, 130)
+        runner.seed_handoff_request(rid, list(range(130)), first_token=40)
+    runner._requests["0"].pending_partial_reset = (130, {"window": 7, "c2a": 5, "c1a": 9})
+    batch = DecodeBatch(
+        request_ids=ids, token_ids=torch.full((width,), 40), hidden_states=None,
+        seq_lens=torch.full((width,), 131), block_ids=[], cache_partitions=[7] * width,
+        block_ids_by_group=[{"window": [6, 7], "c2a": [5], "c1a": [8, 9]}] * width,
+        sampling_params=[SamplingParams(temperature=1.0, top_p=1.0, seed=i) for i in range(width)],
+        allow_device_greedy_sampling=True,
+    )
+    pending = runner.dispatch_prepared_decode(batch, runner.prepare_decode(batch, buffer_slot=0))
+    for key in ("slot_ids", "generations", "seed_payload", "sampling_seeds", "window_table",
+                "c1a_index_block_table", "c2a_index_block_table", "attention_num_tokens", "propose_num_tokens"):
+        assert torch.equal(buf[key][14], buf[key][15]), key
+    assert buf["slot_ids"][15, 0] == slots - 1
+    assert buf["slot_ids"][:14].eq(-1).all()
+    assert buf["seed_payload"][15, 0, 8:14].tolist() == [7, 2, 5, 65, 9, 2]
+    assert buf["attention_num_tokens"][15] == width * 6
+    assert buf["propose_num_tokens"][15] == width * 5
+    buf["active_widths"][14].fill_(6)
+    buf["accepted_counts"][14].fill_(2)
+    buf["accepted_ids"][14, :, :2] = torch.tensor([41, 42])
+    result = runner.reclaim_prepared_decode(pending)
+    assert result.accepted_token_ids == [[41, 42]] * width
+    assert all(runner._requests[rid].committed == 132 for rid in ids)
+    runner._state_meta_shards = [SimpleNamespace(data_ptr=1) for _ in range(16)]
+    runner._state_tokens_shards = runner._state_meta_shards
+    runner._seed_device_slot(runner._requests["0"], 42, 132, (41, 40, 129))
+    runner._reset_slot_hardware(7, slots - 1, torch.zeros(16, dtype=torch.int32))
+    writes = runner.worker.copy_to.call_args_list
+    assert sorted(c.kwargs["worker_id"] for c in writes) == [14, 14, 14, 15, 15, 15]
+    assert all(c.kwargs["dst_offset"] == (slots - 1) * c.args[2] for c in writes)
 
 
 def test_stub_a3_runner_covers_init_attributes():
@@ -2768,8 +2973,1458 @@ def test_pd_decode_direct_recycled_slot_requires_seed_before_reuse():
     assert seed_row[5:8].tolist() == [12, 11, 10]
 
 
+def test_a3_can_defer_finished_release_guards():
+    """Verify executor and runner guard conditions for async finished-request release."""
+    from pypto_serving.config.types import DecodeBatch
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState
+
+    runner = _make_stub_a3_runner(phases=("decode",))
+    st_a = runner.reserve_request("req_a", 0, 8)
+    st_b = runner.reserve_request("req_b", 0, 8)
+    assert st_a is not None and st_b is not None
+
+    executor = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    executor._runners["m"] = runner
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[1]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([9], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+    )
+    assert executor.can_defer_finished_release(["req_a"], batch_b) is True
+    # Overlapping request ID is rejected.
+    assert executor.can_defer_finished_release(["req_b"], batch_b) is False
+    # Overlapping (dp, state_slot) ownership is rejected defensively.
+    runner._requests["req_dup"] = RequestState(
+        "req_dup", dp=st_b.dp, state_slot=st_b.state_slot, prompt_len=8
+    )
+    assert executor.can_defer_finished_release(["req_dup"], batch_b) is False
+    # Missing quarantine state without PD decode direct recycle falls back to sync release.
+    del runner._quarantined_slots
+    assert executor.can_defer_finished_release(["req_a"], batch_b) is False
 
 
+@pytest.mark.parametrize("pd_decode,joining", [(True, True), (True, False), (False, False)])
+def test_worker_defers_a3_finished_release_without_breaking_two_slot_overlap(pd_decode, joining):
+    """Finished requests on A3 split decode release on the FIFO output lane without stalling step N+1."""
+    from queue import Queue
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import ModelConfig, RuntimeConfig, RuntimeModel
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
+    from pypto_serving.serving.server.ipc import (
+        DecodeRequest,
+        NewRequestData,
+        ReleaseResult,
+        ShutdownCommand,
+        StepCommand,
+        StepResult,
+        decode_result,
+        encode_command,
+    )
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    def _slot_bufs():
+        return {
+            "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+            "generations": torch.zeros((1, 2), dtype=torch.int32),
+            "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+            "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+            "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+            "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+            "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+            "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+            "accepted_counts": torch.zeros((1, 2), dtype=torch.int32),
+            "active_widths": torch.zeros((1, 2), dtype=torch.int32),
+            "accepted_ids": torch.zeros((1, 2, 6), dtype=torch.int32),
+        }
+
+    step1_dispatched = threading.Event()
+    step2_dispatched = threading.Event()
+    finish_step1 = threading.Event()
+    finish_step2 = threading.Event()
+    dispatched_slots: list[int] = []
+    ext_released: list[str] = []
+    state_resets: list[tuple[int, int]] = []
+
+    class FakeHandle:
+        def __init__(self, gate: threading.Event):
+            self._gate = gate
+
+        def result(self):
+            assert self._gate.wait(timeout=5)
+
+    host_slots = [_slot_bufs(), _slot_bufs()]
+
+    def submit(_prog, slot_id, *, config=None):
+        dispatched_slots.append(slot_id)
+        buf = host_slots[slot_id]
+        if len(dispatched_slots) == 1:
+            buf["active_widths"][0, 0] = 6
+            buf["accepted_counts"][0, 0] = 1
+            buf["accepted_ids"][0, 0, 0] = 101
+            buf["active_widths"][0, 1] = 6
+            buf["accepted_counts"][0, 1] = 1
+            buf["accepted_ids"][0, 1, 0] = 201
+            step1_dispatched.set()
+            return FakeHandle(finish_step1)
+        buf["active_widths"][0, 0] = 6
+        buf["accepted_counts"][0, 0] = 1
+        buf["accepted_ids"][0, 0, 0] = 202
+        step2_dispatched.set()
+        return FakeHandle(finish_step2)
+
+    extension = (
+        SimpleNamespace(
+            _state_lock=threading.Lock(),
+            pending={},
+            restore=lambda _batch: None,
+            release_request=lambda rid: ext_released.append(rid),
+        )
+        if pd_decode
+        else None
+    )
+    runner = _make_stub_a3_runner(
+        phases=("decode",) if pd_decode else ("prefill", "decode"),
+        extension=extension,
+        has_draft_cache=False,
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")},
+        _fused_dspark_bound_args=[(0,), (1,)],
+        _fused_dspark_host_slots=host_slots,
+        _state_meta_shards=[],
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, tp_size: state_resets.append((dp, slot)),
+        ),
+        worker=SimpleNamespace(submit=submit, close=lambda: None),
+    )
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    runner.seed_handoff_request("req_a", [1, 2, 3, 4], first_token=10)
+    runner.seed_handoff_request("req_b", [5, 6, 7, 8], first_token=20)
+    st_a.mark_seeded(10, (4, 3, 2))
+    st_b.mark_seeded(20, (8, 7, 6))
+
+    executor = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode" if pd_decode else "mixed",
+        num_speculative_tokens=5,
+        tp_size=1,
+        dp_size=16,
+        engram_storage="device",
+    )
+    executor._runners["m"] = runner
+    assert executor.supports_async_finished_release is True
+
+    cfg = ModelConfig(
+        model_id="m",
+        architecture="DeepseekV41ForCausalLM",
+        vocab_size=1024,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=16,
+        max_position_embeddings=1024,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        bos_token_id=0,
+        eos_token_id=1,
+        pad_token_id=2,
+        torch_dtype="bfloat16",
+    )
+    runtime_model = RuntimeModel(
+        config=cfg,
+        runtime=RuntimeConfig(max_batch_size=2, max_seq_len=1024, page_size=128),
+        embed_tokens=torch.empty((0, 16)),
+        final_norm_weight=torch.empty(0),
+        lm_head=torch.empty((0, 16)),
+    )
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._decode_metrics = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue = Queue()
+    worker.output_queue = Queue()
+    worker.profile_output_queue = None
+    worker.executor = executor
+    worker.sampler = SimpleNamespace(release_requests=lambda _ids: None)
+    worker.model_record = SimpleNamespace(runtime_model=runtime_model, tokenizer=None, config=cfg)
+    worker._req_cache = {
+        "req_a": NewRequestData("req_a", [1, 2, 3, 4], 0.0, 1.0, None),
+        "req_b": NewRequestData("req_b", [5, 6, 7, 8], 0.0, 1.0, None),
+    }
+    worker._last_tokens = {"req_a": [10], "req_b": [20]}
+    worker._page_tables = {}
+    worker._accepted_output_lengths = {"req_a": 1, "req_b": 1}
+    registrations = []
+    if joining:
+        from pypto_serving.pd.worker import Services
+
+        reg = worker._req_cache.pop("req_b")
+        reg.initialize_from_cache = True
+        reg.initial_output_tokens, reg.initial_output_token_ids = 1, (20,)
+        registrations.append(reg)
+        worker._last_tokens.pop("req_b")
+        worker._accepted_output_lengths.pop("req_b")
+        worker._batch_builder = Services.wrap_batch(
+            SimpleNamespace(lookup=worker._req_cache.__getitem__), worker._batch_builder)
+        st_b.stage_handoff_seed(20, 4, (8, 7, 6))
+
+    tables = {"window": [0, 1], "c2a": [0], "c1a": [0, 1]}
+    thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    thread.start()
+    try:
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    new_requests=[],
+                    prefill_requests=[],
+                    decode_requests=[
+                        DecodeRequest("req_a", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
+                        DecodeRequest("req_b", -1, 5, [], block_ids_by_group=tables, cache_partition=0),
+                    ][:1 if joining else 2],
+                    finished_request_ids=[],
+                    step_id=1,
+                )
+            )
+        )
+        assert step1_dispatched.wait(timeout=5)
+
+        item = NewRequestData("new", [1], 0, 1, None, initialize_from_cache=True, initial_output_token_ids=(42,))
+        join = SimpleNamespace(new_requests=[item], finished_request_ids=[])
+        batch = SimpleNamespace(request_ids=["new"], prefill_first_tokens=[("new", 42)],
+                                constraint_states={}, stop_token_masks={})
+        work = SimpleNamespace(prepared=PreparedFusedDSparkSlot(0, ()), batch=batch)
+        assert worker._can_overlap_decode_join(join, work) is pd_decode
+        batch.prefill_first_tokens = []
+        assert not worker._can_overlap_decode_join(join, work)
+
+        # The handoff must initialize req_b even when req_a is still being reclaimed.
+        worker.input_queue.put(
+            encode_command(
+                StepCommand(
+                    new_requests=registrations,
+                    prefill_requests=[],
+                    decode_requests=[
+                        DecodeRequest("req_b", 20 if joining else -1, 5 if joining else 11, [],
+                                      block_ids_by_group=tables, cache_partition=0),
+                    ],
+                    finished_request_ids=["req_a"],
+                    step_id=2,
+                )
+            )
+        )
+        assert step2_dispatched.wait(timeout=5), (
+            "Step 2 stalled waiting for Step 1 reclaim instead of deferring req_a release"
+        )
+        assert dispatched_slots == [1, 0]
+        if joining:
+            assert worker._accepted_output_lengths["req_b"] == 1
+        assert "req_a" in runner._requests  # Deferred until Step 1 completes on output lane.
+
+        finish_step1.set()
+        res1 = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(res1, StepResult) and res1.step_id == 1 and res1.error is None
+        assert res1.new_tokens == ({"req_a": [101]} if joining else {"req_a": [101], "req_b": [201]})
+
+        rel = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(rel, ReleaseResult) and rel.step_id == 2
+        assert list(rel.request_ids) == ["req_a"]
+        assert "req_a" not in runner._requests
+        if pd_decode:
+            assert ext_released == ["req_a"]
+            assert st_a.state_slot in runner._free_slots[0]
+            assert state_resets == []
+        else:
+            assert runner._quarantined_slots == [(0, st_a.state_slot)]
+            assert state_resets == []  # Did not drain Step 2 to reset hardware.
+
+        finish_step2.set()
+        res2 = decode_result(worker.output_queue.get(timeout=5))
+        assert isinstance(res2, StepResult) and res2.step_id == 2 and res2.error is None
+        assert res2.new_tokens == {"req_b": [202]}
+        if joining:
+            assert worker._accepted_output_lengths["req_b"] == 2
+        if not pd_decode:
+            assert runner._quarantined_slots == []
+            assert state_resets == [(0, st_a.state_slot)]
+            assert st_a.state_slot in runner._free_slots[0]
+    finally:
+        finish_step1.set()
+        finish_step2.set()
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(timeout=5)
+    assert not thread.is_alive()
 
 
+def test_non_fused_async_decode_release_quarantines_while_unrelated_in_flight():
+    """Non-speculative 2-slot async decode also quarantines released slots without stalling in-flight decode."""
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch
+
+    state_resets: list[tuple[int, int]] = []
+    finish_b = threading.Event()
+
+    class FakeHandle:
+        def result(self):
+            assert finish_b.wait(timeout=5)
+
+    runner = _make_stub_a3_runner(
+        fused_dspark=False,
+        speculative=False,
+        phases=("prefill", "decode"),
+        dp_size=1,
+        tp_size=1,
+        ep_size=1,
+        request_slots=2,
+        decode_capacity=4,
+        vocab_size=4,
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode": SimpleNamespace(compiled="decode_prog")},
+        _decode_bound_args=[(0,), (1,)],
+        _decode_device_embed=False,
+        device_engram_forward=False,
+        weights=SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16)),
+        engram=SimpleNamespace(
+            lookup=lambda toks, cap, start_pos=0, request_id=0: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+            release=lambda _rid: None,
+        ),
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, tp_size: state_resets.append((dp, slot)),
+        ),
+    )
+    runner._decode_host_slots = [runner._alloc_decode_host_slot(), runner._alloc_decode_host_slot()]
+
+    def submit(_prog, slot_id, *, config=None):
+        runner._decode_host_slots[slot_id]["sampled_ids"][0, 0, 0] = 2
+        return FakeHandle()
+
+    runner.worker = SimpleNamespace(submit=submit, close=lambda: None)
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    st_b.committed = 4
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[3]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    prep = runner.prepare_decode(batch_b, buffer_slot=0)
+    pending = runner.dispatch_prepared_decode(batch_b, prep)
+
+    # Releasing disjoint req_a while req_b is in flight must NOT block on finish_b.
+    runner.release(["req_a"])
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+    assert state_resets == []
+
+    finish_b.set()
+    res = runner.reclaim_prepared_decode(pending)
+    assert res.sampled_token_ids.tolist() == [2]
+    assert runner._quarantined_slots == []
+    assert state_resets == [(0, st_a.state_slot)]
+    assert st_a.state_slot in runner._free_slots[0]
+
+
+def test_reclaim_preserves_decode_output_when_quarantine_reset_fails():
+    """Recoverable reset errors for retired slots must not discard an intact decode output."""
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch
+
+    def failing_reset(_dp, _slot, *, tp_size):
+        raise RuntimeError("transient control reset failure")
+
+    # 1. Non-fused reclaim path
+    runner = _make_stub_a3_runner(
+        fused_dspark=False,
+        speculative=False,
+        phases=("prefill", "decode"),
+        dp_size=1,
+        tp_size=1,
+        ep_size=1,
+        request_slots=2,
+        decode_capacity=4,
+        vocab_size=4,
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode": SimpleNamespace(compiled="decode_prog")},
+        _decode_bound_args=[(0,), (1,)],
+        _decode_device_embed=False,
+        device_engram_forward=False,
+        weights=SimpleNamespace(lookup_rows=lambda ids: torch.ones((ids.numel(), 5120), dtype=torch.bfloat16)),
+        engram=SimpleNamespace(
+            lookup=lambda toks, cap, start_pos=0, request_id=0: torch.zeros((2, cap, 6144), dtype=torch.bfloat16),
+            release=lambda _rid: None,
+        ),
+        cache_pools=SimpleNamespace(reset_state_slot=failing_reset),
+    )
+    runner._decode_host_slots = [runner._alloc_decode_host_slot(), runner._alloc_decode_host_slot()]
+
+    def submit(_prog, slot_id, *, config=None):
+        runner._decode_host_slots[slot_id]["sampled_ids"][0, 0, 0] = 3
+        return SimpleNamespace(result=lambda: None)
+
+    runner.worker = SimpleNamespace(submit=submit, close=lambda: None)
+    st_a = runner.reserve_request("req_a", 0, 4)
+    st_b = runner.reserve_request("req_b", 0, 4)
+    assert st_a is not None and st_b is not None
+    st_b.committed = 4
+
+    batch_b = DecodeBatch(
+        request_ids=["req_b"],
+        token_ids=torch.tensor([[1]], dtype=torch.int64),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int64),
+        block_ids=[],
+        block_ids_by_group=[{"window": (0,), "c2a": (0,), "c1a": (0,)}],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+    )
+    prep = runner.prepare_decode(batch_b, buffer_slot=0)
+    pending = runner.dispatch_prepared_decode(batch_b, prep)
+    runner.release(["req_a"])
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+
+    res = runner.reclaim_prepared_decode(pending)
+    assert res.sampled_token_ids.tolist() == [3]
+    assert runner._quarantined_slots == [(0, st_a.state_slot)]
+    assert st_a.state_slot not in runner._free_slots[0]
+
+    # 2. Fused DSpark reclaim path
+    fused_buf = {
+        "slot_ids": torch.full((1, 2), -1, dtype=torch.int32),
+        "generations": torch.zeros((1, 2), dtype=torch.int32),
+        "can_speculate": torch.zeros((1, 2), dtype=torch.int32),
+        "window_ring_lens": torch.zeros((1, 2), dtype=torch.int32),
+        "window_table": torch.full((1, 2, 16), -1, dtype=torch.int32),
+        "c2a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+        "c1a_index_block_table": torch.full((1, 2, 4), -1, dtype=torch.int32),
+        "propose_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "moe_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "attention_num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "seed_payload": torch.zeros((1, 2, 16), dtype=torch.int64),
+        "accepted_counts": torch.zeros((1, 2), dtype=torch.int32),
+        "active_widths": torch.zeros((1, 2), dtype=torch.int32),
+        "accepted_ids": torch.zeros((1, 2, 6), dtype=torch.int32),
+    }
+    fused_buf["active_widths"][0, 0] = 6
+    fused_buf["accepted_counts"][0, 0] = 2
+    fused_buf["accepted_ids"][0, 0, :2] = torch.tensor([11, 12], dtype=torch.int32)
+    fused_runner = _make_stub_a3_runner(
+        phases=("prefill", "decode"),
+        extension=None,
+        has_draft_cache=False,
+        programs={"decode_dspark": SimpleNamespace(compiled="fused")},
+        _fused_dspark_bound_args=[(0,)],
+        _fused_dspark_host_slots=[fused_buf],
+        _state_meta_shards=[],
+        cache_pools=SimpleNamespace(reset_state_slot=failing_reset),
+        worker=SimpleNamespace(submit=lambda *_a, **_kw: SimpleNamespace(result=lambda: None)),
+    )
+    f_a = fused_runner.reserve_request("req_a", 0, 4)
+    f_b = fused_runner.reserve_request("req_b", 0, 4)
+    assert f_a is not None and f_b is not None
+    fused_runner.seed_handoff_request("req_b", [1, 2, 3, 4], first_token=10)
+    f_b.mark_seeded(10, (4, 3, 2))
+    fused_prep = fused_runner.prepare_decode(batch_b, buffer_slot=0)
+    fused_pending = fused_runner.dispatch_prepared_decode(batch_b, fused_prep)
+    fused_runner.release(["req_a"])
+    fused_res = fused_runner.reclaim_prepared_decode(fused_pending)
+    assert fused_res.accepted_token_ids == [[11, 12]]
+    assert fused_runner._quarantined_slots == [(0, f_a.state_slot)]
+    assert f_a.state_slot not in fused_runner._free_slots[0]
+
+
+def test_nonblocking_quarantine_flush_does_not_drain_newly_submitted_decode():
+    """drain_if_needed=False must not wait on a decode submitted right before acquiring _device_io_lock."""
+    from types import SimpleNamespace
+
+    resets: list[tuple[int, int]] = []
+    drained: list[str] = []
+
+    class RacingIOLock:
+        def __enter__(self):
+            # Simulate a disjoint decode C submitting between the pre-check and acquiring _device_io_lock.
+            runner._in_flight_decode[1] = SimpleNamespace(
+                batch=SimpleNamespace(request_ids=["req_c"]),
+                handle=SimpleNamespace(
+                    result=lambda: (_ for _ in ()).throw(AssertionError("must not drain new decode"))
+                ),
+                producer_handle=None,
+                embed_handle=None,
+            )
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    runner = _make_stub_a3_runner(
+        phases=("prefill", "decode"),
+        extension=None,
+        _device_io_lock=RacingIOLock(),
+        _quarantined_slots=[(0, 0)],
+        _free_slots=[[1]],
+        cache_pools=SimpleNamespace(reset_state_slot=lambda dp, slot, tp_size: resets.append((dp, slot))),
+    )
+    runner._drain_in_flight = lambda **_kw: drained.append("drained")
+
+    runner._flush_quarantined_slots(drain_if_needed=False)
+    assert drained == []
+    assert resets == []
+    assert runner._quarantined_slots == [(0, 0)]
+    assert runner._free_slots == [[1]]
+
+
+def test_pd_extension_restore_is_atomic_on_validation_and_seed_failure():
+    """A3Extension.restore() must preserve unseeded pending entries on validation or seed errors."""
+    import threading
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
+
+    ext = object.__new__(A3Extension)
+    ext._state_lock = threading.Lock()
+    ext.pending = {"req_1": (1, 2), "req_2": (3, 4), "req_3": (5, 6)}
+    seeded: list[tuple[str, tuple[int, ...], int]] = []
+    fail_once = {"req_2": True}
+
+    def seed_handoff_request(rid, tokens, *, first_token=None):
+        if fail_once.get(rid):
+            fail_once[rid] = False
+            raise RuntimeError("transient seed error")
+        seeded.append((rid, tokens, first_token))
+
+    ext.runner = SimpleNamespace(seed_handoff_request=seed_handoff_request)
+
+    # 1. Missing handoff token for req_2 must not pop req_1.
+    bad_batch = SimpleNamespace(
+        request_ids=["req_1", "req_2"],
+        prefill_first_tokens=(("req_1", 10),),
+    )
+    with pytest.raises(ValueError, match="committed initial handoff"):
+        ext.restore(bad_batch)
+    assert ext.pending == {"req_1": (1, 2), "req_2": (3, 4), "req_3": (5, 6)}
+    assert seeded == []
+
+    # 2. Mid-batch seed failure keeps failed and subsequent entries in pending for retry.
+    good_batch = SimpleNamespace(
+        request_ids=["req_1", "req_2", "req_3"],
+        prefill_first_tokens=(("req_1", 10), ("req_2", 20), ("req_3", 30)),
+    )
+    with pytest.raises(RuntimeError, match="transient seed error"):
+        ext.restore(good_batch)
+    assert seeded == [("req_1", (1, 2), 10)]
+    assert ext.pending == {"req_2": (3, 4), "req_3": (5, 6)}
+
+    # 3. Retry completes remaining entries without double-seeding req_1.
+    ext.restore(good_batch)
+    assert seeded == [("req_1", (1, 2), 10), ("req_2", (3, 4), 20), ("req_3", (5, 6), 30)]
+    assert ext.pending == {}
+
+
+def test_pd_reserve_state_rejects_stale_state_released_or_replaced_before_pending():
+    """reserve_state must not publish stale pending prompts or release a newer reservation."""
+    import threading
+
+    from pypto_serving.model.deepseek_v41_a3.pd_adapter import A3Extension
+
+    def _make_ext(runner):
+        ext = object.__new__(A3Extension)
+        ext.runner = runner
+        ext._state_lock = threading.Lock()
+        ext.ready_states = {}
+        ext.pending = {}
+        runner.extension = ext
+        return ext
+
+    # 1. Concurrent release before pending publication: must raise and leave pending empty.
+    runner1 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext1 = _make_ext(runner1)
+    ext1.reset_partial_pages = lambda *_a, **_kw: runner1.release(("req_a",))
+    with pytest.raises(RuntimeError, match="released before handoff registration"):
+        ext1.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert ext1.pending == {}
+    assert "req_a" not in runner1._requests
+    assert runner1._free_slots == [[0, 1]]
+
+    # 2. Concurrent release + re-reservation with newer state/generation: must not overwrite or roll back.
+    runner2 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext2 = _make_ext(runner2)
+    replacement: list[object] = []
+
+    def release_and_reregister(*_a, **_kw):
+        runner2.release(("req_a",))
+        new_state = runner2.reserve_request("req_a", 0, 5)
+        assert new_state is not None
+        replacement.append(new_state)
+        ext2.pending["req_a"] = (9, 8, 7, 6, 5)
+
+    ext2.reset_partial_pages = release_and_reregister
+    with pytest.raises(RuntimeError, match="released before handoff registration"):
+        ext2.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert runner2._requests["req_a"] is replacement[0]
+    assert runner2._requests["req_a"].generation == 2
+    assert ext2.pending == {"req_a": (9, 8, 7, 6, 5)}
+
+    # 3. Partial-page reset failure while still owning the reservation rolls back cleanly.
+    runner3 = _make_stub_a3_runner(phases=("decode",), fused_dspark=False)
+    ext3 = _make_ext(runner3)
+    ext3.reset_partial_pages = lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad partial page"))
+    with pytest.raises(ValueError, match="bad partial page"):
+        ext3.handle(
+            "reserve_state",
+            {"request": "req_a", "tokens": [1, 2, 3], "prompt_len": 3, "partition": 0, "tail_blocks": {}},
+        )
+    assert "req_a" not in runner3._requests
+    assert ext3.pending == {}
+    assert runner3._free_slots == [[0, 1]]
+
+
+def test_a3_device_sampling_capabilities_align_with_a5():
+    from pypto_serving.serving.sampling.capabilities import sampling_capabilities
+
+    for spec in (0, 5):
+        a3_caps = sampling_capabilities("PyptoDeepSeekV41A3Executor", spec)
+        a5_caps = sampling_capabilities("PyptoDeepSeekV41Executor", spec)
+        assert a3_caps.top_p_on_device is True
+        assert a3_caps.top_p_on_device == a5_caps.top_p_on_device
+        assert a3_caps.supports_stochastic_speculation == a5_caps.supports_stochastic_speculation
+        assert a3_caps.honor_min_tokens == a5_caps.honor_min_tokens
+        assert a3_caps.constraint_mode == "host"
+
+
+def test_a3_device_sampling_prefill_decode_staging_and_device_logits_routing():
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, PrefillBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41.topology import _encode_sampling_seed
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import RequestState
+
+    submitted: list[tuple[object, ...]] = []
+
+    class _FakeWorker:
+        def submit(self, _compiled, *args, config=None):
+            submitted.append(args)
+            return SimpleNamespace(result=lambda: None)
+
+    runner = _make_stub_a3_runner(
+        phases=("prefill", "decode"),
+        fused_dspark=False,
+        speculative=False,
+        has_draft_cache=False,
+        device_engram_forward=False,
+        device_embedding=True,
+        vocab_size=129280,
+        worker=_FakeWorker(),
+        programs={
+            "prefill": SimpleNamespace(compiled="prefill_prog"),
+            "decode": SimpleNamespace(compiled="decode_prog"),
+        },
+        _prefill_bound_args=[("prefill_host_logits",)],
+        _prefill_device_logits_bound_args=[("prefill_device_logits",)],
+        _decode_bound_args=[("decode_host_logits",)],
+        _decode_device_logits_bound_args=[("decode_device_logits",)],
+    )
+    runner._prefill_host_slots = [runner._alloc_prefill_host_slot()]
+    runner._decode_host_slots = [runner._alloc_decode_host_slot()]
+    runner._hash_engram_wave = lambda tokens, starts, reqs: torch.zeros((2, sum(len(t) for t in tokens), 24), dtype=torch.int64)
+    runner._lookup_engram_wave = lambda tokens, starts, reqs: torch.zeros((2, len(tokens), 6144), dtype=torch.bfloat16)
+    runner.engram = SimpleNamespace(
+        prepare_wave=lambda hashes, cap: {
+            "engram_inverse": torch.zeros(hashes.shape[1], dtype=torch.int32),
+            "engram_unique": torch.zeros((1, 256), dtype=torch.bfloat16),
+        },
+        commit_tokens=lambda *a, **kw: None,
+        release=lambda *a, **kw: None,
+    )
+    runner.weights = SimpleNamespace(lookup_rows=lambda ids: torch.zeros((ids.numel(), 5120), dtype=torch.bfloat16))
+
+    # 1. Terminal Prefill with stochastic sampling routes to device logits and stages all 5 sampling tensors.
+    prefill_batch = PrefillBatch(
+        request_ids=["req_s"],
+        token_ids=torch.tensor([10, 20, 30], dtype=torch.long),
+        input_embeddings=None,
+        seq_lens=[3],
+        chunk_lens=[3],
+        chunk_offsets=[0],
+        chunk_starts=[0],
+        prompt_lens=[3],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": [0], "c2a": [0], "c1a": [0]}],
+        cache_partitions=[0],
+        allow_device_greedy_sampling=True,
+        sampling_params={"req_s": SamplingParams(temperature=0.7, top_p=0.95, top_k=50, seed=42)},
+    )
+    prepared_p = runner.prepare_prefill(prefill_batch, buffer_slot=0)
+    runner._prefill_host_slots[0]["sampled_ids"][0, 0, 0] = 777
+    pending_p = runner.dispatch_prepared_prefill(prefill_batch, prepared_p)
+    assert submitted[-1] == ("prefill_device_logits",)
+    pbuf = runner._prefill_host_slots[0]
+    assert pytest.approx(float(pbuf["sampling_temperatures"][0, 0])) == 0.7
+    assert int(pbuf["sampling_top_ks"][0, 0]) == 50
+    assert pytest.approx(float(pbuf["sampling_top_ps"][0, 0])) == 0.95
+    assert int(pbuf["sampling_seeds"][0, 0]) == _encode_sampling_seed("req_s", 42)
+    assert int(pbuf["sampling_positions"][0, 0]) == 2
+    res_p = runner.reclaim_prepared_prefill(pending_p)
+    assert res_p.logits is None
+    assert res_p.sampled_token_ids is not None and res_p.sampled_token_ids.tolist() == [777]
+
+    # 2. Decode with stochastic sampling routes to device logits; host-constrained decode falls back to host logits.
+    runner._requests["req_s"] = RequestState(request_id="req_s", dp=0, state_slot=0, prompt_len=3, committed=3)
+    decode_batch = DecodeBatch(
+        request_ids=["req_s"],
+        token_ids=torch.tensor([[777]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        sampling_params=[SamplingParams(temperature=0.6, top_p=0.9, top_k=200000, seed=99)],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": [0], "c2a": [0], "c1a": [0]}],
+        cache_partitions=[0],
+    )
+    prepared_d = runner.prepare_decode(decode_batch, buffer_slot=0)
+    runner._decode_host_slots[0]["sampled_ids"][0, 0, 0] = 888
+    pending_d = runner.dispatch_prepared_decode(decode_batch, prepared_d)
+    assert submitted[-1] == ("decode_device_logits",)
+    dbuf = runner._decode_host_slots[0]
+    assert pytest.approx(float(dbuf["sampling_temperatures"][0, 0])) == 0.6
+    assert int(dbuf["sampling_top_ks"][0, 0]) == 129280
+    assert pytest.approx(float(dbuf["sampling_top_ps"][0, 0])) == 0.9
+    assert int(dbuf["sampling_seeds"][0, 0]) == _encode_sampling_seed("req_s", 99)
+    assert int(dbuf["sampling_positions"][0, 0]) == 3
+    res_d = runner.reclaim_prepared_decode(pending_d)
+    assert res_d.logits is None
+    assert res_d.sampled_token_ids is not None and res_d.sampled_token_ids.tolist() == [888]
+
+    # Host fallback (allow_device_greedy_sampling=False) binds host logits and resets sampling_temperatures to 0.
+    host_decode_batch = DecodeBatch(
+        request_ids=["req_s"],
+        token_ids=torch.tensor([[888]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([5], dtype=torch.int32),
+        allow_device_greedy_sampling=False,
+        sampling_params=[SamplingParams(temperature=0.6, top_p=0.9, top_k=32, seed=99)],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": [0], "c2a": [0], "c1a": [0]}],
+        cache_partitions=[0],
+    )
+    prepared_dh = runner.prepare_decode(host_decode_batch, buffer_slot=0)
+    pending_dh = runner.dispatch_prepared_decode(host_decode_batch, prepared_dh)
+    assert submitted[-1] == ("decode_host_logits",)
+    assert float(dbuf["sampling_temperatures"][0, 0]) == 0.0
+    res_dh = runner.reclaim_prepared_decode(pending_dh)
+    assert res_dh.sampled_token_ids is None
+    assert res_dh.logits is not None and res_dh.logits.shape == (1, 129280)
+
+
+def test_a3_fused_dspark_supports_stochastic_device_sampling_and_rejects_unsupported():
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41.topology import _encode_sampling_seed
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        PreparedFallbackSpeculativeSlot,
+        PreparedFusedDSparkSlot,
+        RequestState,
+    )
+
+    submitted = []
+
+    class _FakeWorker:
+        def submit(self, _compiled, *args, config=None):
+            submitted.append(args)
+            return SimpleNamespace(result=lambda: None)
+
+    runner = _make_stub_a3_runner(
+        phases=("decode",),
+        fused_dspark=True,
+        speculative=True,
+        vocab_size=129280,
+        worker=_FakeWorker(),
+        programs={"decode_dspark": SimpleNamespace(compiled="fused_prog")},
+        _fused_dspark_bound_args=[("fused_args",)],
+    )
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+    st = RequestState(
+        request_id="req_stoch", dp=0, state_slot=0, prompt_len=8, committed=8, optimistic_committed=8
+    )
+    st.mark_seeded(123, (1, 2, 3))
+    runner._requests["req_stoch"] = st
+
+    # 1. Stochastic temperature/top_p/top_k stays on fused device path and stages sampling tensors.
+    stoch_batch = DecodeBatch(
+        request_ids=["req_stoch"],
+        token_ids=torch.tensor([[123]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([9], dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        sampling_params=[SamplingParams(temperature=0.8, top_p=0.92, top_k=64, seed=7)],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": [0], "c2a": [0], "c1a": [0]}],
+        cache_partitions=[0],
+    )
+    prepared = runner.prepare_decode(stoch_batch, buffer_slot=0)
+    assert isinstance(prepared, PreparedFusedDSparkSlot)
+    runner.dispatch_prepared_decode(stoch_batch, prepared)
+    assert submitted == [("fused_args",)]
+    fbuf = runner._fused_dspark_host_slots[0]
+    assert pytest.approx(float(fbuf["sampling_temperatures"][0, 0])) == 0.8
+    assert int(fbuf["sampling_top_ks"][0, 0]) == 64
+    assert pytest.approx(float(fbuf["sampling_top_ps"][0, 0])) == 0.92
+    assert int(fbuf["sampling_seeds"][0, 0]) == _encode_sampling_seed("req_stoch", 7)
+
+    # 2. Unsupported repetition_penalty still routes to host fallback cleanly.
+    rep_param = SimpleNamespace(temperature=0.8, top_p=0.95, top_k=32, repetition_penalty=1.1)
+    rep_batch = DecodeBatch(
+        request_ids=["req_stoch"],
+        token_ids=torch.tensor([[123]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([9], dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        sampling_params=[rep_param],
+        block_ids=[[0]],
+        block_ids_by_group=[{"window": [0], "c2a": [0], "c1a": [0]}],
+        cache_partitions=[0],
+    )
+    prepared_rep = runner.prepare_decode(rep_batch, buffer_slot=0)
+    assert isinstance(prepared_rep, PreparedFallbackSpeculativeSlot)
+
+
+def test_w8a8_fused_dspark_l3_param_contract_includes_sampling(monkeypatch):
+    import ast
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir
+
+    monkeypatch.delenv("PYPTO_LIB_ROOT", raising=False)
+    src = (resolve_w8a8_dir() / "decode_fwd_dspark.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fused_fn = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "l3_decode_fwd_dspark"
+    )
+    fused_params = {arg.arg for arg in fused_fn.args.args}
+    runner = _make_stub_a3_runner(fused_dspark=True, fused_dspark_max_reqs=2)
+    host_keys = set(runner._alloc_fused_dspark_host_slot().keys())
+    for required in ("sampling_temperatures", "sampling_top_ks", "sampling_top_ps", "sampling_seeds"):
+        assert required in fused_params
+        assert required in host_keys
+
+
+def test_serving_worker_routes_a3_stochastic_sampling_to_device():
+    from types import SimpleNamespace
+
+    from pypto_serving.serving.sampling.capabilities import sampling_capabilities
+    from pypto_serving.serving.server.ipc import DecodeRequest, NewRequestData, PrefillRequest
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(supports_device_sampling=True, device_topk_sampling_k=0)
+    worker._sampling_capabilities = sampling_capabilities("PyptoDeepSeekV41A3Executor", 0)
+    worker._constraint_states = {}
+    worker._accepted_output_lengths = {"r1": 0}
+    worker._req_cache = {
+        "r1": NewRequestData(
+            request_id="r1",
+            prompt_token_ids=[1, 2],
+            temperature=0.7,
+            top_p=0.95,
+            top_k=50,
+            seed=42,
+        )
+    }
+    prefill_req = PrefillRequest(request_id="r1", chunk_tokens=[1, 2], num_computed_tokens=0, block_ids=[0])
+    decode_req = DecodeRequest(request_id="r1", last_token=5, seq_len=3, block_ids=[0])
+    assert worker._allow_device_sampled_ids([prefill_req], phase="prefill") is True
+    assert worker._allow_device_sampled_ids([decode_req], phase="decode") is True
+
+    # Grammar constraint must still fall back to host sampling on A3.
+    worker._constraint_states["r1"] = object()
+    assert worker._allow_device_sampled_ids([prefill_req], phase="prefill") is False
+    assert worker._allow_device_sampled_ids([decode_req], phase="decode") is False
+
+
+def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypatch):
+    from dataclasses import replace
+
+    from pypto_serving.model.deepseek_v41_a3 import precompile as precompile_mod
+    from pypto_serving.model.deepseek_v41_a3.lib_loader import (
+        _resolve_fused_moe,
+        compile_a3_programs,
+        fused_dspark_max_reqs,
+        select_fused_dspark_capacity,
+        supports_fused_dspark,
+    )
+
+    base_opts = _options(
+        pd_role="decode",
+        tp=2,
+        dp=8,
+        max_seq_len=1048576,
+        max_batch_size=64,
+        enable_prefix_caching=True,
+    )
+    opts_tp2 = replace(
+        base_opts,
+        engram_storage="device",
+        runtime=replace(base_opts.runtime, num_speculative_tokens=5),
+    )
+    res_tp2 = configure(opts_tp2)
+    assert res_tp2.supports_async_scheduling is True
+    assert res_tp2.runtime.num_speculative_tokens == 5
+    groups_tp2 = {g.name: g for g in res_tp2.runtime.kv_cache_groups}
+    # TP=2 / DP=8 scales per-DP history budget to min(slots=8, 4) = 4 full max_seq_len equivalents
+    # so 8 DP partitions hold the same 32M total cluster history tokens as TP=1 / DP=16 (16 * 2).
+    assert groups_tp2["c2a"].num_blocks == 4 * (1048576 // 256)
+    assert groups_tp2["c1a"].num_blocks == 4 * (1048576 // 128)
+
+    # TP=4 / DP=4 Decode must retain min(slots, 2) = 2 full max_seq_len equivalents per DP group
+    # rather than unintentionally doubling HBM history usage.
+    opts_tp4_decode = _options(
+        pd_role="decode",
+        tp=4,
+        dp=4,
+        max_seq_len=1048576,
+        max_batch_size=32,
+        enable_prefix_caching=True,
+    )
+    res_tp4_decode = configure(opts_tp4_decode)
+    groups_tp4 = {g.name: g for g in res_tp4_decode.runtime.kv_cache_groups}
+    assert groups_tp4["c2a"].num_blocks == 2 * (1048576 // 256)
+    assert groups_tp4["c1a"].num_blocks == 2 * (1048576 // 128)
+
+    # Shared fused-DSpark eligibility helper and capacity validation.
+    assert supports_fused_dspark(speculative=True, tp_size=2, engram_storage="device") is True
+    assert supports_fused_dspark(speculative=True, tp_size=4, engram_storage="device") is False
+    assert supports_fused_dspark(speculative=True, tp_size=2, engram_storage="host") is False
+    assert supports_fused_dspark(speculative=True, has_decode=False, tp_size=2, engram_storage="device") is False
+    assert select_fused_dspark_capacity(2, tp_size=2) == 16
+    assert select_fused_dspark_capacity(4, tp_size=2) == 32
+    assert select_fused_dspark_capacity(8, tp_size=2) == 80
+    assert select_fused_dspark_capacity(12, tp_size=2) == 80
+    assert select_fused_dspark_capacity(8, tp_size=1) == 32
+    with pytest.raises(ValueError, match="tp_size in \\(1, 2\\)"):
+        select_fused_dspark_capacity(8, tp_size=4)
+    with pytest.raises(ValueError, match="positive"):
+        select_fused_dspark_capacity(0, tp_size=2)
+    assert fused_dspark_max_reqs(16) == 2
+    assert fused_dspark_max_reqs(32, tp_size=1) == 5
+    assert fused_dspark_max_reqs(32, tp_size=2) == 4
+    assert fused_dspark_max_reqs(80) == 12
+    with pytest.raises(ValueError, match="decode_capacity"):
+        fused_dspark_max_reqs(64)
+
+    executor_tp2 = DeepSeekV41A3PyptoExecutor(
+        execution_role="decode",
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        num_speculative_tokens=5,
+        engram_storage="device",
+    )
+    assert executor_tp2.supports_async_decode_prepare is True
+    assert executor_tp2.supports_async_decode_reclaim is True
+    assert executor_tp2.supports_async_finished_release is True
+
+    # Explicit fused_moe=True without --phase decode must raise ValueError instead of silently falling back.
+    with pytest.raises(ValueError, match="decode-only"):
+        _resolve_fused_moe(("prefill", "decode"), fused_moe=True)
+    with pytest.raises(ValueError, match="decode-only"):
+        _resolve_fused_moe(("prefill",), fused_moe=True)
+    assert _resolve_fused_moe(("decode",), fused_moe=True) is True
+    assert _resolve_fused_moe(("prefill", "decode"), fused_moe=False) is False
+
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "invalid")
+    with pytest.raises(ValueError, match="PYPTO_V41_A3_FUSED_MOE"):
+        _resolve_fused_moe(("decode",))
+    monkeypatch.setenv("PYPTO_V41_A3_FUSED_MOE", "0")
+
+    # Verify precompile rejects --fused-moe under default --phase all, and wires TP=2 cap=80 under --phase decode.
+    with pytest.raises(ValueError, match="decode-only"):
+        precompile_mod.main(["--tp", "2", "--dp", "8", "--ep", "16", "--fused-moe"])
+
+    captured: dict[str, object] = {}
+
+    def fake_load_modules(**kwargs):
+        captured["load"] = kwargs
+        return {"fake": True}
+
+    def fake_compile_programs(modules, **kwargs):
+        captured["compile"] = kwargs
+        return {"decode_dspark": object()}
+
+    monkeypatch.setattr(precompile_mod, "load_w8a8_modules", fake_load_modules)
+    monkeypatch.setattr(precompile_mod, "build_a3_run_config", lambda **kw: kw)
+    monkeypatch.setattr(precompile_mod, "compile_a3_programs", fake_compile_programs)
+
+    precompile_mod.main([
+        "--tp", "2",
+        "--dp", "8",
+        "--ep", "16",
+        "--request-slots", "8",
+        "--phase", "decode",
+        "--dspark",
+        "--engram-storage", "device",
+        "--fused-moe",
+    ])
+    assert captured["load"]["include_fused_dspark"] is True
+    assert captured["load"]["decode_capacity"] == 80
+    assert captured["load"]["fused_moe"] is True
+    assert captured["compile"]["include_fused_dspark"] is True
+    assert captured["compile"]["tp_size"] == 2
+
+    # Direct check on compile_a3_programs artifact names for TP=1 vs TP=2.
+    from types import SimpleNamespace
+    from pypto_serving.model.deepseek_v41_a3 import lib_loader as loader_mod
+
+    compiled_names: list[str] = []
+
+    class _FakeCompiler:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def compile(self, name: str, fn: object) -> tuple[str, object]:
+            compiled_names.append(name)
+            return (name, fn)
+
+    monkeypatch.setattr(loader_mod, "KernelCompiler", _FakeCompiler)
+    fake_mods_tp1 = {
+        "config": SimpleNamespace(DECODE_CAPACITY=32, ENGRAM_STORAGE="device"),
+        "decode_fwd": SimpleNamespace(l3_decode_fwd="fn_decode_tp1"),
+        "input_pack": SimpleNamespace(l3_input_pack="fn_pack"),
+        "engram_device": SimpleNamespace(l3_device_lookup="fn_engram"),
+        "decode_fwd_dspark": SimpleNamespace(l3_decode_fwd_dspark="fn_dspark_tp1"),
+    }
+    compile_a3_programs(
+        fake_mods_tp1,
+        run_config="rc",
+        phases=("decode",),
+        tp_size=1,
+        include_fused_dspark=True,
+    )
+    assert "v41_a3_decode_fwd_cap32" in compiled_names
+    assert "v41_a3_decode_fwd_dspark_cap32" in compiled_names
+
+    compiled_names.clear()
+    fake_mods_tp2 = {
+        "config": SimpleNamespace(DECODE_CAPACITY=80, ENGRAM_STORAGE="device"),
+        "decode_fwd": SimpleNamespace(l3_decode_fwd="fn_decode_tp2"),
+        "decode_fwd_dspark": SimpleNamespace(l3_decode_fwd_dspark="fn_dspark_tp2"),
+    }
+    compile_a3_programs(
+        fake_mods_tp2,
+        run_config="rc",
+        phases=("decode",),
+        tp_size=2,
+        include_fused_dspark=True,
+    )
+    assert compiled_names == ["v41_a3_decode_fwd_tp2_cap80", "v41_a3_decode_fwd_dspark_tp2_cap80"]
+
+
+def test_a3_tp2_dp8_fused_dspark_peer_staging_and_c64_eight_reqs_per_dp():
+    import ctypes
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, SamplingParams
+    from pypto_serving.model.deepseek_v41.topology import _encode_sampling_seed
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import PreparedFusedDSparkSlot
+
+    copy_log: list[tuple[int, int, int]] = []
+    reset_log: list[tuple[int, int, int]] = []
+    submitted: list[tuple[object, ...]] = []
+
+    meta_backing = [torch.full((8, 16), -99, dtype=torch.int32) for _ in range(16)]
+    toks_backing = [torch.full((8, 8), -99, dtype=torch.int64) for _ in range(16)]
+
+    class _FakeWorker:
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            copy_log.append((worker_id, dst_offset, nbytes))
+            ctypes.memmove(dst_ptr + dst_offset, src_ptr, nbytes)
+
+        def submit(self, _compiled, *args, config=None):
+            submitted.append(args)
+            slot_buf = runner._fused_dspark_host_slots[0]
+            # Hardware writes accepted outputs on each DP group's TP0 owner (rank = dp * 2).
+            for rank in range(16):
+                if rank == 6:  # dp=3 owner (8 active requests)
+                    for i in range(8):
+                        slot_buf["active_widths"][rank, i] = 6
+                        slot_buf["accepted_counts"][rank, i] = 2
+                        slot_buf["accepted_ids"][rank, i, :2] = torch.tensor(
+                            [100 + i, 200 + i], dtype=torch.int32
+                        )
+                elif rank == 10:  # dp=5 owner (1 active request)
+                    slot_buf["active_widths"][rank, 0] = 6
+                    slot_buf["accepted_counts"][rank, 0] = 3
+                    slot_buf["accepted_ids"][rank, 0, :3] = torch.tensor(
+                        [301, 302, 303], dtype=torch.int32
+                    )
+            return SimpleNamespace(result=lambda: None)
+
+    runner = _make_stub_a3_runner(
+        phases=("decode",),
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        request_slots=8,
+        decode_capacity=80,
+        fused_dspark=True,
+        fused_dspark_max_reqs=12,
+        speculative=True,
+        vocab_size=129280,
+        window_table_pages=16,
+        c2a_table_pages=8,
+        c1a_table_pages=8,
+        _free_slots=[list(range(8)) for _ in range(8)],
+        _slot_generations=[[1] * 8 for _ in range(8)],
+        _state_meta_shards=[SimpleNamespace(data_ptr=t.data_ptr()) for t in meta_backing],
+        _state_tokens_shards=[SimpleNamespace(data_ptr=t.data_ptr()) for t in toks_backing],
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, *, tp_size: reset_log.append((dp, slot, tp_size)),
+            reset_draft_slot=lambda dp, slot, *, tp_size: reset_log.append((dp, slot, tp_size)),
+        ),
+        worker=_FakeWorker(),
+        programs={"decode_dspark": SimpleNamespace(compiled="fused_tp2_prog")},
+        _fused_dspark_bound_args=[("slot0",)],
+    )
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+
+    # 1. Verify out-of-band _seed_device_slot and _reset_slot_hardware copy to BOTH TP peers.
+    st_oob = runner.reserve_request("req_oob", 3, 12)
+    assert st_oob is not None and st_oob.state_slot == 0
+    runner._seed_device_slot(st_oob, 55, 12, (12, 11, 10))
+    assert torch.equal(meta_backing[6][0], meta_backing[7][0])
+    assert int(meta_backing[6][0, 0]) == 1
+    assert int(meta_backing[6][0, 2]) == 12
+    assert int(meta_backing[7][0, 6]) == 12
+    assert int(toks_backing[6][0, 0]) == 55 and int(toks_backing[7][0, 0]) == 55
+
+    runner.release(["req_oob"])
+    assert reset_log == [(3, 0, 2), (3, 0, 2)]
+    assert torch.equal(meta_backing[6][0], torch.zeros(16, dtype=torch.int32))
+    assert torch.equal(meta_backing[7][0], torch.zeros(16, dtype=torch.int32))
+
+    # 2. Reserve 8 concurrent requests in DP=3 (exceeds TP1's 4-req cap!) + 1 request in DP=5.
+    req_ids: list[str] = []
+    partitions: list[int] = []
+    for idx in range(8):
+        rid = f"dp3_r{idx}"
+        st = runner.reserve_request(rid, 3, 16)
+        assert st is not None
+        runner.seed_handoff_request(rid, list(range(10, 26)), first_token=40 + idx)
+        req_ids.append(rid)
+        partitions.append(3)
+    # Exercise in-graph partial-page reset fields (seed_payload[8..13]) replicated across both TP peers.
+    runner._requests["dp3_r0"].pending_partial_reset = (130, {"window": 7, "c2a": 5, "c1a": 9})
+
+    st5 = runner.reserve_request("dp5_r0", 5, 20)
+    assert st5 is not None
+    runner.seed_handoff_request("dp5_r0", list(range(30, 50)), first_token=90)
+    st5.mark_seeded(90, (49, 48, 47))
+    req_ids.append("dp5_r0")
+    partitions.append(5)
+
+    tables = {"window": [0, 1], "c2a": [2], "c1a": [3, 4]}
+    sampling = [
+        SamplingParams(temperature=0.7, top_p=0.9, top_k=64, seed=10 + i)
+        for i in range(len(req_ids))
+    ]
+    batch = DecodeBatch(
+        request_ids=req_ids,
+        token_ids=torch.tensor([[40 + i] for i in range(8)] + [[90]], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([17] * 8 + [21], dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        sampling_params=sampling,
+        block_ids=[[0]] * 9,
+        block_ids_by_group=[tables] * 9,
+        cache_partitions=partitions,
+    )
+
+    prepared = runner.prepare_decode(batch, buffer_slot=0)
+    assert isinstance(prepared, PreparedFusedDSparkSlot), (
+        "TP=2/DP=8 with 8 requests in one DP partition must stay on fused_dspark (cap=80, max_reqs=12)"
+    )
+    pending = runner.dispatch_prepared_decode(batch, prepared)
+    assert submitted == [("slot0",)]
+
+    buf = runner._fused_dspark_host_slots[0]
+    # DP=3 -> TP peers 6 and 7 must hold identical DP-group counts (40 draft, 48 verify) and metadata.
+    for key in (
+        "slot_ids",
+        "generations",
+        "can_speculate",
+        "window_ring_lens",
+        "window_table",
+        "c2a_index_block_table",
+        "c1a_index_block_table",
+        "seed_payload",
+        "sampling_temperatures",
+        "sampling_top_ks",
+        "sampling_top_ps",
+        "sampling_seeds",
+    ):
+        assert torch.equal(buf[key][6], buf[key][7]), f"TP peer mismatch on DP=3 for {key}"
+        assert torch.equal(buf[key][10], buf[key][11]), f"TP peer mismatch on DP=5 for {key}"
+
+    assert int(buf["propose_num_tokens"][6]) == int(buf["propose_num_tokens"][7]) == 8 * 5
+    assert int(buf["moe_num_tokens"][6]) == int(buf["moe_num_tokens"][7]) == 8 * 6
+    assert int(buf["attention_num_tokens"][6]) == int(buf["attention_num_tokens"][7]) == 8 * 6
+    assert int(buf["propose_num_tokens"][10]) == int(buf["propose_num_tokens"][11]) == 5
+    assert int(buf["moe_num_tokens"][10]) == int(buf["moe_num_tokens"][11]) == 6
+    assert int(buf["sampling_seeds"][7, 0]) == _encode_sampling_seed("dp3_r0", 10)
+    assert int(buf["seed_payload"][7, 0, 0]) == 1 and int(buf["seed_payload"][7, 0, 1]) == 40
+    assert buf["seed_payload"][6, 0, 8:14].tolist() == [7, 2, 5, 65, 9, 2]
+    assert buf["seed_payload"][7, 0, 8:14].tolist() == [7, 2, 5, 65, 9, 2]
+    # Idle DP=0 -> TP peers 0 and 1 must be zeroed.
+    assert int(buf["moe_num_tokens"][0]) == int(buf["moe_num_tokens"][1]) == 0
+    assert buf["slot_ids"][0].eq(-1).all() and buf["slot_ids"][1].eq(-1).all()
+
+    result = runner.reclaim_prepared_decode(pending)
+    assert result.accepted_token_ids == [[100 + i, 200 + i] for i in range(8)] + [[301, 302, 303]]
+    assert runner._requests["dp3_r0"].committed == 18
+    assert runner._requests["dp5_r0"].committed == 23
+
+
+def test_a3_tp2_dp8_w8a8_contract_and_extent_guard(monkeypatch):
+    """Verify load_w8a8_modules enforces DSPARK_MAX_REQS against real pypto-lib and rejects drift."""
+    import importlib
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3 import lib_loader as loader_mod
+
+    # 1. Verify load_w8a8_modules raises loudly if pypto-lib DSPARK_MAX_REQS ever drifts from serving.
+    fake_cfg = SimpleNamespace(
+        FUSED_MOE=True,
+        PACKED_ROUTED_WEIGHTS=True,
+        configure=lambda **kwargs: None,
+    )
+    fake_modules = {
+        "config": fake_cfg,
+        "engram": SimpleNamespace(),
+        "utils": SimpleNamespace(),
+        "engram_device": SimpleNamespace(),
+        "decode_fwd": SimpleNamespace(),
+        "decode_moe": SimpleNamespace(validate_fused_rows=lambda cap: None),
+        "input_pack": SimpleNamespace(),
+        "decode_metadata": SimpleNamespace(DSPARK_MAX_REQS=4),  # drifted from expected 12 for cap=80
+        "decode_fwd_dspark": SimpleNamespace(),
+    }
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_modules[name])
+    with pytest.raises(ValueError, match="DSPARK_MAX_REQS=4"):
+        loader_mod.load_w8a8_modules(
+            attention_format=AttentionFormat(),
+            tp_size=2,
+            dp_size=8,
+            ep_size=16,
+            request_slots=12,
+            decode_capacity=80,
+            capture_decode_taps=True,
+            phases=("decode",),
+            include_fused_dspark=True,
+            engram_storage="device",
+            fused_moe=True,
+        )
+
+    # 2. Verify real pypto-lib TP=2 / DP=8 / cap=80 / fused_moe=True loads cleanly in a fresh interpreter
+    # and agrees on DSPARK_MAX_REQS == 12 and l3_decode_fwd_dspark required parameters.
+    probe = (
+        "import inspect\n"
+        "from pypto_serving.model.deepseek_v41_a3.lib_loader import fused_dspark_max_reqs, load_w8a8_modules\n"
+        "from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat\n"
+        "mods = load_w8a8_modules(\n"
+        "    attention_format=AttentionFormat(),\n"
+        "    tp_size=2, dp_size=8, ep_size=16,\n"
+        "    request_slots=12, decode_capacity=80,\n"
+        "    capture_decode_taps=True, phases=('decode',),\n"
+        "    include_dspark_context=True, include_dspark_drafter=True,\n"
+        "    include_fused_dspark=True, engram_storage='device', fused_moe=True,\n"
+        ")\n"
+        "assert mods['config'].TP_SIZE == 2 and mods['config'].DP_SIZE == 8\n"
+        "assert mods['config'].DECODE_CAPACITY == 80\n"
+        "assert mods['config'].FUSED_MOE is True and mods['config'].PACKED_ROUTED_WEIGHTS is True\n"
+        "assert mods['decode_metadata'].DSPARK_MAX_REQS == fused_dspark_max_reqs(80) == 12\n"
+        "params = list(inspect.signature(mods['decode_fwd_dspark'].l3_decode_fwd_dspark._func).parameters)\n"
+        "assert {'slot_ids', 'generations', 'seed_payload', 'accepted_ids', 'accepted_counts'} <= set(params)\n"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_a3_tp2_dp8_c128_overflow_fallback_and_peer_reseed_recovery():
+    """Verify >12 requests in one DP falls back cleanly, invalidates seeds, and re-seeds both TP2 peers."""
+    from types import SimpleNamespace
+
+    from pypto_serving.config.types import DecodeBatch, DecodeResult
+    from pypto_serving.model.deepseek_v41_a3.npu_runner import (
+        PendingFallbackSpeculative,
+        PreparedFallbackSpeculativeSlot,
+        PreparedFusedDSparkSlot,
+    )
+
+    partial_resets: list[tuple[int, int, dict[str, int]]] = []
+    fallback_calls: list[list[str]] = []
+    fused_submits: list[int] = []
+
+    class _FakeWorker:
+        def submit(self, _compiled, *_args, config=None):
+            fused_submits.append(1)
+            slot_buf = runner._fused_dspark_host_slots[0]
+            # DP=2 owner is rank 4.
+            for i in range(12):
+                slot_buf["active_widths"][4, i] = 6
+                slot_buf["accepted_counts"][4, i] = 1
+                slot_buf["accepted_ids"][4, i, 0] = 500 + i
+            return SimpleNamespace(result=lambda: None)
+
+    runner = _make_stub_a3_runner(
+        phases=("decode",),
+        tp_size=2,
+        dp_size=8,
+        ep_size=16,
+        request_slots=16,
+        decode_capacity=80,
+        fused_dspark=True,
+        fused_dspark_max_reqs=12,
+        speculative=True,
+        vocab_size=129280,
+        window_table_pages=16,
+        c2a_table_pages=8,
+        c1a_table_pages=8,
+        _free_slots=[list(range(16)) for _ in range(8)],
+        _slot_generations=[[1] * 16 for _ in range(8)],
+        cache_pools=SimpleNamespace(
+            reset_state_slot=lambda dp, slot, *, tp_size: None,
+            reset_draft_slot=lambda dp, slot, *, tp_size: None,
+        ),
+        extension=SimpleNamespace(
+            restore=lambda _batch: None,
+            pending_handoff_request_ids=lambda: (),
+            release_request=lambda _rid: None,
+            reset_partial_pages=lambda dp, p_len, tail: partial_resets.append((dp, p_len, dict(tail))),
+        ),
+        worker=_FakeWorker(),
+        programs={"decode_dspark": SimpleNamespace(compiled="fused_tp2_prog")},
+        _fused_dspark_bound_args=[("slot0",)],
+    )
+    runner._fused_dspark_host_slots = [runner._alloc_fused_dspark_host_slot()]
+
+    def fake_speculative_decode(b: DecodeBatch) -> DecodeResult:
+        fallback_calls.append(list(b.request_ids))
+        for rid in b.request_ids:
+            st = runner._requests[rid]
+            runner.mark_committed(rid, st.committed + 1)
+            st.engram_tail = (*st.engram_tail, 77)[-3:]
+        n = len(b.request_ids)
+        return DecodeResult(
+            logits=None,
+            hidden_states=None,
+            sampled_token_ids=torch.full((n,), 77, dtype=torch.long),
+            accepted_token_ids=[[77] for _ in range(n)],
+        )
+
+    runner.run_speculative_decode = fake_speculative_decode  # type: ignore[method-assign]
+
+    # Reserve 13 requests in DP=2 (ranks 4 & 5); mark the first 12 already device-seeded and the 13th joining
+    # with a pending partial-page reset.
+    tables = {"window": [0, 1], "c2a": [2], "c1a": [3, 4]}
+    rids_13 = [f"dp2_r{i}" for i in range(13)]
+    for i, rid in enumerate(rids_13):
+        st = runner.reserve_request(rid, 2, 16)
+        assert st is not None
+        runner.seed_handoff_request(rid, list(range(10, 26)), first_token=300 + i)
+        if i < 12:
+            st.mark_seeded(300 + i, (25, 24, 23))
+        else:
+            st.pending_partial_reset = (132, {"window": 3, "c2a": 1, "c1a": 2})
+
+    # Step 1 (overflow: 13 > 12 in DP=2): falls back, flushes partial reset, and invalidates all 13 device seeds.
+    overflow_batch = DecodeBatch(
+        request_ids=rids_13,
+        token_ids=torch.tensor([[300 + i] for i in range(13)], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([17] * 13, dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        block_ids=[[0]] * 13,
+        block_ids_by_group=[tables] * 13,
+        cache_partitions=[2] * 13,
+    )
+    prep_fb = runner.prepare_decode(overflow_batch, buffer_slot=0)
+    assert isinstance(prep_fb, PreparedFallbackSpeculativeSlot)
+    assert prep_fb.requires_host_token is True
+
+    pend_fb = runner.dispatch_prepared_decode(overflow_batch, prep_fb)
+    assert isinstance(pend_fb, PendingFallbackSpeculative)
+    assert partial_resets == [(2, 132, {"window": 3, "c2a": 1, "c1a": 2})]
+    assert fallback_calls == [rids_13]
+    assert all(not runner._requests[rid].device_seeded for rid in rids_13)
+    assert all(runner._requests[rid].pending_device_seed is None for rid in rids_13)
+    res_fb = runner.reclaim_prepared_decode(pend_fb)
+    assert res_fb.accepted_token_ids == [[77] for _ in range(13)]
+
+    # Step 2 (recovery: 1 request finishes -> 12 requests in DP=2): returns to fused DSpark with
+    # requires_host_token=True and re-seeds BOTH TP2 peers (ranks 4 and 5) identically via seed_payload.
+    runner.release(["dp2_r12"])
+    rids_12 = rids_13[:12]
+    recover_batch = DecodeBatch(
+        request_ids=rids_12,
+        token_ids=torch.tensor([[400 + i] for i in range(12)], dtype=torch.long),
+        hidden_states=None,
+        seq_lens=torch.tensor([18] * 12, dtype=torch.int32),
+        allow_device_greedy_sampling=True,
+        block_ids=[[0]] * 12,
+        block_ids_by_group=[tables] * 12,
+        cache_partitions=[2] * 12,
+    )
+    prep_rec = runner.prepare_decode(recover_batch, buffer_slot=0)
+    assert isinstance(prep_rec, PreparedFusedDSparkSlot)
+    assert prep_rec.requires_host_token is True
+    assert len(prep_rec.assumed_seeded_rids) == 0
+
+    pend_rec = runner.dispatch_prepared_decode(recover_batch, prep_rec)
+    assert len(fused_submits) == 1
+    seed_buf = runner._fused_dspark_host_slots[0]["seed_payload"]
+    assert torch.equal(seed_buf[4], seed_buf[5])
+    for i in range(12):
+        assert int(seed_buf[4, i, 0]) == int(seed_buf[5, i, 0]) == 1
+        assert int(seed_buf[4, i, 1]) == int(seed_buf[5, i, 1]) == 400 + i
+        assert runner._requests[rids_12[i]].device_seeded is True
+
+    res_rec = runner.reclaim_prepared_decode(pend_rec)
+    assert res_rec.accepted_token_ids == [[500 + i] for i in range(12)]
+
+    # Step 3 (steady state): all 12 requests are now device_seeded -> requires_host_token=False.
+    prep_steady = runner.prepare_decode(recover_batch, buffer_slot=0)
+    assert isinstance(prep_steady, PreparedFusedDSparkSlot)
+    assert prep_steady.requires_host_token is False
 

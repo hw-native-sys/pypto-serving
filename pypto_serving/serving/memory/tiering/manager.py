@@ -164,7 +164,8 @@ class CacheTier:
             if self.pages.get(page.key) is not page or not page.ready or page.readers <= 0:
                 raise ValueError("LOAD requires a current DDR reader")
             requests.append((page.handle, destination))
-        return self.backend.load(requests, request=request)
+        submit = getattr(self.backend, "load_queued", self.backend.load)
+        return submit(requests, request=request)
 
     @staticmethod
     def completed(future, expected):

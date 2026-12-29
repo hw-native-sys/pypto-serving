@@ -594,12 +594,16 @@ def test_grouped_cache_empty_prefill_attempt_does_not_starve_decode():
 
     first_decode = scheduler.schedule()
     scheduler.update_from_output(first_decode, {"decode": [10]})
-    blocked_prefill = scheduler.schedule()
+    # When the prefill turn cannot allocate any waiting request, it falls back
+    # to scheduling runnable decode in the same step instead of emitting an idle bubble.
+    fallback_decode = scheduler.schedule()
+    scheduler.update_from_output(fallback_decode, {"decode": [11]})
     second_decode = scheduler.schedule()
 
     assert _scheduled_phase(first_decode) == "decode"
-    assert blocked_prefill.is_empty
+    assert _scheduled_phase(fallback_decode) == "decode"
     assert _scheduled_phase(second_decode) == "decode"
+    assert [r.request_id for r in scheduler.waiting] == ["prefill"]
 
 
 def test_scheduler_does_not_readmit_an_async_preemption_in_the_same_step():
@@ -1267,6 +1271,30 @@ def test_async_defers_prefix_cache_publish_until_confirmed():
     # After the worker confirms, blocks are published.
     scheduler.update_from_output(out, {request.request_id: [42]})
     assert request.num_blocks_cached >= 1
+
+
+@pytest.mark.parametrize("victim_first", [True, False])
+def test_decode_preemption_refunds_only_a_scheduled_slot(victim_first):
+    scheduler = _grouped_scheduler(
+        block_size=2, num_blocks=4, max_blocks_per_seq=4, max_decode_requests_per_partition=2,
+    )
+    cache = scheduler.kv_cache_manager
+    # Only "old" needs a new page. Rotation can put the youngest victim before it.
+    for arrival, rid in enumerate(("old", "next", "last", "young")):
+        prompt = [1, 2] if rid == "old" else [1]
+        req = Request(rid, prompt, max_new_tokens=4, arrival_time=arrival,
+                      status=RequestStatus.RUNNING, num_computed_tokens=len(prompt), output_token_ids=[3])
+        req.cache_partition = 0
+        req.allocated_group_block_ids = cache.ensure_group_blocks(rid, len(prompt), partition=0)
+        scheduler.requests[rid] = req
+        scheduler.running.append(req)
+    if victim_first:
+        scheduler.running.insert(0, scheduler.running.pop())
+
+    output = scheduler.schedule()
+    assert [r.request_id for r in output.preempted_requests] == ["young"]
+    assert [s.request.request_id for s in output.scheduled_requests] == ["old", "next"]
+    assert output.num_decode_tokens == 2
 
 
 def test_grouped_cache_preemption_removes_victim_from_running_queue():

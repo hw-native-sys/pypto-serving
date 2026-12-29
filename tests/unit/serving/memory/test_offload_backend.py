@@ -39,24 +39,31 @@ class Owner:
                 completed_ns=4, native_commands=len(payload[1]))
 
 
-@pytest.mark.parametrize('tp,failed', [(1, False), (4, False), (4, True)])
-def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
+@pytest.mark.parametrize('tp,failed,replicated', [(1, False, False), (2, False, False), (2, True, False),
+                                                (2, False, True), (4, False, False),
+                                                (4, True, False), (4, False, True)])
+def test_tp_index_scale_completion_and_unknown_retirement(tp, failed, replicated):
     owners = [Owner(failed and i == 0) for i in range(2 * tp)]
-    backend = SimplerBackend(owners, dict(tp=tp, groups={'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}),
-                             tp*4*PAGESIZE)
+    groups = {'idx': (('k', 2, 7, 128, 0), ('scale', 2, 7, 4, 0))}
+    backend = SimplerBackend(owners, dict(tp=tp, groups=groups, replicated=replicated), tp*4*PAGESIZE)
+    copies = 1 if replicated else tp
     try:
+        if not replicated:
+            with pytest.raises(ValueError, match="replicated TP"):
+                backend.load_backlog(0, 0)
         assert backend.batch_bytes == {"store": 256 << 20, "load": 256 << 20}
-        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == tp
+        assert backend.reserve(1, ('idx', 0, 0)) and len(set(backend.records[1].extents)) == copies
         future = backend.store(1, ('idx', 0, 0))
         if failed:
             with pytest.raises(RuntimeError, match='unknown'):
                 future.result(2)
         else:
-            assert future.result(2)['bytes'] == tp*264
+            assert future.result(2)['bytes'] == copies*264
             loaded, = backend.load(((1, ('idx', 1, 2)),), request='r')
             assert loaded.result(2)['native_completed']
             assert list(backend.pop_completed('load')) == [(1, 1)]
-            for owner, extent in zip(owners[tp:], backend.records[1].extents):
+            extents = backend.records[1].extents * (tp // copies)
+            for owner, extent in zip(owners[tp:], extents, strict=True):
                 load, = [payload for op, payload in owner.calls if op == 'copy_batch']
                 direction, ((handle, offset, size, spans),) = load
                 assert (direction, handle, (offset, size)) == ('load', 1, extent)
@@ -73,6 +80,70 @@ def test_tp_index_scale_completion_and_unknown_retirement(tp, failed):
         assert backend.records and not any(op == 'stop' for o in owners for op, _ in o.calls)
     else:
         assert all(o.calls[-1][0] == 'stop' for o in owners)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_queued_load_waits_for_all_readers_and_preserves_unknown(fail):
+    owners = [Owner(), Owner()]
+    backend = SimplerBackend(owners, dict(tp=2, replicated=True, groups={"kv": (("k", 1, 4, 32, 0),)}),
+                             4 * PAGESIZE)
+    gate, ready = threading.Event(), threading.Event()
+    try:
+        backend.set_notify(ready.set)
+        assert backend.reserve(1, ("kv", 0, 0))
+        backend.store(1, ("kv", 0, 0)).result(2)
+        assert ready.wait(3)
+        ready.clear()
+        original = owners[1].call
+
+        def delayed(*args):
+            assert gate.wait(3)
+            return original(*args)
+
+        owners[1].call, owners[1].failed = delayed, fail
+        job, = backend.load_queued([(1, ("kv", 0, 1))], request="r")
+        assert not list(backend.pop_completed("load")) and backend.records[1].active == 1
+        with pytest.raises(RuntimeError, match="no completion proof"):
+            job.result()
+        gate.set()
+        assert ready.wait(3) and list(backend.pop_completed("load")) == [(1, 0)]
+        if fail:
+            with pytest.raises(RuntimeError, match="unknown"):
+                job.result()
+            assert backend.records[1].uncertain
+        else:
+            assert job.result() == dict(bytes=64, native_completed=True, stopped=True)
+            backend.release(1).result(2)
+    finally:
+        gate.set()
+        if fail:
+            with pytest.raises(RuntimeError, match="uncertain"):
+                backend.close()
+        else:
+            backend.close()
+
+
+def test_replicated_tp4_stripes_whole_store_pages_across_batches():
+    owners = [Owner() for _ in range(4)]
+    geometry = dict(tp=4, replicated=True, groups={"kv": (("k", 2, 8, 64, 0),)})
+    backend = SimplerBackend(owners, geometry, 8 * PAGESIZE)
+    pages = [(i, ("kv", 0, i)) for i in range(7)]
+    try:
+        for handle, page in pages:
+            assert backend.reserve(handle, page)
+        # Submit complete batches so the progress thread cannot split the test input.
+        for batch in (pages[:5], pages[5:]):
+            for future in backend._submit("store", batch):
+                assert future.result(2)["bytes"] == 128
+    finally:
+        backend.close()
+    for rank, owner in enumerate(owners):
+        writes = [row for op, payload in owner.calls if op == "copy_batch" for row in payload[1]]
+        assert [(h, offset, fields[0][1]) for h, offset, _, fields in writes] == [
+            (i, i * PAGESIZE, i * 64) for i in range(rank, 7, 4)
+        ]
+    assert sorted(backend.pop_completed("store")) == list(range(7))
+    assert backend.pending_bytes[0, "store"] == 0
 
 
 @pytest.mark.parametrize("ranks", [4, 8])
@@ -202,7 +273,11 @@ def test_v41_executor_offload_assembly(monkeypatch, enabled):
     monkeypatch.setattr(npu_executor, "V41ExecutionPlan", lambda *_: object())
     monkeypatch.setattr(npu_executor, "V41ModelRunner", create_runner)
     cache_groups = (SimpleNamespace(num_partitions=4, max_requests_per_partition=1),)
-    bindings = SimpleNamespace(cache_groups=cache_groups, segment_topology=SimpleNamespace(dp=4))
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    bindings = SimpleNamespace(cache_groups=cache_groups, segment_topology=SegmentTopology.for_decode(dp=4))
     record = SimpleNamespace(runtime=SimpleNamespace(kv_cache_groups=cache_groups, max_batch_size=4),
                              runtime_model=SimpleNamespace(extra={"model_dir": "model"}))
     executor = npu_executor.DeepSeekV41PyptoExecutor(
@@ -348,12 +423,29 @@ def test_drain_failure_stops_progress_thread_and_retains_pool():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("initialized", [0, 100002])
+def test_copy_process_finalizes_only_its_own_acl(monkeypatch, initialized):
+    from pypto_serving.serving.utils import native_buffers
+
+    acl = Mock()
+    acl.aclInit.return_value = initialized
+    for fn in (acl.aclrtSetDevice, acl.aclrtCreateContext, acl.aclrtSetCurrentContext,
+               acl.aclrtDestroyContext, acl.aclFinalize):
+        fn.return_value = 0
+    monkeypatch.setattr(native_buffers.ctypes, "CDLL", lambda _: acl)
+    context = native_buffers.DeviceContext(0)
+    context.close()
+    context.finalize()
+    context.finalize()
+    assert acl.aclFinalize.call_count == int(initialized == 0)
+
+
 def test_copy_owner_finishing_initialization_after_timeout_stops(monkeypatch):
     from pypto_serving.serving.memory.tiering import simpler
     release, closed = threading.Event(), []
     retired = SimpleNamespace(value=False)
     monkeypatch.setattr(simpler, 'DeviceContext', lambda _: SimpleNamespace(
-        bind=lambda: None, close=lambda: closed.append('context')))
+        bind=lambda: None, close=lambda: closed.append('context'), finalize=lambda: closed.append('finalize')))
     monkeypatch.setattr(simpler, 'NativeCopy', lambda _: SimpleNamespace(
         initialize_pool=lambda _: release.wait(2), close=lambda: closed.append(True)))
     monkeypatch.setenv('PYPTO_WORKER_INIT_TIMEOUT', '0')
@@ -363,7 +455,7 @@ def test_copy_owner_finishing_initialization_after_timeout_stops(monkeypatch):
     process_main.start()
     try:
         process_main.join(2)
-        assert not process_main.is_alive() and retired.value and closed == [True, 'context']
+        assert not process_main.is_alive() and retired.value and closed == [True, 'context', 'finalize']
     finally:
         release.set()
 

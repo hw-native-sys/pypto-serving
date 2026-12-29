@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import logging
 import os
 from pathlib import Path
 import sys
@@ -26,6 +27,73 @@ DEFAULT_A3_RING_HEAP = (2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2)
 DEFAULT_A3_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 2 * 1024**3)
 DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
+
+
+def supports_fused_dspark(
+    *,
+    speculative: bool,
+    has_decode: bool = True,
+    tp_size: int,
+    engram_storage: str,
+) -> bool:
+    """Return whether A3 Decode can use the single-graph fused DSpark K=5 entry."""
+    return bool(speculative and has_decode and tp_size in (1, 2) and engram_storage == "device")
+
+
+def _resolve_fused_moe(
+    phases: tuple[str, ...],
+    *,
+    fused_moe: bool | None = None,
+    warn: bool = True,
+) -> bool:
+    """Resolve and validate the A3 Decode FusedDeepMoE toggle from explicit arg or env."""
+    if fused_moe is not None:
+        requested = bool(fused_moe)
+        if requested and phases != ("decode",):
+            raise ValueError(
+                f"fused_moe=True requires decode-only phases=('decode',), got phases={phases}"
+            )
+        return requested
+    raw = os.environ.get("PYPTO_V41_A3_FUSED_MOE", "0")
+    if raw not in ("0", "1"):
+        raise ValueError("PYPTO_V41_A3_FUSED_MOE must be 0 or 1")
+    requested = raw == "1"
+    if requested and phases != ("decode",):
+        if warn:
+            logging.getLogger(__name__).warning(
+                "Ignoring PYPTO_V41_A3_FUSED_MOE=1 for phases=%s. Use --phase decode for precompilation.",
+                phases,
+            )
+        return False
+    return requested
+
+
+def select_fused_dspark_capacity(
+    request_slots: int,
+    *,
+    tp_size: int = 1,
+) -> int:
+    """Select fused DSpark decode capacity (16, 32, or 80) respecting single-rank 64-row MoE limits."""
+    if tp_size not in (1, 2):
+        raise ValueError(f"Fused DSpark decode requires tp_size in (1, 2), got {tp_size}")
+    if request_slots <= 0:
+        raise ValueError(f"request_slots must be positive, got {request_slots}")
+    if request_slots <= 2:
+        return 16
+    if request_slots <= 4 or tp_size == 1:
+        return 32
+    return 80
+
+
+def fused_dspark_max_reqs(decode_capacity: int, *, tp_size: int = 1) -> int:
+    """Return per-DP request capacity matching decode_metadata.DSPARK_MAX_REQS."""
+    if decode_capacity == 16:
+        return 2
+    if decode_capacity == 32:
+        return 5 if tp_size == 1 else 4
+    if decode_capacity == 80:
+        return 12
+    raise ValueError(f"Unsupported fused DSpark decode_capacity={decode_capacity}; expected 16, 32, or 80")
 
 
 def resolve_w8a8_dir(explicit_lib_root: str | Path | None = None) -> Path:
@@ -58,6 +126,7 @@ def load_w8a8_modules(
     include_dspark_drafter: bool = False,
     include_fused_dspark: bool = False,
     engram_storage: str = "host",
+    fused_moe: bool | None = None,
     lib_root: str | Path | None = None,
 ) -> dict[str, ModuleType]:
     """Configure w8a8/config.py before importing the flat kernel modules."""
@@ -67,6 +136,8 @@ def load_w8a8_modules(
         if entry not in sys.path:
             sys.path.insert(0, entry)
 
+    # Precompilation and the service must bind the same graph and routed weight layout.
+    resolved_fused_moe = _resolve_fused_moe(phases, fused_moe=fused_moe, warn=True)
     cfg = importlib.import_module("config")
     cfg.configure(
         input_dtype=attention_format.input_dtype,
@@ -78,6 +149,7 @@ def load_w8a8_modules(
         decode_capacity=decode_capacity,
         capture_decode_taps=capture_decode_taps,
         engram_storage=engram_storage,
+        fused_moe=resolved_fused_moe,
     )
     loaded: dict[str, ModuleType] = {
         "config": cfg,
@@ -90,6 +162,11 @@ def load_w8a8_modules(
         loaded["prefill_fwd"] = importlib.import_module("prefill_fwd")
     if "decode" in phases:
         loaded["decode_fwd"] = importlib.import_module("decode_fwd")
+        if cfg.FUSED_MOE:
+            importlib.import_module("decode_moe").validate_fused_rows(decode_capacity)
+        logging.getLogger(__name__).info(
+            "[a3-decode] fused_moe=%s packed_routed_weights=%s", cfg.FUSED_MOE, cfg.PACKED_ROUTED_WEIGHTS
+        )
         loaded["input_pack"] = importlib.import_module("input_pack")
     if include_dspark_context or include_dspark_drafter:
         loaded["dspark_context"] = importlib.import_module("dspark_context")
@@ -97,7 +174,17 @@ def load_w8a8_modules(
         loaded["dspark_drafter"] = importlib.import_module("dspark_drafter")
         loaded["dspark_markov"] = importlib.import_module("dspark_markov")
     if include_fused_dspark:
-        loaded["decode_fwd_dspark"] = importlib.import_module("decode_fwd_dspark")
+        decode_meta = importlib.import_module("decode_metadata")
+        decode_dspark = importlib.import_module("decode_fwd_dspark")
+        expected_reqs = fused_dspark_max_reqs(decode_capacity, tp_size=tp_size)
+        kernel_reqs = getattr(decode_meta, "DSPARK_MAX_REQS", None)
+        if kernel_reqs != expected_reqs:
+            raise ValueError(
+                f"Fused DSpark request extent mismatch for decode_capacity={decode_capacity}: "
+                f"serving expects {expected_reqs}, pypto-lib exposes DSPARK_MAX_REQS={kernel_reqs}"
+            )
+        loaded["decode_metadata"] = decode_meta
+        loaded["decode_fwd_dspark"] = decode_dspark
     return loaded
 
 
@@ -158,7 +245,11 @@ def compile_a3_programs(
         )
         compiled["prefill"] = compiler.compile(prefill_name, modules["prefill_fwd"].l3_prefill_fwd)
     if "decode" in phases:
-        compiled["decode"] = compiler.compile("v41_a3_decode_fwd", modules["decode_fwd"].l3_decode_fwd)
+        cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
+        compiled["decode"] = compiler.compile(
+            f"v41_a3_decode_fwd{tp_tag}_cap{cap}", modules["decode_fwd"].l3_decode_fwd
+        )
         if "input_pack" in modules:
             compiled["input_pack"] = compiler.compile("v41_a3_input_pack", modules["input_pack"].l3_input_pack)
     if "engram_device" in modules:
@@ -167,8 +258,9 @@ def compile_a3_programs(
         )
     if include_fused_dspark and "decode_fwd_dspark" in modules:
         cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
         compiled["decode_dspark"] = compiler.compile(
-            f"v41_a3_decode_fwd_dspark_cap{cap}", modules["decode_fwd_dspark"].l3_decode_fwd_dspark
+            f"v41_a3_decode_fwd_dspark{tp_tag}_cap{cap}", modules["decode_fwd_dspark"].l3_decode_fwd_dspark
         )
     if include_dspark_context or include_dspark_drafter:
         from .dspark import build_l3_context_tp

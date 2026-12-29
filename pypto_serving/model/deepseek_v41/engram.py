@@ -15,10 +15,13 @@ pypto-lib is only used for the device Engram kernels and their ABI.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import io
 import math
+import mmap
+import os
 
 import numpy as np
 import torch
@@ -150,21 +153,51 @@ class EngramLayout:
         return self.hash_columns * self.head_dim
 
 
-class _EngramShardStream(io.RawIOBase):
-    """Expose each layer's rank-local checkpoint rows followed by zero padding."""
+class _PackedEngramShardStream(io.RawIOBase):
+    """Stream each layer's rank-local rows packed as [payload | scale], zero-padded."""
 
-    def __init__(self, spans, *, rank, shard_rows, row_bytes):
+    _MT_MIN_ROWS = 256
+    _PACK_WORKERS = 8
+    _ADVISE_STEP_BYTES = 512 << 20
+
+    def __init__(self, payload_spans, scale_spans, *, rank, shard_rows, payload_bytes, scale_bytes):
         super().__init__()
         self._files = ExitStack()
         self._position = 0
-        self._layer_bytes = shard_rows * row_bytes
+        self._payload_bytes = payload_bytes
+        self._scale_bytes = scale_bytes
+        self._row_bytes = payload_bytes + scale_bytes
+        self._layer_bytes = shard_rows * self._row_bytes
+        self._active_layer: int | None = None
+        self._active_mms: tuple[mmap.mmap, ...] = ()
+        self._active_p_arr: np.ndarray | None = None
+        self._active_s_arr: np.ndarray | None = None
+        self._active_p_u64: np.ndarray | None = None
+        self._active_s_u64: np.ndarray | None = None
+        self._active_p_mm: mmap.mmap | None = None
+        self._active_s_mm: mmap.mmap | None = None
+        self._active_advised_row = 0
+        self._pool: ThreadPoolExecutor | None = None
         first_row = rank * shard_rows
         try:
             self._layers = []
-            for path, offset, shape, _ in spans:
-                rows = max(0, min(shard_rows, shape[0] - first_row))
-                file = self._files.enter_context(open(path, "rb", buffering=0)) if rows else None
-                self._layers.append((file, offset + first_row * row_bytes, rows * row_bytes))
+            for p_span, s_span in zip(payload_spans, scale_spans, strict=True):
+                p_path, p_offset, p_shape, _ = p_span
+                s_path, s_offset, _, _ = s_span
+                rows = max(0, min(shard_rows, p_shape[0] - first_row))
+                if rows:
+                    p_file = self._files.enter_context(open(p_path, "rb", buffering=0))
+                    s_file = (
+                        p_file if s_path == p_path
+                        else self._files.enter_context(open(s_path, "rb", buffering=0))
+                    )
+                else:
+                    p_file = s_file = None
+                self._layers.append((
+                    p_file, p_offset + first_row * payload_bytes,
+                    s_file, s_offset + first_row * scale_bytes,
+                    rows,
+                ))
         except BaseException:
             self.close()
             raise
@@ -197,55 +230,271 @@ class _EngramShardStream(io.RawIOBase):
         self._position = offset
         return offset
 
+    def _shutdown_pool(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            self._pool = None
+            pool.shutdown(wait=True)
+
+    def _release_active_layer(self):
+        self._active_p_u64 = None
+        self._active_s_u64 = None
+        self._active_p_arr = None
+        self._active_s_arr = None
+        self._active_p_mm = None
+        self._active_s_mm = None
+        mms = self._active_mms
+        self._active_mms = ()
+        self._active_layer = None
+        self._active_advised_row = 0
+        for mm in mms:
+            mm.close()
+
+    def _activate_layer(self, layer: int):
+        if self._active_layer == layer:
+            return
+        self._release_active_layer()
+        p_file, p_base, s_file, s_base, live_rows = self._layers[layer]
+        if not live_rows:
+            self._active_layer = layer
+            return
+        p_size = os.fstat(p_file.fileno()).st_size
+        s_size = os.fstat(s_file.fileno()).st_size
+        p_end = p_base + live_rows * self._payload_bytes
+        s_end = s_base + live_rows * self._scale_bytes
+        if p_end > p_size or s_end > s_size:
+            raise EOFError("truncated Engram checkpoint shard")
+        p_mm = mmap.mmap(p_file.fileno(), 0, access=mmap.ACCESS_READ)
+        mms: tuple[mmap.mmap, ...] = (p_mm,)
+        p_arr = s_arr = p_u64 = s_u64 = None
+        try:
+            if s_file is p_file:
+                s_mm = p_mm
+            else:
+                s_mm = mmap.mmap(s_file.fileno(), 0, access=mmap.ACCESS_READ)
+                mms = (p_mm, s_mm)
+            p_arr = np.frombuffer(
+                p_mm, dtype=np.uint8, offset=p_base, count=live_rows * self._payload_bytes,
+            ).reshape(live_rows, self._payload_bytes)
+            s_arr = np.frombuffer(
+                s_mm, dtype=np.uint8, offset=s_base, count=live_rows * self._scale_bytes,
+            ).reshape(live_rows, self._scale_bytes)
+            if (
+                self._payload_bytes % 8 == 0
+                and self._scale_bytes % 8 == 0
+                and p_base % 8 == 0
+                and s_base % 8 == 0
+            ):
+                p_u64 = p_arr.view(np.uint64)
+                s_u64 = s_arr.view(np.uint64)
+        except BaseException:
+            p_arr = s_arr = p_u64 = s_u64 = None
+            for mm in mms:
+                mm.close()
+            raise
+        self._active_mms = mms
+        self._active_p_mm = p_mm
+        self._active_s_mm = s_mm
+        self._active_p_arr = p_arr
+        self._active_s_arr = s_arr
+        self._active_p_u64 = p_u64
+        self._active_s_u64 = s_u64
+        p_arr = s_arr = p_u64 = s_u64 = None
+        self._active_layer = layer
+        self._active_advised_row = 0
+
+    def _advise_consumed(self, layer: int, consumed_row: int, *, force: bool = False):
+        if consumed_row <= self._active_advised_row:
+            return
+        if not force:
+            advise_rows = max(1, self._ADVISE_STEP_BYTES // self._payload_bytes)
+            if consumed_row - self._active_advised_row < advise_rows:
+                return
+        if not hasattr(mmap, "MADV_DONTNEED"):
+            return
+        _, p_base, _, s_base, _ = self._layers[layer]
+        page = mmap.PAGESIZE
+        p_start = ((p_base + self._active_advised_row * self._payload_bytes + page - 1) // page) * page
+        p_end = ((p_base + consumed_row * self._payload_bytes) // page) * page
+        s_start = ((s_base + self._active_advised_row * self._scale_bytes + page - 1) // page) * page
+        s_end = ((s_base + consumed_row * self._scale_bytes) // page) * page
+        try:
+            if p_end > p_start and self._active_p_mm is not None:
+                self._active_p_mm.madvise(mmap.MADV_DONTNEED, p_start, p_end - p_start)
+            if s_end > s_start and self._active_s_mm is not None:
+                self._active_s_mm.madvise(mmap.MADV_DONTNEED, s_start, s_end - s_start)
+        except (OSError, ValueError):
+            pass
+        self._active_advised_row = consumed_row
+
+    def _pack_partial_row(self, row: int, row_offset: int, take: int, target, dst_pos: int):
+        p_arr = self._active_p_arr
+        s_arr = self._active_s_arr
+        try:
+            p_bytes = self._payload_bytes
+            if row_offset < p_bytes:
+                p_take = min(take, p_bytes - row_offset)
+                target[dst_pos:dst_pos + p_take] = p_arr[row, row_offset:row_offset + p_take]
+                dst_pos += p_take
+                take -= p_take
+                row_offset = 0
+            else:
+                row_offset -= p_bytes
+            if take:
+                target[dst_pos:dst_pos + take] = s_arr[row, row_offset:row_offset + take]
+        finally:
+            p_arr = s_arr = None
+
+    @staticmethod
+    def _copy_chunk(state_box: list, i0: int, i1: int):
+        # Unpack views inside the worker frame so the executor's _WorkItem.args
+        # never retains mmap/target exports after future.set_result().
+        dst = src_p = src_s = None
+        try:
+            dst, src_p, src_s, row, p_cols = state_box[0]
+            dst[i0:i1, :p_cols] = src_p[row + i0:row + i1]
+            dst[i0:i1, p_cols:] = src_s[row + i0:row + i1]
+        finally:
+            dst = src_p = src_s = None
+
+    def _pack_full_rows(self, row: int, full_rows: int, target_slice):
+        p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
+        try:
+            p_arr = self._active_p_arr
+            s_arr = self._active_s_arr
+            p_u64 = self._active_p_u64
+            s_u64 = self._active_s_u64
+            dst_u8 = np.frombuffer(target_slice, dtype=np.uint8)
+            use_u64 = (
+                p_u64 is not None
+                and s_u64 is not None
+                and (dst_u8.ctypes.data % 8 == 0)
+            )
+            if use_u64:
+                p_cols = self._payload_bytes // 8
+                row_cols = self._row_bytes // 8
+                dst = dst_u8.view(np.uint64).reshape(full_rows, row_cols)
+                src_p = p_u64
+                src_s = s_u64
+            else:
+                p_cols = self._payload_bytes
+                dst = dst_u8.reshape(full_rows, self._row_bytes)
+                src_p = p_arr
+                src_s = s_arr
+            if full_rows < self._MT_MIN_ROWS:
+                dst[:, :p_cols] = src_p[row:row + full_rows]
+                dst[:, p_cols:] = src_s[row:row + full_rows]
+            else:
+                if self._pool is None:
+                    self._pool = ThreadPoolExecutor(
+                        max_workers=self._PACK_WORKERS, thread_name_prefix="v41-engram-pack",
+                    )
+                step = (full_rows + self._PACK_WORKERS - 1) // self._PACK_WORKERS
+                state_box = [(dst, src_p, src_s, row, p_cols)]
+                futures = []
+                try:
+                    for i0 in range(0, full_rows, step):
+                        futures.append(
+                            self._pool.submit(self._copy_chunk, state_box, i0, min(i0 + step, full_rows))
+                        )
+                    for future in futures:
+                        future.result()
+                finally:
+                    for future in futures:
+                        future.cancel()
+                    for future in futures:
+                        try:
+                            future.result()
+                        except BaseException:
+                            pass
+                    state_box.clear()
+        finally:
+            p_arr = s_arr = p_u64 = s_u64 = src_p = src_s = dst = dst_u8 = None
+
     def readinto(self, buffer):
         position = self.tell()
         if position >= self._size or not len(buffer):
             return 0
         layer, offset = divmod(position, self._layer_bytes)
-        file, start, data_bytes = self._layers[layer]
+        _, _, _, _, live_rows = self._layers[layer]
+        data_bytes = live_rows * self._row_bytes
         with memoryview(buffer).cast("B") as target:
             if offset < data_bytes:
-                file.seek(start + offset)
-                with target[:data_bytes - offset] as chunk:
-                    count = file.readinto(chunk)
-                if not count:
-                    raise EOFError("truncated Engram checkpoint shard")
+                self._activate_layer(layer)
+                limit = min(len(target), data_bytes - offset)
+                start_row, row_offset = divmod(offset, self._row_bytes)
+                pos = 0
+                row = start_row
+                if row_offset:
+                    take = min(self._row_bytes - row_offset, limit)
+                    self._pack_partial_row(row, row_offset, take, target, 0)
+                    pos += take
+                    if row_offset + take == self._row_bytes:
+                        row += 1
+                full_rows = (limit - pos) // self._row_bytes
+                if full_rows:
+                    end_pos = pos + full_rows * self._row_bytes
+                    with target[pos:end_pos] as inner:
+                        self._pack_full_rows(row, full_rows, inner)
+                    pos = end_pos
+                    row += full_rows
+                rem = limit - pos
+                if rem:
+                    self._pack_partial_row(row, 0, rem, target, pos)
+                count = limit
+                if offset + count == data_bytes:
+                    self._advise_consumed(layer, live_rows, force=True)
+                    self._release_active_layer()
+                else:
+                    self._advise_consumed(layer, row)
             else:
                 count = min(len(target), self._layer_bytes - offset)
-                target[:count] = bytes(count)
+                with target[:count] as pad_view:
+                    np.frombuffer(pad_view, dtype=np.uint8).fill(0)
         self._position += count
+        if self._position >= self._size:
+            self._release_active_layer()
+            self._shutdown_pool()
         return count
 
     def close(self):
-        self._files.close()
-        super().close()
+        try:
+            self._shutdown_pool()
+        finally:
+            try:
+                self._release_active_layer()
+            finally:
+                self._files.close()
+                super().close()
 
 
 class EngramWindowSources:
-    """Validate checkpoint spans and bind them to the kernel's Host windows."""
+    """Validate checkpoint spans and bind packed 264B rows to the Host window."""
 
     def __init__(self, store, layout, ranks, *, compiled_rows):
         self.ranks = ranks
         self.num_layers = len(layout.layer_ids)
         self.head_dim = layout.head_dim
+        self.scale_bytes = layout.head_dim // 32
+        self.row_bytes = self.head_dim + self.scale_bytes
         self.shard_rows = (max(layout.num_embeddings) + ranks - 1) // ranks
         if compiled_rows != self.shard_rows * ranks:
             raise ValueError("Engram table shape must match the forward compilation")
         if self.num_layers != len(layout.num_embeddings):
             raise ValueError("Engram requires a table size for each layer")
-        self._bindings = {}
-        for key, field, row_bytes, dtype in (
-            ("engram_payload", "weight", layout.head_dim, torch.float8_e4m3fn),
-            ("engram_scales", "scale", layout.head_dim // 32, torch.float8_e8m0fnu),
-        ):
-            spans = []
-            for layer, rows in zip(layout.layer_ids, layout.num_embeddings, strict=True):
-                name = f"layers.{layer}.engram.embed.{field}"
-                span = store.tensor_span(name)
-                if span[2:] != ((rows, row_bytes), dtype):
-                    raise ValueError(f"unsupported Engram checkpoint layout: {name}")
-                spans.append(span)
-            self._bindings[key] = (spans, row_bytes)
+        self._payload_spans = []
+        self._scale_spans = []
+        for layer, rows in zip(layout.layer_ids, layout.num_embeddings, strict=True):
+            p_name = f"layers.{layer}.engram.embed.weight"
+            p_span = store.tensor_span(p_name)
+            if p_span[2:] != ((rows, self.head_dim), torch.float8_e4m3fn):
+                raise ValueError(f"unsupported Engram checkpoint layout: {p_name}")
+            s_name = f"layers.{layer}.engram.embed.scale"
+            s_span = store.tensor_span(s_name)
+            if s_span[2:] != ((rows, self.scale_bytes), torch.float8_e8m0fnu):
+                raise ValueError(f"unsupported Engram checkpoint layout: {s_name}")
+            self._payload_spans.append(p_span)
+            self._scale_spans.append(s_span)
 
     def domain_buffer_specs(self):
         """Return Host CommDomain buffer specs matching ``open()`` keys."""
@@ -254,21 +503,21 @@ class EngramWindowSources:
 
         rows = self.num_layers * self.shard_rows
         return (
-            DomainBufferSpec("engram_scales", (rows, self.head_dim // 32), DataType.UINT8),
-            DomainBufferSpec("engram_payload", (rows, self.head_dim), DataType.UINT8),
+            DomainBufferSpec("engram_payload", (rows, self.row_bytes), DataType.UINT8),
         )
 
     @contextmanager
     def open(self):
         with ExitStack() as files:
             yield {
-                key: tuple(
-                    files.enter_context(_EngramShardStream(
-                        spans, rank=rank, shard_rows=self.shard_rows, row_bytes=row_bytes,
+                "engram_payload": tuple(
+                    files.enter_context(_PackedEngramShardStream(
+                        self._payload_spans, self._scale_spans,
+                        rank=rank, shard_rows=self.shard_rows,
+                        payload_bytes=self.head_dim, scale_bytes=self.scale_bytes,
                     ))
                     for rank in range(self.ranks)
                 )
-                for key, (spans, row_bytes) in self._bindings.items()
             }
 
 
@@ -330,12 +579,25 @@ class HostEngram:
         self.raw_history[request_id] = []
         self.history_offsets[request_id] = start_pos
 
-    def seed_continuation(self, request_id, prompt_token_ids) -> None:
+    def seed_continuation(
+        self, request_id, prompt_token_ids, *, prompt_length: int | None = None
+    ) -> None:
         """Restore the Engram tail at its original absolute positions."""
         if request_id in self.history or request_id in self.raw_history or not prompt_token_ids:
             raise ValueError("Engram continuation requires a fresh request with a prompt")
-        start = max(0, len(prompt_token_ids) - (self.layout.max_ngram_size - 1))
-        ids = torch.as_tensor(prompt_token_ids[start:], dtype=torch.int64, device="cpu")
+        width = self.layout.max_ngram_size - 1
+        if prompt_length is None:
+            total_length = len(prompt_token_ids)
+        else:
+            if type(prompt_length) is not int or prompt_length < len(prompt_token_ids):
+                raise ValueError("Engram continuation prompt_length must cover provided tail tokens")
+            if len(prompt_token_ids) < min(prompt_length, width):
+                raise ValueError("Engram continuation tail is shorter than the required n-gram history")
+            total_length = prompt_length
+        take = min(len(prompt_token_ids), width)
+        tail = prompt_token_ids[-take:] if take > 0 else ()
+        start = total_length - len(tail)
+        ids = torch.as_tensor(tail, dtype=torch.int64, device="cpu")
         if ids.ndim != 1 or bool(((ids < 0) | (ids >= self.token_map.numel())).any()):
             raise ValueError("Engram continuation requires valid token IDs")
         seeded = self.token_map[ids]
@@ -435,25 +697,39 @@ class HostEngram:
                     (len(self.layout.layer_ids), 0, self.layout.hash_columns),
                     dtype=torch.int64,
                 )
-            max_ngram = self.layout.max_ngram_size
-            lookback = []
-            for shift in range(max_ngram):
+            return self._compute_ngram_hashes(buf.numpy(), local_start, count)
+
+    def _compute_ngram_hashes(self, buf_np: np.ndarray, local_start: int, count: int) -> torch.Tensor:
+        """Compute n-gram hash table rows in NumPy to avoid PyTorch OpenMP wakeups."""
+        max_ngram = self.layout.max_ngram_size
+        mult_np = self.multipliers.numpy()
+        primes_np = self.primes.numpy()
+        offsets_np = self.offsets.numpy()
+        n_layers = mult_np.shape[0]
+        new_len = local_start + count
+        heads_per_shift = primes_np.shape[2]
+        out = np.empty((n_layers, count, (max_ngram - 1) * heads_per_shift), dtype=np.int64)
+        with np.errstate(over="ignore"):
+            col0 = buf_np[local_start:new_len]
+            rolling = col0[None, :] * mult_np[:, 0:1]
+            for shift in range(1, max_ngram):
                 if local_start >= shift:
-                    lookback.append(buf[local_start - shift : new_len - shift])
+                    col = buf_np[local_start - shift : new_len - shift]
                 else:
                     pad_count = min(count, shift - local_start)
-                    col = torch.empty(count, dtype=torch.int64)
-                    col[:pad_count].fill_(self.pad_id)
+                    col = np.empty(count, dtype=np.int64)
+                    col[:pad_count] = self.pad_id
                     if pad_count < count:
-                        col[pad_count:].copy_(buf[: count - pad_count])
-                    lookback.append(col)
-            tokens = torch.stack(lookback, dim=-1)
-            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-            rolling, hashes = products[..., 0], []
-            for shift in range(1, max_ngram):
-                rolling = torch.bitwise_xor(rolling, products[..., shift])
-                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
-            return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
+                        col[pad_count:] = buf_np[: count - pad_count]
+                rolling = np.bitwise_xor(rolling, col[None, :] * mult_np[:, shift : shift + 1])
+                col_off = (shift - 1) * heads_per_shift
+                np.remainder(
+                    rolling[:, :, None],
+                    primes_np[:, shift - 1, None, :],
+                    out=out[:, :, col_off : col_off + heads_per_shift],
+                )
+            out += offsets_np[:, None, :]
+        return torch.from_numpy(out)
 
     def lookup(self, token_ids, capacity: int | None = None, start_pos: int = 0, *, request_id=0) -> torch.Tensor:
         with profile_span("v41.HostEngram.lookup", cat="v41.engram", level="verbose"):
@@ -508,30 +784,12 @@ class HostEngram:
             max_ngram = self.layout.max_ngram_size
             if tail_compressed is not None and tail_compressed.numel() > 0:
                 tail = tail_compressed[-(max_ngram - 1):]
-                window = torch.cat((tail, compressed_chunk))
+                window_np = np.concatenate((tail.numpy(), compressed_chunk.numpy()))
                 local_start = tail.numel()
             else:
-                window = compressed_chunk
+                window_np = compressed_chunk.numpy()
                 local_start = 0
-            new_len = local_start + count
-            lookback = []
-            for shift in range(max_ngram):
-                if local_start >= shift:
-                    lookback.append(window[local_start - shift : new_len - shift])
-                else:
-                    pad_count = min(count, shift - local_start)
-                    col = torch.empty(count, dtype=torch.int64)
-                    col[:pad_count].fill_(self.pad_id)
-                    if pad_count < count:
-                        col[pad_count:].copy_(window[: count - pad_count])
-                    lookback.append(col)
-            tokens = torch.stack(lookback, dim=-1)
-            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-            rolling, hashes = products[..., 0], []
-            for shift in range(1, max_ngram):
-                rolling = torch.bitwise_xor(rolling, products[..., shift])
-                hashes.append(rolling.unsqueeze(-1) % self.primes[:, shift - 1].unsqueeze(1))
-            return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1), compressed_chunk
+            return self._compute_ngram_hashes(window_np, local_start, count), compressed_chunk
 
     def commit_pre_hashed(
         self,

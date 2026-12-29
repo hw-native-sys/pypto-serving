@@ -9,9 +9,12 @@
 """Essential PD transfer, Prefix and lease safety using existing cache fixtures."""
 
 import asyncio
+import hashlib
+import json
 import math
 import socket
 import threading
+import weakref
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -21,13 +24,13 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
+from pypto_serving.config.types import GenerateConfig, KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
 from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
 from pypto_serving.pd.adapter import CACHE_COMPONENTS, COMPONENTS, DeepSeekDSpark
 from pypto_serving.pd.config import Config, Endpoint
-from pypto_serving.pd.integration import Application, Chunk
+from pypto_serving.pd.integration import Application, Chunk, Server
 from pypto_serving.pd.planner import Geometry, plan_chunk, rank_mapping
 from pypto_serving.pd.protocol import (
     DECODE_RESERVATION, Binding, CapacityExhausted, Component, Completion, Continuation, Contract,
@@ -37,6 +40,42 @@ from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
+
+
+@pytest.mark.parametrize("tokens", [(), tuple(range(8193))])
+def test_continuation_digest_matches_wire_format(tokens):
+    value = Continuation(tokens, {"top_p": 1.0, "temperature": 1e-6, "stop": ["\u4e2d\x7f"]},
+                         {"type": "stream"}, {"nested": [True, None, -1]})
+    encoded = json.dumps(msgspec.to_builtins(value), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    assert digest(value) == hashlib.sha256(encoded.encode()).hexdigest()
+    with pytest.raises(ValueError):
+        digest(msgspec.structs.replace(value, config={"temperature": math.nan}))
+
+
+def test_parallel_prefill_tokenization_keeps_request_identity_and_drains():
+    async def run():
+        barrier = threading.Barrier(4, timeout=5)
+        engine = Mock(config=SimpleNamespace(model_id="m", runtime_config=None))
+        service = Mock(role="prefill", prefill=AsyncMock())
+        server = Server(service, engine, GenerateConfig())
+
+        def tokenize(prompt):
+            barrier.wait()
+            return [int(prompt)]
+
+        engine._tokenize_prompt = tokenize
+        server.prepare_completion = lambda req: (req.prompt, GenerateConfig())
+        try:
+            await asyncio.gather(*(server._prefill(
+                i, SimpleNamespace(prompt=str(i), max_tokens=1), "completion", None) for i in range(4)))
+            assert {entry: item.tokens for (entry, item, _), _kw in service.prefill.await_args_list} == {
+                i: (i,) for i in range(4)}
+        finally:
+            await server.close_inputs()
+        with pytest.raises(RuntimeError, match="shutdown"):
+            server._tokenizer_pool.submit(int, "1")
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(("draft_tokens", "accepted"), [(1, False), (2, False), (5, True), (7, True)])
@@ -96,7 +135,7 @@ def handoff(length, p_hit=0, d_hit=0, p_tp=4, d_tp=1, ori_blocks=9, enabled=True
     source_request = request + "-source"
     prefix = adapter.prefix_spec(tokens, d)
     reservation = d.reserve_group_cache(request, request, length + 512, prompt_token_count=length,
-        prefix_block_hashes={k: [bytes.fromhex(h) for h in values] for k, values in prefix.hashes.items()},
+        prefix_block_hashes=prefix.hashes,
         shareable_group_names=tuple(prefix.hashes))
     core = SimpleNamespace(kv_cache_manager=d, is_ready=lambda: True)
     config = SimpleNamespace(prefill=(0,), decode=(0,), capacity=4)
@@ -353,8 +392,8 @@ def test_prefill_handshake_is_bounded(monkeypatch, cancelled):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk"))
-def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
+@pytest.mark.parametrize("stage", ("decode_begin", "prefill_first_chunk", "decode_full"))
+def test_prefill_stops_on_handoff_timeout_or_rejection(monkeypatch, stage):
     async def run():
         s, p, d = service()
         s.node, s.role, s.adapter = p, "prefill", Mock()
@@ -362,12 +401,15 @@ def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
         entry = s.register_http(Binding.create(p, d, {}), {})
         stopped = asyncio.Event()
         operations = []
+        full = CapacityExhausted("full", stage=DECODE_RESERVATION)
 
         async def rpc(operation, payload):
             operations.append(operation)
             if operation == "begin":
                 if stage == "decode_begin":
                     await asyncio.Event().wait()
+                if stage == "decode_full":
+                    raise full
                 return msgspec.to_builtins(Placement(entry.binding.request, 0, 0, {}, {}))
             assert operation == "abort" and payload["stopped"]
             return {}
@@ -383,9 +425,14 @@ def test_prefill_restore_wait_uses_handoff_deadline(monkeypatch, stage):
         monkeypatch.setattr(s.peers, "use", use)
         s.core.add_request = Mock(side_effect=restore)
         s.core.abort_request = AsyncMock(side_effect=lambda _: stopped.set())
-        expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
-        with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
-            await s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        run_prefill = s.prefill(entry, Continuation((1,), {"max_new_tokens": 2}, None, None), d)
+        if stage == "decode_full":
+            await run_prefill
+            assert entry.error.stage == DECODE_RESERVATION and full.__traceback__ is None
+        else:
+            expected = asyncio.TimeoutError if stage == "decode_begin" else TimeoutError
+            with pytest.raises(expected, match="confirmed chunk" if stage == "prefill_first_chunk" else None):
+                await run_prefill
         assert operations == ["begin", "abort"]
         assert s.core.add_request.call_count == (stage == "prefill_first_chunk")
         assert stopped.is_set() and not s.pins.active and not s.requests
@@ -433,6 +480,37 @@ def test_active_handoff_capacity_uses_the_retryable_error():
     assert len(s.requests) == 1
 
 
+@pytest.mark.parametrize("prompt_bytes", [1, 32768])
+def test_full_decode_returns_status_without_retaining_the_prompt(prompt_bytes):
+    from pypto_serving.pd.integration import Server
+
+    async def run():
+        node, p, d = service()
+        node.adapter = DeepSeekDSpark()
+        node.core.config = SimpleNamespace(max_num_running_reqs=1, runtime_config=SimpleNamespace(max_seq_len=4096))
+        server = Server.__new__(Server)
+        server.service = node
+        busy = node.register_http(Binding.create(p, d, {}), {})
+        busy.reservation = SimpleNamespace(partition=0)
+        raw = {"prompt": "x" * prompt_bytes}
+        binding = Binding.create(p, d, raw)
+        req = SimpleNamespace(body=AsyncMock(return_value=msgspec.json.encode(raw)), headers={
+            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=p)).decode()})
+        ref = weakref.ref(node.entry(binding, create=True))
+        http = asyncio.create_task(server.handle(req, "completion"))
+        payload = msgspec.to_builtins(dict(binding=binding, continuation=Continuation(
+            tuple(range(2048)), {"max_new_tokens": 2}, None, None)))
+        with pytest.raises(CapacityExhausted):
+            await node.control(p, (), "begin", payload)
+        response = await http
+        assert response.status_code == 503 and msgspec.json.decode(response.body)["stage"] == DECODE_RESERVATION
+        await node.cancel_binding(binding)
+        await node.control(p, (), "abort", dict(binding=payload["binding"], stopped=True))
+        assert list(node.requests.values()) == [busy] and ref() is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("worker_full", [False, True])
 def test_decode_placement_skips_a_full_drafter_group(worker_full):
     async def run():
@@ -441,6 +519,9 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         node.cache = node.core.kv_cache_manager = cache(len(tokens), partitions=2, slots=2)
         node.core.config = SimpleNamespace(max_num_running_reqs=4, runtime_config=SimpleNamespace(max_seq_len=4096))
         node.adapter, node.state_slot_capacity = DeepSeekDSpark(), 1
+        if worker_full:
+            node.config = replace(node.config, decode_prefix_balance=True)
+            node.adapter.decode_score = Mock(return_value=lambda owner, hit: -hit)
         for partition, hit in enumerate((896, 384)):
             warm(node.cache, tokens, hit, partition, ("cmp_c128", "cmp_c4", "idx"))
 
@@ -466,6 +547,8 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
         placement = await reserve()
         assert (placement.partition, placement.hit) == (1, 384)
         assert attempts == [0, 1]
+        if worker_full:
+            assert node.adapter.decode_score.call_count == 2
         for entry in entries:
             entry.response_closed = True
             await node.abort(entry, stopped=True)
@@ -556,6 +639,81 @@ def test_imported_model_state_precedes_decode_cache_commit(outcome):
     else:
         assert not hasattr(entry, "first_token") and entry.worker_release_ack.is_set()
         assert reservation is None and operations == ["release_write", "commit_state", "discard_state"]
+
+
+@pytest.mark.parametrize("order", ["local_first", "remote_first", "cancel", "timeout"])
+def test_a3_decode_joins_ddr_and_remote_writes(order):
+    from pypto_serving.pd.adapter import select_adapter
+    from tests.unit.serving.memory.test_cache_offload import a3_history
+
+    async def run():
+        node, p, d = service()
+        cache, runtime, tokens = a3_history(1, "decode")
+        node.cache = node.core.kv_cache_manager = cache
+        node.core.config = EngineConfig(runtime_config=runtime)
+        node.adapter = select_adapter("PyptoDeepSeekV41A3Executor")
+        node.worker = AsyncMock(return_value={"state": 0})
+        tier = cache.tiering
+        tier.backend.hold = order != "local_first"
+        binding = Binding.create(p, d, {})
+        entry = node.register_http(binding, {})
+        rid = binding.request
+        cont = Continuation(tokens, {"max_new_tokens": 3}, None, None)
+        begin = msgspec.to_builtins(dict(binding=binding, continuation=cont))
+        target = await node.control(p, (), "begin", begin)
+        assert target.hit == 512 and tier.pending[rid].remaining == 6
+        cache.authorize_group_cache_write(rid)
+        entry.pending = Plan(binding, entry.normalized_digest, 0, 0, len(tokens), True, ((0, 0),), (), (), 42)
+        entry.pending_digest = digest(entry.pending)
+        tier.progress()
+        assert cache.group_cache_reservation(rid).state.name == "CONSTRUCTING"
+        payload = msgspec.to_builtins(dict(binding=binding, completion=Completion(entry.pending_digest, ())))
+        await node.control(p, (), "complete", payload)
+        assert entry.source_done.is_set()
+        if tier.backend.hold:
+            with pytest.raises(RuntimeError, match="loading"):
+                cache.commit_group_cache(rid)
+        if order in ("cancel", "timeout"):
+            if order == "timeout":
+                node.config = replace(node.config, handoff_timeout=.01, request_timeout=.02)
+                with pytest.raises(TimeoutError, match="Decode cache restore"):
+                    await anext(node.outputs(rid))
+            else:
+                await node.abort(entry)
+            assert len(tier.loads) == 6
+            assert all(load.block.ref_cnt and not load.waiters for load in tier.loads.values())
+        for future in tier.backend.waiting:
+            future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+        tier.progress()
+        if order in ("local_first", "remote_first"):
+            await node._wait_for_handoff(entry)
+            assert cache.group_cache_reservation(rid).state.name == "READY"
+            await node.abort(entry, stopped=True)
+        assert not tier.loads and not tier.pending and not cache.group_cache_reservation(rid)
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_late_restore_cannot_commit_a_cancelled_or_failed_handoff(cancelled):
+    async def run():
+        node, p, d = service()
+        entry = node.register_http(Binding.create(p, d, {}), {})
+        entry.deferred_commit = {}, "digest"
+        entry.transferred.set()
+        node._commit_decode = Mock()
+
+        async def restore(_):
+            if cancelled:
+                entry.cancelled = True
+            else:
+                node.fail(entry, RuntimeError("handoff failure"))
+
+        node.cache.tiering = SimpleNamespace(wait_restore=restore)
+        await node._wait_for_handoff(entry)
+        node._commit_decode.assert_not_called()
+        assert entry.deferred_commit is not None  # Retain sender stop proof for abort.
+
+    asyncio.run(run())
 
 
 def test_final_completion_retires_cancelled_decode():
@@ -705,3 +863,230 @@ def test_cancelled_submit_ack_is_observed_until_native_completion(shutdown):
             await progress.close()
             server.close()
     asyncio.run(run())
+
+
+def test_inspect_copies_fast_path_out_of_order_and_overlap():
+    from pypto_serving.pd.planner import inspect_copies
+    from pypto_serving.pd.protocol import Copy
+
+    def limits(_sr, _dr, _name):
+        return (4096, 4096, 64, 64)
+
+    # Monotonic adjacent + separated spans coalesce in O(N).
+    ordered = (
+        Copy("kv", 0, 0, 0, 0, 64),
+        Copy("kv", 0, 0, 64, 64, 64),
+        Copy("kv", 0, 0, 256, 256, 64),
+    )
+    assert inspect_copies(ordered, limits, split=False) == {(0, "kv"): ((0, 128), (256, 320))}
+
+    # Out-of-order non-overlapping spans fall back cleanly and merge identically.
+    unsorted = (ordered[2], ordered[0], ordered[1])
+    assert inspect_copies(unsorted, limits, split=False) == {(0, "kv"): ((0, 128), (256, 320))}
+
+    # Overlapping spans are rejected on both the fast path and unsorted fallback.
+    with pytest.raises(ValueError, match="aliases"):
+        inspect_copies((Copy("kv", 0, 0, 0, 0, 128), Copy("kv", 0, 0, 64, 64, 64)), limits, split=False)
+    with pytest.raises(ValueError, match="aliases"):
+        inspect_copies((
+            Copy("kv", 0, 0, 256, 256, 64),
+            Copy("kv", 0, 0, 0, 0, 128),
+            Copy("kv", 0, 0, 64, 64, 64),
+        ), limits, split=False)
+
+
+def test_plan_validation_offloads_to_thread_and_guards_concurrent_or_cancelled():
+    async def run():
+        case = handoff(128, enabled=False)
+        service, entry, plan = case.destination, case.entry, case.plans[-1]
+        entry.chunk, entry.end = plan.chunk, plan.start
+        service.worker = AsyncMock(return_value={"admitted": True})
+        payload = msgspec.to_builtins(dict(binding=entry.binding, plan=plan, p_hit=0))
+
+        loop_thread = threading.get_ident()
+        entered = threading.Event()
+        release = threading.Event()
+        seen_threads = []
+        orig_validate = service.validate_plan
+
+        def tracked_validate(*args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            entered.set()
+            assert release.wait(2)
+            return orig_validate(*args, **kwargs)
+
+        service.validate_plan = tracked_validate
+        task = asyncio.create_task(service.control(case.nodes[0], case.source_geometry, "plan", payload))
+        assert await asyncio.to_thread(entered.wait, 2)
+        # Event loop remains responsive while validation executes off-thread, and
+        # concurrent duplicate plan calls on the same request are rejected.
+        with pytest.raises(ValueError, match="invalid chunk sequence"):
+            await service.control(case.nodes[0], case.source_geometry, "plan", payload)
+        release.set()
+        plan_digest = await task
+        assert plan_digest == digest(plan)
+        assert seen_threads and seen_threads[0] != loop_thread
+        assert not entry.validating
+
+        # Cancellation arriving during off-thread validation prevents authorization.
+        case2 = handoff(128, enabled=False)
+        svc2, entry2, plan2 = case2.destination, case2.entry, case2.plans[-1]
+        entry2.chunk, entry2.end = plan2.chunk, plan2.start
+        svc2.worker = AsyncMock(return_value={"admitted": True})
+        payload2 = msgspec.to_builtins(dict(binding=entry2.binding, plan=plan2, p_hit=0))
+        entered.clear()
+        release.clear()
+        orig2 = svc2.validate_plan
+
+        def cancel_validate(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            return orig2(*args, **kwargs)
+
+        svc2.validate_plan = cancel_validate
+        task2 = asyncio.create_task(svc2.control(case2.nodes[0], case2.source_geometry, "plan", payload2))
+        assert await asyncio.to_thread(entered.wait, 2)
+        entry2.cancelled = True
+        release.set()
+        with pytest.raises(RequestCancelled):
+            await task2
+        assert entry2.pending is None and not entry2.validating
+
+    asyncio.run(run())
+
+
+def test_progress_pipelines_fast_rpcs_without_blocking_behind_slow_submit():
+    async def run():
+        parent, child = socket.socketpair()
+        submit_started = threading.Event()
+        release_submit = threading.Event()
+
+        def handle(operation, payload):
+            if operation == "submit":
+                submit_started.set()
+                assert release_submit.wait(2)
+                return msgspec.msgpack.encode({"job": "j1"})
+            return msgspec.msgpack.encode({"op": operation, "val": msgspec.msgpack.decode(payload)})
+
+        server = ProgressServer(child, handle, timeout=2)
+        progress = Progress(parent, timeout=2, capacity=4)
+        try:
+            slow = asyncio.create_task(progress.call("submit", msgspec.msgpack.encode("p")))
+            assert await asyncio.to_thread(submit_started.wait, 2)
+            # reserve_state / commit_state / reserve_write must complete without
+            # waiting for the blocked submit or tripping transfer capacity.
+            fast = await asyncio.gather(*(
+                progress.call(op, msgspec.msgpack.encode(i))
+                for i, op in enumerate(
+                    ["reserve_write", "reserve_state", "commit_state", "reserve_state", "commit_state"]
+                )
+            ))
+            decoded = [msgspec.msgpack.decode(raw) for raw in fast]
+            assert [d["val"] for d in decoded] == [0, 1, 2, 3, 4]
+            assert not slow.done()
+            release_submit.set()
+            assert msgspec.msgpack.decode(await slow) == {"job": "j1"}
+        finally:
+            release_submit.set()
+            await progress.close()
+            server.close()
+
+    asyncio.run(run())
+
+
+def test_fabric_v2_peer_hot_swap_detaches_retired_boot_beyond_peer_capacity():
+    from pypto_serving.pd.a5_owner import A5Owner
+
+    model = SimpleNamespace(ranks=1, tp=1, regions=lambda: {"kv": None})
+    settings = WorkerSettings("p-boot", "host", "fabric_v2", capacity=4, peer_capacity=2, role="prefill")
+    runtime = WorkerRuntime(settings, model)
+    owner = A5Owner(settings, 0, 0, native_export=True)
+    evicted = []
+    owner.data = SimpleNamespace(
+        channel=SimpleNamespace(
+            call=lambda op, **kw: evicted.append(kw["peer"]) if op == "evict" else None
+        )
+    )
+    runtime.owners = (owner,)
+
+    s, p, d = service()
+    s.node, s.role = p, "prefill"
+    s.config = replace(s.config, provider="fabric_v2")
+
+    async def worker(op, value=None):
+        if op == "install":
+            runtime.install(value)
+            return None
+        if op == "detach":
+            raw = runtime.handle_progress("detach", msgspec.msgpack.encode(value))
+            res = msgspec.msgpack.decode(raw)
+            if isinstance(res, dict) and "error" in res:
+                raise TransferError(res["error"], uncertain=res["uncertain"])
+            return res
+        raise AssertionError(f"unexpected op {op}")
+
+    s.worker = worker
+
+    async def run():
+        with runtime.pool:
+            for idx in range(1, 5):
+                boot = f"d-boot-{idx}"
+                reg = dict(
+                    geometry=[],
+                    regions=[msgspec.to_builtins(Region(boot, 0, "kv", 4096, {"fabric": b"\x00" * 144, "offset": 0}))],
+                    topology=msgspec.to_builtins(Topology.for_tp(1, 1)),
+                )
+                peer = msgspec.structs.replace(d, boot=boot, registry=digest(reg))
+                # Simulate an active write during boot-2 -> boot-3 swap to confirm
+                # deferred detach works while peer_capacity=2 has one spare slot.
+                if idx == 3:
+                    fake_plan = SimpleNamespace(binding=SimpleNamespace(decode=("d", "d-boot-2", "")))
+                    runtime.jobs["active-job"] = (fake_plan, ())
+                await s._install_peer_registry(peer, reg)
+                if idx == 3:
+                    assert "d-boot-2" in runtime.peers and "d-boot-3" in runtime.peers
+                    runtime.jobs.clear()
+            assert list(runtime.peers) == ["d-boot-4"]
+            assert len(evicted) == 3 and set(evicted) == {"d-boot-1", "d-boot-2", "d-boot-3"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("write_authorized", [False, True])
+def test_peer_control_loss_only_gates_decode_after_write_authorization(write_authorized):
+    async def run():
+        decoder, p, d = service()
+        registry = dict(geometry=[], topology=msgspec.to_builtins(d.topology))
+        decoder.registry = registry
+        decoder.node = msgspec.structs.replace(d, registry=digest(registry))
+        p_node = msgspec.structs.replace(p, registry=digest(registry))
+        binding = Binding.create(p_node, decoder.node, {})
+        entry = decoder.register_http(binding, {})
+        if write_authorized:
+            entry.reservation = decoder.cache.reserve_group_cache(
+                binding.request, binding.request, 256, prompt_token_count=128
+            )
+            decoder.cache.authorize_group_cache_write(binding.request)
+
+        async with await asyncio.start_server(decoder._accept, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            from pypto_serving.pd.protocol import receive, send
+
+            await send(writer, dict(node=p_node, registry=registry))
+            _hello = await receive(reader)
+            # Drop the control connection before any plan/complete arrives.
+            writer.close()
+            await writer.wait_closed()
+            for _ in range(50):
+                if entry.error is not None:
+                    break
+                await asyncio.sleep(0.01)
+
+        assert isinstance(entry.error, TransferError)
+        assert entry.error.uncertain is write_authorized
+        assert decoder.gated is write_authorized
+        assert decoder.is_ready() is (not write_authorized)
+
+    asyncio.run(run())
+

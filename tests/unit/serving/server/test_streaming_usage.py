@@ -151,7 +151,7 @@ def test_stream_completion_terminal_usage_chunk():
             chunks.append(data)
         return chunks
 
-    raw = b"".join(c.encode() for c in asyncio.run(collect()))
+    raw = b"".join(c if isinstance(c, bytes) else c.encode() for c in asyncio.run(collect()))
     parsed = _parse_sse(raw)
 
     # At least 3 delta chunks + 1 usage chunk
@@ -289,10 +289,58 @@ def test_chat_stream_emits_independent_reasoning_and_content_deltas() -> None:
             )
         ]
 
-    parsed = _parse_sse(b"".join(chunk.encode() for chunk in asyncio.run(collect())))
+    parsed = _parse_sse(b"".join(chunk if isinstance(chunk, bytes) else chunk.encode() for chunk in asyncio.run(collect())))
     deltas = [chunk["choices"][0]["delta"] for chunk in parsed if chunk["choices"]]
     assert [delta["reasoning"] for delta in deltas] == ["先", "分析", None]
     assert [delta["content"] for delta in deltas] == ["", "", "答案"]
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_pd_streams_final_delta_once_but_retires_only_after_ack(chat, disconnect):
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore, _RequestContext
+    from pypto_serving.serving.reasoning import ParsedToolCall, ToolCallDelta
+    from pypto_serving.serving.sched.scheduler import Request
+
+    async def run():
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._step_timeout = 2
+        ctx = _RequestContext(Request("r", [1], max_new_tokens=2, output_token_ids=[2, 3]),
+                              terminal_output_queued=True, worker_release_step=7, worker_release_ack=asyncio.Event())
+        core._request_contexts = {"r": ctx}
+        ctx.queue.put_nowait(TokenOutput(token_id=3, text="last", text_delta="last", reasoning_delta="think",
+            finished=True, finish_reason="FINISHED_EOS", prompt_tokens=1, completion_tokens=2, token_ids=(2, 3),
+            tool_call_deltas=(ToolCallDelta(0, "id", "run", "{}"),), tool_calls=(ParsedToolCall("id", "run", "{}"),)))
+        server = _make_server([])
+        server.engine.add_request = lambda *a, **kw: core._iterate_request_output(ctx)
+        args = ("r", "prompt", GenerateConfig(stream=True), "model")
+        stream = (server._stream_chat_completion(*args, output_parser_spec=OutputParserSpec("deepseek_v4", "reasoning"))
+                  if chat else server._stream_completion(*args))
+        first = json.loads((await anext(stream))[6:])["choices"][0]
+        assert first["finish_reason"] is None
+        if chat:
+            assert first["delta"]["content"] == "last" and first["delta"]["reasoning"] == "think"
+            assert first["delta"]["tool_calls"][0]["function"]["arguments"] == "{}"
+        else:
+            assert first["text"] == "last"
+        tail = asyncio.create_task(stream.aclose() if disconnect else anext(stream))
+        await asyncio.sleep(0)
+        core._acknowledge_worker_frees(("r",), 6)
+        assert not tail.done() and not ctx.worker_release_ack.is_set()
+        core._acknowledge_worker_frees(("r",), 7)
+        end = await asyncio.wait_for(tail, 1)
+        assert ctx.worker_release_ack.is_set() and not core._request_contexts
+        if disconnect:
+            return
+        final = json.loads(end[6:])["choices"][0]
+        assert final["finish_reason"] == ("tool_calls" if chat else "stop")
+        if chat:
+            assert not any(final["delta"].get(k) for k in ("content", "reasoning", "tool_calls"))
+        else:
+            assert not final["text"]
+        usage, done = [item async for item in stream]
+        assert json.loads(usage[6:])["usage"]["total_tokens"] == 3 and done == b"data: [DONE]\n\n"
+    asyncio.run(run())
 
 
 def test_explicit_request_fields_clear_server_generate_defaults():

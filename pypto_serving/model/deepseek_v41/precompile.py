@@ -28,7 +28,9 @@ import time
 
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
 from pypto_serving.model.common.executor.utils import build_pypto_run_config
+from pypto_serving.serving.utils.env import sanitize_pythonpath
 
+from .dspark_runtime import draft_profile
 from .npu_runner import (
     MAX_PREFILL_TOKENS_PER_DP,
     MissingCompositeInterface,
@@ -38,6 +40,7 @@ from .npu_runner import (
     compile_prefill_fwd,
     load_segment_modules,
     prefill_ring_heap,
+    selected_decode_topology,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -98,6 +101,7 @@ def precompile_v41_programs(
     platform: str = "a5",
     dp: int = 4,
     max_num_batched_tokens: int = 1024,
+    max_num_seqs: int = 16,
     num_speculative_tokens: int = 3,
     chip_runtime: str = "host_build_graph",
     lm_head_tp: int | None = None,
@@ -105,15 +109,31 @@ def precompile_v41_programs(
     skip_if_uncacheable: bool = False,
 ) -> dict[str, object]:
     """Compile all V4.1 serving L3 programs on CPU into PyPTO's JIT cache."""
+    sanitize_pythonpath()
     if dp not in (4, 8):
         raise ValueError(f"V4.1 precompile requires dp in (4, 8), got {dp}")
+    with draft_profile(num_speculative_tokens):
+        return _precompile(
+            platform=platform, dp=dp, max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
+            num_speculative_tokens=num_speculative_tokens, chip_runtime=chip_runtime,
+            lm_head_tp=lm_head_tp, lib_root=lib_root, skip_if_uncacheable=skip_if_uncacheable,
+        )
+
+
+def _precompile(*, platform, dp, max_num_batched_tokens, max_num_seqs, num_speculative_tokens, chip_runtime,
+                lm_head_tp, lib_root, skip_if_uncacheable):
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
+    decode_batch = max(16, int(max_num_seqs))
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
-    decode_topology = SegmentTopology.for_decode(tp=1, dp=dp, lm_head_tp=resolved_lm_head_tp)
+    decode_topology = selected_decode_topology(
+        root, dp_size=dp, lm_head_tp=resolved_lm_head_tp, request_slots=decode_batch,
+    )
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
         lm_head_tp=resolved_lm_head_tp,
+        max_requests=decode_batch,
     )
     device_ids = list(range(dp))
     run_config = replace(

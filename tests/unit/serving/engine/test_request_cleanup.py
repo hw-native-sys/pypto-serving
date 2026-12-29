@@ -16,6 +16,7 @@ import pytest
 from pypto_serving.serving.engine.async_engine import (
     ReplicaEngineCore,
     TokenOutput,
+    _RequestContext,
 )
 from pypto_serving.serving.server.ipc import (
     StepResult,
@@ -55,6 +56,37 @@ def test_prefilled_initial_terminal_token_needs_no_worker_release(stream, reason
         assert finished == (["initial"] if reason == "stop" else [])
         assert not core._pending_free_ids and not core._request_contexts
         assert not receipt.is_set()  # Logical first-token completion is not a worker ACK.
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["ordinary", "nonstream", "empty", "aborted", "failed"])
+def test_terminal_delta_never_fakes_a_release(case):
+    async def run():
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._step_timeout = 1
+        receipt = None if case == "ordinary" else asyncio.Event()
+        ctx = _RequestContext(Request("r", [1], max_new_tokens=2), terminal_output_queued=True,
+                              stream=case != "nonstream", worker_release_ack=receipt, worker_release_step=4)
+        core._request_contexts = {"r": ctx}
+        ctx.queue.put_nowait(TokenOutput(finished=True, text_delta="" if case == "empty" else "end",
+            finish_reason="FINISHED_ABORTED" if case == "aborted" else "FINISHED_LENGTH"))
+        stream = core._iterate_request_output(ctx)
+        if case == "failed":
+            async def fail(_):
+                raise RuntimeError("unknown transfer")
+            core._cache_tiering = SimpleNamespace(wait_worker_release=fail)
+            assert not (await anext(stream)).finished
+            with pytest.raises(RuntimeError, match="unknown transfer"):
+                await anext(stream)
+            assert not receipt.is_set()
+        else:
+            pending = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            core._acknowledge_worker_frees(("r",), 4)
+            assert (await pending).finished
+        await stream.aclose()
+        assert not core._request_contexts
     asyncio.run(run())
 
 
@@ -184,3 +216,45 @@ def test_flush_pending_frees_sends_cleanup_only_step_command(monkeypatch):
     # Pending list drained; known-set no longer tracks the released id.
     assert core._pending_free_ids == []
     assert "aborted" not in core._worker_known_req_ids
+
+
+def test_maybe_trim_host_heap_respects_thresholds_and_resets_counter(monkeypatch):
+    import pypto_serving.serving.engine.async_engine as engine_mod
+
+    now = [100.0]
+    trims: list[int] = []
+    gcs: list[tuple] = []
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(engine_mod, "_trim_glibc_heap", lambda: trims.append(1) or True)
+    monkeypatch.setattr(engine_mod.gc, "collect", lambda *args: gcs.append(args) or 0)
+
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._completed_since_heap_trim = 3
+    core._last_heap_trim_monotonic = 80.0
+
+    # Below idle count threshold (3 < 4): no trim.
+    assert core._maybe_trim_host_heap(idle=True) is False
+    assert trims == []
+
+    # At idle threshold (4 >= 4 and 20s >= 10s): full GC + glibc trim.
+    core._completed_since_heap_trim = 4
+    assert core._maybe_trim_host_heap(idle=True) is True
+    assert trims == [1]
+    assert gcs == [()]
+    assert core._completed_since_heap_trim == 0
+    assert core._last_heap_trim_monotonic == 100.0
+
+    # Active load below elapsed threshold (32 completed, only 30s < 60s): no trim.
+    core._completed_since_heap_trim = 32
+    now[0] = 130.0
+    assert core._maybe_trim_host_heap(idle=False) is False
+    assert trims == [1]
+
+    # Active load meeting count and elapsed thresholds: gen-1 GC + glibc trim.
+    now[0] = 161.0
+    assert core._maybe_trim_host_heap(idle=False) is True
+    assert trims == [1, 1]
+    assert gcs == [(), (1,)]
+    assert core._completed_since_heap_trim == 0
+    assert core._last_heap_trim_monotonic == 161.0

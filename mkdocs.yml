@@ -103,12 +103,14 @@ nav:
   - Models:
       - Overview: models/index.md
       - Qwen3-14B: models/qwen3-14b.md
+      - Qwen3.5-0.8B: models/qwen3-5-0-8b.md
       - Qwen3.8-27B W8A8: models/qwen3-8-27b.md
       - GLM-5.3-Flash: models/glm53.md
       - GLM-5.3-Flash Optimization: models/glm53-optimization.md
       - DeepSeek V4:
           - Overview: models/deepseek-v4/index.md
           - V4 Flash Optimization on A3: models/deepseek-v4/v4-optimization.md
+          - V4.1 Deployment: models/deepseek-v4/v41-deployment.md
           - V4.1 Optimization: models/deepseek-v4/v41-optimization.md
           - MTP Deployment: models/deepseek-v4/mtp.md
           - DSpark Deployment: models/deepseek-v4/dspark.md
@@ -131,3 +133,4 @@ nav:
       - V4.1 Engram and Decode Optimization: developer-guide/v41-engram-decode-optimization.md
       - JIT Cache: developer-guide/jit-cache.md
       - PD Expert Load Balancing: developer-guide/pd-eplb.md
+      - V4.1 Timed Mock Simulator: developer-guide/v41-timed-mock-simulator.md

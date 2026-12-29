@@ -55,7 +55,33 @@ def test_kernel_compiler_canonicalizes_non_contiguous_device_ids_and_rebinds(mon
     assert vars(rebound_prog).get("_artifact_runtime") is sentinel_runtime
 
 
-def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
+@pytest.fixture
+def v41_lib(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
+    monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+    model = tmp_path / "models/deepseek_v4_1_flash"
+    model.mkdir(parents=True)
+    (model / "config.py").write_text(
+        "BLOCK_SIZE = 128\nC2A_STORAGE_ROWS = 64\nC1A_STORAGE_ROWS = 128\n"
+        "COMPRESSED_POOL_UNIT_ROWS = 64\nDECODE_BATCH = 16\nDECODE_SEQ = 4\n"
+        "DSPARK_SPEC_TOKENS = DECODE_SEQ - 1\nDSPARK_SUPPORTED_K = (1, 2, 3, 4, 5, 6, 7)\n"
+    )
+    return tmp_path
+
+
+@pytest.mark.parametrize("k", [1, 2, 4, 5, 6, 7])
+@pytest.mark.parametrize("declaration", ["", "DSPARK_SUPPORTED_K = (True, 3)"])
+def test_precompile_rejects_unsupported_width_before_loading_lib(v41_lib, declaration, k):
+    config = v41_lib / "models/deepseek_v4_1_flash/config.py"
+    config.write_text(config.read_text().replace("DSPARK_SUPPORTED_K = (1, 2, 3, 4, 5, 6, 7)", declaration))
+    with pytest.raises(v41_precompile.MissingCompositeInterface, match="DSPARK_SUPPORTED_K"):
+        v41_precompile.precompile_v41_programs(num_speculative_tokens=k, lib_root=v41_lib)
+    # A failed probe must leave the legacy K=3 resolver usable.
+    assert v41_precompile.selected_decode_topology(v41_lib, dp_size=4).local_capacity == 64
+
+
+@pytest.mark.parametrize("k", range(1, 8))
+def test_precompile_v41_programs_uses_canonical_devices(monkeypatch, v41_lib, k):
     calls = []
 
     class _FakeCompiler:
@@ -75,11 +101,12 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
             return SimpleNamespace(name=name)
 
     seen_lm_head_tps = []
+    decode_rows = []
     monkeypatch.setattr(v41_precompile, "KernelCompiler", _FakeCompiler)
     monkeypatch.setattr(
         v41_precompile,
         "load_segment_modules",
-        lambda root, topo: seen_lm_head_tps.append(("decode", topo.lm_head_tp)),
+        lambda root, topo: decode_rows.append(topo.local_capacity) or seen_lm_head_tps.append(("decode", topo.lm_head_tp)),
     )
     monkeypatch.setattr(
         v41_precompile,
@@ -102,11 +129,12 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     )
 
     compiled = v41_precompile.precompile_v41_programs(
-        platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
-        chip_runtime="host_build_graph", lib_root="/tmp/fake-lib",
+        platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=k,
+        chip_runtime="host_build_graph", lib_root=v41_lib,
     )
 
     assert set(compiled) == {"decode", "prefill", "generation_head"}
+    assert decode_rows == [16 * (k + 1)]
     assert seen_lm_head_tps == [("decode", 4), ("prefill", 4)]
     assert calls == [
         ("v41_generation_head", [0, 1, 2, 3], "host_build_graph", [4 << 30, 0, 0, 0], True),
@@ -115,7 +143,7 @@ def test_precompile_v41_programs_k5_uses_canonical_devices(monkeypatch):
     ]
 
 
-def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
+def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch, v41_lib):
     calls = []
 
     class _FakeCompiler:
@@ -138,14 +166,14 @@ def test_precompile_v41_skips_heavy_graphs_when_extern_uncacheable(monkeypatch):
 
     compiled = v41_precompile.precompile_v41_programs(
         platform="a5", dp=4, max_num_batched_tokens=1024, num_speculative_tokens=5,
-        lib_root="/tmp/fake-lib", skip_if_uncacheable=True,
+        lib_root=v41_lib, skip_if_uncacheable=True,
     )
 
     assert set(compiled) == {"generation_head"}
     assert calls == ["v41_generation_head"]
 
 
-def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
+def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch, v41_lib):
     from pypto_serving.model.deepseek_v41.npu_runner import MissingCompositeInterface
 
     imported = []
@@ -165,7 +193,7 @@ def test_precompile_v41_requires_decode_fwd_generation_head(monkeypatch):
     with pytest.raises(MissingCompositeInterface, match="l3_generation_head"):
         v41_precompile.precompile_v41_programs(
             platform="a5", dp=4, max_num_batched_tokens=4096, num_speculative_tokens=3,
-            lib_root="/tmp/fake-lib",
+            lib_root=v41_lib,
         )
 
     assert imported == ["models.deepseek_v4_1_flash.decode_fwd"]
@@ -308,3 +336,50 @@ def test_load_prepacked_bank_rejects_legacy_v2_sidecar(tmp_path):
         layers=1, kv_sources=1, index_sources=1, c2a_sources=1, world=4, native_moe=True,
     )
     assert load_prepacked_bank(tmp_path, layout, (), path=sidecar) is None
+
+
+def test_allocate_rejects_bindings_for_another_width(monkeypatch, v41_lib):
+    from pypto_serving.model.deepseek_v41 import npu_runner
+    from pypto_serving.model.deepseek_v41.dspark_runtime import draft_profile, draft_width
+
+    (v41_lib / "config.json").write_text("{}")
+    monkeypatch.setattr(npu_runner, "_lib_root", lambda: v41_lib)
+    monkeypatch.setattr(npu_runner, "plan_layers", lambda raw: ())
+    monkeypatch.setattr(npu_runner, "build_cache_groups", lambda *args, **kwargs: ())
+
+    bindings = npu_runner.make_production_bindings(v41_lib, 512, dp_size=4)
+    runtime = SimpleNamespace(num_speculative_tokens=5, max_seq_len=512, kv_cache_groups=())
+    with pytest.raises(ValueError, match="decode capacity"):
+        bindings.allocate(None, range(4), runtime, None)
+    assert draft_width() == 3
+
+    # Direct runner users may leave the binding profile before allocation.
+    with draft_profile(5):
+        bindings = npu_runner.make_production_bindings(v41_lib, 512, dp_size=4)
+
+    def check_worker_profile(platform):
+        assert draft_width() == 5
+        raise RuntimeError("stop before device setup")
+
+    monkeypatch.setattr(npu_runner, "_check_runtime_binaries", check_worker_profile)
+    plan = SimpleNamespace(weights=SimpleNamespace(model_dir=v41_lib), layers=())
+    with pytest.raises(RuntimeError, match="stop before device setup"):
+        bindings.allocate(plan, range(4), runtime, SimpleNamespace(platform="a5"))
+    assert draft_width() == 3
+
+
+def test_load_rejects_inconsistent_lib_capacity(monkeypatch, v41_lib):
+    import sys
+
+    from pypto_serving.model.deepseek_v41 import npu_runner
+
+    config = SimpleNamespace(
+        __file__=v41_lib / "models/deepseek_v4_1_flash/config.py",
+        DECODE_BATCH=16, DECODE_SEQ=4, DSPARK_SPEC_TOKENS=3, DECODE_MAX_TOKENS=96,
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "config", config)
+    monkeypatch.setitem(sys.modules, "models.deepseek_v4_1_flash.config", config)
+    topology = npu_runner.SegmentTopology.for_decode(dp=4)
+    with pytest.raises(npu_runner.MissingCompositeInterface, match="DECODE_MAX_TOKENS"):
+        npu_runner.load_segment_modules(v41_lib, topology)

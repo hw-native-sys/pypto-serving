@@ -40,10 +40,17 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         getattr(args, "num_speculative_tokens", None),
         platform=args.platform,
     )
+    runtime = _build_runtime_config(args, selected)
+    if args.long_prefill_token_threshold is not None:
+        long_prefill_token_threshold = args.long_prefill_token_threshold
+    elif selected.default_prefill_chunk_threshold is not None:
+        long_prefill_token_threshold = selected.default_prefill_chunk_threshold
+    else:
+        long_prefill_token_threshold = runtime.max_num_batched_tokens
     options = ServingOptions(
         model_dir=str(model_dir),
         checkpoint=checkpoint,
-        runtime=_build_runtime_config(args, selected),
+        runtime=runtime,
         platform=args.platform,
         devices=parse_device_ids(args.devices, default_device=args.device),
         dp_size=args.data_parallel_size,
@@ -53,13 +60,26 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         lm_head_tp=getattr(args, "lm_head_tp", None),
         pd_role=args.pd_role,
         enable_chunked_prefill=args.enable_chunked_prefill,
-        long_prefill_token_threshold=args.long_prefill_token_threshold,
+        long_prefill_token_threshold=long_prefill_token_threshold,
         enable_prefix_caching=args.enable_prefix_caching,
         eplb=_parse_eplb_options(args, supported=selected.supports_eplb),
         max_requests_explicit=args.max_num_seqs is not None,
         engram_storage=getattr(args, "engram_storage", "host"),
+        moe_offload_expert_slots=getattr(args, "moe_offload_expert_slots", 0),
+        moe_offload_cache_bytes=getattr(args, "moe_offload_cache_bytes", 0),
     )
+    offload_limits = (options.moe_offload_expert_slots, options.moe_offload_cache_bytes)
+    if any(type(v) is not int or v < 0 for v in offload_limits):
+        raise ValueError("MoE offload slots and bytes must be nonnegative integers")
+    if not selected.supports_moe_offload and any(offload_limits):
+        raise ValueError(
+            "--moe-offload-expert-slots/--moe-offload-cache-bytes is only supported "
+            "for DeepSeek V4 Flash W8A8 AR"
+        )
     model = selected.configure(options)
+    requested_runtime = getattr(args, "chip_runtime", None)
+    if requested_runtime is not None and model.runtime.chip_runtime != requested_runtime:
+        raise ValueError(f"{model.executor_cls} requires chip runtime {model.runtime.chip_runtime!r}")
     first_group = model.parallel.replica_device_groups[0]
     return EngineConfig(
         model_id=args.served_model_name or model_path.name or model_dir.name,
@@ -75,6 +95,10 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         max_num_running_reqs=model.runtime.max_batch_size,
         max_num_scheduled_tokens=model.runtime.max_num_batched_tokens,
         long_prefill_token_threshold=options.long_prefill_token_threshold,
+        default_temperature=selected.default_temperature,
+        default_chat_max_new_tokens=(
+            model.runtime.max_seq_len if selected.default_chat_max_new_tokens_to_max_len else None
+        ),
         enable_prefix_cache=options.enable_prefix_caching and model.supports_prefix_cache,
         enable_dplb=args.enable_dplb,
         enable_chunk_prefill=options.enable_chunked_prefill,
@@ -103,6 +127,7 @@ def _build_runtime_config(args: argparse.Namespace, selected: SelectedModel) -> 
         kv_ssd_bytes=args.kv_ssd_bytes,
         kv_ssd_path=args.kv_ssd_path,
         max_num_batched_tokens=selected.default_token_budget if token_budget is None else token_budget,
+        chip_runtime=getattr(args, "chip_runtime", None) or "tensormap_and_ringbuffer",
         bounded_decoder_replay=args.bounded_decoder_replay,
         num_speculative_tokens=selected.num_speculative_tokens,
         prefix_cache_retention_interval=args.prefix_cache_retention_interval,

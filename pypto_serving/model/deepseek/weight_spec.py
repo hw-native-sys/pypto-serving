@@ -8,10 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeekV4 W8A8 as data: which checkpoint tensor feeds which kernel weight.
 
-This is the declarative half of the hand-written pack table in ``weight_loader.py``. It
-covers the layer weights that are present for every layer, whatever its attention kind;
-the optional compressor/indexer branches, the router and the routed experts stay in code
-for now because each needs a rule kind this schema does not express yet.
+The resident and routed rules describe the same packed layer whether the loader
+stages all weights together or streams the routed fields into Host windows.
 
 **Order is contract.** The sequence below is the order the packed mapping is built in, the
 slab allocator lays out whole-model tensors in that order, and the prepacked sidecar stores
@@ -65,6 +63,7 @@ DEEPSEEK_V4_NZ_ROW_STACKED_NAMES = frozenset(
 DEEPSEEK_V4_CSA_RATIO = 4
 DEEPSEEK_V4_HCA_RATIO = 128
 _HIDDEN = 4096
+_MOE_INTER = 2048
 _HEAD_DIM = 512
 _HCA_OUT = 512
 _CSA_OUT = 1024
@@ -256,7 +255,7 @@ DEEPSEEK_V4_ROUTER_LAYER_RULES: tuple[LayerRule, ...] = (
 )
 
 # Routed experts, sharded across ranks rather than replicated.
-DEEPSEEK_V4_EXPERT_LAYER_RULES: tuple[LayerRule, ...] = (
+DEEPSEEK_V4_EXPERT_LAYER_RULES: tuple[ExpertWeightRule, ...] = (
     ExpertWeightRule("routed_w1", "w1.weight", torch.int8, pack_nz=True),
     ExpertWeightRule("routed_w1_scale", "w1.scale", torch.float32),
     ExpertWeightRule("routed_w3", "w3.weight", torch.int8, pack_nz=True),
@@ -265,13 +264,14 @@ DEEPSEEK_V4_EXPERT_LAYER_RULES: tuple[LayerRule, ...] = (
     ExpertWeightRule("routed_w2_scale", "w2.scale", torch.float32),
 )
 
-# The full 49-name layer contract, in the order the hand-written packer builds it.
-DEEPSEEK_V4_LAYER_RULES: tuple[LayerRule, ...] = (
+DEEPSEEK_V4_RESIDENT_LAYER_RULES: tuple[LayerRule, ...] = (
     *DEEPSEEK_V4_CORE_LAYER_RULES,
     *DEEPSEEK_V4_OPTIONAL_LAYER_RULES,
     *DEEPSEEK_V4_ROUTER_LAYER_RULES,
-    *DEEPSEEK_V4_EXPERT_LAYER_RULES,
 )
+
+# Preserve the full 49-name sidecar order when staging all weights.
+DEEPSEEK_V4_LAYER_RULES = DEEPSEEK_V4_RESIDENT_LAYER_RULES + DEEPSEEK_V4_EXPERT_LAYER_RULES
 
 
 def deepseek_v4_expert_parallel(ranks: int, n_routed_experts: int) -> ExpertParallel:

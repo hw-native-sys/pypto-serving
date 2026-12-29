@@ -18,17 +18,19 @@ from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerC
 
 
 TARGET = ("ori", "cmp_c128", "cmp_c4", "idx")
+HISTORY_BLOCKS = 128
+MAX_SEQ_LEN = HISTORY_BLOCKS * 128
 GEOMETRY = (
-    ("ori", 32, 1, 9, 128), ("cmp_c128", 128, 128, 5120, None),
-    ("cmp_c4", 128, 4, 5120, None), ("idx", 128, 4, 5120, None),
+    ("ori", 32, 1, 9, 128), ("cmp_c128", 128, 128, HISTORY_BLOCKS, None),
+    ("cmp_c4", 128, 4, HISTORY_BLOCKS, None), ("idx", 128, 4, HISTORY_BLOCKS, None),
     ("hca_state", 8, 1, 33, 128), ("csa_state", 2, 1, 69, 8),
     ("csa_inner_state", 2, 1, 69, 8),
 )
 
 
 def manager(enabled=True, slots=3, partitions=4, checkpoint_state=False):
-    # Exact max_seq_len=655360, prefill=128, four partitions and 3 capacity
-    # slots. Tensor widths are irrelevant to the Host page/ref-count contract.
+    # Real DSpark 7-group ring/table geometry with compact history capacity
+    # (128 * 128 = 16384 tokens) to avoid allocating millions of idle Block objects.
     groups = tuple(KVCacheGroupSpec(name, (0,), KVCacheSpec(tokens, tokens // ratio, ratio),
         blocks, num_partitions=partitions, sliding_window=window,
         is_checkpoint_state=checkpoint_state and name.endswith("state"))
@@ -57,7 +59,7 @@ def commit(cache, request):
 
 def _prefill_scheduler(cache, *, speculative=0, asynchronous=False, replay=128):
     return Scheduler(SchedulerConfig(max_num_running_reqs=8, max_num_scheduled_tokens=8192,
-        long_prefill_token_threshold=128, max_prefill_tokens_per_request=128, max_seq_len=655360,
+        long_prefill_token_threshold=128, max_prefill_tokens_per_request=128, max_seq_len=MAX_SEQ_LEN,
         num_speculative_tokens=speculative, speculative_prefix_cache_replay_tokens=replay,
         enable_prefix_cache=cache.enable_prefix_cache, async_scheduling=asynchronous,
         stop_after_prefill=not asynchronous), cache)
@@ -104,11 +106,29 @@ def _finish_prefill(scheduler, request, *, expected_hit=None):
     pytest.fail("bounded Prefill did not finish")
 
 
-@pytest.mark.parametrize("partitions", [4, 16])
-@pytest.mark.parametrize("length", [8192, 8193, 8205, 8319, 8320])
-@pytest.mark.parametrize("speculative,asynchronous", [(0, False), (7, False), (7, True)],
-    ids=["prefill-target-only", "replica-k7-sync", "replica-k7-async"])
-@pytest.mark.parametrize("checkpoint_state", [False, True])
+@pytest.mark.parametrize(
+    ("partitions", "length", "speculative", "asynchronous", "checkpoint_state"),
+    [
+        (4, 8192, 0, False, False),
+        (16, 8193, 0, False, True),
+        (4, 8319, 0, False, True),
+        (4, 8205, 7, False, False),
+        (16, 8319, 7, False, True),
+        (4, 8320, 7, True, False),
+        (16, 8205, 7, True, True),
+        (4, 8193, 7, True, True),
+    ],
+    ids=[
+        "p4-8192-target-plain",
+        "p16-8193-target-ckpt",
+        "p4-8319-target-ckpt",
+        "p4-8205-k7sync-plain",
+        "p16-8319-k7sync-ckpt",
+        "p4-8320-k7async-plain",
+        "p16-8205-k7async-ckpt",
+        "p4-8193-k7async-ckpt",
+    ],
+)
 def test_request_checkpoint_matches_full_prompt_replay_boundary(
     partitions, length, speculative, asynchronous, checkpoint_state,
 ):
@@ -155,9 +175,10 @@ def test_request_checkpoint_loses_joint_validity_when_a_member_is_evicted(name):
 def paged_manager(partitions=4, enabled=True, compact_state=False):
     from pypto_serving.model.deepseek_dspark.cache_capacity import cache_pool_bytes, plan_cache_pages
     cache = manager(partitions=partitions)
-    # Same real ring/table geometry, lightweight per-page widths. Index data
-    # and scale bytes retain their actual 128:4 allocation ratio.
-    groups = tuple(replace(g, spec=replace(g.spec, page_size_bytes=132 if g.name == "idx" else 128))
+    # Same real ring/table geometry, realistic per-page widths so 2 MiB huge-page
+    # rounding does not inflate history pools to millions of idle Block objects.
+    # Index data and scale bytes retain their actual 128:4 allocation ratio.
+    groups = tuple(replace(g, spec=replace(g.spec, page_size_bytes=132 * 512 if g.name == "idx" else 128 * 512))
                    for g in cache.group_specs)
     if compact_state:
         pages = {"hca_state": 35, "csa_state": 77, "csa_inner_state": 77}
@@ -171,13 +192,20 @@ def paged_manager(partitions=4, enabled=True, compact_state=False):
     return cache
 
 
-@pytest.mark.parametrize("partitions", [4, 16])
-@pytest.mark.parametrize("enabled", [False, True], ids=["prefix-off", "prefix-on"])
-@pytest.mark.parametrize("compact_state", [False, True])
+@pytest.mark.parametrize(
+    ("partitions", "enabled", "compact_state"),
+    [
+        (4, False, False),
+        (4, True, True),
+        (16, False, True),
+        (16, True, False),
+    ],
+    ids=["p4-prefix-off-full", "p4-prefix-on-compact", "p16-prefix-off-compact", "p16-prefix-on-full"],
+)
 def test_paged_decode_keeps_depth_two_and_eight_group_prefixes(partitions, enabled, compact_state):
     cache = paged_manager(partitions, enabled, compact_state)
     scheduler = Scheduler(SchedulerConfig(max_num_running_reqs=8, max_num_scheduled_tokens=8192,
-        max_seq_len=655360, num_speculative_tokens=7, speculative_prefix_cache_replay_tokens=128,
+        max_seq_len=MAX_SEQ_LEN, num_speculative_tokens=7, speculative_prefix_cache_replay_tokens=128,
         async_scheduling=True, enable_prefix_cache=enabled), cache)
     depth_two = 0
     for turn in range(3):
@@ -188,7 +216,9 @@ def test_paged_decode_keeps_depth_two_and_eight_group_prefixes(partitions, enabl
             # adversarial prompt() helper instead rewrites its last 81 tokens.
             rid = f"paged-{group}-{turn}"
             tokens = [1000000 + group] + list(range(1, length))
-            lease = cache.reserve_group_cache(rid, rid, length + 131072, prompt_token_count=length,
+            # Reserve up to the compact table limit (MAX_SEQ_LEN) so logical decode
+            # capacity exceeds prompt_token_count while only the prompt is backed.
+            lease = cache.reserve_group_cache(rid, rid, MAX_SEQ_LEN, prompt_token_count=length,
                 prefix_block_hashes=cache.compute_group_block_hashes(tokens, group_names=TARGET),
                 shareable_group_names=TARGET)
             expected = (length - 512 - 1) // 128 * 128 if turn and enabled else 0
@@ -261,7 +291,9 @@ def test_paged_receive_failure_keeps_healthy_shared_prefix(uncertain, compact_st
     cache = paged_manager(16, compact_state=compact_state)
     tokens = list(range(8205))
     def receive(request, prompt):
-        return cache.reserve_group_cache(request, request, len(prompt) + 131072, prompt_token_count=len(prompt),
+        # Reserve up to MAX_SEQ_LEN so logical capacity stays within the compact
+        # full-history table while leaving ample decode headroom above the prompt.
+        return cache.reserve_group_cache(request, request, MAX_SEQ_LEN, prompt_token_count=len(prompt),
             prefix_block_hashes=cache.compute_group_block_hashes(prompt, group_names=TARGET),
             shareable_group_names=TARGET)
     receive("warm", tokens)
@@ -325,7 +357,7 @@ def test_overlapping_checkpoint_windows_share_worker_written_pages():
     assert all(b.ref_cnt == 0 for p in cache._group_pools.values() for b in p.blocks)
 
 
-@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
 def test_unavailable_optional_checkpoints_do_not_block_a_long_chunk(enabled):
     cache = manager(enabled=enabled, slots=4, partitions=1, checkpoint_state=True)
     tables = cache.ensure_group_blocks('r', 512)

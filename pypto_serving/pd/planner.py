@@ -47,16 +47,17 @@ def rank_mapping(source_topology, destination_topology, source_partition, destin
                  for rank in destination_topology.groups[destination_partition])
 
 
-def rolling_bounds(group, p_hit, end, alignment):
+def rolling_bounds(group, p_hit, end, alignment, *, accept_legacy_tail=False):
     """Keep the Decode tail and the latest queryable checkpoint, when resident."""
     page = group.spec.token_capacity
     boundary = max(0, end - 1) // alignment * alignment
     lower = max(p_hit - group.sliding_window, max(0, boundary - group.sliding_window))
     upper = max(0, end - group.sliding_window) // page * page
-    return lower, upper
+    # Older A3 senders included earlier pages. Decode still verifies every declared byte.
+    return (lower if group.prefix_cacheable or accept_legacy_tail else upper), upper
 
 
-def valid_from(groups, components, p_hit, end, source, destination, *, partial_pages=False):
+def valid_from(groups, components, p_hit, end, source, destination):
     final = {c.group for c in components if c.final}
     alignment = math.lcm(*(g.spec.token_capacity for g in groups))
     floors = {}
@@ -70,8 +71,7 @@ def valid_from(groups, components, p_hit, end, source, destination, *, partial_p
                     len(destination[group.name]))) * page)
         if floor > upper:
             raise ValueError("rolling snapshot cannot cover the Decode tail")
-        # Whole-page transfers of private rings need only the Decode window.
-        floors[group.name] = floor if partial_pages or group.prefix_cacheable else upper
+        floors[group.name] = floor
     return floors
 
 
@@ -95,11 +95,24 @@ def page_indices(group, component, start, end, final, table, p_hit, d_hit, publi
     if group.sliding_window is not None and indices:
         if indices.start < max(0, logical_end - len(table)):
             raise ValueError("rolling snapshot cannot cover required logical pages")
-    rows = {i: group.spec.storage_block_size for i in indices}
+    storage_block_size = group.spec.storage_block_size
+    result = [(i, storage_block_size) for i in indices] if storage_block_size > 0 else []
     remainder = end % capacity
     if final and remainder and (component.final or group.sliding_window is not None or end > d_hit):
-        rows[end // capacity] = remainder // group.spec.compress_ratio
-    return tuple((i, n) for i, n in sorted(rows.items()) if n > 0)
+        tail_idx = end // capacity
+        tail_rows = remainder // group.spec.compress_ratio
+        if result and tail_idx < result[-1][0]:
+            rows = dict(result)
+            rows[tail_idx] = tail_rows
+            return tuple((i, n) for i, n in sorted(rows.items()) if n > 0)
+        if result and result[-1][0] == tail_idx:
+            if tail_rows > 0:
+                result[-1] = (tail_idx, tail_rows)
+            else:
+                result.pop()
+        elif tail_rows > 0:
+            result.append((tail_idx, tail_rows))
+    return tuple(result)
 
 
 def physical(group, table, logical):
@@ -109,17 +122,6 @@ def physical(group, table, logical):
     if slot >= len(table):
         raise ValueError("logical cache block outside snapshot")
     return table[slot]
-
-
-def page_ranges(pages):
-    """Canonical half-open intervals for a set of physical page IDs."""
-    ranges = []
-    for page in sorted(set(pages)):
-        if ranges and ranges[-1][1] == page:
-            ranges[-1] = (ranges[-1][0], page + 1)
-        else:
-            ranges.append((page, page + 1))
-    return tuple(ranges)
 
 
 def merge_ranges(ranges, *, reject_overlap=False):
@@ -135,20 +137,95 @@ def merge_ranges(ranges, *, reject_overlap=False):
     return tuple(result)
 
 
-def _mapped_runs(pages):
-    """Merge only page pairs contiguous in both source and destination order."""
+def _mapped_runs(pages, page_rows):
+    """Coalesce paired pages in physical order, keeping only the valid tail rows."""
     runs = []
-    for source, destination in sorted(pages):
-        if runs and (runs[-1][0] + runs[-1][2], runs[-1][1] + runs[-1][2]) == (source, destination):
+    # Sort pairs together. Independently sorting the tables would permute the KV.
+    for sb, db, rows in sorted(pages):
+        if not 0 < rows <= page_rows:
+            raise ValueError("invalid number of rows in cache page")
+        source, destination = sb * page_rows, db * page_rows
+        if runs:
             a, b, count = runs[-1]
-            runs[-1] = (a, b, count + 1)
-        else:
-            runs.append((source, destination, 1))
+            if a + count == source and b + count == destination:
+                runs[-1] = (a, b, count + rows)
+                continue
+        runs.append((source, destination, rows))
     return tuple(runs)
 
 
+def inspect_copies(copies, limits, *, split, native=None):
+    """Check the complete plan before returning sender batches or receiver coverage."""
+    if native is not None:
+        return native.inspect(copies, limits, split)
+    batches, occupied, is_sorted, limit_cache = {}, {}, {}, {}
+    prev_sr = prev_dr = prev_comp = None
+    src = dst = page = unit = 0
+    spans = None
+    cur_sorted = True
+    cur_dest_key = None
+    batch_list = None
+    for c in copies:
+        sr = c.source_rank
+        dr = c.destination_rank
+        comp = c.component
+        if sr != prev_sr or dr != prev_dr or comp != prev_comp:
+            if cur_dest_key is not None:
+                is_sorted[cur_dest_key] = cur_sorted
+            key = (sr, dr, comp)
+            cached = limit_cache.get(key)
+            if cached is None:
+                cached = limits(sr, dr, comp)
+                limit_cache[key] = cached
+            src, dst, page, unit = cached
+            prev_sr, prev_dr, prev_comp = sr, dr, comp
+            cur_dest_key = (dr, comp)
+            spans = occupied.get(cur_dest_key)
+            if spans is None:
+                spans = []
+                occupied[cur_dest_key] = spans
+                cur_sorted = True
+            else:
+                cur_sorted = is_sorted[cur_dest_key]
+            if split:
+                batch_list = batches.setdefault((sr, dr), [])
+        source_offset = c.source_offset
+        destination_offset = c.destination_offset
+        length = c.length
+        if (source_offset < 0 or destination_offset < 0 or length <= 0 or length % unit
+                or source_offset % page or destination_offset % page
+                or source_offset + length > src or destination_offset + length > dst):
+            raise ValueError("copy outside compatible physical layout")
+        dest_end = destination_offset + length
+        if not spans:
+            spans.append((destination_offset, dest_end))
+        elif cur_sorted:
+            prev_start, prev_end = spans[-1]
+            if destination_offset == prev_end:
+                spans[-1] = (prev_start, dest_end)
+            elif destination_offset > prev_end:
+                spans.append((destination_offset, dest_end))
+            elif dest_end > prev_start:
+                raise ValueError("write aliases shared Prefix or another write")
+            else:
+                cur_sorted = False
+                spans.append((destination_offset, dest_end))
+        else:
+            spans.append((destination_offset, dest_end))
+        if split:
+            batch_list.append(c)
+    if cur_dest_key is not None:
+        is_sorted[cur_dest_key] = cur_sorted
+    for key, span_list in occupied.items():
+        if is_sorted[key]:
+            occupied[key] = tuple(span_list)
+        else:
+            occupied[key] = merge_ranges(span_list, reject_overlap=True)
+    return batches if split else occupied
+
+
 def plan_chunk(binding, chunk, placement, contract, groups, source, destination, p_hit, mapping,
-               continuation_digest, state_ranges, *, partial_pages=False):
+               continuation_digest, state_ranges, *, partial_pages=False, native=None):
     specs = {g.name: g for g in groups}
     src = {g.name: g for g in source}
     dst = {g.name: g for g in destination}
@@ -164,7 +241,7 @@ def plan_chunk(binding, chunk, placement, contract, groups, source, destination,
                for table in tables.values()):
             raise ValueError("invalid physical block table")
     floors = (valid_from(groups, contract.components, p_hit, chunk.end, chunk.blocks,
-                         placement.blocks, partial_pages=partial_pages) if chunk.final else {})
+                         placement.blocks) if chunk.final else {})
     copies, units, mapped = [], [], {}
     for sr, dr in mapping:
         for component in contract.components:
@@ -174,41 +251,38 @@ def plan_chunk(binding, chunk, placement, contract, groups, source, destination,
             if a.layout != b.layout or min(a.blocks, b.blocks) <= 0:
                 raise ValueError("incompatible source/destination geometry")
             units.append((dr, component.name))
-            key = component.group, component.final
-            if key not in mapped:
-                if component.group in specs:
+            key = component.group, component.final, a.rows
+            source_rows, destination_rows = a.blocks * a.rows, b.blocks * b.rows
+            if component.group not in specs:
+                # Private state is one whole slot, independent of page indexing.
+                runs = ((chunk.state_slots[component.group] * a.rows,
+                         placement.state_slots[component.group] * b.rows, a.rows),)
+            else:
+                if key not in mapped:
                     group = specs[component.group]
+                    p, d = chunk.blocks[group.name], placement.blocks[group.name]
                     indices = page_indices(group, component, start, chunk.end, chunk.final,
-                        chunk.blocks[group.name], p_hit, placement.hit, floors, state_ranges)
-                    if group.sliding_window is not None and len(indices) > len(placement.blocks[group.name]):
+                                           p, p_hit, placement.hit, floors, state_ranges)
+                    rolling = group.sliding_window is not None
+                    if rolling and len(indices) > len(d):
                         raise ValueError("destination ring cannot cover required logical pages")
-                    pages = ((physical(group, chunk.blocks[group.name], logical),
-                              physical(group, placement.blocks[group.name], logical))
-                             for logical, _ in indices)
-                else:
-                    pages = ((chunk.state_slots[component.group], placement.state_slots[component.group]),)
-                if partial_pages and component.group in specs:
-                    # Preserve the valid row count of the last logical page.
-                    mapped[key] = [(sb, db, 1, rows) for (sb, db), (_, rows) in zip(pages, indices, strict=True)]
-                else:
-                    mapped[key] = [(sb, db, count, None) for sb, db, count in _mapped_runs(pages)]
-            runs = mapped[key]
-            if any(min(sb, db) < 0 or sb + count > a.blocks or db + count > b.blocks
-                   for sb, db, count, _ in runs):
+                    if native is not None:
+                        mapped[key] = native.Runs(p, d, indices, rolling, a.rows, partial_pages)
+                    else:
+                        pages = ((physical(group, p, i), physical(group, d, i), rows if partial_pages else a.rows)
+                                 for i, rows in indices)
+                        mapped[key] = _mapped_runs(pages, a.rows)
+                runs = mapped[key]
+                if native is not None:
+                    runs.emit(copies, Copy, component.name, sr, dr, len(a.layers),
+                              source_rows, destination_rows, a.row_bytes)
+                    continue
+            if any(min(s, d) < 0 or s + n > source_rows or d + n > destination_rows for s, d, n in runs):
                 raise ValueError("physical block outside registered region")
             for layer in range(len(a.layers)):
-                for sb, db, count, rows in runs:
-                    size = count * a.page_bytes if rows is None else rows * a.row_bytes
-                    copy = Copy(component.name, sr, dr, (layer * a.blocks + sb) * a.page_bytes,
-                                (layer * b.blocks + db) * b.page_bytes, size)
-                    if copies and copies[-1].component == copy.component:
-                        previous = copies[-1]
-                        if (previous.source_rank == sr and previous.destination_rank == dr
-                                and previous.source_offset + previous.length == copy.source_offset
-                                and previous.destination_offset + previous.length == copy.destination_offset):
-                            copies[-1] = msgspec.structs.replace(previous, length=previous.length + copy.length)
-                            continue
-                    copies.append(copy)
+                for s, d, n in runs:
+                    copies.append(Copy(component.name, sr, dr, (layer * source_rows + s) * a.row_bytes,
+                                       (layer * destination_rows + d) * b.row_bytes, n * a.row_bytes))
     return Plan(binding, continuation_digest, chunk.chunk, start, chunk.end, chunk.final, mapping,
                 tuple(copies), tuple(units), chunk.first_token, floors)
 

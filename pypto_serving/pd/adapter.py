@@ -47,6 +47,8 @@ class ModelAdapter(Protocol):
     partial_pages = False
     needs_prompt_history = False
     commit_received_state = False
+    overlap_decode_restore = False
+    independent_state_operations: tuple[str, ...] = ()
     mapping = staticmethod(rank_mapping)
 
     def validate_mapping(self, source, destination, placement, mapping):
@@ -81,14 +83,14 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
 
 def cache_prefix(tokens, cache):
     groups = tuple(g.name for g in cache.group_specs if g.sliding_window is None)
-    hashes = (cache.compute_group_block_hashes(list(tokens), group_names=groups)
+    hashes = (cache.compute_group_block_hashes(tokens, group_names=groups)
               if cache.enable_prefix_cache else {})
-    return Prefix(len(tokens), cache.group_prefix_cache_alignment,
-                  {k: tuple(h.hex() for h in values) for k, values in hashes.items()})
+    return Prefix(len(tokens), cache.group_prefix_cache_alignment, hashes)
 
 
-class MooncakeAdapter(ModelAdapter):
+class A3Adapter(ModelAdapter):
     requires_speculative_pd = False
+    prefix_spec = staticmethod(cache_prefix)
 
     def deployment(self, engine_config, config, role):
         tokens = engine_config.runtime_config.num_speculative_tokens
@@ -96,15 +98,15 @@ class MooncakeAdapter(ModelAdapter):
             raise ValueError("PD deployment requires speculative decoding")
         if self.requires_speculative_pd and role == "decode" and tokens not in (5, 7):
             raise ValueError(f"PD Decode requires DSpark K5 or K7, got K{tokens}")
-        if config.provider != "mooncake":
-            raise ValueError("A2/A3 PD requires the Mooncake transfer provider")
+        if config.provider not in ("mooncake", "hccs"):
+            raise ValueError("A2/A3 PD requires Mooncake or native HCCS")
         prefill = role == "prefill"
         capture = prefill and tokens > 0
         tokens = 0 if prefill else tokens
         return tokens, dict(execution_role=role, num_speculative_tokens=tokens, capture_prefill_tail=capture)
 
 
-class DeepSeekDSpark(MooncakeAdapter):
+class DeepSeekDSpark(A3Adapter):
     requires_speculative_pd = True
 
     @staticmethod
@@ -135,8 +137,6 @@ class DeepSeekDSpark(MooncakeAdapter):
         # Pair only peers that agree on terminal-state coverage as well as bytes.
         layout = digest(("history-prefix-state-tail", tuple(geometry[c.name].layout for c in COMPONENTS)))
         return Contract("deepseek-v4-dspark", model, layout, COMPONENTS)
-
-    prefix_spec = staticmethod(cache_prefix)
 
     @staticmethod
     def validate(config):
