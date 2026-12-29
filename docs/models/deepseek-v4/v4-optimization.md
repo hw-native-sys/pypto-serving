@@ -8,9 +8,23 @@ milliseconds **per batch**. Each needed a different fix.
 
 This guide follows the W8A8 [DSpark](dspark.md) path from a single service to
 separate Prefill (P) and Decode (D) nodes. It covers Serving decisions and the
-interfaces to Lib that made them possible. See [V4.1 Flash on A3](v41-a3-optimization.md)
-for the separate V4.1 path. The [HBM-only section](#hbm-only-and-the-registration-barrier)
-identifies candidate changes from [#442](https://github.com/hw-native-sys/pypto-serving/pull/442).
+interfaces to Lib that made them possible.
+
+## Compare A3 settings
+
+Check the model adapter before reusing a deployment command. For example,
+four P groups with 16 slots each take `--max-num-seqs 16` on V4 DSpark and
+`--max-num-seqs 64` on V4.1. Both take `--max-num-batched-tokens 8192` for
+an 8K budget per group.
+
+| Explicit PD setting | V4 Flash DSpark | [V4.1 Flash](v41-a3-optimization.md) |
+| --- | --- | --- |
+| `--max-num-seqs` | Per DP group | Whole node |
+| `--max-num-batched-tokens` | Per DP group | Per DP group |
+| P prefix recovery | Resume at a usable checkpoint | Replay up to 128 tokens before the history hit |
+| Local DDR | Compressed history, index and checkpoint data | Complete C1A/C2A history with indices and scales |
+| PD sampling | Greedy only | Greedy or stochastic |
+| Speculative Decode | K5 or K7 | K5 |
 
 ## Where to look first
 
@@ -355,8 +369,8 @@ in that group**. A targeted test held 16 slots on the hot group and placed
 the 17th request elsewhere. With all 256 held, the next request waited and
 woke on release. A temporary refusal before placement can return to the
 Router queue, moving from position 5 toward 1 under the original deadline.
-This keeps a hot group from causing avoidable errors. Report timeouts and
-cancellations alongside 503 counts.
+The current Router can also [queue before dispatch](v41-a3-optimization.md#identify-where-admission-stopped)
+when D reports a running limit. Count those waits separately from retries.
 
 In a combined placement and admission revision at C128, drafter lease errors
 fell from 79 to zero and `503 no_available_backend` responses from 219 to zero.
@@ -421,27 +435,26 @@ forward grew 655 ms. Seven of eleven subsequent batches missed the previous
 batch's scratch-release time, up from zero. Mean TTFT rose 652 ms. Measure
 the delay **before** the first forward, between chunks and after the last one.
 
-The [#442 candidate](https://github.com/hw-native-sys/pypto-serving/pull/442)
-addresses two separate causes of waiting.
+**Current worker behavior.** Since [#459](https://github.com/hw-native-sys/pypto-serving/pull/459),
+the [worker](../../../pypto_serving/serving/server/serving_worker.py) registers
+fresh IDs while reclaiming earlier results. A command waits at the registration
+barrier if any new ID is still cached or pending Prefill or Decode reclaim.
 
-- A fresh request can prepare while an earlier result is being reclaimed.
-  Re-registering an identity whose previous state is still retiring must wait.
-  A blanket wait also stalls unrelated requests.
-- On V4 Flash with grouped chunked Prefill, prefix caching on, DDR off and
-  DPLB off, prefer a long reusable local prefix. An idle group can win when
-  the hit would be replayed or saves only one alignment block without saving
-  a chunk. Limit running plus prepared requests to avoid tying up pages
-  before compute can use them. A 16-slot P deployment used a limit of eight
-  through `pd.prefill_hbm_admission_limit`.
-  Requests waiting globally hold no P pages.
+**Candidate V4 policy.** [#442](https://github.com/hw-native-sys/pypto-serving/pull/442)
+proposes a separate limit on running plus prepared requests for grouped,
+chunked P with prefix caching on, DDR off and DPLB off. Its 16-slot example
+uses eight early bindings. The candidate's `pd.prefill_hbm_admission_limit`
+key is rejected by the [current PD configuration](../../../pypto_serving/pd/config.py).
+Requests waiting globally hold no P pages. The candidate prefers a long
+reusable local prefix, but an idle group can win when the hit would be
+replayed or saves only one alignment block without saving a chunk.
 
 For example, a 256K prompt with a reusable 248K prefix needs one 8K chunk
 on its home group and 32 chunks on a cold group. Waiting one round can be
-cheaper than immediately occupying an idle group. Leave room for a short
-request to fill that idle group if it can finish this round. Allow at most
-one bypass per round and shrink the head's five-request search window after
-each bypass. Reset the window when the head changes. This bounds overtaking
-without moving a running request between groups.
+cheaper than immediately occupying an idle group. The candidate can fill
+that group with a request that finishes this round. It allows one bypass
+per round, shrinks the five-request lookahead after each bypass and resets
+the window when the head changes.
 
 In a later HBM-only C64 comparison on the same machine pair, P hits rose
 20.82% → 75.13%, recomputation fell 119,971 → 33,285 tokens/request, mean TTFT
@@ -479,8 +492,8 @@ explicit batch and sequence limits to **per DP partition**.
 | D at C128 | Same D topology | 768 / 256 | 48 / 16 |
 
 With K=5, each full verification uses six positions. A budget of 48 allows
-eight such rows per group per step. Sixteen admitted sequences can therefore
-include requests waiting for compute. Pages and state slots can bind earlier.
+eight full verifications per group per step. Some of the sixteen admitted
+sequences can therefore be waiting for compute while holding pages and slots.
 
 ### Use the smallest workload that can disprove the claim
 
@@ -499,18 +512,91 @@ include requests waiting for compute. Pages and state slots can bind earlier.
 3. **Decode admission.** Keep 16 streams generating while 44 new ones join.
    Check actual overlap, time to first and second segments, and gaps in the
    old streams. A single burst cannot exercise repeated admission.
-4. **Service throughput.** Restart between settings. Warm communication with
-   four concurrent requests using unrelated prefixes, verify all P groups,
-   drain, run the original AgentX trace warmup, then measure 3,600 seconds
-   with detailed tracing off. The historical paired runs used the
-   [WEKA traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/tree/23f152f6f0f9399a85901b89a6458def0ef16729)
-   (`semianalysis_cc_traces_weka_062126`),
-   streaming chat, server token counts, `first_turn_prefix`, `ignore_eos`
-   enabled, seed 20260707, a 1,048,576-token limit and thinking high. Memory
-   utilization was 0.90 on P and 0.95 on D. C128 used a warmup cap of 96
-   and measured at 128. The [V4.1 AgentX example](v41-a3-optimization.md#read-an-agentx-result)
-   shows a newer client invocation with its own model, sampling settings,
-   seed and warmup policy. Match conversation turns as well as aggregate rates.
+4. **Service throughput.** Restart between settings and use the
+   [V4 client sequence](#run-the-v4-agentx-workload) below. Match conversation
+   turns as well as aggregate rates.
+
+### Run the V4 AgentX workload
+
+The [paired DDR runs](#ddr-enabled) used AIPerf 0.12.0 with the
+`inferencex-agentx-mvp` scenario and this
+[WEKA dataset revision](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/tree/23f152f6f0f9399a85901b89a6458def0ef16729).
+Use the topology above, P/D memory utilization 0.90/0.95, thinking high,
+greedy sampling and detailed tracing off. Set `--kv-offload-bytes` on
+**each** node to 0 or 800000000000. Export `ROUTER_URL` (base URL without
+`/v1` or a trailing slash), `MODEL_DIR` (the V4 tokenizer directory) and
+`ARTIFACT_DIR` (a fresh output directory). Register the model as `dsv4`.
+
+Warm the four P groups in parallel from a Serving environment.
+
+```bash
+python - <<'PY'
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import httpx
+from pypto_serving.model.tokenizer import load_tokenizer
+
+tokenizer = load_tokenizer(os.environ["MODEL_DIR"])
+line = "A library catalogue records titles, authors, editions, shelf marks, and reference notes.\n"
+ids = [tokenizer.encode(f"v4-warm-{i}.\n" + line * 1700)[:16384] for i in range(4)]
+assert len({tuple(row[:128]) for row in ids}) == 4
+prompts = [tokenizer.decode(row, skip_special_tokens=False) for row in ids]
+assert all(len(row) == 16384 and tokenizer.encode(p) == row for p, row in zip(prompts, ids))
+
+def warm(prompt):
+    body = dict(model="dsv4", prompt=prompt, max_tokens=256, seed=1024,
+                temperature=0, stream=True, ignore_eos=True)
+    response = httpx.post(os.environ["ROUTER_URL"] + "/v1/completions",
+                          timeout=600, trust_env=False, json=body)
+    response.raise_for_status()
+    data = [s[5:].strip() for s in response.iter_lines() if s.startswith("data:")]
+    assert data[-1] == "[DONE]"
+    events = [json.loads(s) for s in data[:-1]]
+    assert all("error" not in event for event in events)
+    usage = events[-1]["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (16384, 256)
+    assert events[-2]["choices"][0]["finish_reason"] == "length"
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(warm, prompts))
+PY
+```
+
+Confirm four distinct P groups in the logs and drain both nodes. Check
+that a streaming chat response includes reasoning, usage and `[DONE]`.
+
+```bash
+curl -fsSN --noproxy '*' "$ROUTER_URL/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv4","stream":true,"max_completion_tokens":192,"messages":[{"role":"user","content":"Find the smallest positive integer divisible by 18, 24 and 45. Give a brief answer."}]}'
+```
+
+Drain again. In the AgentX client environment run **one** profile
+command. The scenario schedules its own trajectory warmup before the
+3,600-second profiling phase. Verify both phases in `logs/aiperf.log`.
+
+```bash
+C=64  # Set to 32 for the other stock-client run.
+aiperf profile \
+  --scenario inferencex-agentx-mvp --url "$ROUTER_URL" \
+  --model dsv4 --tokenizer "$MODEL_DIR" --endpoint-type chat \
+  --public-dataset semianalysis_cc_traces_weka_062126 \
+  --concurrency "$C" --use-server-token-count --streaming \
+  --extra-inputs ignore_eos:true --cache-bust first_turn_prefix \
+  --benchmark-duration 3600 --random-seed 20260707 \
+  --max-context-length 1048576 --no-gpu-telemetry \
+  --request-timeout-seconds 14400 --artifact-dir "$ARTIFACT_DIR" --ui simple
+```
+
+**Historical C128 exception.** Both DDR-on and DDR-off runs used a modified
+client that paused issuance only during warmup at 96 in-flight requests.
+Each completed 146 warmup requests and then measured at concurrency 128.
+Record stock `C=128` runs separately because their warmup pacing differs.
+The [V4.1 example](v41-a3-optimization.md#read-an-agentx-result) uses a
+different seed and explicit stochastic sampling. V4 DSpark PD rejects
+`temperature:1.0`.
 
 ### Read the trace without double counting
 

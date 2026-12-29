@@ -16,6 +16,21 @@ The examples below distinguish hardware measurements, Host replays and
 capacity calculations. They come from different builds. Compare variants
 within each experiment and recheck the result on your deployment.
 
+## Check the scope of each setting
+
+When moving from [V4 DSpark](v4-optimization.md#compare-a3-settings), recompute
+the flags for the desired capacity. The large V4.1 example uses these values.
+
+| Setting | P, DP4 × TP4 | D, DP8 × TP2 |
+| --- | --- | --- |
+| `--max-num-seqs` per node | 64 gives 16 slots per group | 512 gives 64 slots per group |
+| `--max-num-batched-tokens` per group | 8,192 gives 32,768 per node | 512 gives 4,096 per node, subject to the fused graph width |
+| Reusable history | Complete C1A/C2A pages and bounded replay | Independent local hits can skip P writes |
+| DSpark K5 | Capture the handoff tail and sample the first token | Verify drafts with greedy or stochastic sampling |
+
+Set `--max-num-seqs 512` explicitly on D. With K5 and device Engram,
+omitting the option defaults to 128 requests on TP2 or 256 on TP1.
+
 ## Pick a measurement from the symptom
 
 | Symptom | Measure first | What to vary |
@@ -71,6 +86,21 @@ Intervals below exclude the upper endpoint.
 - **D hit `Hd`** determines which history D still needs. When `Hd < H`, P
   must send some history it reused without computing it again. When
   `Hd > H`, P can skip sending rows D already has, even if P recomputed them.
+
+P leaves 128 input tokens before rounding the hit down to a complete
+C2A page. D can reuse the last complete page. Eviction, placement or a
+shorter shared prefix can reduce the actual hits below these ceilings.
+
+| Position | Rule | Same 131,072-token prompt on both nodes |
+| --- | --- | ---: |
+| [P hit ceiling](../../../pypto_serving/serving/memory/kv_cache.py) | `floor(max(0, L - 128) / 256) * 256` | 130,816 |
+| P start at that hit | `max(0, H - 128)` | 130,688 |
+| Early-layer work | `L - S` | 384 |
+| [D hit ceiling](../../../pypto_serving/serving/memory/reservation.py) | `floor(L / 256) * 256` | 131,072 |
+
+At both ceilings, the 256-token hit difference is normal. P replays 128
+rows and computes 256 more. D already owns all the global history, so
+only the final private data and control message need to cross the link.
 
 The last 20 layers have a separate optimization. With bounded Decoder
 replay enabled, each chunk packs only its intersection with
@@ -150,9 +180,36 @@ and the [cache ownership guide](../../user-guide/kv-cache-offload.md#v41-flash-o
 
 ## 2. Place requests according to the memory tier
 
-The [Router](../../../pypto_serving/pd/coordinator.py) applies
-`pd.prefill_inflight_limit` before binding a P/D pair. A request inside
-that window can already hold a D reservation while waiting for a P group.
+### Identify where admission stopped
+
+The [Router](../../../pypto_serving/pd/coordinator.py) counts outstanding
+requests per node. [D](../../../pypto_serving/pd/service.py) owns the
+physical pages and state slots. Check these limits in order.
+
+| Check | What happens if all candidate pairs are blocked |
+| --- | --- |
+| Router `pd.capacity` | This hard limit is checked first. A new request can receive `503 capacity_exhausted` before reaching either soft limit. |
+| Optional `pd.prefill_inflight_limit` | Wait for the P window before binding a pair. Ending the P HTTP task frees that window entry while D may still be generating. |
+| D running limit | The Router uses the smaller of `pd.decode_concurrency` and D's reported limit when both exist, or the one available. It can wait locally in a bounded FIFO per model before sending either POST. |
+| Backend reservation | After dispatch, D checks actual group slots and KV pages. A temporary reservation refusal can trigger a separate retry under the original deadline. |
+
+For example, a single Router with capacity 512 and a D reporting 64
+slots can queue request 65 locally when P has room. If capacity is also
+64, the hard limit takes precedence. Check for D's
+`x-pypto-pd-max-running-requests` descriptor header. If neither D nor
+the configuration supplies a limit, the Router skips this D check.
+
+The shared Router gained local slot waiting in
+[#522](https://github.com/hw-native-sys/pypto-serving/pull/522).
+Measure queue time and D utilization together. In an earlier C128 Host
+experiment with a 64-slot D, counting slots before tokenization removed
+11,178 retries across 6,938 requests but could leave D idle. Estimated
+mean TTFT moved from 15.55 s to 15.82 or 15.17 s depending on arrival
+delays. Those estimates predate the current Router implementation.
+
+### Decide when to bind a P group
+
+A request can already hold a D reservation while waiting for a P group.
 P's early binding limit counts running **plus prepared** requests across
 groups. Each group also has a physical slot limit. Binding every waiting
 request early can fill the only group with a useful local prefix.
@@ -174,15 +231,6 @@ Check the pool that rejected the request. A private SWA ring can reuse
 pages it owns. Charging a full replacement ring on each continuation
 can reject a valid hit even when enough history pages remain.
 
-Keep the admission and cache experiments separate. In one historical
-128-client trace with a 64-slot D, 6,938 requests led to 18,116 dispatch
-attempts. A Router replay eliminated 11,178 capacity retries by counting D
-slots earlier. Depending on the assumed arrival delays, the estimated mean
-TTFT moved from 15.55 s to either 15.82 s or 15.17 s. Counting a request
-while it was still tokenizing could leave D idle. That early slot limit
-remained experimental. The service keeps the backend capacity checks and
-releases references to rejected prompts.
-
 ### Charge only the exposed part of a restore
 
 For a P candidate, estimate queued compute `W`, time until all LOAD
@@ -193,18 +241,28 @@ takes time to finish even if the new reader adds no transfer bytes.
 
 For example, a group with three queued rounds, a hot hit and one round
 left finishes in four. Another group with one queued round, two rounds
-to restore the same hit and one round left finishes in three. Recheck
-this decision when the model, transfer backend or step duration changes.
-The estimates in [the A3 adapter](../../../pypto_serving/model/deepseek_v41_a3/pd_adapter.py)
-guide placement. Publication requires actual completion.
+to restore the same hit and one round left finishes in three.
+
+The [A3 TP4 estimator](../../../pypto_serving/model/deepseek_v41_a3/pd_adapter.py)
+uses **0.64 GB/s for LOAD, 0.85 GB/s for STORE and 840 ms per compute
+round**. It includes the unfinished active transfer, pending reads and
+the STORE bytes expected to precede them. It rounds up to whole rounds
+with a minimum of one for a required LOAD.
+
+To recalibrate, time aligned restores of several lengths through the
+last reader, first alone and then behind a STORE. Record unique history
+bytes, queue delay and publication separately to avoid charging the same
+wait twice. Measure representative P chunks at the same group occupancy.
+A 600 ms restore can overlap fully with one 840 ms chunk. If a faster
+graph reduces the chunk to 400 ms, the same restore adds 200 ms of wait.
 
 Keep continuations moving while bounding the wait for cheap hits. In
 [the P scheduler](../../../pypto_serving/pd/scheduler.py), a long prompt
 with at least 65,536 rows of initial work can yield after four chunks
 if it still needs more than a chunk. Only already-bound, ready prefix
 hits that finish in the available batch qualify for this turn. The long
-request keeps its pages. Count turns, wait percentiles and wasted batch
-space before relaxing the bound.
+request keeps its pages and yields at most eight times. Count turns,
+wait percentiles and wasted batch space before relaxing the bound.
 
 ### Separate storage bytes, reader bytes and time to publication
 
@@ -296,14 +354,16 @@ check the selected capacity, device Engram and the startup record for
 precompile for the wrong role or slot count can miss the intended graph.
 The [TP2 implementation](https://github.com/hw-native-sys/pypto-serving/pull/528)
 and [residency changes](https://github.com/hw-native-sys/pypto-serving/pull/527)
-let an imported request keep its pages and state across turns.
+let an imported request keep its pages and state across scheduling steps.
 
 Track each partition's reserved count, arrival progress, ready count,
 verified count and total history. A full registration table can coexist
 with little executable work. When the step limit binds, the scheduler
 rotates dispatched requests behind those still waiting. Preserve the
-request's DP, state slot and page ownership. If local preemption removes
-a scheduled Decode, refund the consumed step slot exactly once.
+request's DP, state slot and page ownership. An imported PD reservation
+[cannot be preempted for local recomputation](../../../pypto_serving/serving/sched/scheduler.py).
+The scheduler refunds a step slot only when it removes an already
+scheduled Decode from a locally recomputable workload.
 
 With `pd.decode_prefix_balance` enabled on the K5 prefix path and DPLB
 off, TP2 favors groups below their step width before comparing hit and
@@ -313,24 +373,43 @@ hit credit. TP2 also counts each 256K of assigned history as one
 additional request when breaking ties. TP1 uses the prefix and load
 score without that soft cap or history adjustment.
 
-**Hold batch size fixed to test imbalance.** In a TP1 experiment with
-64 requests and four per group, a uniform 128K workload completed full
-steps every 77.22 ms. Replaying a mixed length distribution with 1.17%
-more total input and three prompts over 500K gave 83.84 ms. Neither
-steady interval had a gap over 150 ms. The longest request and group
-imbalance changed together. To separate them, keep the same prompt
-lengths and vary only how the longest ones are distributed. Check the
-slowest rank before attributing a collective wait to the collective.
+### Isolate the cost of long histories
+
+In a TP1 experiment with 64 requests and four per group, a uniform 128K
+workload completed full steps every 77.22 ms. A mix with 1.17% more total
+input and three prompts over 500K took 83.84 ms. Neither steady interval
+had a gap over 150 ms. The longest request and group imbalance changed
+together.
+
+A separate Lib test fixed four 700K and sixty 128K contexts (716,800 and
+131,072 tokens respectively). Each of the 16 TP1 groups served four
+requests. Only the assignment changed. The test rotated groups and
+alternated run order over 16 paired rounds of 30 steps per layout.
+
+| Long requests per group | Heaviest group | Slowest rank's active device time per step, P50 | Mean interval between Host results |
+| --- | ---: | ---: | ---: |
+| 3 in one group, 1 in another | 2,228K tokens | 85.52 ms | 85.89 ms |
+| 1 each in four groups | 1,084K tokens | 74.27 ms | 74.59 ms |
+
+Spreading the long requests reduced median device time by **13.2%**.
+The heavy group's shorter history scoring overlapped with a shorter
+MoE wait on light groups. Count that saving once. This dual-slot K5
+test used FusedMoE, random weights and preloaded KV. Both layouts
+advanced one token per request per step. Check acceptance and ITL
+separately with real traffic.
 
 ### Check the width bound to the graph
 
 For short requests on a 1M deployment, inspect the index table width
 passed to Lib. The A3 runner's `_decode_index_views` reuses the current
 slot's contiguous storage. For the 8,192/4,096-page C1A/C2A layout it
-rounds the largest live table up to 128 pages and applies floors of
-4,224 and 768 pages respectively. The floors preserve Lib's scoring and
-selection branches. Keep the full storage and fallback, and test mixed
-lengths, slot reuse and lengths on both sides of a selection boundary.
+rounds the maximum live page count for each table up to a **multiple
+of 128 pages** and applies floors of 4,224 and 768 pages respectively.
+For example, 4,225 live C1A pages require a 4,352-page view. The floors
+preserve Lib's scoring and selection branches. Other layouts keep full
+width. A single-request group that cannot speculate also forces full
+views when C2A would otherwise shrink. Test mixed lengths, slot reuse
+and both sides of a selection boundary.
 
 In a TP1 service test, eight-step windows alternated between full and
 narrow views in an A/B/B/A cycle. With 32 requests of 16K each, seven
@@ -347,6 +426,17 @@ directory on D. For a short diagnostic, `PYPTO_A3_TIMING_LOG` enables
 [model timing](../../../pypto_serving/model/deepseek_v41_a3/timing.py).
 Keep detailed [profiling](../../developer-guide/profile.md) off for
 throughput runs.
+
+| Source | Step identifier | Clock |
+| --- | --- | --- |
+| [Worker Decode metrics](../../../pypto_serving/observability/decode_metrics.py) | Scheduler command `step_id` | `start_ns` and `end_ns` on the Host performance counter |
+| A3 model timing | Local counter incremented for each record | Milliseconds relative to that tracker's start |
+
+Never join these files on `step_id` alone. Use the Worker stream for
+per-request gaps. For exact cross-stream attribution, capture the command
+ID and a common timestamp at dispatch in a short diagnostic. Without
+that link, compare distributions by phase and batch size. The model's
+`device_exec_wall_ms` spans submission through the Host wait returning.
 
 For one worker, compute the gap between consecutive `end_ns` values.
 The two asynchronous slots can overlap. In one 200-batch trace the mean
@@ -392,10 +482,13 @@ entire gap to any single call.
   7,572-request Host replay these and related DDR changes cut mean D API
   thread CPU time for prefix lookup, reservation, handoff digest and reclaim
   from 26.33 to 13.74 ms. Measure how much of that time delayed dispatch.
-- **Host pauses.** On D with active tiering, the service defers full
-  garbage collection until requests and LOADs drain. For a short test,
-  correlate `PYPTO_SERVING_GC_DEBUG=1` timestamps with visible stalls.
-  Also check process memory through a sustained busy period.
+- **Host pauses.** With DDR on D, the [GC helper](../../../pypto_serving/serving/utils/gc_utils.py)
+  raises the automatic generation-2 threshold and looks for two idle
+  samples with no requests or LOADs before collecting when due. The
+  threshold remains finite. The [engine](../../../pypto_serving/serving/engine/async_engine.py)
+  can also explicitly collect while trimming its heap. The helper skips
+  Python 3.14 and newer. On supported builds correlate
+  `PYPTO_SERVING_GC_DEBUG=1` logs with stalls and track peak process memory.
 - **Joins and exits.** The [worker](../../../pypto_serving/serving/server/serving_worker.py)
   can reclaim outputs in FIFO order while dispatch continues. A dedicated
   fused D can consume the imported seed directly for eligible requests.
@@ -429,15 +522,24 @@ within a comparison.
    In one 16-request run all four hit 24,576 on both nodes and neither
    node loaded a byte from DDR. To test restoration, force natural HBM
    eviction with independent prefixes and confirm a nonzero LOAD.
-2. **Decode.** Compare a hot burst, the same length histogram assigned to
+2. **Decode.** Compare a hot burst, the same request lengths assigned to
    different groups, and repeated short arrivals over long streams. Match
-   prompt hashes, output cutoffs and active intervals. Check correctness
-   at the 127/128/129 and 255/256/257 boundaries, partial tails, state-slot
-   reuse, shared LOAD cancellation and shutdown.
+   prompt hashes, output cutoffs and active intervals.
 3. **Service.** Restart between configurations. Verify a streaming chat
    response, reasoning, usage and finish status. After communication warmup
    and drain, let the AgentX scenario run its own trace warmup and timed
    phase in the same process. Use fresh artifacts for each run.
+
+### Verify correctness before comparing speed
+
+| Change | Check before accepting the result |
+| --- | --- |
+| Prefix reuse | Test tails around 128 and 256 tokens. Check 383/384/385-token prompts around P's first possible hit at 384. Verify shared pages stay byte-identical and compare HBM and DDR at the same replay start. |
+| TP replica sharing | Verify KV, Indexer K and both scales across all peers before storing one copy. Confirm every destination after restore. |
+| Asynchronous copies | Cancel one reader of a shared LOAD. Verify the survivor's output, pins through native completion and final release. Check both local-first and remote-first completion. |
+| Slot rotation | Request reuse while the previous result is pending. Verify the slot stays protected until safe and that stale tokens and acknowledgements cannot update the new generation. |
+| K5 changes | Hold sampling and thinking fixed. Compare useful advances, clipped or discarded tokens and task accuracy, including short outputs. |
+| Throughput | Reconcile successes, errors, cancellations and skips. Drain the service and verify no live reservations, transfer pins or worker processes remain after shutdown. |
 
 ### Read an AgentX result
 
