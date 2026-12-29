@@ -341,6 +341,7 @@ def test_worker_uses_executor_packed_prefill_limits():
         max_prefill_tokens_per_partition=16,
     )
     dispatched = []
+    # Keep a legacy custom WorkerProcess override that predates ``invocation``.
     worker._batch_prefill = lambda chunk, model, tokens: dispatched.append(chunk)
     requests = [
         PrefillRequest(str(index), [1] * 8, 0, [], cache_partition=index % 4)
@@ -1299,7 +1300,7 @@ def test_mixed_decode_does_not_overwrite_prepared_next_step():
             # The old mixed-command fallback stages into slot zero.
             return self.run_prepared_decode(model, batch, self.prepare_decode(model, batch, buffer_slot=0))
 
-    def prefill(_scheduled, _model, _tokens):
+    def prefill(_scheduled, _model, _tokens, **kwargs):
         prefill_running.set()
         assert next_prepared.wait(timeout=5)
 

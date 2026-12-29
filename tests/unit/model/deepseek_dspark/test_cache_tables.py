@@ -186,3 +186,25 @@ def test_drafter_reuses_each_slot_bucket_and_rebinds_lease_generation(tp):
     torch.testing.assert_close(slots[1][4], saved)
     check(0, 0, 4)
     runner.close()
+
+
+def test_non_speculative_decode_reports_owner_ranks_and_valid_rows():
+    runner = _runner(speculative=False, tp_size=4)
+    try:
+        batch = DecodeBatch(
+            request_ids=["a", "b"],
+            token_ids=torch.ones((2, 1), dtype=torch.int64),
+            hidden_states=None,
+            seq_lens=torch.tensor([31, 127], dtype=torch.int32),
+            block_ids_by_group=_block_rows(2),
+            cache_partitions=[0, 1],
+        )
+        plan = runner._prepare_decode_plan(batch, buffer_slot=0)
+        work = runner.describe_prepared_work(batch, plan)
+        assert work["status"] == "observed"
+        assert work["valid_rows"] == 2
+        assert [row["owner_rank"] for row in work["request_rows"]] == [0, 4]
+        assert [row["owner_row"] for row in work["request_rows"]] == [0, 0]
+        assert [row["valid_rows"] for row in work["group_rows"]] == [1, 1, 0, 0]
+    finally:
+        runner.close()

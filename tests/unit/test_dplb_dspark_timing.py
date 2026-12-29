@@ -10,13 +10,13 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from pypto_serving.config.types import DispatchInvocation
 from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
-from pypto_serving.observability.dplb_dspark_timing import (
-    enable_single_pass_capture,
+from pypto_serving.model.deepseek_dspark.dplb_timing import (
     retain_capture,
     semantic_scope_sites,
     summarize_dispatch,
@@ -44,11 +44,24 @@ def _scope_layout():
     )
 
 
+def _scope_metadata(source):
+    kinds = iter(("swa", "swa", "swa", "swa", "csa", "csa", "hca", "hca", "csa", "csa"))
+    sites = {
+        f"{source.name}:{index}": kind
+        for index, line in enumerate(source.read_text().splitlines(), 1)
+        if line.strip().startswith("SIMPLER_SCOPE()")
+        for kind in (next(kinds),)
+    }
+    return {"sites": sites}
+
+
 @pytest.fixture
 def capture(tmp_path):
     source = tmp_path / "decode.cpp"
     source.write_text(_scope_layout())
-    sites = semantic_scope_sites(source)
+    metadata = _scope_metadata(source)
+    (tmp_path / "semantic_scopes.json").write_text(json.dumps(metadata))
+    sites = semantic_scope_sites(source, metadata)
     records = []
     tag_ranges = ((0, 3), (3, 3), (3, 4), (4, 5), (5, 5))
     all_sites = list(sites)
@@ -110,6 +123,7 @@ def test_execution_scoped_capture_joins_sidecars_and_rejects_unrelated_scopes(ca
     source = path / "next_levels/decode/orchestration/decode.cpp"
     source.parent.mkdir(parents=True)
     source.write_text(_scope_layout())
+    (source.parent / "semantic_scopes.json").write_text(json.dumps(_scope_metadata(source)))
     raw = json.loads((path / "chip_swimlane_records.json").read_text())
     raw["metadata"]["collection"] = dict(
         dispatch=dict(identity, status="identified", capture_index=8),
@@ -127,7 +141,7 @@ def test_execution_scoped_capture_joins_sidecars_and_rejects_unrelated_scopes(ca
 
     retain_capture(path / "device", SimpleNamespace(output_dir=path), DispatchInvocation("case:22", 22),
                    capture_directory=path / "runtime")
-    retained = path / "device/step-22-0"
+    retained, = (path / "device").glob("step-22-0-*")
     assert (retained / "source/decode.cpp").read_text() == source.read_text()
     timing = summarize_dispatch(retained / "rank0/d8", sites)
     assert timing["attention_kind_us"] == {"swa": 35.0, "hca": 10.0, "csa": 15.0}
@@ -151,7 +165,63 @@ def test_multiple_executions_cannot_be_attributed_to_one_decode(tmp_path):
     with pytest.raises(ValueError, match="ambiguous device executions"):
         retain_capture(tmp_path / "device", SimpleNamespace(output_dir=tmp_path), DispatchInvocation("case:3", 3),
                        capture_directory=tmp_path / "runtime")
-    assert not (tmp_path / "device/step-3-0").exists()
+    assert not list((tmp_path / "device").glob("step-3-0-*"))
+
+
+def test_retains_same_step_from_different_invocations_in_separate_directories(tmp_path):
+    for index, invocation_id in enumerate(("replica-a:5", "replica-b:5")):
+        runtime = tmp_path / f"runtime-{index}"
+        dispatch = runtime / "rank0/d0"
+        dispatch.mkdir(parents=True)
+        (dispatch / "chip_swimlane_records.json").write_text("{}")
+        (dispatch / "dispatch_program.json").write_text(json.dumps({"program": "decode"}))
+        retain_capture(
+            tmp_path / "device",
+            SimpleNamespace(output_dir=tmp_path),
+            DispatchInvocation(invocation_id, 5, pipeline_generation=1),
+            capture_directory=runtime,
+        )
+    retained = sorted((tmp_path / "device").glob("step-5-1-*"))
+    assert len(retained) == 2
+    assert {json.loads((path / "invocation.json").read_text())["invocation_id"] for path in retained} == {
+        "replica-a:5",
+        "replica-b:5",
+    }
+
+
+@pytest.mark.parametrize("marker", ["[]", "null", "{not json"])
+def test_invalid_dispatch_marker_drops_only_the_diagnostic_capture(tmp_path, marker):
+    runtime = tmp_path / "runtime"
+    dispatch = runtime / "rank0/d0"
+    dispatch.mkdir(parents=True)
+    (dispatch / "chip_swimlane_records.json").write_text("{}")
+    (dispatch / "dispatch_program.json").write_text(marker)
+    with pytest.raises(ValueError):
+        retain_capture(
+            tmp_path / "device",
+            SimpleNamespace(output_dir=tmp_path),
+            DispatchInvocation("case:4", 4),
+            capture_directory=runtime,
+        )
+    assert not list((tmp_path / "device").glob("step-4-*"))
+
+
+def test_unexpected_retention_error_does_not_break_decode_reclaim(tmp_path, monkeypatch):
+    from pypto_serving.model.deepseek_dspark.npu_runner import DSparkModelRunner
+    from pypto_serving.model.deepseek_dspark import dplb_timing
+
+    def broken(*args, **kwargs):
+        raise TypeError("unexpected diagnostic failure")
+
+    monkeypatch.setattr(dplb_timing, "retain_capture", broken)
+    runner = object.__new__(DSparkModelRunner)
+    runner._dplb_device_capture_dir = tmp_path
+    runner._compiled = SimpleNamespace(decode=SimpleNamespace(compiled=object()))
+    dispatch = SimpleNamespace(
+        invocation=DispatchInvocation("case:6", 6),
+        handle=SimpleNamespace(capture_directory=tmp_path / "capture"),
+    )
+    runner._retain_decode_capture(dispatch, {})
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -205,7 +275,7 @@ def test_l3_submit_retains_its_invocation_if_next_step_is_prepared_during_submit
     )
     pending = runner._submit_l3(spec)
     assert pending.invocation == launch
-    assert pending.profile_args["invocation_id"] == launch.invocation_id
+    assert pending.profile_args == {}
 
 
 def test_dspark_submit_preserves_explicit_invocation(monkeypatch):
@@ -220,31 +290,89 @@ def test_dspark_submit_preserves_explicit_invocation(monkeypatch):
     invocation = DispatchInvocation("case:9", 9, 1, 5)
     pending = runner._submit_l3(spec, invocation=invocation)
     assert pending.invocation is invocation
-    assert pending.profile_args["invocation_id"] == invocation.invocation_id
+    assert pending.profile_args == {}
 
 
-def test_raw_capture_executes_mutable_decode_once(monkeypatch):
-    from pypto.runtime import distributed_runner
+def test_semantic_scope_sites_requires_each_attention_kind(tmp_path):
+    source = tmp_path / "missing_csa.cpp"
+    source.write_text(_scope_layout().replace("Spmd csa_merge_pack_publish_spmd", "Spmd other_scope"))
+    with pytest.raises(ValueError, match="missing"):
+        semantic_scope_sites(source, {"sites": {"decode.cpp:1": "swa", "decode.cpp:2": "hca"}})
 
-    diagnostic_config = object()
-    usual_config = object()
-    actions = []
 
-    def ordinary_pass(dc, config, dfx_base, run_pass):
-        run_pass("graph")
-        run_pass("timing")
+def test_semantic_scope_sites_does_not_parse_generated_comments(tmp_path):
+    source = tmp_path / "decode.cpp"
+    source.write_text(_scope_layout())
+    with pytest.raises(ValueError, match="unavailable"):
+        semantic_scope_sites(source)
 
-    def make_config(dc, config, *, dfx_base, co_enable_swimlane_dep_gen):
-        assert not co_enable_swimlane_dep_gen
-        return "raw timing"
 
-    monkeypatch.setattr(distributed_runner, "_run_l3_swimlane_two_pass", ordinary_pass)
-    monkeypatch.setattr(distributed_runner, "_make_call_config", make_config)
-    monkeypatch.setattr(distributed_runner, "_collect_program_swimlane", lambda _, path: actions.append(("convert", path)))
-    enable_single_pass_capture(diagnostic_config)
+def test_malformed_scope_records_mark_attention_unavailable(capture):
+    path, sites, scope = capture
+    original = scope.read_text().splitlines()
+    for malformed in (
+        "{not json",
+        "[]",
+        json.dumps({"site": "x", "phase": "begin", "ring": "bad", "depth": 3, "task_window_end": 10}),
+    ):
+        scope.write_text("\n".join([original[0], malformed, *original[2:]]))
+        timing = summarize_dispatch(path, sites)
+        assert timing["scope_error"]
+        assert timing["attention_kind_us"] == {"swa": None, "hca": None, "csa": None}
+        assert timing["device_busy_us"] == 75.0
 
-    for config in (diagnostic_config, usual_config):
-        distributed_runner._run_l3_swimlane_two_pass(None, config, None, actions.append)
-        distributed_runner._collect_program_swimlane(None, "/capture")
 
-    assert actions == ["raw timing", "graph", "timing", ("convert", "/capture")]
+def test_retain_capture_requires_runtime_capture_directory(tmp_path):
+    with pytest.raises(ValueError, match="capture directory"):
+        retain_capture(
+            tmp_path / "device",
+            SimpleNamespace(output_dir=tmp_path),
+            DispatchInvocation("case:8", 8),
+        )
+
+
+def test_retain_capture_without_semantic_sidecar_leaves_timing_unavailable(tmp_path):
+    runtime = tmp_path / "runtime/rank0/d0"
+    runtime.mkdir(parents=True)
+    (runtime / "chip_swimlane_records.json").write_text("{}")
+    (runtime / "dispatch_program.json").write_text(json.dumps({"program": "decode"}))
+    source = tmp_path / "next_levels/decode/orchestration/decode.cpp"
+    source.parent.mkdir(parents=True)
+    source.write_text(_scope_layout())
+
+    retain_capture(
+        tmp_path / "device",
+        SimpleNamespace(output_dir=tmp_path),
+        DispatchInvocation("case:sidecar", 3),
+        capture_directory=tmp_path / "runtime",
+    )
+    retained, = (tmp_path / "device").glob("step-3-0-*")
+    assert not (retained / "source/semantic_scopes.json").exists()
+    with pytest.raises(ValueError, match="unavailable"):
+        semantic_scope_sites(retained / "source/decode.cpp")
+
+
+def test_launch_fused_decode_does_not_block_without_capture_directory(tmp_path, monkeypatch):
+    from pypto_serving.model.deepseek_dspark import npu_runner as mod
+
+    runner = object.__new__(mod.DSparkModelRunner)
+    runner._decode_run_config = None
+    runner._decode_task_args = [SimpleNamespace(names=("a",), tensors={"sampled_ids": object()})]
+    runner._compiled = SimpleNamespace(decode=object())
+    runner._dplb_device_capture_dir = tmp_path
+    runner._has_token_masks = lambda batch: False
+    runner._grammar_dispatch_args = lambda args, names, *, constrained: tuple(args)
+    monkeypatch.setattr(mod, "align_positional_args", lambda compiled, names, args: tuple(args))
+    dispatch = SimpleNamespace(
+        invocation=DispatchInvocation("case:3", 3),
+        handle=SimpleNamespace(),
+        wait=Mock(side_effect=AssertionError("decode dispatch must remain asynchronous")),
+    )
+    runner._submit_l3 = lambda *args, **kwargs: dispatch
+    runner._track_pending_decode_dispatch = lambda slot, value: None
+    inputs = SimpleNamespace(dispatch_args=(1,), buffer_slot=0)
+    pending = mod.DSparkModelRunner._launch_fused_decode(
+        runner, SimpleNamespace(request_ids=["r"], invocation=None), inputs, (),
+    )
+    assert pending.dispatch is dispatch
+    assert pending.capture_work is None

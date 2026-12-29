@@ -22,6 +22,7 @@ import msgspec
 import pytest
 
 from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec, RuntimeConfig
+from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.serving.engine.async_engine import EngineConfig
 from pypto_serving.pd.maintenance import TransferGate
 from pypto_serving.pd.worker import Progress, ProgressServer, WorkerRuntime, WorkerSettings
@@ -36,6 +37,7 @@ from pypto_serving.pd.protocol import (
 from pypto_serving.pd.service import Service
 from pypto_serving.pd.transfer import Mooncake, Region, TransferError
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from tests.unit.serving.test_dplb_dfx import records
 from tests.unit.serving.test_grouped_prefix_cache import GEOMETRY
 
 
@@ -433,8 +435,8 @@ def test_active_handoff_capacity_uses_the_retryable_error():
     assert len(s.requests) == 1
 
 
-@pytest.mark.parametrize("worker_full", [False, True])
-def test_decode_placement_skips_a_full_drafter_group(worker_full):
+@pytest.mark.parametrize("full_groups", [(), (0,), (0, 1)])
+def test_decode_placement_skips_a_full_drafter_group(full_groups, tmp_path):
     async def run():
         node, p, d = service()
         tokens = tuple(range(1025))
@@ -450,7 +452,7 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
                 partition = payload["partition"]
                 attempts.append(partition)
                 assert not node.cache.group_cache_reservation(payload["request"]).write_authorized
-                return {"capacity_exhausted": True} if worker_full and partition == 0 else {"bootstrap": 0}
+                return {"capacity_exhausted": True} if partition in full_groups else {"bootstrap": 0}
         node.worker = worker
 
         entries = []
@@ -461,16 +463,29 @@ def test_decode_placement_skips_a_full_drafter_group(worker_full):
             return await node.control(p, (), "begin", dict(binding=msgspec.to_builtins(entry.binding),
                                                           continuation=continuation))
 
-        if not worker_full:
+        if not full_groups:
             assert (await reserve()).partition == 0
-        placement = await reserve()
-        assert (placement.partition, placement.hit) == (1, 384)
+        recorder = node.cache.dplb_dfx = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+        assert recorder.start()
+        if len(full_groups) == 2:
+            with pytest.raises(CapacityExhausted):
+                await reserve()
+        else:
+            placement = await reserve()
+            assert (placement.partition, placement.hit) == (1, 384)
         assert attempts == [0, 1]
         for entry in entries:
             entry.response_closed = True
             await node.abort(entry, stopped=True)
             assert node.cache.group_cache_reservation(entry.binding.request) is None
         assert not node.requests
+        events = [row for row in records(recorder) if row.get("request_id") == entries[-1].binding.request]
+        commits = [row for row in events if row["event"] == "placement_commit"]
+        terminal, = [row for row in events if row["event"] == "request_terminal"]
+        assert [row["admission_epoch"] for row in commits] == ([1, 2] if full_groups else [1])
+        assert terminal["request_uid"] is not None
+        assert {row["request_uid"] for row in commits} == {terminal["request_uid"]}
+        assert terminal["admission_epoch"] == commits[-1]["admission_epoch"]
     asyncio.run(run())
 
 

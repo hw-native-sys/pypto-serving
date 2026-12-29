@@ -6,6 +6,11 @@ serving process. They observe the grouped DPLB policy merged in
 [PR #347](https://github.com/hw-native-sys/pypto-serving/pull/347).
 Both the policy (`--enable-dplb`) and diagnostics are opt-in.
 
+This PR's observer is opt-in and does not alter Prefill admission. The PD
+zero-budget/deferred-placement correction is maintained in the separate PD
+Scheduler PR, so disabling both DPLB and DFX keeps the existing scheduler
+behavior.
+
 ## Capture a serving window
 
 Add these options to a supported model's normal serving command:
@@ -70,18 +75,28 @@ git submodule update --init --recursive
 ```
 
 Set `PYPTO_DSPARK_DPLB_TIMING_DIR` to a fresh output directory before starting
-an onboard DSpark server with the fused decode program. Run a short, bounded
-workload with the profile and Host capture above. The runner retains the
-AICore timing, scheduler timing, runtime scope records and compiled
-orchestration for each decode step under its invocation identity. The
-diagnostic uses the pinned PyPTO runtime's timing pass directly. It runs
-the mutable fused decode once and leaves raw records for offline processing.
-The setting applies for the life of the server and can increase execution
-time and disk use.
+an onboard DSpark server with the fused decode program. Each serving worker
+nests its output under a `serving_dp<rank>_d<devices>` subdirectory so
+replicas never share a capture directory. Run a short, bounded workload with
+the profile and Host capture above. The runner retains the AICore timing,
+scheduler timing, runtime scope records and compiled orchestration for each
+decode step under its invocation identity. The diagnostic uses the pinned
+PyPTO runtime's public `RunConfig(chip_swimlane_mode="single_pass")` timing
+mode for one dispatch. This mode is implemented by PyPTO itself: it disables
+dependency generation and offline swimlane conversion without changing runtime
+module functions. Attention classification is read from the
+compiler-produced `semantic_scopes.json` sidecar, never guessed from generated
+C++ comments. If the installed PyPTO is older than the public
+`chip_swimlane_mode` API, the runner logs a warning and disables only device
+timing capture; serving and Host DFX continue to work. If that sidecar is
+absent or incomplete, SWA/HCA/CSA breakdown is reported as unavailable.
 
 Run `python examples/dfx/report_dplb_device.py CASE --output-dir REPORT` with
 `CASE` containing `profile/` and `device/`, or pass the DPLB off and on case
-directories together. The report joins the serving step to the AICore and scope records of
+directories together. The report accepts step captures directly under
+`device/` and inside the worker subdirectories described above. It expects one
+serving capture manifest per case and rejects multi-replica cases explicitly.
+The report joins the serving step to the AICore and scope records of
 the same timing run. V4.1 also includes the serving invocation identity in
 its Host worker run and submit spans. The device report merges overlapping intervals separately on each
 rank, then reports the maximum rank duration per logical DP group. It reports
@@ -89,6 +104,12 @@ dispatch-to-start wait and gaps in the observed device window separately.
 The report can also read `service.json` and before/after snapshots from
 `/metrics/json` stored in `metrics.jsonl`. The paired harness takes these
 snapshots after one single-token warmup and at the end of the measured requests.
+
+The DSpark timing implementation is deliberately isolated from the shared
+serving observer. It relies on the public PyPTO single-pass configuration and
+reports an unavailable breakdown when the runtime or semantic sidecar contract
+is missing. No PyPTO private runtime function is imported or monkeypatched by
+Serving.
 Prepared rows identify empty groups. In mixed steps the decode launch has
 its own row counts and the serving outcome can retain the prefill extents.
 Unsupported compiled layouts, loss in
@@ -180,13 +201,13 @@ load are separate fields.
 ## Bounds and incomplete captures
 
 The disabled path creates no collector, writer, diagnostic snapshots, or DFX
-files. Active recording copies and serializes observations in the serving
-thread; a separate writer performs file I/O. No device synchronization,
+files. Active recording deep-copies observations in the serving thread; a
+separate writer serializes events and performs file I/O. No device synchronization,
 diagnostic kernels, or device-to-host copies are introduced.
 
 The Python `DplbDfxConfig` defaults are a 60-second window, 1,024 queued events,
-8 MiB of queued/in-flight serialized bytes, 256 KiB per event, 64 MiB of JSONL
-per capture across replicas, and 65,536 tracked live requests per replica.
+8 MiB of writer-side in-flight serialized bytes, 256 KiB per event, 64 MiB of
+JSONL per capture across replicas, and 65,536 tracked live requests per replica.
 The coordinator divides the JSONL byte budget between replicas. Manifests
 are separate small files outside that budget. Library users can lower the
 limits through `EngineConfig.dplb_dfx_config`; the CLI exposes level/duration.
@@ -200,8 +221,9 @@ cannot yet be treated as complete. If the directory is unwritable, even the
 manifest may be unavailable and a warning is logged.
 
 Each manifest records per-event attempted/written counts, drop reasons,
-written/queued/peak bytes, source revision and dirty state when available,
-topology, policy, settings, open request count, stop reason, and writer error.
+written/queued/peak bytes, package and Python version metadata, topology,
+policy, settings, open request count, stop reason, and writer error. Version
+provenance comes from installed package metadata rather than runtime git calls.
 The `counters_start` and `counters_end` snapshots and the monotonic
 `window_started_ns` and `window_ended_ns` fields mark the measurement window
 for both explicit and duration stops. The report uses token and histogram
@@ -277,9 +299,11 @@ run spans are accepted as Host join points. Unsupported or incomplete records
 remain unavailable and are excluded from paired comparisons.
 
 The DFX path is still optional and the DPLB policy remains independently
-configurable. NPU smoke tests, formal overhead measurements, and controlled
-DPLB off/on performance comparisons are required before making a performance
-claim; the device report is an attribution tool, not a guarantee of improvement.
+configurable. NPU smoke tests, paired A/B latency/throughput measurements
+(baseline vs. DFX off, and DFX off vs. Host DFX on vs. device timing on), and
+controlled DPLB off/on performance comparisons are required before making a
+performance claim; the device report is an attribution tool, not a guarantee of
+improvement.
 
 ## DSpark NPU smoke
 

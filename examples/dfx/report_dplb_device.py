@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from pypto_serving.observability.dplb_dspark_timing import (
+from pypto_serving.model.deepseek_dspark.dplb_timing import (
     ATTENTION_KINDS,
     semantic_scope_sites,
     summarize_dispatch,
@@ -169,6 +169,13 @@ def max_rank(ranks: list[dict], metric: str) -> float | None:
 
 
 def decode_work(plan: dict, outcome: dict, invocation: dict) -> dict:
+    # A retained plan is not proof of execution after a worker failure.
+    if (
+        not outcome
+        or outcome.get("status", "completed") != "completed"
+        or outcome.get("error") is not None
+    ):
+        return {"status": "unavailable", "request_rows": [], "group_rows": []}
     captured = invocation.get("prepared_decode") or outcome.get("prepared_work") or {}
     if captured.get("phase") == "decode":
         return captured
@@ -176,12 +183,11 @@ def decode_work(plan: dict, outcome: dict, invocation: dict) -> dict:
     # Older mixed steps only reported prefill extents. A returned decode
     # result confirms execution even when the scheduler discarded it.
     candidates = [request for request in plan["requests"] if request.get("stage") == "decode"]
-    returned = {request["request_id"]: request for request in outcome.get("requests", [])}
-    executed = [
-        request
-        for request in candidates
-        if returned.get(request["request_id"], {}).get("returned_tokens", 0) > 0
-    ]
+    returned = {
+        row["request_id"] for row in outcome.get("requests", [])
+        if row.get("returned_tokens") is not None and row["returned_tokens"] > 0
+    }
+    executed = [request for request in candidates if request["request_id"] in returned]
     return {
         "status": "worker_results_only" if executed else "unavailable",
         "request_rows": [
@@ -198,7 +204,9 @@ def decode_work(plan: dict, outcome: dict, invocation: dict) -> dict:
 
 def group_row(plan: dict, prepared: dict, ranks: dict[int, dict], request_outcomes: dict[str, dict]) -> dict:
     group_id = plan["group_id"]
-    ids = plan["tp_ranks"]
+    ids = plan.get("tp_ranks")
+    if not isinstance(ids, list) or any(type(rank) is not int or rank < 0 for rank in ids):
+        ids = []
     valid_by_rank = prepared.get("valid_rows_by_rank") or []
     rank_rows = [
         {
@@ -271,7 +279,10 @@ def group_row(plan: dict, prepared: dict, ranks: dict[int, dict], request_outcom
 def analyze_case(case: Path) -> dict:
     manifests = sorted((case / "profile" / "dplb").glob("*/*.manifest.json"))
     if len(manifests) != 1:
-        raise ValueError(f"expected one serving capture in {case}; found {len(manifests)}")
+        raise ValueError(
+            f"expected one serving capture in {case}; found {len(manifests)}"
+            + (" (multi-replica report cases are not supported)" if manifests else "")
+        )
     manifest_path = manifests[0]
     manifest = read_json(manifest_path)
     events = read_events(manifest_path.with_name(manifest_path.name.replace(".manifest.json", ".jsonl")))
@@ -280,7 +291,7 @@ def analyze_case(case: Path) -> dict:
     placements = [event for event in events if event["event"] == "placement_commit"]
     outcomes = {event["invocation_id"]: event for event in events if event["event"] == "step_outcome"}
     device = {}
-    for marker in (case / "device").glob("step-*/invocation.json"):
+    for marker in sorted((case / "device").glob("**/step-*/invocation.json")):
         invocation = read_json(marker)
         key = invocation["invocation_id"]
         if key in device:
@@ -311,7 +322,7 @@ def analyze_case(case: Path) -> dict:
             ranks = timing_for_step(directory)
             if ranks and set(ranks) != {rank for group in plan["groups"] for rank in group["tp_ranks"]}:
                 raise ValueError("timed ranks differ from the serving topology")
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             ranks = {}
             error = str(exc)
         if not ranks and error is None:
@@ -342,6 +353,7 @@ def analyze_case(case: Path) -> dict:
                 "step": plan["step_id"],
                 "invocation_id": key,
                 "host_profile_joined": key in trace_keys,
+                "outcome_error": outcome.get("error"),
                 "prepared_status": prepared.get("status", "unavailable"),
                 "stage": plan["stage"],
                 "prefill_work": prefill if prefill.get("phase") == "prefill" else None,
@@ -539,6 +551,9 @@ def markdown(cases: list[dict], comparison: dict) -> str:
                     "Decode extents are unavailable. See prefill_work in the JSON for Prefill extents.",
                 ]
             )
+        for step in case["steps"]:
+            if step.get("outcome_error"):
+                lines.extend(["", f"Step {step['step']} excluded from comparison: {step['outcome_error']}."])
         lines.extend(
             [
                 "",

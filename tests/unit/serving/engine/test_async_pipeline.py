@@ -29,6 +29,7 @@ from pypto_serving.serving.sched.scheduler import (
     SchedulerConfig,
     SchedulerOutput,
 )
+from pypto_serving.tools.profile.env import create_profile_config
 from pypto_serving.serving.server.ipc import (
     PLACEHOLDER_TOKEN,
     StepResult,
@@ -405,6 +406,8 @@ def test_preempted_generation_replays_confirmed_outputs_before_sampling(
 
 def test_step_command_carries_stable_cross_layer_invocation_identity():
     core, _ = _async_pipeline_core()
+    core.config.profile_config = create_profile_config(enabled=True)
+    core._dplb_dfx = SimpleNamespace(accepting_new_events=True)
     request = _running_decode_request()
     core.scheduler.running.append(request)
     core.scheduler.requests[request.request_id] = request
@@ -427,6 +430,27 @@ def test_step_command_carries_stable_cross_layer_invocation_identity():
     assert first.execution_slot == second.execution_slot == 1
     assert first.pipeline_generation == 1
     assert second.pipeline_generation == 2
+
+
+def test_profile_without_dplb_observer_does_not_allocate_correlation_state():
+    core, _ = _async_pipeline_core()
+    core.config.profile_config = create_profile_config(enabled=True)
+    request = _running_decode_request()
+    core.scheduler.running.append(request)
+    core.scheduler.requests[request.request_id] = request
+    command = core._build_step_command(
+        SchedulerOutput(scheduled_requests=[ScheduledRequest(
+            request=request, num_new_tokens=1, is_prefill=False,
+        )]),
+        [],
+        step_id=1,
+    )
+    assert command.invocation_id == ""
+    assert command.execution_slot == 0
+    assert command.pipeline_generation == 0
+    assert not hasattr(core, "_pipeline_slot_generations")
+    assert not hasattr(core, "_dfx_dispatch_ordinals")
+    assert not hasattr(core, "_dfx_step_contexts")
 
 
 def test_async_pipeline_dispatches_two_steps_before_applying_first(monkeypatch):
@@ -882,16 +906,21 @@ def test_dfx_failed_pipeline_has_error_and_discard_outcomes(observed_pipeline, t
     assert core._try_dispatch_step()
     assert core._try_dispatch_step()
 
+    prepared = {"status": "observed", "valid_rows": 1}
+
     def result(timeout=None):
         if timeout_failure:
             raise queue.Empty
-        return encode_result(StepResult(new_tokens={}, step_id=commands[0].step_id, error="injected"))
+        return encode_result(StepResult(
+            new_tokens={}, step_id=commands[0].step_id, error="injected", prepared_work=prepared,
+        ))
 
     timeout_failure = timeout
     core._output_queue = SimpleNamespace(get=result)
     assert not asyncio.run(core._await_and_apply_oldest())
     outcomes = [row for row in _dfx_rows(recorder) if row["event"] == "step_outcome"]
     assert [row["status"] for row in outcomes] == ["error", "discarded"]
+    assert outcomes[0]["prepared_work"] == ({} if timeout else prepared)
     assert not core._dfx_dispatch_ordinals
 
 
@@ -991,3 +1020,23 @@ def test_dfx_reused_request_id_does_not_relabel_old_result(observed_pipeline):
     assert actual["request_uid"] == planned["request_uid"]
     assert actual["request_uid"] != arrived["request_uid"]
     assert replacement.output_token_ids == []
+
+
+def test_dfx_capture_start_records_steps_already_in_flight(observed_pipeline):
+    core, commands, recorder, _ = observed_pipeline
+    capture_id = recorder.capture_id
+    assert recorder.close()
+    assert core._try_dispatch_step()
+    core._runtime = SimpleNamespace(max_seq_len=128, num_speculative_tokens=2)
+    core._start_host_capture(recorder, "second")
+    step_id, scheduler_output = core._batch_queue[0]
+    request_id = scheduler_output.scheduled_requests[0].request.request_id
+    core._emit_dfx_step_outcome(step_id, scheduler_output, {request_id: [1]})
+    rows = _dfx_rows(recorder)
+    started = next(row for row in rows if row["event"] == "capture_start")
+    assert started["capture_id"] == "second" != capture_id
+    assert started["in_flight_step_ids"] == [commands[0].step_id]
+    plans = [row for row in rows if row["event"] == "step_plan"]
+    assert [row["step_id"] for row in plans] == [commands[0].step_id]
+    outcomes = [row for row in rows if row["event"] == "step_outcome"]
+    assert [row["step_id"] for row in outcomes] == [commands[0].step_id]

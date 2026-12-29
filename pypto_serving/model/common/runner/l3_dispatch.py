@@ -34,16 +34,40 @@ the values straight from ``RuntimeConfig``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
 from pypto_serving.config.types import DispatchInvocation, RuntimeConfig
-from pypto_serving.tools.profile import profile_span
+from pypto_serving.tools.profile import is_enabled, profile_span
 
 from .buffer_set import resolve_l3_arg
 
-__all__ = ["L3DispatchMixin", "PendingL3Dispatch"]
+__all__ = ["L3DispatchMixin", "PendingL3Dispatch", "current_l3_invocation", "profile_l3_invocation"]
+
+_INVOCATION_CONTEXT: ContextVar[DispatchInvocation | None] = ContextVar(
+    "l3_dispatch_invocation", default=None
+)
+
+
+def current_l3_invocation() -> DispatchInvocation | None:
+    """Return the invocation scoped to the current execution context."""
+    return _INVOCATION_CONTEXT.get()
+
+
+@contextmanager
+def profile_l3_invocation(invocation: DispatchInvocation | None):
+    """Scope serving identity to the current thread/task without shared state."""
+    if invocation is None:
+        yield
+        return
+    token = _INVOCATION_CONTEXT.set(invocation)
+    try:
+        yield
+    finally:
+        _INVOCATION_CONTEXT.reset(token)
 
 
 @dataclass
@@ -69,14 +93,14 @@ class PendingL3Dispatch:
                 return
             error: BaseException | None = None
             try:
+                span_args = self.profile_args
+                if not span_args and self.invocation is not None and is_enabled("kernel"):
+                    span_args = self.invocation.as_profile_args()
                 with profile_span(
                     f"{self.name}.worker_wait",
                     cat="kernel",
                     level="kernel",
-                    args=(
-                        self.profile_args
-                        or (self.invocation.as_profile_args() if self.invocation else {})
-                    ),
+                    args=span_args or None,
                 ):
                     self.handle.result()
             except BaseException as exc:
@@ -101,7 +125,6 @@ class L3DispatchMixin:
     _l3_static_tensors: dict[tuple, Any]
     _l3_stacked: bool
     _l3_run_config: Any | None
-    _invocation_context: DispatchInvocation | None
 
     def _init_l3_dispatch(self, *, stacked: bool) -> None:
         """Initialize the shared dispatch state. Call from the runner ``__init__``."""
@@ -109,38 +132,21 @@ class L3DispatchMixin:
         self._l3_static_tensors: dict[tuple, Any] = {}
         self._l3_stacked = stacked
         self._l3_run_config = None
-        self._invocation_context = None
 
     def set_invocation_context(self, context: DispatchInvocation | None) -> None:
-        """Attach the serving step identity to subsequent L3 profile spans."""
-        self._invocation_context = context
+        """Set the invocation identity for the current thread/task."""
+        _INVOCATION_CONTEXT.set(context)
 
     def _invocation_span_args(self) -> dict[str, Any]:
-        context = getattr(self, "_invocation_context", None)
+        context = current_l3_invocation()
         if context is None:
             return {}
         return context.as_profile_args()
-
-    @staticmethod
-    def _semantic_span_args(callable_spec: Any) -> dict[str, Any]:
-        """Return explicit compiler metadata for runtime timing joins."""
-        args: dict[str, Any] = {}
-        scope = getattr(callable_spec, "semantic_scope", None)
-        if scope is not None:
-            args["semantic_scope"] = scope
-        attention_kinds = tuple(getattr(callable_spec, "attention_kinds", ()))
-        if attention_kinds:
-            args["attention_kinds"] = list(attention_kinds)
-        layer_ids = tuple(getattr(callable_spec, "layer_ids", ()))
-        if layer_ids:
-            args["layer_ids"] = list(layer_ids)
-        return args
 
     def _callable_span_args(self, callable_spec: Any) -> dict[str, Any]:
         return {
             "aicpu_thread_num": callable_spec.aicpu_thread_num,
             **self._invocation_span_args(),
-            **self._semantic_span_args(callable_spec),
         }
 
     def _configure_l3_rings(self, runtime: RuntimeConfig) -> None:
@@ -183,9 +189,11 @@ class L3DispatchMixin:
         programs with different ring requirements passes each program's config
         here instead of resizing process-wide state.
         """
-        span_args = self._callable_span_args(callable_spec)
-        if callable_spec.block_dim is not None:
-            span_args["block_dim"] = callable_spec.block_dim
+        span_args = None
+        if is_enabled("kernel"):
+            span_args = self._callable_span_args(callable_spec)
+            if callable_spec.block_dim is not None:
+                span_args["block_dim"] = callable_spec.block_dim
         run_config = self._l3_run_config if config is None else config
         with profile_span(callable_spec.name, cat="kernel", level="kernel", args=span_args):
             worker = self._shared_l3_worker()
@@ -206,7 +214,7 @@ class L3DispatchMixin:
                     f"{callable_spec.name}.worker_run",
                     cat="kernel",
                     level="kernel",
-                    args=dict(span_args),
+                    args=dict(span_args) if span_args is not None else None,
                 ):
                     worker.run(
                         callable_spec.compiled, *l3_args, config=run_config,
@@ -229,14 +237,15 @@ class L3DispatchMixin:
         only after ``wait()`` reclaims the outputs.
         """
         if invocation is None:
-            invocation = getattr(self, "_invocation_context", None)
-        span_args = {
-            "aicpu_thread_num": callable_spec.aicpu_thread_num,
-            **(invocation.as_profile_args() if invocation is not None else {}),
-            **self._semantic_span_args(callable_spec),
-        }
-        if callable_spec.block_dim is not None:
-            span_args["block_dim"] = callable_spec.block_dim
+            invocation = current_l3_invocation()
+        span_args: dict[str, Any] = {}
+        if is_enabled("kernel"):
+            span_args = {
+                "aicpu_thread_num": callable_spec.aicpu_thread_num,
+                **(invocation.as_profile_args() if invocation is not None else {}),
+            }
+            if callable_spec.block_dim is not None:
+                span_args["block_dim"] = callable_spec.block_dim
         run_config = self._l3_run_config if config is None else config
         worker = self._shared_l3_worker()
         uploaded: list[Any] = []
@@ -256,7 +265,7 @@ class L3DispatchMixin:
                 f"{callable_spec.name}.worker_submit",
                 cat="kernel",
                 level="kernel",
-                args=dict(span_args),
+                args=dict(span_args) if span_args else None,
             ):
                 handle = worker.submit(
                     callable_spec.compiled, *l3_args, config=run_config,
@@ -271,7 +280,7 @@ class L3DispatchMixin:
             uploaded=tuple(uploaded),
             name=callable_spec.name,
             invocation=invocation,
-            profile_args=dict(span_args),
+            profile_args=span_args,
         )
 
     def _reset_l3_dispatch(self) -> None:

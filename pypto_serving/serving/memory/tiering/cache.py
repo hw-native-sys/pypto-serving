@@ -472,7 +472,7 @@ class TieredCache:
                 remaining=sum(not self.loads[key].ready for key in missing), on_complete=on_complete,
                 failed=any(self.loads[key].failed for key in missing))
             if self.cache._dfx_active():
-                dfx = self.cache.dplb_dfx
+                dfx = self.cache.dplb_observer
                 if observation is None:
                     observation = self.cache._dfx_prefix_observation(boundary, tokens, selected, None)
                 if "decision_id" not in observation:

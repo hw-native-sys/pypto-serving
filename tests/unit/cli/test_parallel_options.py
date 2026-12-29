@@ -324,6 +324,25 @@ def test_worker_only_exports_explicit_build_directory(monkeypatch, requested):
     assert os.environ.get("PYPTO_PROG_BUILD_DIR") == (str(directory) if requested else requested)
 
 
+@pytest.mark.parametrize("requested", [None, "", "diagnostic-output"])
+def test_worker_only_exports_explicit_dplb_timing_directory(monkeypatch, requested):
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    if requested is None:
+        monkeypatch.delenv("PYPTO_DSPARK_DPLB_TIMING_DIR", raising=False)
+    else:
+        monkeypatch.setenv("PYPTO_DSPARK_DPLB_TIMING_DIR", requested)
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.config = SimpleNamespace(dp_rank=2)
+    directory = worker._configure_dplb_timing_dir((3, 4))
+    assert directory == (Path(requested) / "serving_dp2_d3_4" if requested else None)
+    assert os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR") == (str(directory) if requested else requested)
+
+
 @pytest.mark.parametrize("role,budget,threshold,pages", [
     ("prefill", 8192, 8192, (145, 517, 517)), ("decode", 2048, 128, (35, 77, 77)),
     ("decode", 16384, 8192, (35, 77, 77)), (None, 8192, 8192, (1041, 4101, 4101)),

@@ -398,8 +398,12 @@ class PrefillScheduler(Scheduler):
             if not runnable and not needs_load:
                 if deferred_scores is not None:
                     deferred_scores[partition] = score
-                # With prefix reuse, wait for the in-flight batch to publish its prefix.
-                can_defer = not cache.enable_dplb and (token_budget > 0 or not self.config.enable_prefix_cache)
+                # Preserve the no-DPLB prefix-cache admission boundary: a plan
+                # deferred after a full dispatch must not reserve cold KV when
+                # there is no token budget left to run it.
+                can_defer = not cache.enable_dplb and (
+                    token_budget > 0 or not self.config.enable_prefix_cache
+                )
                 if can_defer and (deferred_score is None or score < deferred_score):
                     deferred, deferred_score = candidate, score
                 elif partition in wait_for_prefix and hit and suffix <= self._chunk:
@@ -465,7 +469,7 @@ class PrefillScheduler(Scheduler):
         request_id = request.request_id
         first = ScheduledRequest(request, chunk, True)
         if observation is not None:
-            observation.update(cache.dplb_dfx.begin_decision(request_id), selected_group=partition,
+            observation.update(cache.dplb_observer.begin_decision(request_id), selected_group=partition,
                                hit_tokens=hit, allocation_tokens=self._prefill_start(request, hit) + chunk,
                                feasibility_scope="prefill_step")
 

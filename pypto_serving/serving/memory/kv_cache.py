@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 import torch
 
 from pypto_serving.config.types import KVCacheGroupSpec, KvAllocation, ModelConfig, RuntimeConfig
+from pypto_serving.observability.observer import DplbObserver
 from pypto_serving.tools.profile import profile_span
 from .checkpoint import GroupCheckpointWriter, GroupPrefixCheckpoints
 from .reservation import GroupCacheReservation, GroupedCacheReservations
@@ -294,7 +295,7 @@ class KvCacheManager:
         self.dplb_role = "local"
         self.dplb_partition_load: Callable[[int, dict | None], dict[int, tuple]] | None = None
         self._group_request_tokens: dict[str, int] = {}
-        self.dplb_dfx = None
+        self._dplb_observer: DplbObserver | None = None
         self._next_group_partition = 0
         self._group_checkpoints: GroupPrefixCheckpoints | None = None
         self.checkpoint_writer = GroupCheckpointWriter(self)
@@ -302,6 +303,23 @@ class KvCacheManager:
         self.tiering = None
         if num_blocks is not None:
             self._init_blocks(num_blocks, block_size)
+
+    @property
+    def dplb_observer(self) -> DplbObserver | None:
+        return self._dplb_observer
+
+    @dplb_observer.setter
+    def dplb_observer(self, observer: DplbObserver | None) -> None:
+        self._dplb_observer = observer
+
+    # Compatibility alias for existing scheduler/model integrations.
+    @property
+    def dplb_dfx(self) -> DplbObserver | None:
+        return self._dplb_observer
+
+    @dplb_dfx.setter
+    def dplb_dfx(self, observer: DplbObserver | None) -> None:
+        self._dplb_observer = observer
 
     @property
     def num_free_blocks(self) -> int:
@@ -983,8 +1001,8 @@ class KvCacheManager:
             observation=observation,
         )
         if observation is not None:
-            observation.update(self.dplb_dfx.begin_decision(request_id))
-            self.dplb_dfx.emit("prefix_lookup", **observation)
+            observation.update(self.dplb_observer.begin_decision(request_id))
+            self.dplb_observer.emit("prefix_lookup", **observation)
         if best_partition is None or not best_hit_tokens:
             return {}, 0, None
         return self.claim_group_prefix_blocks(
@@ -1019,10 +1037,10 @@ class KvCacheManager:
         if self._dfx_active():
             if observation is None:
                 observation = self._dfx_prefix_observation(boundary, load_tokens, partition, None)
-                observation.update(self.dplb_dfx.begin_decision(request_id), selected_group=partition,
+                observation.update(self.dplb_observer.begin_decision(request_id), selected_group=partition,
                                    hit_tokens=boundary, reason="selected_prefix")
-            observation.update(self.dplb_dfx.request_fields(request_id, acquire=True))
-            self.dplb_dfx.emit("placement_commit", **observation, commit_scope="cache_ownership")
+            observation.update(self.dplb_observer.request_fields(request_id, acquire=True))
+            self.dplb_observer.emit("placement_commit", **observation, commit_scope="cache_ownership")
             self._dfx_owner(request_id, "acquired", partition, prompt_tokens=load_tokens, prefix_hit_tokens=boundary)
         return ({name: [pool.local_block_id(block) for block in blocks[name] if block is not None]
                  for name, pool in self._group_pools.items()}, boundary, partition)
@@ -2214,7 +2232,7 @@ class KvCacheManager:
                 request_id, token_count, partition=partition, load_tokens=load_tokens,
                 partitions=partitions,
             )
-        dfx = self.dplb_dfx
+        dfx = self.dplb_observer
         assigned = self._group_request_partitions.get(request_id)
         previous_tokens = self._group_request_tokens.get(request_id, 0)
         observation = None
@@ -2264,7 +2282,7 @@ class KvCacheManager:
         self, request_id, token_count, partition, load_tokens, partitions, *, token_counts_by_group=None,
     ):
         observation = dict(
-            **self.dplb_dfx.begin_decision(request_id), allocation_tokens=token_count,
+            **self.dplb_observer.begin_decision(request_id), allocation_tokens=token_count,
             incoming_logical_tokens=max(token_count or 0, load_tokens or 0),
             prompt_tokens=load_tokens, requested_partition=partition,
             groups=self._dfx_groups(request_id, token_count, token_counts_by_group=token_counts_by_group),
@@ -2493,8 +2511,8 @@ class KvCacheManager:
         self._group_request_tokens.pop(request_id, None)
         self._maintain_group_checkpoints()
         if assigned_partition is not None and self._dfx_lifecycle_active(request_id):
-            self.dplb_dfx.emit(
-                "owner_change", **self.dplb_dfx.request_fields(request_id), action="released",
+            self.dplb_observer.emit(
+                "owner_change", **self.dplb_observer.request_fields(request_id), action="released",
                 group_id=assigned_partition, logical_tokens=logical_tokens, reason=reason,
                 groups=self._dfx_groups(), view="policy_logical",
             )
@@ -2502,10 +2520,10 @@ class KvCacheManager:
             self.dfx_terminal(request_id, reason)
 
     def _dfx_active(self) -> bool:
-        return self.dplb_dfx is not None and self.dplb_dfx.accepting_new_events
+        return self.dplb_observer is not None and self.dplb_observer.accepting_new_events
 
     def _dfx_lifecycle_active(self, request_id: str) -> bool:
-        return self.dplb_dfx is not None and self.dplb_dfx.captures_request_lifecycle(request_id)
+        return self.dplb_observer is not None and self.dplb_observer.captures_request_lifecycle(request_id)
 
     def _dfx_policy(self) -> dict:
         if self.enable_dplb and self.dplb_role == "prefill":
@@ -2588,8 +2606,8 @@ class KvCacheManager:
         if self._dfx_active():
             if action != "updated":
                 fields["groups"] = self._dfx_groups()
-            self.dplb_dfx.emit(
-                "owner_change", **self.dplb_dfx.request_fields(request_id),
+            self.dplb_observer.emit(
+                "owner_change", **self.dplb_observer.request_fields(request_id),
                 action=action, group_id=partition,
                 logical_tokens=self._group_request_tokens.get(request_id, 0),
                 view="policy_logical", **fields,
@@ -2597,20 +2615,20 @@ class KvCacheManager:
 
     def dfx_baseline(self) -> None:
         if self._dfx_active():
-            self.dplb_dfx.emit("load_baseline", groups=self._dfx_groups(), policy=self._dfx_policy())
+            self.dplb_observer.emit("load_baseline", groups=self._dfx_groups(), policy=self._dfx_policy())
             for request_id, partition in self._group_request_partitions.items():
-                self.dplb_dfx.request_fields(request_id, acquire=True, preexisting=True)
+                self.dplb_observer.request_fields(request_id, acquire=True, preexisting=True)
                 self._dfx_owner(request_id, "baseline", partition)
 
     def dfx_terminal(self, request_id: str, reason: str) -> None:
         if self._dfx_lifecycle_active(request_id):
-            self.dplb_dfx.terminal(request_id, reason)
+            self.dplb_observer.terminal(request_id, reason)
 
     def dfx_reservation(self, reservation: GroupCacheReservation, action: str) -> None:
         if self._dfx_active() or (action in {"released", "quarantined"}
                                   and self._dfx_lifecycle_active(reservation.request_id)):
-            self.dplb_dfx.emit(
-                "reservation_change", **self.dplb_dfx.request_fields(reservation.request_id),
+            self.dplb_observer.emit(
+                "reservation_change", **self.dplb_observer.request_fields(reservation.request_id),
                 reservation_id=reservation.reservation_id, action=action,
                 state=reservation.state.value, group_id=reservation.partition,
                 prompt_tokens=reservation.prompt_token_count, token_capacity=reservation.token_capacity,

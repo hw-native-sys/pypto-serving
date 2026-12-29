@@ -1702,6 +1702,12 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         capture_dir = os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR")
         if capture_dir and not self._compiled.decode_full_fused:
             capture_dir = None
+        if capture_dir and not hasattr(base_config, "chip_swimlane_mode"):
+            logger.warning(
+                "DSpark DPLB device timing disabled: installed PyPTO lacks "
+                "RunConfig.chip_swimlane_mode; upgrade PyPTO to enable single-pass capture"
+            )
+            capture_dir = None
         self._dplb_device_capture_dir = Path(capture_dir) if capture_dir else None
         self._decode_run_config = replace(
             base_config, ring_heap=decode_ring_heap,
@@ -1709,13 +1715,11 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             enable_chip_swimlane=decode_chip_swimlane,
         )
         if capture_dir:
-            from pypto_serving.observability.dplb_dspark_timing import enable_single_pass_capture
-
             self._decode_run_config = replace(
                 self._decode_run_config, enable_dep_gen=False,
                 enable_chip_swimlane=max(decode_chip_swimlane, 2), enable_scope_stats=True,
+                chip_swimlane_mode="single_pass",
             )
-            enable_single_pass_capture(self._decode_run_config)
         if self.speculative:
             # Markov does not allocate the target's HCA attention partials.
             self._drafter_run_config = replace(
@@ -4495,19 +4499,14 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         self._track_pending_decode_dispatch(inputs.buffer_slot, dispatch)
         capture_work = None
         if self._dplb_device_capture_dir is not None and dispatch.invocation is not None:
-            capture_work = self.describe_prepared_work(batch, inputs)
             if getattr(dispatch.handle, "capture_directory", None) is None:
-                # Older PyPTO builds reuse one artifact directory between launches.
-                try:
-                    dispatch.wait()
-                except BaseException:
-                    try:
-                        self._consume_eplb_dispatch(dispatch, success=False)
-                    finally:
-                        self._forget_pending_decode_dispatch(inputs.buffer_slot, dispatch)
-                    raise
-                self._retain_decode_capture(dispatch, capture_work)
-                capture_work = None
+                logger.warning(
+                    "DSpark DPLB device timing unavailable for step %d: "
+                    "runtime dispatch does not expose an execution capture directory",
+                    dispatch.invocation.step_id,
+                )
+            else:
+                capture_work = self.describe_prepared_work(batch, inputs)
         return _DSparkPendingDecode(
             dispatch=dispatch,
             inputs=inputs,
@@ -4517,14 +4516,14 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
         )
 
     def _retain_decode_capture(self, dispatch: PendingL3Dispatch, capture_work: dict | None) -> None:
-        from pypto_serving.observability.dplb_dspark_timing import retain_capture
+        from pypto_serving.model.deepseek_dspark.dplb_timing import retain_capture
 
         try:
             retain_capture(
                 self._dplb_device_capture_dir, self._compiled.decode.compiled, dispatch.invocation, capture_work,
                 capture_directory=getattr(dispatch.handle, "capture_directory", None),
             )
-        except (OSError, ValueError):
+        except Exception:
             logger.exception("Cannot retain DSpark DPLB device capture for step %d", dispatch.invocation.step_id)
 
     def _reclaim_fused_decode(self, pending: _DSparkPendingDecode) -> DecodeResult:
@@ -5310,6 +5309,10 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
             request_indices: list[int | None] = [None] * group_batch
             for request_index, stream_slot in assignment.active_by_group[group]:
                 request_indices[stream_slot] = request_index
+                rank = group * layout.tp_size + stream_slot // layout.decode_local_batch
+                local_row = stream_slot % layout.decode_local_batch
+                owner_ranks[request_index] = rank
+                owner_rows[request_index] = local_row
                 if self.speculative:
                     request_id = batch.request_ids[request_index]
                     state = self._drafter_state(request_id)
@@ -5318,10 +5321,6 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                             f"DSpark state group changed for {request_id!r}: "
                             f"state={state.group}, scheduled={group}"
                         )
-                    rank = group * layout.tp_size + stream_slot // layout.decode_local_batch
-                    local_row = stream_slot % layout.decode_local_batch
-                    owner_ranks[request_index] = rank
-                    owner_rows[request_index] = local_row
                     state_slot_ids[rank, local_row] = state.lease
                     state_generations[rank, local_row] = state.generation
                     group_rank_begin = group * layout.tp_size

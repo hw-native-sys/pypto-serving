@@ -487,6 +487,33 @@ def test_bounded_queue_reports_loss_without_blocking_capture(tmp_path, monkeypat
     assert status["queued_bytes"] == 0
 
 
+def test_writer_queue_snapshots_nested_observations(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    write = dplb_dfx._Sink._write
+
+    def gated(sink):
+        entered.set()
+        assert release.wait(5)
+        write(sink)
+
+    monkeypatch.setattr(dplb_dfx._Sink, "_write", gated)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    try:
+        assert recorder.start("snapshot")
+        assert entered.wait(2)
+        groups = [{"group_id": 0, "prefix_status": "evaluated"}]
+        assert recorder.emit("prefix_lookup", groups=groups)
+        groups[0]["prefix_status"] = "hit"
+        recorder.stop()
+    finally:
+        release.set()
+        assert recorder.close()
+
+    events = records(recorder)
+    lookup = next(event for event in events if event["event"] == "prefix_lookup")
+    assert lookup["groups"][0]["prefix_status"] == "evaluated"
+
+
 def test_writer_drains_records_queued_after_get_timeout(tmp_path, monkeypatch):
     timed_out, release = threading.Event(), threading.Event()
 
@@ -789,7 +816,15 @@ def test_cli_rejects_unsupported_dfx_modes(level, profile, error):
 
 
 @pytest.mark.parametrize(
-    "limits", [{"max_seconds": float("nan")}, {"queue_size": True}, {"max_bytes": 0}, {"max_seconds": -1}]
+    "limits",
+    [
+        {"max_seconds": float("nan")},
+        {"max_seconds": "60"},
+        {"drain_timeout": object()},
+        {"queue_size": True},
+        {"max_bytes": 0},
+        {"max_seconds": -1},
+    ],
 )
 def test_invalid_limits_are_rejected(limits):
     with pytest.raises(ValueError):
@@ -915,6 +950,118 @@ def test_start_failure_during_duration_drain_marks_manifest_incomplete(tmp_path)
     assert not status["complete"]
 
 
+def test_close_seals_pending_profile_start_with_final_fields(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    recorder.begin_profile_start()
+    assert recorder.start("pending-start")
+    recorder.emit("step_plan", step_id=2)
+    assert recorder.close()
+    status = manifest(recorder)
+    assert status["stop_reason"] == "shutdown"
+    assert status["ended_ns"] is not None
+    assert status["runtime_coverage"]["missing_step_ids"] == [2]
+    assert not status["complete"]
+
+
+def test_close_seals_pending_profile_stop_with_final_fields(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("pending-stop")
+    recorder.emit("step_plan", step_id=3)
+    recorder.begin_profile_stop(in_flight_step_ids=[3])
+    recorder.close(timeout=0)
+    status = manifest(recorder)
+    assert status["stop_reason"] == "requested"
+    assert status["ended_ns"] is not None
+    assert status["drain_timeout"] is True
+    assert status["runtime_coverage"]["missing_step_ids"] == [3]
+    assert not status["complete"]
+
+
+def test_dfx_hook_failures_do_not_interrupt_engine(capture, monkeypatch):
+    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
+    from pypto_serving.serving.sched.scheduler import ScheduledRequest, SchedulerOutput
+
+    manager = cache()
+    manager.dplb_dfx = capture
+    block_ids = manager.ensure_group_blocks("decode", 32, partition=1, load_tokens=32)
+    request = Request(
+        request_id="decode",
+        prompt_token_ids=[1, 2],
+        max_new_tokens=8,
+        num_computed_tokens=32,
+        output_token_ids=[9],
+        status=RequestStatus.RUNNING,
+    )
+    scheduled = ScheduledRequest(
+        request=request,
+        num_new_tokens=1,
+        is_prefill=False,
+        num_computed_tokens=32,
+        num_speculative_tokens=2,
+        block_ids_by_group=block_ids,
+        cache_partition=1,
+    )
+    scheduler_output = SchedulerOutput(scheduled_requests=[scheduled], num_decode_tokens=3)
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core.config = EngineConfig(device_ids=(0, 1, 2, 3))
+    core.kv_cache_manager = manager
+    core.scheduler = SimpleNamespace(running=[request])
+    core._dplb_dfx = capture
+    command = StepCommand(
+        new_requests=[],
+        prefill_requests=[],
+        decode_requests=[DecodeRequest(
+            request_id="decode",
+            last_token=9,
+            seq_len=33,
+            block_ids=[0],
+            block_ids_by_group=block_ids,
+            cache_partition=1,
+        )],
+        finished_request_ids=[],
+        step_id=7,
+        invocation_id="engine-a:7",
+        execution_slot=1,
+        pipeline_generation=4,
+    )
+
+    core._dfx_step_request_rows = Mock(side_effect=RuntimeError("plan hook failed"))
+    core._emit_dfx_step_plan(scheduler_output, command, dispatch_ordinal=3)
+    assert not hasattr(core, "_dfx_step_contexts")
+
+    context = dict(
+        capture_id=capture.capture_id,
+        invocation_id=command.invocation_id,
+        execution_slot=command.execution_slot,
+        pipeline_generation=command.pipeline_generation,
+        dispatch_ordinal=3,
+        requests=[{
+            "request_id": "decode",
+            "request_uid": "u",
+            "admission_epoch": 1,
+            "identity_status": "captured",
+            "cache_partition": 1,
+        }],
+    )
+    core._dfx_step_contexts = {8: context}
+    monkeypatch.setattr(capture, "emit", Mock(side_effect=RuntimeError("outcome hook failed")))
+    core._emit_dfx_step_outcome(8, scheduler_output, {"decode": [10]})
+    assert core._dfx_step_contexts == {}
+    assert [failure["hook"] for failure in capture._diagnostic_failures] == [
+        "_emit_dfx_step_plan", "_emit_dfx_step_outcome",
+    ]
+
+
+def test_diagnostic_hook_failure_marks_manifest_incomplete(capture):
+    capture.mark_diagnostic_failure("step_plan", RuntimeError("hook failed"))
+    status = manifest(capture)
+    assert not status["complete"]
+    failure, = status["diagnostic_failures"]
+    assert failure["hook"] == "step_plan"
+    assert failure["error"] == "RuntimeError: hook failed"
+    assert type(failure["monotonic_ns"]) is int
+
+
 def test_capture_drains_late_step_and_terminal_events(tmp_path):
     recorder = DplbDfxRecorder(DplbDfxConfig(level="load", drain_timeout=1), tmp_path)
     assert recorder.start("drain")
@@ -941,3 +1088,109 @@ def test_capture_drains_late_step_and_terminal_events(tmp_path):
     status = json.loads(recorder.sink.path.with_suffix(".manifest.json").read_text())
     assert status["open_request_count"] == 0
     assert status["runtime_coverage"]["verdict"] == "complete"
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_seconds": threading.TIMEOUT_MAX + 1},
+        {"drain_timeout": threading.TIMEOUT_MAX + 1},
+        {"max_seconds": float("inf")},
+        {"drain_timeout": float("nan")},
+    ],
+)
+def test_timer_limits_are_validated_against_platform_max(limits):
+    with pytest.raises(ValueError):
+        DplbDfxConfig(**limits)
+
+
+def test_coverage_compares_planned_and_observed_step_id_sets(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("sets")
+    recorder.emit("step_plan", step_id=11)
+    recorder.emit("step_plan", step_id=12)
+    recorder.emit("step_plan", step_id=12)
+    recorder.emit("step_outcome", step_id=11, prepared_work={"status": "observed"})
+    recorder.emit("step_outcome", step_id=11, prepared_work={"status": "observed"})
+    recorder.stop(reason="requested")
+    assert recorder.close()
+    coverage = manifest(recorder)["runtime_coverage"]
+    assert coverage["planned_step_ids"] == [11, 12]
+    assert coverage["observed_step_ids"] == [11]
+    assert coverage["missing_step_ids"] == [12]
+    assert coverage["verdict"] == "partial"
+
+
+def test_stale_drain_timer_cannot_seal_a_new_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr("pypto_serving.observability.dplb_dfx.threading.Timer.start", lambda _: None)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("first")
+    recorder.request_fields("live")
+    recorder.stop(reason="requested")
+    assert recorder._draining and recorder._drain_timer is not None
+    stale = recorder._drain_timer
+    recorder.terminal("live", "done")
+    assert recorder.sink.done.wait(2)
+    assert recorder.ready_for_capture
+    assert recorder.start("second")
+    stale.function(*stale.args, **stale.kwargs)
+    assert recorder.capturing and recorder.capture_id == "second"
+    assert recorder.close()
+
+
+def test_writer_thread_serializes_events_and_reports_serialization_loss(tmp_path, monkeypatch):
+    original = json.dumps
+    threads = []
+
+    def spy(*args, **kwargs):
+        threads.append(threading.current_thread().name)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dplb_dfx.json, "dumps", spy)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("serialize")
+    assert recorder.emit("bad_event", value=object())
+    assert recorder.close()
+    status = manifest(recorder)
+    assert threads and set(threads) == {"dplb-dfx-writer"}
+    assert status["dropped"]["serialization"] == 1
+    assert status["attempted"]["bad_event"] == 1
+    assert status["written"].get("bad_event", 0) == 0
+    assert not status["complete"]
+
+
+def test_writer_reserves_queue_bytes_before_background_serialization(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = json.dumps
+
+    def blocked(value, *args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(dplb_dfx.json, "dumps", blocked)
+    sink = dplb_dfx._Sink(
+        tmp_path / "events.jsonl",
+        DplbDfxConfig(level="load", queue_bytes=1024, max_event_bytes=1024),
+        {},
+    )
+    assert sink.put({"event": "first", "payload": "x"})
+    assert entered.wait(2)
+    assert not sink.put({"event": "second", "payload": "x"})
+    release.set()
+    assert sink.close()
+    assert sink.dropped["queue_bytes"] == 1
+
+
+def test_source_metadata_does_not_require_git(monkeypatch):
+    monkeypatch.setattr(
+        dplb_dfx, "package_version", Mock(side_effect=dplb_dfx.PackageNotFoundError("missing"))
+    )
+    dplb_dfx._source_info.cache_clear()
+    try:
+        info = dplb_dfx._source_info()
+        assert info["package"] == "pypto-serving"
+        assert info["package_version"] == "unknown"
+        assert "revision" not in info and "dirty" not in info
+    finally:
+        dplb_dfx._source_info.cache_clear()

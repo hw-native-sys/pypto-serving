@@ -48,6 +48,9 @@ def collection_issues(metadata: dict) -> list[str]:
         issues.append("verdict")
     end = collection.get("execution_end")
     if end is not None:
+        if not isinstance(end, dict):
+            issues.append("execution_status")
+            return issues
         if end.get("status") != 0:
             issues.append("execution_status")
         if end.get("dropped_records") != 0:
@@ -69,7 +72,31 @@ def _positive_int(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def _normalize_logical_dp_groups(groups: object) -> dict[str, list[int]]:
+    """Validate and normalize the rank partition before flattening it."""
+    if not isinstance(groups, Mapping) or not groups:
+        raise ValueError("logical_dp_groups must be a non-empty mapping")
+    normalized: dict[str, list[int]] = {}
+    seen: set[int] = set()
+    for group, members in groups.items():
+        group_id = str(group)
+        if not group_id or group_id in normalized:
+            raise ValueError("logical DP group IDs must be unique and non-empty")
+        if not isinstance(members, (list, tuple)) or not members:
+            raise ValueError("each logical DP group must contain a non-empty rank list")
+        ranks = list(members)
+        if any(type(rank) is not int or rank < 0 for rank in ranks):
+            raise ValueError("logical DP group ranks must be distinct nonnegative integers")
+        if len(set(ranks)) != len(ranks) or seen.intersection(ranks):
+            raise ValueError("logical DP groups must partition distinct ranks")
+        seen.update(ranks)
+        normalized[group_id] = ranks
+    return normalized
+
+
 def _invocation_fields(invocation: DispatchInvocation | Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(invocation, (DispatchInvocation, Mapping)):
+        raise ValueError("invocation must be a DispatchInvocation or mapping")
     if isinstance(invocation, DispatchInvocation):
         fields = {
             "invocation_id": invocation.invocation_id,
@@ -114,8 +141,7 @@ def build_invocation_manifest(
     """
     if not isinstance(scope, str) or not scope:
         raise ValueError("semantic scope must be a non-empty string")
-    if not isinstance(logical_dp_groups, Mapping) or not logical_dp_groups:
-        raise ValueError("logical_dp_groups must be a non-empty mapping")
+    logical_dp_groups = _normalize_logical_dp_groups(logical_dp_groups)
     if not isinstance(captures, list):
         raise ValueError("captures must be a list")
     fields = _invocation_fields(invocation)
@@ -130,9 +156,7 @@ def build_invocation_manifest(
         "model_layer_id": model_layer_id,
         "semantic": dict(semantic or {}),
         "isolated_single_child_invocation": True,
-        "logical_dp_groups": {
-            str(group): list(members) for group, members in logical_dp_groups.items()
-        },
+        "logical_dp_groups": logical_dp_groups,
         "captures": captures,
     }
     if rank_to_device is not None:
@@ -181,6 +205,8 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
     """Validate a runtime sidecar/native join before interpreting timestamps."""
     if not isinstance(raw, dict):
         raise ValueError("native capture must be an object")
+    if not isinstance(identity, dict):
+        raise ValueError("dispatch identity must be an object")
     metadata = raw.get("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("capture metadata must be an object")
@@ -273,27 +299,29 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
 
 def analyze_invocation(manifest: dict, base_dir: Path) -> dict:
     """Summarize one Serving invocation and retain incomplete rank coverage."""
+    if not isinstance(manifest, dict):
+        raise ValueError("invocation manifest must be an object")
     if manifest.get("schema_version") != 1 or not isinstance(manifest.get("scope"), str):
         raise ValueError("unsupported invocation schema or semantic scope")
     groups = manifest.get("logical_dp_groups")
     captures = manifest.get("captures")
     if not isinstance(groups, dict) or not isinstance(captures, list):
         raise ValueError("invocation manifest requires groups and captures")
+    groups = _normalize_logical_dp_groups(groups)
     expected = [rank for members in groups.values() for rank in members]
-    if (
-        not expected
-        or any(not members for members in groups.values())
-        or any(type(rank) is not int or rank < 0 for rank in expected)
-        or len(set(expected)) != len(expected)
-    ):
-        raise ValueError("logical DP groups must partition distinct nonnegative ranks")
     if manifest.get("isolated_single_child_invocation") is not True:
         raise ValueError("capture must isolate one invocation with one child per rank")
     ranks = {}
     unresolved = []
     candidates = {}
     for capture in captures:
+        if not isinstance(capture, dict) or not isinstance(capture.get("identity"), dict):
+            unresolved.append({"rank": None, "reason": "malformed capture record"})
+            continue
         rank = capture["identity"].get("chip_rank")
+        if type(rank) is not int or rank < 0:
+            unresolved.append({"rank": rank, "reason": "malformed capture rank"})
+            continue
         candidates.setdefault(rank, []).append(capture)
     epochs = set()
     for rank in expected:
@@ -305,6 +333,8 @@ def analyze_invocation(manifest: dict, base_dir: Path) -> dict:
         try:
             if entry.get("program_sidecar") is not None:
                 marker = json.loads((base_dir / entry["program_sidecar"]).read_text())
+                if not isinstance(marker, dict):
+                    raise ValueError("semantic program sidecar must be an object")
                 expected_program = entry.get("program")
                 if expected_program is not None and marker.get("program") != expected_program:
                     raise ValueError("semantic program sidecar mismatch")
@@ -316,7 +346,7 @@ def analyze_invocation(manifest: dict, base_dir: Path) -> dict:
             summary = summarize_capture(raw, entry["identity"])
             epochs.add((entry["identity"]["owner_instance_id"], entry["identity"]["run_id"]))
             ranks[str(rank)] = {"records": entry["records"], **summary}
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
             ranks[str(rank)] = {"status": "unresolved", "error": str(error)}
     for rank in candidates:
         if rank not in expected:

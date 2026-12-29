@@ -108,6 +108,26 @@ _TOKENIZE_EXECUTOR: ThreadPoolExecutor | None = None
 _TOKENIZE_EXECUTOR_LOCK = threading.Lock()
 
 
+def _guard_dfx_hook(hook):
+    """Keep diagnostic failures from interrupting scheduling or result apply."""
+
+    @functools.wraps(hook)
+    def guarded(self, *args, **kwargs):
+        try:
+            return hook(self, *args, **kwargs)
+        except Exception as exc:
+            recorder = getattr(self, "_dplb_dfx", None)
+            mark_failure = getattr(recorder, "mark_diagnostic_failure", None)
+            if callable(mark_failure):
+                try:
+                    mark_failure(hook.__name__, exc)
+                except Exception:
+                    logger.exception("Unable to record DPLB DFX hook failure")
+            logger.exception("DPLB DFX hook %s failed; continuing without diagnostics", hook.__name__)
+
+    return guarded
+
+
 def _get_tokenize_executor() -> ThreadPoolExecutor:
     global _TOKENIZE_EXECUTOR
     executor = _TOKENIZE_EXECUTOR
@@ -361,8 +381,14 @@ class ReplicaEngineCore:
             self._dplb_dfx = DplbDfxRecorder(
                 config.dplb_dfx_config, config.profile_config.trace_file.parent, config.dp_rank,
             )
-            self.kv_cache_manager.dplb_dfx = self._dplb_dfx
+            self.kv_cache_manager.dplb_observer = self._dplb_dfx
             self._dfx_profile_lock = asyncio.Lock()
+        # Keep only the small set of commands that can be in flight when a
+        # capture starts. They are materialized as plans at capture start so a
+        # late outcome can still be joined without tracking anything in DFX-off
+        # engines.
+        if self._dplb_dfx is not None:
+            self._dfx_pending_steps: dict[int, tuple[SchedulerOutput, StepCommand]] = {}
         self._async_scheduling = self.config.resolve_async_scheduling()
         max_num_scheduled_tokens = self.config.max_num_scheduled_tokens
         if self.config.executor_cls in ("PyptoDeepSeekV41Executor", "PyptoDeepSeekV41A3Executor"):
@@ -425,6 +451,11 @@ class ReplicaEngineCore:
         # executing on the device while the next is scheduled. Each entry is the
         # SchedulerOutput awaiting its StepResult. Sync mode leaves this empty.
         self._batch_queue: deque[tuple[int, SchedulerOutput]] = deque()
+        # Step ids dispatched to the worker whose result has not yet been
+        # applied or discarded.  Independent of the DFX plan contexts so a
+        # capture started mid-flight still sees earlier submitted steps.
+        if self._dplb_dfx is not None:
+            self._inflight_step_ids: set[int] = set()
         # Request ids released by each queued worker step.  A successful reply
         # is the acknowledgement that the FIFO worker applied the release
         # before executing that step.
@@ -435,10 +466,6 @@ class ReplicaEngineCore:
         self._max_in_flight = 2 if self._async_scheduling else 1
         self._step_counter = 0
         self._dispatch_instance_id = uuid.uuid4().hex[:12]
-        self._pipeline_slot_generations: dict[int, int] = {}
-        self._dfx_dispatch_ordinal = 0
-        self._dfx_dispatch_ordinals: dict[int, int] = {}
-        self._dfx_step_contexts: dict[int, dict] = {}
         # step_ids of dispatched steps whose worker StepResult has NOT yet been
         # consumed off _output_queue but whose batch was discarded (error/timeout
         # dropped the pipeline). The worker is FIFO and emits exactly one result
@@ -614,6 +641,7 @@ class ReplicaEngineCore:
             )
         return rows
 
+    @_guard_dfx_hook
     def _emit_dfx_step_plan(
         self,
         scheduler_output: SchedulerOutput,
@@ -682,6 +710,7 @@ class ReplicaEngineCore:
                 self._dfx_step_contexts = {}
             self._dfx_step_contexts[step_command.step_id] = context
 
+    @_guard_dfx_hook
     def _emit_dfx_step_outcome(
         self,
         step_id: int,
@@ -696,6 +725,9 @@ class ReplicaEngineCore:
         """Record worker completion without claiming device-level timing."""
         getattr(self, "_dfx_dispatch_ordinals", {}).pop(step_id, None)
         context = getattr(self, "_dfx_step_contexts", {}).pop(step_id, None)
+        pending_steps = getattr(self, "_dfx_pending_steps", None)
+        if pending_steps is not None:
+            pending_steps.pop(step_id, None)
         dfx = getattr(self, "_dplb_dfx", None)
         if dfx is None or not dfx.capturing:
             return
@@ -965,10 +997,7 @@ class ReplicaEngineCore:
             else:
                 dfx.begin_profile_stop(
                     counters_end=self._dfx_counters(),
-                    in_flight_step_ids=sorted(
-                        sid for sid, context in self._dfx_step_contexts.items()
-                        if context["capture_id"] == dfx.capture_id
-                    ),
+                    in_flight_step_ids=self._dfx_inflight_step_ids(),
                 )
             try:
                 if active and capture_host:
@@ -1002,10 +1031,7 @@ class ReplicaEngineCore:
                           max_scheduled_tokens=self.config.max_num_scheduled_tokens,
                           speculative_tokens=self._runtime.num_speculative_tokens,
                           prefix_cache=self.config.enable_prefix_cache),
-            in_flight_step_ids=sorted(
-                sid for sid, context in self._dfx_step_contexts.items()
-                if context["capture_id"] == capture_id
-            ),
+            in_flight_step_ids=self._dfx_inflight_step_ids(),
             counters_start=self._dfx_counters(),
             counter_snapshot=self._dfx_counters,
         )
@@ -1017,6 +1043,30 @@ class ReplicaEngineCore:
                              **dfx.request_fields(request.request_id, preexisting=True),
                              status=request.status.name, prompt_tokens=request.num_prompt_tokens,
                              group_id=request.cache_partition)
+            self._emit_dfx_pending_step_plans(dfx)
+
+    def _emit_dfx_pending_step_plans(self, dfx: DplbDfxRecorder) -> None:
+        """Join steps submitted before capture start with their late outcomes."""
+        pending_steps = getattr(self, "_dfx_pending_steps", None)
+        if not pending_steps or not dfx.accepting_new_events:
+            return
+        if not hasattr(self, "_dfx_dispatch_ordinals"):
+            self._dfx_dispatch_ordinals = {}
+        for step_id in sorted(self._dfx_inflight_step_ids()):
+            pending = pending_steps.get(step_id)
+            if pending is None:
+                continue
+            scheduler_output, step_command = pending
+            self._dfx_dispatch_ordinal = getattr(self, "_dfx_dispatch_ordinal", 0) + 1
+            ordinal = self._dfx_dispatch_ordinal
+            self._dfx_dispatch_ordinals[step_id] = ordinal
+            self._emit_dfx_step_plan(scheduler_output, step_command, dispatch_ordinal=ordinal)
+
+    def _dfx_inflight_step_ids(self) -> list[int]:
+        in_flight = getattr(self, "_inflight_step_ids", None)
+        if in_flight is None:
+            in_flight = getattr(self, "_dfx_step_contexts", {})
+        return sorted(in_flight)
 
     def _dfx_counters(self) -> dict | None:
         stat_logger = getattr(self, "_stat_logger", None)
@@ -1485,7 +1535,13 @@ class ReplicaEngineCore:
                     self.scheduler.discard_scheduled_request(scheduled)
                 raise
             self._input_queue.put(encoded)
+        pending_steps = getattr(self, "_dfx_pending_steps", None)
         dfx = getattr(self, "_dplb_dfx", None)
+        if dfx is not None:
+            if pending_steps is None:
+                pending_steps = {}
+                self._dfx_pending_steps = pending_steps
+            pending_steps[self._step_counter] = (scheduler_output, step_cmd)
         if dfx is not None and dfx.accepting_new_events:
             self._dfx_dispatch_ordinal = getattr(self, "_dfx_dispatch_ordinal", 0) + 1
             self._dfx_dispatch_ordinals[self._step_counter] = self._dfx_dispatch_ordinal
@@ -1519,6 +1575,12 @@ class ReplicaEngineCore:
         self.scheduler.advance_after_schedule(scheduler_output)
 
         self._batch_queue.append((self._step_counter, scheduler_output))
+        in_flight = getattr(self, "_inflight_step_ids", None)
+        if in_flight is None and getattr(self, "_dplb_dfx", None) is not None:
+            in_flight = set()
+            self._inflight_step_ids = in_flight
+        if in_flight is not None:
+            in_flight.add(self._step_counter)
         if requires_initial_step:
             if not hasattr(self, "_initialization_steps"):
                 self._initialization_steps = set()
@@ -1555,12 +1617,18 @@ class ReplicaEngineCore:
                 "Pipeline desync: expected step_id=%d, got %d; aborting batch",
                 step_id, step_result.step_id,
             )
-            self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
+            self._handle_step_error(
+                step_id, scheduler_output, result_pending=False, finished_ids=finished_ids,
+                prepared_work=step_result.prepared_work,
+            )
             return False
         if step_result.error or step_result.executor_fatal:
             logger.error("Worker returned error: %s", step_result.error or "Executor failed irrecoverably")
             # This step's result was just consumed; only in-flight steps pend.
-            self._handle_step_error(step_id, scheduler_output, result_pending=False, finished_ids=finished_ids)
+            self._handle_step_error(
+                step_id, scheduler_output, result_pending=False, finished_ids=finished_ids,
+                prepared_work=step_result.prepared_work,
+            )
             if step_result.executor_fatal:
                 self._handle_executor_fatal(step_result.error)
             return False
@@ -1570,6 +1638,9 @@ class ReplicaEngineCore:
             req_id: (tokens[0] if len(tokens) == 1 else tokens)
             for req_id, tokens in step_result.new_tokens.items()
         }
+        inflight = getattr(self, "_inflight_step_ids", None)
+        if inflight is not None:
+            inflight.discard(step_id)
         self._emit_dfx_step_outcome(
             step_id,
             scheduler_output,
@@ -1803,25 +1874,34 @@ class ReplicaEngineCore:
                     cache_partition=sr.cache_partition,
                 ))
 
-        execution_slot = step_id % _DISPATCH_EXECUTION_SLOTS
-        generations = getattr(self, "_pipeline_slot_generations", None)
-        if generations is None:
-            generations = {}
-            self._pipeline_slot_generations = generations
-        pipeline_generation = generations.get(execution_slot, 0) + 1
-        generations[execution_slot] = pipeline_generation
-        instance_id = getattr(self, "_dispatch_instance_id", "legacy")
+        profile_config = getattr(getattr(self, "config", None), "profile_config", None)
         dfx = getattr(self, "_dplb_dfx", None)
+        collect_prepared_work = dfx is not None and dfx.accepting_new_events
+        invocation_id = ""
+        execution_slot = 0
+        pipeline_generation = 0
+        # Invocation/generation fields are DPLB correlation data. Ordinary
+        # profiling must not pay for them when the DPLB observer is absent.
+        if dfx is not None and profile_config is not None and profile_config.enabled:
+            execution_slot = step_id % _DISPATCH_EXECUTION_SLOTS
+            generations = getattr(self, "_pipeline_slot_generations", None)
+            if generations is None:
+                generations = {}
+                self._pipeline_slot_generations = generations
+            pipeline_generation = generations.get(execution_slot, 0) + 1
+            generations[execution_slot] = pipeline_generation
+            instance_id = getattr(self, "_dispatch_instance_id", "legacy")
+            invocation_id = f"{instance_id}:{step_id}"
         return StepCommand(
             new_requests=new_requests,
             prefill_requests=prefill_requests,
             decode_requests=decode_requests,
             finished_request_ids=finished_ids,
             step_id=step_id,
-            invocation_id=f"{instance_id}:{step_id}",
+            invocation_id=invocation_id,
             execution_slot=execution_slot,
             pipeline_generation=pipeline_generation,
-            collect_prepared_work=dfx is not None and dfx.accepting_new_events,
+            collect_prepared_work=collect_prepared_work,
         )
 
     async def _flush_pending_frees(self) -> None:
@@ -1896,6 +1976,7 @@ class ReplicaEngineCore:
         *,
         result_pending: bool = True,
         finished_ids: Sequence[str] = (),
+        prepared_work: dict | None = None,
     ) -> None:
         """On worker error/timeout, abort all requests in the failed batch.
 
@@ -1913,10 +1994,14 @@ class ReplicaEngineCore:
         failed step's result is still coming.
         """
         failed_batches = [scheduler_output]
+        inflight = getattr(self, "_inflight_step_ids", None)
+        if inflight is not None:
+            inflight.discard(failed_step_id)
         self._emit_dfx_step_outcome(
             failed_step_id,
             scheduler_output,
             {},
+            prepared_work=prepared_work,
             status="error",
             error="worker_timeout" if result_pending else "worker_step_error",
         )
@@ -1929,6 +2014,8 @@ class ReplicaEngineCore:
         while self._batch_queue:
             sid, batch = self._batch_queue.popleft()
             getattr(self, "_initialization_steps", set()).discard(sid)
+            if inflight is not None:
+                inflight.discard(sid)
             self._emit_dfx_step_outcome(
                 sid,
                 batch,

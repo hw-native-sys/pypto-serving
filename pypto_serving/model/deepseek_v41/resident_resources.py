@@ -14,8 +14,7 @@ import ctypes
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
-from contextvars import ContextVar
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -24,8 +23,12 @@ from pypto.runtime import StackedDeviceTensor
 
 from pypto_serving.tools.profile import profile_span
 
-from pypto_serving.config.types import DecodeResult, DispatchInvocation, PrefillResult
+from pypto_serving.config.types import DecodeResult, PrefillResult
 from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
+from pypto_serving.model.common.runner.l3_dispatch import (
+    current_l3_invocation,
+    profile_l3_invocation,
+)
 
 from .dspark_resources import (
     DSPARK_DRAFT_LAYERS,
@@ -88,21 +91,13 @@ def _bucket_dspark_decode_requests(max_requests: int, max_slots: int = DSPARK_MA
     return max_slots
 
 
-_dispatch_invocation: ContextVar[DispatchInvocation | None] = ContextVar("v41_dispatch_invocation", default=None)
-
-
-@contextmanager
 def profile_dispatch_invocation(batch):
-    """Scope the serving identity to the runner call that dispatches the work."""
-    token = _dispatch_invocation.set(getattr(batch, "invocation", None))
-    try:
-        yield
-    finally:
-        _dispatch_invocation.reset(token)
+    """Scope the shared serving identity to the runner call that dispatches the work."""
+    return profile_l3_invocation(getattr(batch, "invocation", None))
 
 
 def _worker_span(name: str):
-    invocation = _dispatch_invocation.get()
+    invocation = current_l3_invocation()
     return profile_span(name, cat="v41.host", level="verbose", args=invocation.as_profile_args() if invocation else None)
 
 

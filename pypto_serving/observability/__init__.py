@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 from .logger import InMemoryStatLogger
+from .observer import DplbObserver
 from .stats import FinishedRequestStats, IterationStats, SchedulerStats
 
 __all__ = [
@@ -15,4 +16,5 @@ __all__ = [
     "InMemoryStatLogger",
     "IterationStats",
     "SchedulerStats",
+    "DplbObserver",
 ]

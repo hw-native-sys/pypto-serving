@@ -14,11 +14,12 @@ writer touches disk. This phase records policy load, not device execution time.
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-import hashlib
+from importlib.metadata import PackageNotFoundError, version as package_version
 import json
 import logging
 import math
@@ -26,7 +27,7 @@ import os
 from pathlib import Path
 import queue
 import re
-import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -36,31 +37,16 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _source_info() -> dict:
-    root = Path(__file__).resolve().parents[2]
-    if not (root / ".git").exists():
-        return dict(status="source_revision_unavailable")
+    """Describe the running package without invoking git in the serving process."""
     try:
-
-        def git(*args):
-            return subprocess.run(
-                ["git", "-C", str(root), *args],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-            ).stdout
-
-        revision = git("rev-parse", "HEAD").decode().strip()
-        patch = git("diff", "HEAD", "--")
-        status = git("status", "--porcelain", "--untracked-files=normal")
-        return dict(
-            revision=revision,
-            dirty=bool(status),
-            tracked_diff_sha256=hashlib.sha256(patch).hexdigest(),
-            untracked_files=sum(line.startswith(b"??") for line in status.splitlines()),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return dict(status="source_revision_unavailable")
+        installed_version = package_version("pypto-serving")
+    except PackageNotFoundError:
+        installed_version = "unknown"
+    return dict(
+        package="pypto-serving",
+        package_version=installed_version,
+        python_version=sys.version.split()[0],
+    )
 
 
 @dataclass(frozen=True)
@@ -79,10 +65,21 @@ class DplbDfxConfig:
             raise ValueError("DPLB DFX level must be off, load, or timing")
         if self.level == "timing":
             raise ValueError("DPLB DFX timing is unavailable: semantic device timing is not connected")
-        if isinstance(self.max_seconds, bool) or not math.isfinite(self.max_seconds) or self.max_seconds <= 0:
-            raise ValueError("DPLB DFX max_seconds must be finite and positive")
-        if isinstance(self.drain_timeout, bool) or not math.isfinite(self.drain_timeout) or self.drain_timeout <= 0:
-            raise ValueError("DPLB DFX drain_timeout must be finite and positive")
+        timeout_max = threading.TIMEOUT_MAX
+        if (
+            isinstance(self.max_seconds, bool)
+            or not isinstance(self.max_seconds, (int, float))
+            or not math.isfinite(self.max_seconds)
+            or not 0 < self.max_seconds <= timeout_max
+        ):
+            raise ValueError("DPLB DFX max_seconds must be finite, positive and <= threading.TIMEOUT_MAX")
+        if (
+            isinstance(self.drain_timeout, bool)
+            or not isinstance(self.drain_timeout, (int, float))
+            or not math.isfinite(self.drain_timeout)
+            or not 0 < self.drain_timeout <= timeout_max
+        ):
+            raise ValueError("DPLB DFX drain_timeout must be finite, positive and <= threading.TIMEOUT_MAX")
         for name in ("queue_size", "queue_bytes", "max_event_bytes", "max_bytes", "max_requests"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
@@ -107,6 +104,11 @@ class _Sink:
         self.dropped: Counter = Counter()
         self.bytes_written = 0
         self.queued_bytes = 0
+        # Raw events are intentionally queued before JSON serialization. Keep
+        # a conservative reservation per event so moving serialization off the
+        # producer thread cannot make the in-memory queue unbounded by bytes.
+        self._reserved_queue_bytes = 0
+        self._event_reservation = min(config.max_event_bytes, config.queue_bytes)
         self.peak_queued_bytes = 0
         self.final_fields: dict = {}
         self.thread = threading.Thread(target=self._write, name="dplb-dfx-writer", daemon=True)
@@ -114,8 +116,12 @@ class _Sink:
 
     def put(self, event: dict) -> bool:
         kind = event["event"]
+        # Producers may reuse nested observation/group structures immediately
+        # after emit() (for example, prefix_lookup is enriched into the later
+        # placement_commit event). Snapshot before handing the object to the
+        # writer thread so events cannot acquire later mutations.
         try:
-            data = (json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n").encode()
+            snapshot = copy.deepcopy(event)
         except (TypeError, ValueError, OverflowError):
             with self.lock:
                 self.attempted[kind] += 1
@@ -125,23 +131,20 @@ class _Sink:
             self.attempted[kind] += 1
             if self.closed or self.error:
                 self.dropped["closed_or_io_error"] += 1
-            elif len(data) > self.config.max_event_bytes:
-                self.dropped["event_bytes"] += 1
-            elif self.bytes_written + self.queued_bytes + len(data) > self.config.max_bytes:
-                self.dropped["output_bytes"] += 1
-                self.stop_reason = "output_bytes"
-            elif self.queued_bytes + len(data) > self.config.queue_bytes:
+                return False
+            if (
+                self._reserved_queue_bytes
+                and self._reserved_queue_bytes + self._event_reservation > self.config.queue_bytes
+            ):
                 self.dropped["queue_bytes"] += 1
-            else:
-                try:
-                    self.queue.put_nowait((kind, data))
-                except queue.Full:
-                    self.dropped["queue_full"] += 1
-                else:
-                    self.queued_bytes += len(data)
-                    self.peak_queued_bytes = max(self.peak_queued_bytes, self.queued_bytes)
-                    return True
-        return False
+                return False
+            try:
+                self.queue.put_nowait((kind, snapshot))
+            except queue.Full:
+                self.dropped["queue_full"] += 1
+                return False
+            self._reserved_queue_bytes += self._event_reservation
+            return True
 
     def seal(self, reason: str, **fields) -> None:
         with self.lock:
@@ -163,15 +166,49 @@ class _Sink:
                 created = True
                 while True:
                     try:
-                        kind, data = self.queue.get(timeout=0.05)
+                        kind, event = self.queue.get(timeout=0.05)
                     except queue.Empty:
                         with self.lock:
-                            if self.closed and self.queued_bytes == 0:
+                            if (
+                                self.closed
+                                and self.queued_bytes == 0
+                                and self._reserved_queue_bytes == 0
+                                and self.queue.empty()
+                            ):
                                 break
                         continue
+                    try:
+                        data = (
+                            json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"
+                        ).encode()
+                    except (TypeError, ValueError, OverflowError):
+                        with self.lock:
+                            self.dropped["serialization"] += 1
+                            self._reserved_queue_bytes -= self._event_reservation
+                        continue
+                    with self.lock:
+                        self.queued_bytes += len(data)
+                        self.peak_queued_bytes = max(self.peak_queued_bytes, self.queued_bytes)
+                        if len(data) > self.config.max_event_bytes:
+                            self.dropped["event_bytes"] += 1
+                            self.queued_bytes -= len(data)
+                            self._reserved_queue_bytes -= self._event_reservation
+                            continue
+                        if self.bytes_written + self.queued_bytes > self.config.max_bytes:
+                            self.dropped["output_bytes"] += 1
+                            self.stop_reason = "output_bytes"
+                            self.queued_bytes -= len(data)
+                            self._reserved_queue_bytes -= self._event_reservation
+                            continue
+                        if self.queued_bytes > self.config.queue_bytes:
+                            self.dropped["queue_bytes"] += 1
+                            self.queued_bytes -= len(data)
+                            self._reserved_queue_bytes -= self._event_reservation
+                            continue
                     stream.write(data)
                     with self.lock:
                         self.queued_bytes -= len(data)
+                        self._reserved_queue_bytes -= self._event_reservation
                         self.bytes_written += len(data)
                         self.written[kind] += 1
         except Exception as exc:
@@ -207,6 +244,7 @@ class _Sink:
                 and not self.final_fields.get("untracked_requests", 0)
                 and not self.final_fields.get("open_request_count", 0)
                 and not self.final_fields.get("drain_timeout", False)
+                and not self.final_fields.get("diagnostic_failures")
                 and not self.final_fields.get("runtime_coverage", {}).get("missing_step_ids")
                 and self.final_fields.get("runtime_coverage", {}).get("verdict") != "partial",
             )
@@ -260,9 +298,11 @@ class DplbDfxRecorder:
         self._drain_stop_reason: str | None = None
         self._drain_fields: dict = {}
         self._drain_timer: threading.Timer | None = None
+        self._drain_token = 0
         self._drain_complete = threading.Event()
         self._drain_complete.set()
         self._counter_snapshot: Callable[[], dict | None] | None = None
+        self._diagnostic_failures: list[dict] = []
 
     @property
     def capturing(self) -> bool:
@@ -310,11 +350,13 @@ class DplbDfxRecorder:
             self._observed_step_ids.clear()
             self._draining = False
             self._draining_step_ids.clear()
+            self._diagnostic_failures.clear()
             self._drain_stop_reason = None
             self._drain_fields = {}
             if self._drain_timer is not None:
                 self._drain_timer.cancel()
                 self._drain_timer = None
+            self._drain_token += 1
             self._drain_complete.clear()
             self._coverage = dict(
                 planned_steps=0, observed_steps=0,
@@ -442,9 +484,9 @@ class DplbDfxRecorder:
             **self._drain_fields,
         )
 
-    def _drain_timeout_reached(self) -> None:
+    def _drain_timeout_reached(self, token: int) -> None:
         with self._lock:
-            if not self._draining:
+            if not self._draining or token != self._drain_token:
                 return
             self._seal(
                 self._drain_stop_reason or "requested",
@@ -454,15 +496,16 @@ class DplbDfxRecorder:
             )
 
     def _coverage_snapshot(self, open_request_count: int) -> dict:
-        planned = int(self._coverage.get("planned_steps", 0))
-        observed = int(self._coverage.get("observed_steps", 0))
+        planned_ids = set(self._planned_step_ids)
+        observed_ids = set(self._observed_step_ids)
+        missing_ids = planned_ids - observed_ids
         runtime_observed = int(self._coverage.get("runtime_observed_steps", 0))
         runtime_unavailable = int(self._coverage.get("runtime_unavailable_steps", 0))
-        if planned == 0:
+        if not planned_ids:
             verdict = "unavailable"
-        elif observed < planned:
+        elif missing_ids:
             verdict = "partial"
-        elif runtime_unavailable or runtime_observed < observed:
+        elif runtime_unavailable or runtime_observed < len(observed_ids):
             verdict = "partial"
         elif open_request_count:
             verdict = "partial"
@@ -470,9 +513,9 @@ class DplbDfxRecorder:
             verdict = "complete"
         return dict(
             verdict=verdict,
-            planned_step_ids=sorted(self._planned_step_ids),
-            observed_step_ids=sorted(self._observed_step_ids),
-            missing_step_ids=sorted(self._planned_step_ids - self._observed_step_ids),
+            planned_step_ids=sorted(planned_ids),
+            observed_step_ids=sorted(observed_ids),
+            missing_step_ids=sorted(missing_ids),
             open_request_count=open_request_count,
             **self._coverage,
         )
@@ -516,9 +559,25 @@ class DplbDfxRecorder:
             self._requests.pop(request_id, None)
             self._maybe_complete_drain()
 
+    def mark_diagnostic_failure(self, hook: str, error: BaseException | str) -> None:
+        """Record a diagnostic hook failure without risking the serving path."""
+        with self._lock:
+            if not (self._active or self._draining) or self.sink is None:
+                return
+            self._diagnostic_failures.append(
+                {
+                    "hook": hook,
+                    "error": f"{type(error).__name__}: {error}"
+                    if isinstance(error, BaseException)
+                    else str(error),
+                    "monotonic_ns": time.monotonic_ns(),
+                }
+            )
+
     def _seal(self, reason: str, **fields) -> None:
         self._active = False
         self._draining = False
+        self._drain_token += 1
         self._counter_snapshot = None
         self._draining_step_ids.clear()
         if self._timer is not None:
@@ -531,6 +590,7 @@ class DplbDfxRecorder:
             ended_ns=time.monotonic_ns(),
             untracked_requests=self._untracked_requests,
             open_request_count=len(self._requests),
+            diagnostic_failures=list(self._diagnostic_failures),
             runtime_coverage=self._coverage_snapshot(len(self._requests)),
             **fields,
         )
@@ -560,9 +620,12 @@ class DplbDfxRecorder:
                     self._draining = True
                     self._drain_stop_reason = reason
                     self._drain_fields = dict(fields)
+                    self._drain_token += 1
+                    token = self._drain_token
                     self._drain_timer = threading.Timer(
                         self.config.drain_timeout,
                         self._drain_timeout_reached,
+                        args=(token,),
                     )
                     self._drain_timer.daemon = True
                     self._drain_timer.start()
@@ -594,11 +657,16 @@ class DplbDfxRecorder:
             self._profile_stop_pending = False
             self._finish_pending_end()
 
-    def _finish_pending_end(self) -> None:
-        if self._pending_end is not None and not (self._profile_start_pending or self._profile_stop_pending):
+    def _finish_pending_end(self, *, force: bool = False) -> None:
+        if self._pending_end is not None and (
+            force or not (self._profile_start_pending or self._profile_stop_pending)
+        ):
             reason, fields = self._pending_end
             self.sink.seal("profile_control_failed" if self._profile_failed else reason, **fields)
             self._pending_end = None
+            if force:
+                self._profile_start_pending = False
+                self._profile_stop_pending = False
 
     def close(self, *, reason: str = "shutdown", timeout: float = 2.0) -> bool:
         self.stop(reason=reason)
@@ -621,5 +689,10 @@ class DplbDfxRecorder:
                             drain_pending_step_ids=sorted(self._draining_step_ids),
                             **self._drain_fields,
                         )
+        with self._lock:
+            # Shutdown cannot wait for a profile acknowledgement that will never
+            # arrive; seal with the captured final fields instead of an empty
+            # shutdown manifest.
+            self._finish_pending_end(force=True)
         sink = self.sink
         return sink is None or sink.close(timeout)

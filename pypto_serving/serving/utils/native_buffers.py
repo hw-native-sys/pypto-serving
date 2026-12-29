@@ -41,7 +41,7 @@ class DeviceContext:
 
 def check_buffer_exports():
     from inspect import signature
-    from pypto.runtime.distributed_runner import DistributedWorker
+    from pypto.runtime import DistributedWorker
     from simpler.buffer_export import BufferMapping  # noqa: F401
 
     if ("exportable" not in signature(DistributedWorker.alloc_tensor).parameters

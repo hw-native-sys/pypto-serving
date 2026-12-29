@@ -10,8 +10,6 @@
 
 from copy import deepcopy
 import json
-from types import SimpleNamespace
-
 import pytest
 
 from pypto_serving.config.types import DispatchInvocation
@@ -20,7 +18,6 @@ from pypto_serving.observability.dplb_device_timing import (
     build_invocation_manifest,
     summarize_capture,
 )
-from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
 
 
 def capture(rank=0, offset=0):
@@ -118,17 +115,22 @@ def test_serving_invocation_is_retained_in_manifest():
     assert manifest["scope"] == "attention_block_v1"
 
 
-def test_l3_profile_carries_explicit_attention_semantics():
-    args = L3DispatchMixin._semantic_span_args(SimpleNamespace(
-        semantic_scope="attention_block_v1",
-        attention_kinds=("swa", "hca"),
-        layer_ids=(0, 1),
-    ))
-    assert args == {
-        "semantic_scope": "attention_block_v1",
-        "attention_kinds": ["swa", "hca"],
-        "layer_ids": [0, 1],
-    }
+@pytest.mark.parametrize("groups", [{"0": "01"}, {"0": [0, "1"]}, {"0": [0], "1": [0]}])
+def test_invalid_logical_dp_groups_are_rejected(groups):
+    with pytest.raises(ValueError, match="logical DP group|logical_dp_groups"):
+        build_invocation_manifest(
+            DispatchInvocation("engine-a:7", step_id=7),
+            scope="attention_block_v1",
+            logical_dp_groups=groups,
+            captures=[],
+        )
+
+
+def test_malformed_manifest_groups_are_rejected(tmp_path):
+    data = manifest(tmp_path)
+    data["logical_dp_groups"] = {"0": "01"}
+    with pytest.raises(ValueError, match="logical DP group"):
+        analyze_invocation(data, tmp_path)
 
 
 def manifest(tmp_path):
@@ -203,3 +205,13 @@ def test_group_never_hides_incomplete_or_mixed_identity(tmp_path, failure):
     result = analyze_invocation(data, tmp_path)
     assert result["status"] == "partial"
     assert result["logical_dp_groups"]["0"]["attention_envelope_max_us"] is None
+
+
+def test_malformed_capture_entries_are_reported_as_unresolved(tmp_path):
+    data = manifest(tmp_path)
+    data["captures"][0]["records"] = 42
+    data["captures"].append({"identity": {"chip_rank": "not-an-int"}})
+    result = analyze_invocation(data, tmp_path)
+    assert result["status"] == "partial"
+    assert any(item["reason"] == "malformed capture rank" for item in result["unresolved"])
+    assert result["ranks"]["0"]["status"] == "unresolved"

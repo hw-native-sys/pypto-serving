@@ -302,7 +302,7 @@ class Scheduler:
         self._next_grouped_cache_phase = "decode"
 
     def add_request(self, request: Request) -> None:
-        dfx = self.kv_cache_manager.dplb_dfx
+        dfx = self.kv_cache_manager.dplb_observer
         observe = dfx is not None and dfx.capturing and request.request_id not in self.requests
         if observe:
             dfx.emit("request_arrived", **dfx.request_fields(request.request_id),
@@ -721,7 +721,7 @@ class Scheduler:
                 if partition_token_budgets is None:
                     return None, self._limit_scheduled_tokens(request, token_budget), None
                 cache = self.kv_cache_manager
-                dfx = cache.dplb_dfx
+                dfx = cache.dplb_observer
                 targets = {} if dfx is not None and dfx.accepting_new_events else None
                 candidates: dict[int, int] = {}
                 for part, part_budget in partition_token_budgets.items():

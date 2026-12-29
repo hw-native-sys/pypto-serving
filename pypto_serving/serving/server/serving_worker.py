@@ -219,6 +219,7 @@ class WorkerProcess:
         device_ids = self.config.worker_device_ids()
         device_label = ",".join(str(device_id) for device_id in device_ids)
         pypto_build_dir = self._configure_pypto_build_dir(device_ids)
+        dplb_timing_dir = self._configure_dplb_timing_dir(device_ids)
         configure_profiler(
             self.config.profile_config,
             process_name=f"serving-worker-{device_label}",
@@ -233,6 +234,7 @@ class WorkerProcess:
                 "device_ids": list(device_ids),
                 "dp_rank": self.config.dp_rank,
                 "pypto_build_dir": str(pypto_build_dir),
+                "dplb_timing_dir": str(dplb_timing_dir) if dplb_timing_dir is not None else None,
             },
         ):
             logger.info(
@@ -330,6 +332,17 @@ class WorkerProcess:
         # PyPTO treats this variable as an explicit output/rebuild request.
         # Injecting a default would silently bypass both JIT cache levels.
         os.environ["PYPTO_PROG_BUILD_DIR"] = str(worker_dir)
+        return worker_dir
+
+    def _configure_dplb_timing_dir(self, device_ids: tuple[int, ...]) -> Path | None:
+        """Namespace device timing per worker so replicas never rename into one directory."""
+        requested = os.environ.get("PYPTO_DSPARK_DPLB_TIMING_DIR")
+        if not requested:
+            return None
+        base = Path(requested)
+        device_label = "_".join(str(device_id) for device_id in device_ids)
+        worker_dir = base / f"serving_dp{self.config.dp_rank}_d{device_label}"
+        os.environ["PYPTO_DSPARK_DPLB_TIMING_DIR"] = str(worker_dir)
         return worker_dir
 
     def busy_loop(self) -> None:
@@ -1420,15 +1433,6 @@ class WorkerProcess:
             collect_prepared_work=cmd.collect_prepared_work,
         )
 
-    def _call_batch_prefill(self, scheduled, runtime_model, new_tokens, **kwargs) -> None:
-        """Call the prefill hook while keeping older test/integration overrides valid."""
-        try:
-            self._batch_prefill(scheduled, runtime_model, new_tokens, **kwargs)
-        except TypeError as exc:
-            if "unexpected keyword argument 'invocation'" not in str(exc):
-                raise
-            self._batch_prefill(scheduled, runtime_model, new_tokens)
-
     def _apply_command_lifecycle(
         self,
         cmd: StepCommand,
@@ -1537,7 +1541,7 @@ class WorkerProcess:
                 max_prefill_tokens = getattr(self.executor, "max_prefill_tokens", None)
                 if prepared_decode is not None and prepared_decode.prefill_prepared is not None:
                     # One already packed terminal (possibly mixed-length) prefill.
-                    self._batch_prefill(
+                    self._call_batch_prefill(
                         cmd.prefill_requests, runtime_model, new_tokens,
                         prefill_slot=prepared_decode.buffer_slot,
                         prepared=prepared_decode,

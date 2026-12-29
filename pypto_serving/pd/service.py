@@ -315,7 +315,7 @@ class Service:
                 return reservation
             # The Worker explicitly confirmed no lease was taken. No source
             # has received this allocation or been authorized to write to it.
-            self.cache.release_group_cache(request)
+            self.cache.release_group_cache(request, reason="waiting_retry")
             self.cache.retire_group_cache_reservation(request)
             entry.reservation = entry.state_task = None
             excluded.add(reservation.partition)
