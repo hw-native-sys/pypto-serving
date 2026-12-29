@@ -294,7 +294,7 @@ class SchedulerOutput:
     diag_submit_ns: int | None = field(default=None, init=False, repr=False, compare=False)
     diag_worker_end_ns: int | None = field(default=None, init=False, repr=False, compare=False)
     diag_result_ns: int | None = field(default=None, init=False, repr=False, compare=False)
-    diag_sample_ready_ns: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+    diag_sample_ready_ns: dict[str, int] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def is_empty(self) -> bool:
@@ -404,11 +404,27 @@ class Scheduler:
             rejection = self._single_prefill_rejection(request)
             if rejection is not None:
                 raise ValueError(rejection)
-        start = pd_diag.admission_start(request.request_id)
+        start = pd_diag.admission_start(request.request_id) if pd_diag.ENABLED else None
         hash_started = None
         hash_finished = None
         if self.config.enable_prefix_cache:
-            with pd_diag.measure("hash", active=start is not None, rid=request.request_id) as bounds:
+            if start is not None:
+                with pd_diag.measure("hash", rid=request.request_id) as bounds:
+                    if self.kv_cache_manager.has_groups:
+                        request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
+                            request.num_prompt_tokens,
+                            replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
+                        )
+                        if not request.group_block_hashes:
+                            request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
+                                request.prompt_token_ids
+                            )
+                    elif not request.block_hashes:
+                        request.block_hashes = self.kv_cache_manager.compute_block_hashes(
+                            request.prompt_token_ids
+                        )
+                hash_started, hash_finished = bounds
+            else:
                 if self.kv_cache_manager.has_groups:
                     request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
                         request.num_prompt_tokens,
@@ -422,8 +438,6 @@ class Scheduler:
                     request.block_hashes = self.kv_cache_manager.compute_block_hashes(
                         request.prompt_token_ids
                     )
-            if bounds is not None:
-                hash_started, hash_finished = bounds
         request.status = RequestStatus.WAITING
         self.waiting.append(request)
         self.requests[request.request_id] = request
@@ -536,7 +550,7 @@ class Scheduler:
         if request.prefill_complete:
             raise RuntimeError("completed Prefill must be explicitly finished")
         request.scheduling_held = False
-        if self.config.stop_after_prefill:
+        if self.config.stop_after_prefill and pd_diag.ENABLED:
             request.diag_queue_enter_ns = pd_diag.now_ns()
 
     def abort_request(self, request_id: str) -> None:
@@ -1847,12 +1861,12 @@ class Scheduler:
         request.allocated_block_ids.extend(block_ids)
         return True
 
-    @pd_diag.schedule_part("alloc")
     def _try_allocate_request_blocks(
         self, request: Request, num_new_tokens: int, *, scheduled: ScheduledRequest | None = None,
         partitions: Sequence[int] | None = None,
     ) -> bool:
         """Grow either grouped or generic cache blocks for one scheduling step."""
+        part = pd_diag.begin_schedule_part("alloc") if pd_diag.ENABLED else None
         if self.kv_cache_manager.has_groups:
             total_tokens = request.num_computed_tokens + num_new_tokens
             read_blocks, read_snapshot = ({}, None)
@@ -1876,13 +1890,20 @@ class Scheduler:
                 if read_snapshot is not None:
                     self.kv_cache_manager.release_group_block_snapshot(read_snapshot)
                 if isinstance(error, KVCacheCapacityError):
+                    if part is not None:
+                        pd_diag.end_schedule_part(part)
                     return False
                 raise
             if scheduled is not None:
                 scheduled.read_block_ids_by_group = read_blocks
                 scheduled.group_read_snapshot = read_snapshot
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return True
-        return self._try_allocate_blocks(request, self._blocks_needed(request, num_new_tokens))
+        result = self._try_allocate_blocks(request, self._blocks_needed(request, num_new_tokens))
+        if part is not None:
+            pd_diag.end_schedule_part(part)
+        return result
 
     def _preempt_lowest_priority(
         self,
@@ -1955,7 +1976,7 @@ class Scheduler:
         victim.num_output_placeholders = 0
         victim.terminal_prefill_in_flight = False
         self.running = [r for r in self.running if r.request_id != victim.request_id]
-        if self.config.stop_after_prefill:
+        if self.config.stop_after_prefill and pd_diag.ENABLED:
             victim.diag_queue_enter_ns = pd_diag.now_ns()
         self.waiting.appendleft(victim)
         return {

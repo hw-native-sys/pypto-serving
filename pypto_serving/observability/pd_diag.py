@@ -12,7 +12,6 @@
 import contextvars
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import wraps
 from itertools import count
 import os
 import socket
@@ -30,6 +29,13 @@ _ADMISSION = contextvars.ContextVar("pd_diag_admission", default=None)
 _PARTS = contextvars.ContextVar("pd_diag_schedule_parts", default=None)
 _WORKER_STEP = contextvars.ContextVar("pd_diag_worker_step", default=None)
 _SAMPLED = contextvars.ContextVar("pd_diag_sampled", default=None)
+
+# Cached once at import/startup and refreshed only when trace_session switches
+# modes. Hot paths must never read the environment or construct a wrapper when
+# diagnostics are disabled.
+ENABLED = os.environ.get("PYPTO_SERVING_PD_DIAG") == "1"
+_TRACE_ROLE_VALUE = os.environ.get(_TRACE_ROLE)
+
 ROUTER_DURATION_HEADER = "x-pypto-pd-router-duration-ns"
 ROUTER_ENTRY_MONO_HEADER = "x-pypto-pd-router-entry-mono-ns"
 ROUTER_ENTRY_UNIX_HEADER = "x-pypto-pd-router-entry-unix-ns"
@@ -38,18 +44,33 @@ ROUTER_HEADERS = (ROUTER_DURATION_HEADER, ROUTER_ENTRY_MONO_HEADER, ROUTER_ENTRY
                   ROUTER_ENTRY_HOST_HEADER)
 
 
+def refresh():
+    """Re-cache the diagnostic switch for the current process environment."""
+    global ENABLED, _TRACE_ROLE_VALUE
+    ENABLED = os.environ.get("PYPTO_SERVING_PD_DIAG") == "1"
+    _TRACE_ROLE_VALUE = os.environ.get(_TRACE_ROLE)
+
+
 def enabled():
-    return os.environ.get("PYPTO_SERVING_PD_DIAG") == "1"
+    return ENABLED
+
+
+def _trace_role():
+    return _TRACE_ROLE_VALUE
 
 
 def standalone():
-    return os.environ.get(_TRACE_ROLE) in ("mixed", "offline")
+    return ENABLED and _TRACE_ROLE_VALUE in ("mixed", "offline")
+
+
+def router_entry_active():
+    return ENABLED and _TRACE_ROLE_VALUE == "router"
 
 
 @contextmanager
 def router_entry(start):
     """Keep ingress order across async admission retries, including equal clock ticks."""
-    if start is None or os.environ.get(_TRACE_ROLE) != "router":
+    if start is None or not router_entry_active():
         yield
         return
     key = f"sb-{_RUN}-{start}-{next(_ORDER)}"
@@ -65,6 +86,8 @@ def router_entry(start):
 def attempt_id(original):
     # Retain a unique nonce per attempt. Carry the ordering key through existing
     # request IDs, even when the dispatch span has fallen out of a peer ring.
+    if not ENABLED:
+        return original
     entry = _ENTRY.get()
     if not entry:
         return original
@@ -87,12 +110,16 @@ def lifecycle(request_id, kind):
 
 
 def now_ns():
-    return time.perf_counter_ns() if enabled() else None
+    return time.perf_counter_ns() if ENABLED else None
 
 
 def now_ns_paired():
     """Sample the monotonic and wall clocks together (router entry origin)."""
-    return (time.perf_counter_ns(), time.time_ns()) if enabled() else (None, None)
+    return (time.perf_counter_ns(), time.time_ns()) if ENABLED else (None, None)
+
+
+def http_request_id():
+    return http_id.get() if ENABLED else None
 
 
 def _valid_int_header(value):
@@ -100,17 +127,18 @@ def _valid_int_header(value):
 
 
 def set_router_duration(headers, start_ns, entry_unix_ns=None):
-    if start_ns is not None:
-        headers[ROUTER_DURATION_HEADER] = str(time.perf_counter_ns() - start_ns)
-        headers[ROUTER_ENTRY_MONO_HEADER] = str(start_ns)
-        if entry_unix_ns is not None:
-            headers[ROUTER_ENTRY_UNIX_HEADER] = str(entry_unix_ns)
-        headers[ROUTER_ENTRY_HOST_HEADER] = _HOST
+    if not ENABLED or start_ns is None:
+        return
+    headers[ROUTER_DURATION_HEADER] = str(time.perf_counter_ns() - start_ns)
+    headers[ROUTER_ENTRY_MONO_HEADER] = str(start_ns)
+    if entry_unix_ns is not None:
+        headers[ROUTER_ENTRY_UNIX_HEADER] = str(entry_unix_ns)
+    headers[ROUTER_ENTRY_HOST_HEADER] = _HOST
 
 
 def record_router_duration(headers, request_id, role):
     """Keep the elapsed interval from the router's clock on the selected node."""
-    if not enabled():
+    if not ENABLED:
         return
     value = headers.get(ROUTER_DURATION_HEADER, "")
     if _valid_int_header(value):
@@ -144,6 +172,8 @@ class DecodeTiming:
     step_id: int | None = None
 
     def record_step(self, result):
+        if not ENABLED:
+            return
         self.step += 1
         self.step_id = result.step_id
         if self.step > 3 and not standalone():
@@ -157,23 +187,19 @@ class DecodeTiming:
             start, end = result.decode_sampling_ns[self.request_id]
             interval("sampling", start, end_ns=end, **fields)
 
-    @contextmanager
-    def detokenizer(self, has_new_token):
-        with measure("detokenizer", active=self.step <= 3 and has_new_token, **self._fields()) as bounds:
-            yield
-        if bounds is not None and self.step == 0:
-            interval("decode_ttft", self.start_ns, end_ns=bounds[1], rid=self.request_id, role="decode")
-
     def _fields(self):
         return dict(rid=self.request_id, role="decode", step_id=self.step_id, decode_step=self.step)
 
 
 def rid_value():
-    return _RID.get()
+    return _RID.get() if ENABLED else None
 
 
 @contextmanager
 def request_scope(request_id, *, admission_ns=None):
+    if not ENABLED:
+        yield
+        return
     request = _RID.set(request_id)
     admission = _ADMISSION.set(admission_ns)
     try:
@@ -184,87 +210,84 @@ def request_scope(request_id, *, admission_ns=None):
 
 
 def admission_start(request_id):
+    if not ENABLED:
+        return None
     return _ADMISSION.get() if request_id == _RID.get() else None
 
 
 def _emit(fields):
+    if not ENABLED:
+        return
     from pypto_serving.observability import pd_diag_transport
 
     try:
         row = {"version": 2, "event": "span", "host": _HOST, "pid": os.getpid(),
                "run_id": _RUN, "role": "prefill", **fields}
         if standalone():
-            row["role"] = os.environ[_TRACE_ROLE]
+            row["role"] = _TRACE_ROLE_VALUE
         pd_diag_transport.emit(row)
     except Exception:
         pass
 
 
 def worker_step_id():
+    if not ENABLED:
+        return None
     state = _WORKER_STEP.get()
     return state[0] if state is not None else None
 
 
 def is_prefill_member(request_id):
-    return request_id in _WORKER_STEP.get()[1]
+    if not ENABLED:
+        return False
+    state = _WORKER_STEP.get()
+    return state is not None and request_id in state[1]
 
 
 def record_sample_ready(request_id):
+    if not ENABLED:
+        return
     sampled = _SAMPLED.get()
     if sampled is not None:
         sampled[request_id] = time.perf_counter_ns()
 
 
-def record_device_forward(tp_rank, device_id, duration_ns):
-    """Record one device-wall observation for the current Worker step."""
-    _record_device_time("device.forward", tp_rank, device_id, duration_ns)
+def begin_worker_step(worker, work, *, start_ns=None):
+    """Arm worker-step contextvars only when diagnostics are active."""
+    if not ENABLED:
+        return None
+    # Serial execution receives a command, split execution a pending ticket.
+    cmd = getattr(work, "cmd", work)
+    config = getattr(worker, "config", None)
+    role = getattr(config, "executor_kwargs", {}).get("execution_role")
+    if (role != "prefill" and not standalone()) or not cmd.prefill_requests:
+        return None
+    members = [request.request_id for request in cmd.prefill_requests]
+    token = _WORKER_STEP.set((cmd.step_id, members))
+    sampled = {}
+    sample_scope = _SAMPLED.set(sampled)
+    if start_ns is None:
+        start_ns = time.perf_counter_ns()
+    return (cmd.step_id, members, start_ns, sampled, token, sample_scope)
 
 
-def record_device_sampling(tp_rank, device_id, duration_ns):
-    """Record a separately timed sampling dispatch on its executing rank."""
-    _record_device_time("device.sampling", tp_rank, device_id, duration_ns)
-
-
-def _record_device_time(event, tp_rank, device_id, duration_ns):
-    state = _WORKER_STEP.get()
-    if state is None or not enabled():
-        return
-    if type(duration_ns) is not int or duration_ns < 0:
-        raise ValueError("device duration must be nonnegative integer nanoseconds")
-    step_id, request_ids = state
-    _emit({"span": event, "step_id": step_id, "request_ids": request_ids,
-           "tp_rank": tp_rank, "device_id": device_id, "duration_ns": duration_ns, "status": "ok"})
-
-
-def worker_step(function):
-    @wraps(function)
-    def measured(worker, *args, **kwargs):
-        # Serial execution receives a command, split execution a pending ticket.
-        work = args[0] if args else kwargs.get("cmd", kwargs.get("work"))
-        cmd = getattr(work, "cmd", work)
-        config = getattr(worker, "config", None)
-        role = getattr(config, "executor_kwargs", {}).get("execution_role")
-        if not enabled() or (role != "prefill" and not standalone()) or not cmd.prefill_requests:
-            return function(worker, *args, **kwargs)
-        members = [request.request_id for request in cmd.prefill_requests]
-        token = _WORKER_STEP.set((cmd.step_id, members))
-        sampled = {}
-        sample_scope = _SAMPLED.set(sampled)
-        try:
-            with measure("worker.forward", start_ns=getattr(work, "diag_started_ns", None),
-                         step_id=cmd.step_id, request_ids=members) as bounds:
-                result = function(worker, *args, **kwargs)
-            result.worker_interval_ns = tuple(bounds)
-            result.sample_ready_ns = sampled
-            return result
-        finally:
-            _SAMPLED.reset(sample_scope)
-            _WORKER_STEP.reset(token)
-    return measured
+def end_worker_step(state, *, status="ok"):
+    """Emit the worker step interval and always restore contextvars."""
+    if state is None:
+        return None, None
+    step_id, members, start_ns, sampled, token, sample_scope = state
+    end_ns = time.perf_counter_ns()
+    try:
+        interval("worker.forward", start_ns, end_ns=end_ns, status=status,
+                 step_id=step_id, request_ids=members)
+    finally:
+        _SAMPLED.reset(sample_scope)
+        _WORKER_STEP.reset(token)
+    return (start_ns, end_ns), sampled
 
 
 def interval(name, start_ns, *, end_ns=None, rid=None, status="ok", **fields):
-    if start_ns is None:
+    if not ENABLED or start_ns is None:
         return
     end_ns = time.perf_counter_ns() if end_ns is None else end_ns
     _emit({"span": name, "request_id": rid if rid is not None else _RID.get(),
@@ -272,11 +295,13 @@ def interval(name, start_ns, *, end_ns=None, rid=None, status="ok", **fields):
            "status": status, **fields})
 
 
-
 @contextmanager
 def measure(name, *, rid=None, active=True, start_ns=None, **fields):
-    start = start_ns if start_ns is not None else (now_ns() if active else None)
-    bounds = [start, None] if start is not None else None
+    if not ENABLED or not active:
+        yield None
+        return
+    start = start_ns if start_ns is not None else time.perf_counter_ns()
+    bounds = [start, None]
     status = "ok"
     try:
         yield bounds
@@ -284,14 +309,16 @@ def measure(name, *, rid=None, active=True, start_ns=None, **fields):
         status = "cancelled" if type(exc).__name__ == "CancelledError" else "error"
         raise
     finally:
-        if bounds is not None:
-            bounds[1] = time.perf_counter_ns()
-            interval(name, start, end_ns=bounds[1], rid=rid, status=status, **fields)
+        bounds[1] = time.perf_counter_ns()
+        interval(name, start, end_ns=bounds[1], rid=rid, status=status, **fields)
 
 
 @contextmanager
 def schedule_parts(active):
-    parts = [] if active else None
+    if not ENABLED or not active:
+        yield None
+        return
+    parts = []
     token = _PARTS.set(parts)
     try:
         yield parts
@@ -299,7 +326,24 @@ def schedule_parts(active):
         _PARTS.reset(token)
 
 
+def begin_schedule_part(name):
+    if not ENABLED:
+        return None
+    parts = _PARTS.get()
+    if parts is None:
+        return None
+    return name, time.perf_counter_ns(), parts
+
+
+def end_schedule_part(state):
+    if state is not None:
+        name, start, parts = state
+        parts.append((name, start, time.perf_counter_ns()))
+
+
 def record_schedule(output, start_ns, end_ns, parts, *, engine_index):
+    if not ENABLED or start_ns is None or end_ns is None:
+        return
     requests = [row.request for row in output.scheduled_requests]
     request_steps = {}
     for request in requests:
@@ -308,25 +352,10 @@ def record_schedule(output, start_ns, end_ns, parts, *, engine_index):
     fields = dict(step_id=output.diag_step_id, engine_index=engine_index,
                   request_ids=[request.request_id for request in requests])
     interval("schedule", start_ns, end_ns=end_ns, request_steps=request_steps, **fields)
-    for name, start, end in sorted(parts, key=lambda part: part[1]):
+    for name, start, end in sorted(parts or (), key=lambda part: part[1]):
         interval(f"schedule.{name}", start, end_ns=end, **fields)
     for request in requests:
         queued = request.diag_queue_enter_ns
         if queued is not None and queued <= start_ns:
             interval("schedule.queue_time", queued, end_ns=start_ns, rid=request.request_id, **fields)
             request.diag_queue_enter_ns = None
-
-
-def schedule_part(name):
-    def decorate(function):
-        @wraps(function)
-        def measured(*args, **kwargs):
-            parts = _PARTS.get()
-            if parts is None:
-                return function(*args, **kwargs)
-            start = time.perf_counter_ns()
-            result = function(*args, **kwargs)
-            parts.append((name, start, time.perf_counter_ns()))
-            return result
-        return measured
-    return decorate

@@ -220,6 +220,7 @@ def test_prefill_admission_covers_time_to_queue_excluding_hash(monkeypatch, pref
     request = Request("req", [1, 2, 3], max_new_tokens=1)
     records = []
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
     monkeypatch.setattr(pd_diag, "_emit", records.append)
     start = pd_diag.now_ns()
     with pd_diag.request_scope(request.request_id, admission_ns=start):

@@ -70,7 +70,7 @@ class TestPDRequestContract(unittest.TestCase):
             send("prefill", "schedule.queue_time", 4, request_id=rid, request_ids=["a", "b"], step_id=5)
         for name, ms in [("schedule", 10), ("schedule.lookup", 2), ("schedule.alloc", 3), ("schedule.dispatch", 5)]:
             send("prefill", name, ms, request_ids=["a", "b"], step_id=5)
-        send("prefill", "device.forward", 8, request_ids=["a", "b"], tp_rank=1, step_id=5)
+        send("prefill", "forward", 8, request_ids=["a", "b"], tp_rank=1, step_id=5)
         for rid in ("a", "b"):
             for step in (1, 2, 3):
                 for name in DECODE:

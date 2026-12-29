@@ -43,9 +43,9 @@ _NEEDS_BYTESWAP = sys.byteorder == "little"
 _ARRAY_Q_IS_8 = array.array("q").itemsize == 8
 
 
-@pd_diag.schedule_part("hash")
 def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
     """Return a stable chained digest suitable for cross-process identity."""
+    part = pd_diag.begin_schedule_part("hash") if pd_diag.ENABLED else None
     digest = hashlib.sha256()
     digest.update(parent_hash)
     digest.update(struct.pack(">I", len(token_ids)))
@@ -55,11 +55,17 @@ def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
             if _NEEDS_BYTESWAP:
                 buf.byteswap()
             digest.update(buf.tobytes())
-            return digest.digest()
+            result = digest.digest()
+            if part is not None:
+                pd_diag.end_schedule_part(part)
+            return result
         except (TypeError, OverflowError):
             pass
     digest.update(struct.pack(f">{len(token_ids)}q", *map(int, token_ids)))
-    return digest.digest()
+    result = digest.digest()
+    if part is not None:
+        pd_diag.end_schedule_part(part)
+    return result
 
 
 @dataclass(slots=True)
@@ -483,17 +489,23 @@ class KvCacheManager:
         for block in blocks:
             self.release(block)
 
-    @pd_diag.schedule_part("lookup")
     def get_cached_block(self, block_hash: bytes) -> KVCacheBlock | None:
         """Return and reference a cached block for one block hash."""
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return None
         block = self.hash_to_block.get(block_hash)
         if block is None:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return None
         if block.ref_cnt == 0:
             self.free_queue.remove(block)
         block.ref_cnt += 1
+        if part is not None:
+            pd_diag.end_schedule_part(part)
         return block
 
     def cache_block(self, block: KVCacheBlock, block_hash: bytes) -> None:
@@ -942,10 +954,12 @@ class KvCacheManager:
             hashes[name] = group_hashes
         return hashes
 
-    @pd_diag.schedule_part("lookup")
     def group_history_prefix_hit(self, block_hashes, max_tokens):
         """Find a shared full-history boundary for sparse state publication."""
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return 0
         history = [pool for pool in self._group_pools.values()
                    if pool.spec.prefix_cacheable and pool.spec.sliding_window is None]
@@ -961,9 +975,11 @@ class KvCacheManager:
                     count += 1
                 candidate = min(candidate, count * page)
             best = max(best, candidate)
-        return best // self.group_prefix_cache_alignment * self.group_prefix_cache_alignment
+        result = best // self.group_prefix_cache_alignment * self.group_prefix_cache_alignment
+        if part is not None:
+            pd_diag.end_schedule_part(part)
+        return result
 
-    @pd_diag.schedule_part("lookup")
     def acquire_group_prefix_blocks(
         self,
         request_id: str,
@@ -982,7 +998,10 @@ class KvCacheManager:
         candidate_filter=None,
         placement_score=None,
     ) -> tuple[dict[str, list[int]], int, int | None]:
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache or not self._group_pools:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return {}, 0, None
         if request_id in self._group_request_partitions:
             raise ValueError(f"Request {request_id!r} already owns grouped KV cache blocks")
@@ -1002,10 +1021,15 @@ class KvCacheManager:
         if placement_score is not None and best_partition is not None:
             self._next_group_partition = (best_partition + 1) % self.group_partition_count
         if best_partition is None or not best_hit_tokens:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return {}, 0, best_partition
-        return self.claim_group_prefix_blocks(
+        result = self.claim_group_prefix_blocks(
             request_id, best_blocks, best_hit_tokens, best_partition, load_tokens=load_tokens,
         )
+        if part is not None:
+            pd_diag.end_schedule_part(part)
+        return result
 
     def claim_group_prefix_blocks(self, request_id, blocks, boundary, partition, *, load_tokens=None):
         """Take ownership of a match selected in the current scheduler pass."""

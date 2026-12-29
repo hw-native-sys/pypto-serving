@@ -187,7 +187,7 @@ class DetokenizerEngine:
                 generation=reg.generation,
             )
 
-        diag_intervals = []
+        diag_intervals = None
         for item in batch.items:
             if item.request_id in failed_registrations:
                 continue
@@ -347,6 +347,8 @@ class DetokenizerEngine:
                 generation=state.generation,
             )
             if item.diag_step is not None:
+                if diag_intervals is None:
+                    diag_intervals = []
                 diag_intervals.append((item.request_id, *item.diag_step, start_ns, time.perf_counter_ns()))
             prev_idx = result_index_by_req.get(item.request_id)
             if prev_idx is None:
@@ -356,7 +358,7 @@ class DetokenizerEngine:
                 results[prev_idx] = self._coalesce_output_items(results[prev_idx], out_item)
 
         return DetokBatchResult(
-            outputs=tuple(results), diag_intervals=tuple(diag_intervals),
+            outputs=tuple(results), diag_intervals=tuple(diag_intervals) if diag_intervals else (),
             pre_freed_ids=batch.pre_freed_ids,
         )
 

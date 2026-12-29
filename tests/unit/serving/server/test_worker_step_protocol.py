@@ -1182,12 +1182,107 @@ def test_mixed_decode_does_not_overwrite_prepared_next_step():
     assert not thread.is_alive()
 
 
+def test_spawn_worker_receiver_failure_cleans_process_and_queues(monkeypatch):
+    from pypto_serving.serving.server import serving_worker
+
+    monkeypatch.setenv('PYPTO_SERVING_PD_DIAG', '1')
+    serving_worker.pd_diag.refresh()
+    closed, cancelled, maxsizes = [], [], []
+
+    class FakeQueue:
+        def __init__(self, maxsize):
+            self.maxsize = maxsize
+
+        def close(self):
+            closed.append(self.maxsize)
+
+        def cancel_join_thread(self):
+            cancelled.append(self.maxsize)
+
+    def queue(maxsize=0):
+        maxsizes.append(maxsize)
+        return FakeQueue(maxsize)
+
+    state = {"alive": False, "terminated": False, "joined": 0}
+
+    class Process:
+        def start(self):
+            state["alive"] = True
+
+        def is_alive(self):
+            return state["alive"]
+
+        def terminate(self):
+            state["terminated"] = True
+            state["alive"] = False
+
+        def join(self, timeout=None):
+            state["joined"] += 1
+
+        def kill(self):
+            state["alive"] = False
+
+    process = Process()
+
+    def fail(*args):
+        raise RuntimeError("receiver failed")
+
+    monkeypatch.setattr(serving_worker.pd_diag_transport, 'receive_worker_records', fail)
+    context = SimpleNamespace(Queue=queue, Event=object, Array=lambda *args: [0],
+                              Process=lambda **kwargs: process)
+    monkeypatch.setattr(serving_worker.mp, 'get_context', lambda _: context)
+    config = SimpleNamespace(resolve_runtime_config=lambda: SimpleNamespace(kv_cache_groups=()))
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        serving_worker.spawn_worker(config)
+    assert maxsizes == [0, 0, 0, 256]
+    assert state["terminated"] and state["joined"] >= 1
+    assert sorted(closed) == [0, 0, 0, 256]
+    assert cancelled == [0, 0, 0]
+
+
+def test_spawn_worker_disabled_creates_no_diagnostic_channel(monkeypatch):
+    from pypto_serving.serving.server import serving_worker
+
+    monkeypatch.setenv('PYPTO_SERVING_PD_DIAG', '0')
+    serving_worker.pd_diag.refresh()
+    drains, maxsizes = [], []
+
+    def queue(maxsize=0):
+        maxsizes.append(maxsize)
+        return object()
+
+    process = SimpleNamespace(start=lambda: None)
+    context = SimpleNamespace(Queue=queue, Event=object, Array=lambda *args: [0],
+                              Process=lambda **kwargs: process)
+    monkeypatch.setattr(serving_worker.mp, 'get_context', lambda _: context)
+    monkeypatch.setattr(serving_worker.pd_diag_transport, 'receive_worker_records',
+                        lambda q, p: drains.append((q, p)))
+    config = SimpleNamespace(resolve_runtime_config=lambda: SimpleNamespace(kv_cache_groups=()))
+    serving_worker.spawn_worker(config)
+    assert maxsizes == [0, 0, 0]
+    assert drains == []
+
+
+def test_step_result_disabled_wire_keeps_baseline_size_and_fields():
+    from pypto_serving.serving.server.ipc import StepResult, decode_result, encode_result
+
+    payload = encode_result(StepResult(new_tokens={"r": [1]}, step_id=9))
+    assert len(payload) == 77
+    assert b"worker_interval_ns" not in payload
+    assert b"decode_forward_ns" not in payload
+    decoded = decode_result(payload)
+    assert decoded.new_tokens == {"r": [1]}
+    assert decoded.worker_interval_ns is None
+    assert decoded.decode_sampling_ns == {}
+
+
 @pytest.mark.parametrize('stage', ['setup', 'start', 'success'])
 @pytest.mark.parametrize('diagnostics', [False, True])
 def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypatch, stage, diagnostics):
     from pypto_serving.serving.server import serving_worker
     events = []
     monkeypatch.setenv('PYPTO_SERVING_PD_DIAG', str(int(diagnostics)))
+    serving_worker.pd_diag.refresh()
     drains = []
     monkeypatch.setattr(serving_worker.pd_diag_transport, 'receive_worker_records',
                         lambda q, p: drains.append((q, p)))

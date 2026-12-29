@@ -205,6 +205,11 @@ def _export(role, limit):
             _LOG.error("ServingBench queue did not drain, skipping incomplete trace")
             return
     records, metadata = ring.snapshot(0)
+    worker_drops = pd_diag_transport.worker_drop_totals()
+    if any(worker_drops.values()):
+        drops = metadata.setdefault("dropped_records", {})
+        for kind, count in worker_drops.items():
+            drops[kind] = drops.get(kind, 0) + count
     if not records:
         _LOG.warning("ServingBench %s ring is empty, no trace written", role)
         return
@@ -215,6 +220,11 @@ def _export(role, limit):
         overwritten=metadata.get("overwritten", 0),
     )
     metadata.update(selection)
+    drops = metadata.get("dropped_records") or {}
+    if any(drops.values()):
+        metadata["possibly_truncated"] = True
+        metadata["drop_reasons"] = sorted(kind for kind, count in drops.items() if count)
+        _LOG.warning("ServingBench %s trace is incomplete: dropped %s", role, drops)
     directory = Path("profile_out/servingbench") / f"{role}-{os.getpid()}-{ring.run}"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "trace.json"
@@ -231,14 +241,25 @@ def _export(role, limit):
 @contextmanager
 def trace_session(role, limit):
     """Enable before app creation so both the query route and spawned workers see it."""
-    if limit is None:
-        yield lambda app: None
-        return
-
     previous = os.environ.get(_SWITCH)
     old_role = os.environ.get(pd_diag._TRACE_ROLE)
+    if limit is None:
+        # A stale internal marker must not enable standalone ring writes when
+        # --servingbench-trace was not requested. Keep PYPTO_SERVING_PD_DIAG
+        # itself untouched: it may request the diagnostic route only.
+        if old_role is not None:
+            os.environ.pop(pd_diag._TRACE_ROLE, None)
+        pd_diag.refresh()
+        try:
+            yield lambda app: None
+        finally:
+            os.environ.pop(pd_diag._TRACE_ROLE, None)
+            pd_diag.refresh()
+        return
+
     os.environ[pd_diag._TRACE_ROLE] = role
     os.environ[_SWITCH] = "1"
+    pd_diag.refresh()
     closed = False
 
     def close():
@@ -270,14 +291,12 @@ def trace_session(role, limit):
         yield install
     finally:
         close()
-        if old_role is None:
-            os.environ.pop(pd_diag._TRACE_ROLE, None)
-        else:
-            os.environ[pd_diag._TRACE_ROLE] = old_role
+        os.environ.pop(pd_diag._TRACE_ROLE, None)
         if previous is None:
             os.environ.pop(_SWITCH, None)
         else:
             os.environ[_SWITCH] = previous
+        pd_diag.refresh()
 
 
 def align_peer(router_path, peer_path):

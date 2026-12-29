@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import sys
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -32,6 +33,7 @@ from pypto_serving.router import app as router
 def ring(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "0")
+    pd_diag.refresh()
     result = transport.DiagnosticRing()
     monkeypatch.setattr(transport, "_ring", result)
     return result
@@ -166,7 +168,7 @@ def test_after_lifespan_and_queue_drain(ring):
     async def lifespan(app):
         yield {"state": 1}
         pd_diag.interval("http_complete", pd_diag.now_ns(), rid="last")
-        queue.put(json.dumps(dict(pid=42, role="prefill", event="span", span="device.forward",
+        queue.put(json.dumps(dict(pid=42, role="prefill", event="span", span="sampling",
                                   duration_ns=10, emit_mono_ns=5000)).encode())
         worker.is_alive = lambda: False
 
@@ -181,7 +183,7 @@ def test_after_lifespan_and_queue_drain(ring):
                 transport.receive_worker_records(queue, worker)
             path, = Path("profile_out").rglob("trace.json")
             events = json.loads(path.read_text())["traceEvents"]
-            assert [e["name"] for e in events] == ["http_complete", "device.forward"]
+            assert [e["name"] for e in events] == ["http_complete", "sampling"]
             assert events[-1]["ph"] == "i" and events[-1]["ts"] == 5
             # A second close when the CLI returns must not overwrite this file.
             path.unlink()
@@ -418,6 +420,140 @@ def test_incomplete_requests_are_marked():
     }
     assert meta["missing_completion"] == ["a", "c"]
     assert meta["order_unknown"] == ["c"]
+
+
+def test_stale_trace_role_does_not_write_ring(ring, monkeypatch):
+    monkeypatch.setenv(pd_diag._TRACE_ROLE, "mixed")
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "0")
+    pd_diag.refresh()
+    pd_diag.interval("http_complete", 1, end_ns=2, rid="r")
+    pd_diag._emit({"span": "x", "request_id": "r"})
+    assert not ring.records
+    with trace_session("mixed", None):
+        pd_diag.interval("http_complete", 1, end_ns=2, rid="r")
+        assert not pd_diag.standalone()
+    assert not ring.records
+    assert pd_diag._TRACE_ROLE not in os.environ
+
+
+def test_diag_switch_alone_opens_route_without_trace(ring, monkeypatch):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    app = FastAPI()
+    transport.install_routes(app)
+    assert any(route.path == "/pd_diag/v1/lines" for route in app.routes)
+
+    async def call():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://test") as client:
+            return await client.get("/pd_diag/v1/lines")
+
+    assert asyncio.run(call()).status_code == 200
+    with trace_session("decode", None):
+        assert pd_diag.enabled()
+    assert not Path("profile_out").exists()
+    assert os.environ["PYPTO_SERVING_PD_DIAG"] == "1"
+
+
+def test_trace_exports_on_keyboard_interrupt(ring, monkeypatch):
+    from pypto_serving.serving.engine import async_engine
+
+    config = async_engine.EngineConfig(model_id="test", model_dir="model")
+    monkeypatch.setattr(serving, "build_serving_engine_config", lambda _: config)
+
+    def interrupted(config, prompts, generate_config):
+        with pd_diag.lifecycle("req-int", "generate_complete"):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(serving, "run_generate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        serving.main(["--model", "model", "--prompt", "a", "--servingbench-trace"])
+    path, = Path("profile_out").rglob("trace.json")
+    data = json.loads(path.read_text())
+    names = {event["name"] for event in data["traceEvents"]}
+    assert {"request.entry", "generate_complete"} <= names
+
+
+def test_multiple_trace_sessions_share_global_ring(ring):
+    with trace_session("router", 0):
+        pd_diag.interval("http_complete", 10, end_ns=20, rid="a", role="router")
+    with trace_session("router", 0):
+        pd_diag.interval("http_complete", 10, end_ns=20, rid="b", role="router")
+    path, = Path("profile_out").rglob("trace.json")
+    data = json.loads(path.read_text())
+    assert data["metadata"]["retained_requests"] == 2
+    assert {event["args"]["record"]["request_id"] for event in data["traceEvents"]} == {"a", "b"}
+
+
+def test_receiver_start_failure_closes_queue_without_registration(ring, monkeypatch):
+    closed = []
+
+    class FailThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(transport.threading, "Thread", FailThread)
+    queue = SimpleNamespace(close=lambda: closed.append(True))
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        transport.receive_worker_records(queue, SimpleNamespace(is_alive=lambda: True))
+    assert closed == [True]
+    assert len(ring.receivers) == 0
+
+
+def test_dropped_records_are_marked_in_metadata(ring, monkeypatch):
+    monkeypatch.setattr(transport, "_worker_queue", None)
+    with trace_session("router", 0):
+        transport.emit({"event": "span", "role": "router", "pid": 1, "request_id": "big",
+                        "span": "http_complete", "pad": "x" * transport.MAX_RECORD_BYTES})
+        ring.append(json.dumps({"version": 2, "event": "span", "role": "router", "pid": 1,
+                                "request_id": "ok", "span": "http_complete", "start_ns": 1,
+                                "end_ns": 2, "emit_mono_ns": 3, "wall_ns": 4}).encode())
+    path, = Path("profile_out").rglob("trace.json")
+    metadata = json.loads(path.read_text())["metadata"]
+    assert metadata["dropped_records"]["oversized"] == 1
+    assert metadata["drop_reasons"] == ["oversized"]
+    assert metadata["possibly_truncated"] is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_signal_shutdown_exports_trace(tmp_path, sig):
+    repo = Path(__file__).resolve().parents[3]
+    marker = tmp_path / "ready"
+    script = (
+        "import os, signal, sys, threading, time, uvicorn\n"
+        "from fastapi import FastAPI\n"
+        "from pypto_serving.observability import pd_diag_transport\n"
+        "from pypto_serving.observability.servingbench_trace import trace_session\n"
+        "marker, signame = sys.argv[1], sys.argv[2]\n"
+        "app = FastAPI()\n"
+        "@app.on_event('startup')\n"
+        "def ready(): open(marker, 'w').close()\n"
+        "def watch():\n"
+        "    while not os.path.exists(marker): time.sleep(0.02)\n"
+        "    time.sleep(0.05)\n"
+        "    os.kill(os.getpid(), getattr(signal, signame))\n"
+        "threading.Thread(target=watch, daemon=True).start()\n"
+        "with trace_session('decode', 0) as install:\n"
+        "    install(app)\n"
+        "    pd_diag_transport._ring.append(b'{\"version\":2,\"event\":\"span\",\"span\":\"http_complete\",\"role\":\"decode\",\"pid\":1,\"request_id\":\"r\",\"start_ns\":1,\"end_ns\":2,\"emit_mono_ns\":3,\"wall_ns\":4}')\n"
+        "    uvicorn.run(app, host='127.0.0.1', port=0, log_level='warning')\n"
+    )
+    env = os.environ.copy()
+    env.pop("PYPTO_SERVING_PD_DIAG", None)
+    env.pop(pd_diag._TRACE_ROLE, None)
+    env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+    import subprocess
+    import sys as _sys
+    subprocess.run([_sys.executable, "-c", script, str(marker), sig], cwd=tmp_path, env=env,
+                   check=True, timeout=30)
+    path, = (tmp_path / "profile_out").rglob("trace.json")
+    data = json.loads(path.read_text())
+    assert data["metadata"]["retained_requests"] == 1
+    assert data["traceEvents"][0]["name"] == "http_complete"
 
 
 def _trace_processor_binary():

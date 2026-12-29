@@ -12,6 +12,7 @@ import asyncio
 from collections import Counter
 import json
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -39,9 +40,11 @@ async def query(app, **params):
 
 def test_switch_and_cursor(monkeypatch):
     monkeypatch.delenv("PYPTO_SERVING_PD_DIAG", raising=False)
+    pd_diag.refresh()
     server = ServingServer(None, "model", GenerateConfig())
     assert asyncio.run(query(server.app)).status_code == 404
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
     server = ServingServer(None, "model", GenerateConfig())
     ring = transport.DiagnosticRing(capacity=6)
     monkeypatch.setattr(transport, "_ring", ring)
@@ -63,6 +66,7 @@ def test_three_sources(monkeypatch, tmp_path, traced):
     """Real Router, P/D HTTP handlers and rings. Substitute model execution and handoff."""
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
     monkeypatch.chdir(tmp_path)
+    pd_diag.refresh()
 
     manifests = []
 
@@ -88,6 +92,7 @@ def test_three_sources(monkeypatch, tmp_path, traced):
         monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
         if traced:
             monkeypatch.setenv(pd_diag._TRACE_ROLE, "router")
+            pd_diag.refresh()
         async with router.app.router.lifespan_context(router.app):
             response = await router.proxy.forward(request({"prompt": "hi", "stream": True}), "/v1/completions")
             assert "answer" in "".join([part async for part in response.body_iterator])
@@ -96,6 +101,7 @@ def test_three_sources(monkeypatch, tmp_path, traced):
             node = peers.nodes[outgoing.url.host]
             if traced:
                 monkeypatch.setenv(pd_diag._TRACE_ROLE, node.role)
+                pd_diag.refresh()
             monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
             engine = SimpleNamespace(config=SimpleNamespace(model_id="model"), tokenizer=None,
                                      metrics=InMemoryStatLogger("model", [0]),
@@ -194,12 +200,14 @@ def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split, role):
     from .device_sampling_fakes import _DeviceTopkExecutor, _RoutingSampler, _model
 
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", str(int(enabled)))
+    pd_diag.refresh()
     ring = transport.DiagnosticRing()
     monkeypatch.setattr(transport, "_ring", ring)
     model = _model(max_batch_size=1)
     worker = WorkerProcess.__new__(WorkerProcess)
     if enabled and role == "mixed":
         monkeypatch.setenv(pd_diag._TRACE_ROLE, role)
+        pd_diag.refresh()
     worker.config = SimpleNamespace(executor_kwargs={"execution_role": role})
     worker._services = None
     worker._last_tokens = {}
@@ -233,6 +241,265 @@ def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split, role):
         assert not ring.records and result.worker_interval_ns is None and not result.sample_ready_ns
 
 
+def test_pd_stream_disabled_does_not_parse_or_record(monkeypatch):
+    from pypto_serving.pd import integration
+
+    monkeypatch.setattr(pd_diag, "ENABLED", False)
+    calls = []
+
+    class Metrics:
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                calls.append(name)
+            return call
+
+    def fail(*args, **kwargs):
+        raise AssertionError("json.loads must not run for a disabled stream")
+
+    monkeypatch.setattr(integration.json, "loads", fail)
+
+    async def run():
+        async def iterator():
+            yield b'data: {"choices":[{"text":"x"}],"usage":{"completion_tokens":1}}\n\n'
+            yield b"data: [DONE]\n\n"
+
+        chunks = []
+        async for chunk in Server.stream(iterator(), "rid", 1, Metrics(), enabled=False):
+            chunks.append(chunk)
+        return chunks
+
+    assert len(asyncio.run(run())) == 2
+    assert calls == []
+
+
+def test_pd_disabled_server_does_not_write_metrics(monkeypatch):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "0")
+    pd_diag.refresh()
+    calls = []
+
+    class Metrics:
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                calls.append(name)
+            return call
+
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        peers.stream_body = ('data: {"choices":[{"text":"answer"}]}\n\n'
+                             'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+                             'data: [DONE]\n\n')
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(request({"prompt": "hi", "stream": True}), "/v1/completions")
+            assert "answer" in "".join([part async for part in response.body_iterator])
+        outgoing = next(r for r in peers.requests if peers.nodes[r.url.host].role == "decode")
+        node = peers.nodes[outgoing.url.host]
+        engine = SimpleNamespace(config=SimpleNamespace(model_id="model"), tokenizer=None,
+                                 metrics=Metrics(), start_profile=None, stop_profile=None,
+                                 _tokenize_prompt=lambda _: [1, 2])
+        entry = SimpleNamespace(prepared=asyncio.Event(), transferred=asyncio.Event(), error=None,
+                                cancelled=False, continuation=SimpleNamespace(config={}, tokens=(1, 2)))
+        entry.prepared.set()
+
+        def register(binding, *args, **kwargs):
+            entry.binding = binding
+            return entry
+
+        async def outputs(*args):
+            yield TokenOutput(text="a")
+            yield TokenOutput(text="ab", finished=True, finish_reason="FINISHED_LENGTH",
+                              prompt_tokens=2, completion_tokens=2)
+
+        service = SimpleNamespace(role=node.role, node=node, is_ready=lambda: True, outputs=outputs,
+                                  register_http=register, config=SimpleNamespace(handoff_timeout=2),
+                                  adapter=Mock(), prefill=AsyncMock())
+        server = Server(service, engine, GenerateConfig())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            result = await client.post("/v1/completions", headers=outgoing.headers, content=outgoing.content)
+            assert result.status_code == 200, result.text
+        await server.close_inputs()
+
+    asyncio.run(run())
+    assert calls == []
+
+
+def test_router_stream_error_records_once_and_api_path(monkeypatch):
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    ring = transport.DiagnosticRing()
+    monkeypatch.setattr(transport, "_ring", ring)
+
+    async def run(path, payload, stream_body):
+        cfg = config()
+        peers = Peers(cfg)
+        peers.stream_body = stream_body
+        router = peers.router(cfg)
+        body = json.dumps(payload).encode()
+
+        async def receive():
+            nonlocal body
+            if body is not None:
+                message, body = {"type": "http.request", "body": body}, None
+                return message
+            await asyncio.Event().wait()
+
+        req = StarletteRequest({"type": "http", "method": "POST", "path": path,
+                                "headers": [(b"x-session-id", b"c")]}, receive)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(req, path)
+            if hasattr(response, "body_iterator"):
+                await anext(response.body_iterator)
+                await response.body_iterator.aclose()
+
+    asyncio.run(run("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    'data: {"choices":[{"text":"partial"}]}\n\n'))
+    rows = [json.loads(payload) for _, payload in ring.records]
+    summary = [row for row in rows if row.get("span") == "request_summary"]
+    proxy = [row for row in rows if row.get("span") == "pd_proxy_request"]
+    assert len(summary) == 1 and summary[0]["status"] == "error"
+    assert len(proxy) == 1 and proxy[0]["api"] == "chat/completions"
+    assert proxy[0]["status"] == "error"
+
+    ring.records.clear()
+    asyncio.run(run("/v1/completions", {"prompt": "hi", "stream": False},
+                    'data: {"choices":[{"text":"answer","finish_reason":"stop"}],'
+                    '"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\ndata: [DONE]\n\n'))
+    rows = [json.loads(payload) for _, payload in ring.records]
+    proxy = [row for row in rows if row.get("span") == "pd_proxy_request"]
+    assert len(proxy) == 1
+    assert proxy[0]["api"] == "completions"
+    assert "ttft_ms" not in proxy[0]
+
+
+def test_router_disabled_preserves_headers_and_enabled_sets_diagnostic_headers(monkeypatch):
+    from starlette.requests import Request as StarletteRequest
+
+    async def run(enabled):
+        monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", str(int(enabled)))
+        pd_diag.refresh()
+        monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+        cfg = config()
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        body = json.dumps({"prompt": "hi"}).encode()
+
+        async def receive():
+            nonlocal body
+            if body is not None:
+                message, body = {"type": "http.request", "body": body}, None
+                return message
+            await asyncio.Event().wait()
+
+        req = StarletteRequest({
+            "type": "http", "method": "POST", "path": "/v1/completions",
+            "headers": [(b"x-session-id", b"c"),
+                        (b"x-pypto-pd-router-duration-ns", b"not-a-number"),
+                        (b"x-pypto-pd-router-entry-mono-ns", b"999")],
+        }, receive)
+        async with router.app.router.lifespan_context(router.app):
+            await router.proxy.forward(req, "/v1/completions")
+        forwarded = peers.requests[0].headers
+        return {key.lower(): forwarded.get(key) for key in (
+            "x-pypto-pd-router-duration-ns", "x-pypto-pd-router-entry-mono-ns",
+            "x-pypto-pd-router-entry-host")}
+
+    disabled = asyncio.run(run(False))
+    assert disabled["x-pypto-pd-router-duration-ns"] == "not-a-number"
+    assert disabled["x-pypto-pd-router-entry-mono-ns"] == "999"
+    assert disabled["x-pypto-pd-router-entry-host"] is None
+    enabled = asyncio.run(run(True))
+    assert enabled["x-pypto-pd-router-duration-ns"].isdigit()
+    assert enabled["x-pypto-pd-router-entry-mono-ns"] != "999"
+    assert enabled["x-pypto-pd-router-entry-host"] is not None
+
+
+def test_pd_metrics_single_source_and_monotonic_clock(monkeypatch):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+    monkeypatch.setattr(pd_diag.time, "perf_counter_ns", lambda: 10**18)
+
+    class SpyMetrics:
+        def __init__(self):
+            self.calls = []
+
+        def start_request(self, *args, **kwargs):
+            self.calls.append(("start_request", args, kwargs))
+
+        def record_output(self, *args, **kwargs):
+            self.calls.append(("record_output", args, kwargs))
+
+        def finish_request(self, *args, **kwargs):
+            self.calls.append(("finish_request", args, kwargs))
+
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        peers.stream_body = 'data: {"choices":[{"text":"answer"}]}\n\ndata: [DONE]\n\n'
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(
+                request({"prompt": "hi", "stream": False}), "/v1/completions",
+            )
+            await response.body_iterator if hasattr(response, "body_iterator") else None
+        outgoing = {peers.nodes[r.url.host].role: r for r in peers.requests}
+        results = {}
+        for role in ("prefill", "decode"):
+            node = peers.nodes[outgoing[role].url.host]
+            metrics = SpyMetrics()
+            engine = SimpleNamespace(config=SimpleNamespace(model_id="model"), tokenizer=None,
+                                     metrics=metrics, start_profile=None, stop_profile=None,
+                                     _tokenize_prompt=lambda _: [1, 2])
+            entry = SimpleNamespace(prepared=asyncio.Event(), transferred=asyncio.Event(), error=None,
+                                    cancelled=False,
+                                    continuation=SimpleNamespace(config={}, tokens=(1, 2)))
+            entry.prepared.set()
+
+            def register(binding, *args, **kwargs):
+                entry.binding = binding
+                return entry
+
+            async def outputs(*args):
+                yield TokenOutput(text="a")
+                yield TokenOutput(text="ab", finished=True, finish_reason="FINISHED_LENGTH",
+                                  prompt_tokens=2, completion_tokens=2)
+
+            service = SimpleNamespace(role=role, node=node, is_ready=lambda: True, outputs=outputs,
+                                      register_http=register, config=SimpleNamespace(handoff_timeout=2),
+                                      adapter=Mock(), prefill=AsyncMock())
+            server = Server(service, engine, GenerateConfig())
+            before = time.monotonic()
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                         base_url="http://test") as client:
+                result = await client.post("/v1/completions", headers=outgoing[role].headers,
+                                           content=outgoing[role].content)
+                assert result.status_code == 200, result.text
+            after = time.monotonic()
+            await server.close_inputs()
+            results[role] = (metrics.calls, before, after)
+        return results
+
+    results = asyncio.run(run())
+    for role, (calls, before, after) in results.items():
+        names = [name for name, _, _ in calls]
+        assert names.count("start_request") == 1
+        assert names.count("finish_request") == 1
+        assert names.count("record_output") >= 1
+        for name, _, kwargs in calls:
+            timestamp = kwargs.get("timestamp")
+            if name == "start_request":
+                timestamp = kwargs["arrival_monotonic"]
+            assert before - 1 <= timestamp <= after + 1, (role, name, timestamp)
+        finish_call = next((args, kwargs) for name, args, kwargs in calls if name == "finish_request")
+        assert finish_call[0][2] == "stop"
+        assert "timestamp" in finish_call[1]
+        assert finish_call[1]["timestamp"] is not None
+
+
 def test_decode_timing_survives_delayed_detokenization(monkeypatch):
     from pypto_serving.serving.engine.async_engine import ReplicaEngineCore, _RequestContext
     from pypto_serving.serving.engine.detokenizer import DetokenizerEngine
@@ -240,6 +507,7 @@ def test_decode_timing_survives_delayed_detokenization(monkeypatch):
     from .engine.test_detokenizer import _WordTokenizer
 
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
     ring = transport.DiagnosticRing()
     monkeypatch.setattr(transport, "_ring", ring)
     core = ReplicaEngineCore.__new__(ReplicaEngineCore)

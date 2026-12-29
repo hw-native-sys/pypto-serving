@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily
 
+from . import pd_diag
 from .stats import FinishedRequestStats, IterationStats, SchedulerStats
 from .vllm import histogram_buckets, render_metric_families, render_vllm
 
@@ -44,8 +45,8 @@ _LATENCY_BUCKETS = (
     2560.0,
 )
 
-_TTFT_BUCKETS = tuple(sorted((*_LATENCY_BUCKETS, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075,
-                              0.0015, 0.002, 0.003, 0.004, 0.0075, 0.015, 0.03)))
+_TTFT_DIAG_BUCKETS = tuple(sorted((*_LATENCY_BUCKETS, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075,
+                                   0.0015, 0.002, 0.003, 0.004, 0.0075, 0.015, 0.03)))
 
 _TPOT_BUCKETS = (
     0.001,
@@ -134,7 +135,7 @@ class _EngineMetrics:
     # Compatibility histograms retain different buckets and ITL/TPOT semantics.
     vllm_histograms: dict[str, _Histogram] = field(default_factory=dict)
     finish_reasons: dict[str, int] = field(default_factory=dict)
-    ttft: _Histogram = field(default_factory=lambda: _Histogram(_TTFT_BUCKETS))
+    ttft: _Histogram = field(default_factory=lambda: _Histogram(_LATENCY_BUCKETS))
     itl: _Histogram = field(default_factory=lambda: _Histogram(_TPOT_BUCKETS))
     tpot: _Histogram = field(default_factory=lambda: _Histogram(_TPOT_BUCKETS))
     e2e: _Histogram = field(default_factory=lambda: _Histogram(_LATENCY_BUCKETS))
@@ -151,7 +152,9 @@ class InMemoryStatLogger:
         self.server_id = uuid.uuid4().hex
         self.started_at = time.time()
         self._lock = threading.RLock()
-        self._vllm_buckets = histogram_buckets(max_model_len)
+        pd_diag.refresh()
+        self._ttft_buckets = _TTFT_DIAG_BUCKETS if pd_diag.ENABLED else _LATENCY_BUCKETS
+        self._vllm_buckets = histogram_buckets(max_model_len, detailed=pd_diag.ENABLED)
         self._num_speculative_tokens = num_speculative_tokens
         self._engines: dict[int, _EngineMetrics] = {}
         for index in engine_indexes:
@@ -385,6 +388,7 @@ class InMemoryStatLogger:
             self._engines[engine_index] = _EngineMetrics(
                 accepted_tokens_per_pos=[0] * self._num_speculative_tokens,
                 vllm_histograms={key: _Histogram(buckets) for key, buckets in self._vllm_buckets.items()},
+                ttft=_Histogram(self._ttft_buckets),
             )
         return self._engines[engine_index]
 

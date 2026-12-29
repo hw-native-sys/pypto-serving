@@ -345,11 +345,18 @@ Prepared synchronous and asynchronous paths exclude explicit input preparation. 
 
 ### ServingBench request diagnostics
 
-Set `PYPTO_SERVING_PD_DIAG=1` **before starting each of the Router, Prefill and Decode
-processes**. Keep the usual model launch commands, platform, topology and runtime
-settings. The switch defaults to off. Restart all three processes with it unset to
-disable collection and remove the diagnostic route. Restrict access to trusted
-clients because the route exposes request IDs, hostnames and process metadata.
+Diagnostics are off by default. When neither `PYPTO_SERVING_PD_DIAG=1` nor
+`--servingbench-trace` is set, the serving processes do not open
+`/pd_diag/v1/lines` and the diagnostic instrumentation does not change normal
+behavior or performance.
+
+Set `PYPTO_SERVING_PD_DIAG=1` **before starting each of the Router, Prefill and
+Decode processes** to open `/pd_diag/v1/lines` and collect the ServingBench
+ring. This switch alone does not write a trace file on exit. Keep the usual
+model launch commands, platform, topology and runtime settings. Restart all
+three processes with it unset to disable collection and remove the diagnostic
+route. Restrict access to trusted clients because the route exposes request IDs,
+hostnames and process metadata.
 
 An ordinary single-server launch also exposes the route when enabled. Mixed-role
 workers do not emit the PD request breakdown. For single-server batch
@@ -359,20 +366,21 @@ Prometheus and JSON metrics routes remain available independently.
 #### Save a local Perfetto trace at shutdown
 
 Append `--servingbench-trace` to a single-machine HTTP, offline generate, or
-participating PD Router, Prefill or Decode command. It enables the same
+participating PD Router, Prefill or Decode command (PD `--pd-role prefill` and
+`--pd-role decode` commands accept it alongside `--model`). It enables the same
 in-memory ServingBench ring and query collection for that process and its
-workers. Without this flag no trace is written and the additional single-server
-instrumentation is not enabled; an existing `PYPTO_SERVING_PD_DIAG=1` setting
-keeps its original collection behavior.
+workers, automatically opens `/pd_diag/v1/lines`, and writes
+`profile_out/servingbench/<role>-<pid>-<ring-run>/trace.json` after an orderly
+shutdown. Without this flag no trace is written; an existing
+`PYPTO_SERVING_PD_DIAG=1` setting keeps the query route without writing a trace.
 
 For single-machine HTTP and offline generation, tracing adds the real request
 lifecycle and the available single-server instrumentation without a second
 tracing system: `request.entry`, `tokenizer`, `add_request`, `hash`, scheduler
 `schedule`, `schedule.*`, `schedule.queue_time`, `schedule.dispatch`, cache
-lookup/allocation and `kv.ddr_restore`, `forward`, `worker.forward`, device
-observations, `sampling`, `detokenizer`, `first_output`, `output_interval`, and
-`http_complete` or `generate_complete`. Existing worker IPC and span names are
-reused.
+lookup/allocation and `kv.ddr_restore`, `forward`, `worker.forward`, `sampling`,
+`detokenizer`, `first_output`, `output_interval`, and `http_complete` or
+`generate_complete`. Existing worker IPC and span names are reused.
 
 `--servingbench-trace N` selects the **earliest N distinct logical requests**
 in request-entry order that are still identifiable in the ring. A logical
@@ -394,9 +402,10 @@ The export metadata records the selection (`selection`, `limit`,
 `order_unknown`, `missing_completion`, `unassigned_records`,
 `incomplete_requests`, `possibly_truncated`, exported counts and sequence
 bounds). Requests with an unknown entry order, no observed completion, or
-possible loss from an overwritten ring are listed with reasons in
+possible loss from an overwritten or dropping ring are listed with reasons in
 `incomplete_requests`; `possibly_truncated` is true whenever the ring dropped
-any earlier records. Missing IDs and incomplete requests are never guessed
+any earlier records, and `dropped_records` / `drop_reasons` record oversized or
+full-queue drops. Missing IDs and incomplete requests are never guessed
 into another request.
 
 For PD, the Router entry key is embedded in the request ID sent to Prefill and
@@ -435,8 +444,8 @@ pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
   --port 8899 --servingbench-trace
 
 pypto-serving-router --replicas examples/pd.json --servingbench-trace 20
-pypto-serving --pd-role prefill --pd-node-id 0 --pd-config pd.json --servingbench-trace
-pypto-serving --pd-role decode --pd-node-id 0 --pd-config pd.json --servingbench-trace
+pypto-serving --model /path/to/Qwen3-14B --pd-role prefill --pd-node-id 0 --pd-config pd.json --servingbench-trace
+pypto-serving --model /path/to/Qwen3-14B --pd-role decode --pd-node-id 0 --pd-config pd.json --servingbench-trace
 ```
 
 On orderly shutdown (including graceful SIGINT or SIGTERM), the API waits for
@@ -489,8 +498,8 @@ worker queue. Poll before stopping the processes.
   Shared steps carry request-local ordinals. Prefill TTFT ends at the first
   sampled ID. Final KV handoff runs from sample readiness to acknowledgement.
   Continuous chunk scheduling has no explicit resume boundary for a non-final
-  handoff. Executor wall time includes waiting. Device observations require
-  executor instrumentation and cannot be inferred from wall time.
+  handoff. Executor wall time includes waiting; separate device-side timing
+  observations are not emitted.
 * Decode measures resolution, preparation, KV wait, admission and first-token
   detokenization. The first three decode steps include forward, separate
   sampling where applicable and detokenization. The first three generated

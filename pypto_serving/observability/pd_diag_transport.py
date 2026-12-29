@@ -14,17 +14,19 @@ from collections import deque
 from itertools import islice
 import json
 import logging
-import os
 from queue import Empty, Full
 import threading
 import time
 import uuid
 from weakref import WeakSet
 
+from . import pd_diag
+
 MAX_RECORD_BYTES = 64 * 1024
 MAX_READ_BYTES = 4 * 1024 * 1024
 _RING_BYTES = 24 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
+_DROP_LOGGED = set()
 
 
 class DiagnosticRing:
@@ -33,6 +35,7 @@ class DiagnosticRing:
         self.run = uuid.uuid4().hex
         self.records = deque()
         self.size = self.head = self.overwritten = 0
+        self.drops = {"oversized": 0, "queue_full": 0}
         self.lock = threading.Lock()
         self.receivers = WeakSet()
 
@@ -43,6 +46,7 @@ class DiagnosticRing:
             records = list(islice(self.records, min(limit, count) if limit else count))
             return records, {
                 "run": self.run, "head_seq": self.head, "overwritten": self.overwritten,
+                "dropped_records": dict(self.drops),
                 "retained": count, "exported": len(records),
                 "first_seq": records[0][0] if records else None,
                 "last_seq": records[-1][0] if records else None,
@@ -86,6 +90,8 @@ class DiagnosticRing:
 # Spawn starts with fresh globals. The worker entry installs its IPC queue.
 _ring = DiagnosticRing()
 _worker_queue = None
+_diagnostic_counts = None
+_worker_drop_counters = []
 
 
 def set_worker_queue(queue):
@@ -93,7 +99,44 @@ def set_worker_queue(queue):
     _worker_queue = queue
 
 
+def set_diagnostic_counts(counts):
+    global _diagnostic_counts
+    _diagnostic_counts = counts
+
+
+def attach_worker_drop_counts(counts):
+    _worker_drop_counters.append(counts)
+
+
+def worker_drop_totals():
+    totals = {"oversized": 0, "queue_full": 0}
+    for counts in list(_worker_drop_counters):
+        try:
+            totals["oversized"] += int(counts[0])
+            totals["queue_full"] += int(counts[1])
+        except Exception:
+            continue
+    return totals
+
+
+def _note_drop(kind):
+    if _worker_queue is None:
+        with _ring.lock:
+            _ring.drops[kind] = _ring.drops.get(kind, 0) + 1
+    elif _diagnostic_counts is not None:
+        index = 0 if kind == "oversized" else 1
+        try:
+            _diagnostic_counts[index] = int(_diagnostic_counts[index]) + 1
+        except Exception:
+            pass
+    if kind not in _DROP_LOGGED:
+        _DROP_LOGGED.add(kind)
+        _LOG.warning("ServingBench diagnostic %s drop; trace may be incomplete", kind)
+
+
 def emit(row):
+    if not pd_diag.ENABLED:
+        return
     # Pair clocks at the producer. Buffered spans can end well before emission.
     emit_mono_ns = time.perf_counter_ns()
     wall_ns = time.time_ns()
@@ -101,6 +144,7 @@ def emit(row):
         {**row, "emit_mono_ns": emit_mono_ns, "wall_ns": wall_ns}, separators=(",", ":"), allow_nan=False
     ).encode()
     if len(payload) > MAX_RECORD_BYTES:
+        _note_drop("oversized")
         return
     if _worker_queue is None:
         _ring.append(payload)
@@ -108,7 +152,7 @@ def emit(row):
         try:
             _worker_queue.put_nowait(payload)
         except Full:
-            pass
+            _note_drop("queue_full")
 
 
 def receive_worker_records(queue, process):
@@ -133,13 +177,21 @@ def receive_worker_records(queue, process):
             queue.close()
 
     receiver = threading.Thread(target=drain, name="pypto-pd-diag-recv", daemon=True)
+    try:
+        receiver.start()
+    except BaseException:
+        try:
+            queue.close()
+        except Exception:
+            pass
+        raise
     with ring.lock:
         ring.receivers.add(receiver)
-        receiver.start()
 
 
 def install_routes(app):
-    if os.environ.get("PYPTO_SERVING_PD_DIAG") != "1":
+    pd_diag.refresh()
+    if not pd_diag.ENABLED:
         return
     from fastapi import Query
     from fastapi.responses import Response

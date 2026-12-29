@@ -670,7 +670,20 @@ async def _generate_stream(
     request_id = engine.generate_request_id()
     previous_text = ""
     token_count = 0
-    with pd_diag.lifecycle(request_id, "generate_complete"):
+    if pd_diag.standalone():
+        with pd_diag.lifecycle(request_id, "generate_complete"):
+            async for output in engine.add_request(request_id, prompt, generate_config):
+                delta = output.text[len(previous_text):] if output.text else ""
+                previous_text = output.text or previous_text
+                if output.token_id is not None:
+                    token_count += 1
+                if delta:
+                    print(delta, end="", flush=True)
+                if output.finished:
+                    print()
+                    print(f"finish_reason: {engine.normalize_finish_reason(output.finish_reason)}")
+                    token_count = output.completion_tokens or token_count
+    else:
         async for output in engine.add_request(request_id, prompt, generate_config):
             delta = output.text[len(previous_text):] if output.text else ""
             previous_text = output.text or previous_text

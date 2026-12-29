@@ -465,7 +465,11 @@ class TieredCache:
         shared_with = ({self.loads[key].request for key in missing if key not in fresh}
                        if self.trace is not None else set())
         targets, target_pin = {}, None
-        diag_started = pd_diag.now_ns() if self.diag_prefill or pd_diag.standalone() else None
+        diag_started = (
+            pd_diag.now_ns()
+            if pd_diag.ENABLED and (self.diag_prefill or pd_diag.standalone())
+            else None
+        )
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(
@@ -569,7 +573,7 @@ class TieredCache:
             load.waiters.discard(request)
             if load.ready and not load.waiters:
                 self._finish_load(key)
-        if completed:
+        if completed and pending.diag_started_ns is not None:
             pd_diag.interval("kv.ddr_restore", pending.diag_started_ns, rid=request,
                              pages=len(pending.loads), prefix_tokens=pending.boundary)
         if self.trace is not None:

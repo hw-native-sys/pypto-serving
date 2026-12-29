@@ -12,6 +12,8 @@
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily
 
+from . import pd_diag
+
 _LABELS = ["model_name", "engine"]
 _FINISH_REASONS = {
     "finished_eos": "stop", "finished_stop": "stop", "finished_length": "length",
@@ -51,20 +53,22 @@ _REQUEST_BUCKETS = (
     0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0,
     40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0,
 )
-_QUEUE_PREFILL_BUCKETS = (
+_QUEUE_PREFILL_DIAG_BUCKETS = (
     0.0005, 0.001, 0.002, 0.003, 0.005, 0.008, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1, 0.2,
 ) + _REQUEST_BUCKETS
 
 
-def histogram_buckets(max_model_len: int) -> dict[str, tuple]:
+def histogram_buckets(max_model_len: int, *, detailed=None) -> dict[str, tuple]:
     tokens = []
     scale = 1
     while scale <= max_model_len:
         tokens.extend(value * scale for value in (1, 2, 5) if value * scale <= max_model_len)
         scale *= 10
+    detailed = pd_diag.ENABLED if detailed is None else detailed
+    queue_buckets = _QUEUE_PREFILL_DIAG_BUCKETS if detailed else _REQUEST_BUCKETS
     return {
         "itl": _TPOT_BUCKETS, "tpot": _TPOT_BUCKETS,
-        "queue": _QUEUE_PREFILL_BUCKETS, "prefill": _QUEUE_PREFILL_BUCKETS,
+        "queue": queue_buckets, "prefill": queue_buckets,
         **{key: _REQUEST_BUCKETS for key in ("e2e", "decode", "inference")},
         **{key: tuple(tokens) for key in ("prompt_tokens", "generation_tokens", "max_generation_tokens", "max_tokens")},
         "n": (1, 2, 5, 10, 20),

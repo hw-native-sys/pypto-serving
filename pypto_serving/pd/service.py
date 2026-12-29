@@ -85,6 +85,7 @@ class Request:
     diag_prepared_ns: int | None = None
     diag_transferred_ns: int | None = None
     diag_admission_ns: int | None = None
+    metrics_arrival_monotonic: float | None = None
 
 
 class Service:
@@ -381,9 +382,10 @@ class Service:
                 if not isinstance(slots, dict) or not slots:
                     raise RuntimeError("Worker returned an invalid state reservation")
                 entry.state_slots = slots
-                entry.diag_prepared_ns = pd_diag.now_ns()
-                pd_diag.interval("prepare", entry.diag_resolve_end_ns, end_ns=entry.diag_prepared_ns,
-                                 rid=request, role="decode")
+                if pd_diag.ENABLED:
+                    entry.diag_prepared_ns = pd_diag.now_ns()
+                    pd_diag.interval("prepare", entry.diag_resolve_end_ns, end_ns=entry.diag_prepared_ns,
+                                     rid=request, role="decode")
                 return reservation
             # The Worker explicitly confirmed no lease was taken. No source
             # has received this allocation or been authorized to write to it.
@@ -741,9 +743,10 @@ class Service:
                         await self.preflight(ConstraintSpec.from_wire(entry.continuation.constraint),
                                              (plan.first_token,))
                     entry.first_token = plan.first_token
-                    entry.diag_transferred_ns = pd_diag.now_ns()
-                    pd_diag.interval("wait_for_kv", entry.diag_prepared_ns, end_ns=entry.diag_transferred_ns,
-                                     rid=request, role="decode")
+                    if pd_diag.ENABLED:
+                        entry.diag_transferred_ns = pd_diag.now_ns()
+                        pd_diag.interval("wait_for_kv", entry.diag_prepared_ns, end_ns=entry.diag_transferred_ns,
+                                         rid=request, role="decode")
                     entry.transferred.set()
                 except Exception as exc:
                     self.fail(entry, exc)
@@ -966,7 +969,13 @@ class Service:
         async def consume():
             if entry.cancelled:
                 return
-            with pd_diag.request_scope(request, admission_ns=entry.diag_admission_ns):
+            if pd_diag.ENABLED:
+                with pd_diag.request_scope(request, admission_ns=entry.diag_admission_ns):
+                    async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
+                                                          constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
+                                                                           if continuation.constraint else None)):
+                        pass
+            else:
                 async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
                                                       constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
                                                                        if continuation.constraint else None)):
@@ -975,7 +984,7 @@ class Service:
         inflight = None
         submitted = False
         source_permit = None
-        prepare_start = pd_diag.now_ns()
+        prepare_start = pd_diag.now_ns() if pd_diag.ENABLED else None
         async with self.peers.use(peer.key, lambda: self.connect(peer)) as session:
             entry.continuation = continuation
 
@@ -984,8 +993,9 @@ class Service:
                                               self.config.handoff_timeout)
             try:
                 placement = decode(await call("begin", continuation=continuation), Placement)
-                entry.diag_admission_ns = pd_diag.now_ns()
-                pd_diag.interval("pd_prepare_wait", prepare_start, end_ns=entry.diag_admission_ns, rid=request)
+                if pd_diag.ENABLED:
+                    entry.diag_admission_ns = pd_diag.now_ns()
+                    pd_diag.interval("pd_prepare_wait", prepare_start, end_ns=entry.diag_admission_ns, rid=request)
                 if entry.cancelled:
                     raise RequestCancelled("request cancelled")
                 peer_geometry = session.geometry
@@ -1048,7 +1058,10 @@ class Service:
                     submitted = False
                     source_permit = "out:" + plan_digest if plan.copies else None
                     await self.authorize_plan(entry, call, plan, p_hit, plan_digest)
-                    phase = {"rid": request, "chunk": chunk.chunk, "step_id": chunk.diag_step_id}
+                    phase = (
+                        {"rid": request, "chunk": chunk.chunk, "step_id": chunk.diag_step_id}
+                        if pd_diag.ENABLED else None
+                    )
                     job = None
                     if plan.copies:
                         submitted = True  # A lost independent-submit reply is still uncertain.

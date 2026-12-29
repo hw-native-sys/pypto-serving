@@ -299,10 +299,11 @@ class PDCoordinator:
             raise RuntimeError("policy selected an ineligible P/D pair")
         p, d = pair
         binding = Binding.create(p, d, payload)
-        trace_id = pd_diag.attempt_id(binding.request)
-        if trace_id != binding.request:
-            binding = msgspec.structs.replace(binding, request=trace_id)
-            pd_diag.interval("router.attempt", pd_diag.now_ns(), rid=trace_id, role="router")
+        if pd_diag.ENABLED:
+            trace_id = pd_diag.attempt_id(binding.request)
+            if trace_id != binding.request:
+                binding = msgspec.structs.replace(binding, request=trace_id)
+                pd_diag.interval("router.attempt", pd_diag.now_ns(), rid=trace_id, role="router")
         endpoints = tuple(self.registry.state(n.node_id).spec for n in (p, d))
         release = self.registry.acquire(*(endpoint.name for endpoint in endpoints))
         self.registry.record_route(*(e.name for e in endpoints))
@@ -356,7 +357,10 @@ class PDCoordinator:
         await close_requests(self.active, self.config.handoff_timeout)
 
     async def forward(self, request: Request, path: str):
-        diag_start, diag_start_unix = pd_diag.now_ns_paired()
+        if pd_diag.ENABLED:
+            diag_start, diag_start_unix = pd_diag.now_ns_paired()
+        else:
+            diag_start = diag_start_unix = None
         owner = asyncio.current_task()
         self.active[owner] = None
         session_id = resolve_session_id(request.headers, b"")
@@ -369,9 +373,12 @@ class PDCoordinator:
             if not isinstance(payload, dict):
                 raise ValueError("request must be a JSON object")
             payload["stream"] = _STREAM.validate_python(payload.get("stream", False))
-            with pd_diag.router_entry(diag_start):
-                return await self._forward(request, path, owner, payload, session_id,
-                                           diag_start=diag_start, diag_start_unix=diag_start_unix)
+            if pd_diag.router_entry_active():
+                with pd_diag.router_entry(diag_start):
+                    return await self._forward(request, path, owner, payload, session_id,
+                                               diag_start=diag_start, diag_start_unix=diag_start_unix)
+            return await self._forward(request, path, owner, payload, session_id,
+                                       diag_start=diag_start, diag_start_unix=diag_start_unix)
         except ClientDisconnect:
             return Response(status_code=499)
         except (RouterError, ValueError, RuntimeError, asyncio.TimeoutError, OSError, httpx.HTTPError) as exc:
@@ -629,6 +636,52 @@ class PDCoordinator:
                 self.reservations.wake_next()
 
         retirement = Retirement(self.active, owner, release_all, before_close)
+        emitted = False
+        api = "chat/completions" if path.endswith("/chat/completions") else "completions"
+
+        def emit_proxy_record(ok, first_output_ns=None, usage=None, finish_reason="", *, http_status=None):
+            """Router-observed closure for the fetcher.
+
+            Two records: the pd_proxy_request line (ServingBench contract:
+            official TTFT/E2E from the Router clock) and a request_summary
+            span (tokens/finish_reason, folded into the document by the
+            PyPTO fetcher adapter).
+            """
+            nonlocal emitted
+            if emitted or diag_start is None:
+                return
+            emitted = True
+            end_ns = pd_diag.now_ns()
+            prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+            output_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            status = "ok" if ok else "error"
+            pd_diag._emit({
+                "event": "span", "span": "request_summary", "role": "router",
+                "request_id": binding.request, "status": status,
+                "prompt_tokens": prompt_tokens, "output_tokens": output_tokens,
+                "finish_reason": finish_reason or None,
+            })
+            status_code = (
+                http_status if http_status is not None
+                else (response.status_code if response is not None else None)
+            )
+            proxy = {
+                "event": "pd_proxy_request", "span": "pd_proxy_request", "role": "router",
+                "request_id": binding.request, "api": api, "status": status,
+                "p_addr": endpoints[0].name, "d_addr": endpoints[1].name,
+                "stream": bool(payload.get("stream", False)),
+                "e2e_ms": (end_ns - diag_start) / 1e6,
+                "finish": finish_reason or "",
+            }
+            if status_code is not None:
+                proxy["http_status"] = status_code
+            if first_output_ns is not None:
+                proxy["ttft_ms"] = (first_output_ns - diag_start) / 1e6
+            if prompt_tokens is not None:
+                proxy["prompt_tokens"] = prompt_tokens
+            if output_tokens is not None:
+                proxy["output_tokens"] = output_tokens
+            pd_diag._emit(proxy)
 
         async def ready():
             result = await p_task
@@ -645,12 +698,17 @@ class PDCoordinator:
 
         try:
             def headers(peer):
-                outgoing = request_headers(request.headers,
-                    drop=("content-encoding", "content-type", "x-pd-context", *pd_diag.ROUTER_HEADERS),
+                if pd_diag.ENABLED:
+                    outgoing = request_headers(request.headers,
+                        drop=("content-encoding", "content-type", "x-pd-context", *pd_diag.ROUTER_HEADERS),
+                        extra={SESSION_HEADER: session_id,
+                               "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
+                    pd_diag.set_router_duration(outgoing, diag_start, diag_start_unix)
+                    return outgoing
+                return request_headers(request.headers,
+                    drop=("content-encoding", "content-type", "x-pd-context"),
                     extra={SESSION_HEADER: session_id,
                            "x-pd-context": msgspec.json.encode(dict(binding=binding, peer=peer)).decode()})
-                pd_diag.set_router_duration(outgoing, diag_start, diag_start_unix)
-                return outgoing
             p_task = asyncio.create_task(send(self.client, self.registry, endpoints[0], path,
                 json=payload, headers=headers(d), timeout=self._timeout(self.config.request_timeout), stream=False))
             p_task.add_done_callback(release_prefill)
@@ -693,43 +751,6 @@ class PDCoordinator:
             if waiter is not None:
                 self.reservations.leave(waiter)
 
-            def emit_proxy_record(ok, first_output_ns, usage, finish_reason):
-                """Router-observed closure for the fetcher.
-
-                Two records: the pd_proxy_request line (ServingBench contract:
-                official TTFT/E2E from the Router clock) and a request_summary
-                span (tokens/finish_reason, folded into the document by the
-                PyPTO fetcher adapter).
-                """
-                if diag_start is None:
-                    return
-                end_ns = pd_diag.now_ns()
-                prompt_tokens = (usage or {}).get("prompt_tokens")
-                output_tokens = (usage or {}).get("completion_tokens")
-                status = "ok" if ok else "error"
-                pd_diag._emit({
-                    "event": "span", "span": "request_summary", "role": "router",
-                    "request_id": binding.request, "status": status,
-                    "prompt_tokens": prompt_tokens, "output_tokens": output_tokens,
-                    "finish_reason": finish_reason or None,
-                })
-                proxy = {
-                    "event": "pd_proxy_request", "span": "pd_proxy_request", "role": "router",
-                    "request_id": binding.request, "api": "completions", "status": status,
-                    "p_addr": endpoints[0].name, "d_addr": endpoints[1].name,
-                    "stream": bool(payload.get("stream", False)),
-                    "http_status": response.status_code,
-                    "e2e_ms": (end_ns - diag_start) / 1e6,
-                    "finish": finish_reason or "",
-                }
-                if first_output_ns is not None:
-                    proxy["ttft_ms"] = (first_output_ns - diag_start) / 1e6
-                if prompt_tokens is not None:
-                    proxy["prompt_tokens"] = prompt_tokens
-                if output_tokens is not None:
-                    proxy["output_tokens"] = output_tokens
-                pd_diag._emit(proxy)
-
             if not streaming:
                 body = await response.aread()
                 await ready()
@@ -743,7 +764,7 @@ class PDCoordinator:
                                        if c.get("finish_reason")), "")
                     except (ValueError, AttributeError, TypeError):
                         pass
-                    emit_proxy_record(True, pd_diag.now_ns(), usage, finish)
+                    emit_proxy_record(True, None, usage, finish)
                 result = Response(body, headers=response_headers(response, session_id, decoded=True))
                 await retirement.wait()
                 return result
@@ -813,12 +834,20 @@ class PDCoordinator:
                         "code": error.code, "source": error.source}}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 finally:
-                    await retirement.wait()
+                    try:
+                        emit_proxy_record(False, first_output_ns, usage_seen, finish_seen)
+                    finally:
+                        await retirement.wait()
             # An async generator's finally cannot retire a body that never starts.
             retirement.arm(self.config.handoff_timeout)
             return StreamingResponse(stream(), media_type="text/event-stream",
                                      headers=response_headers(response, session_id, decoded=True))
         except BaseException as exc:
+            if diag_start is not None and not emitted and not isinstance(exc, _DecodeAtCapacity):
+                emit_proxy_record(
+                    False, None, None, "",
+                    http_status=response.status_code if response is not None else None,
+                )
             await retirement.wait()
             if isinstance(exc, _DecodeAtCapacity) and not retired:
                 raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be retired") from exc

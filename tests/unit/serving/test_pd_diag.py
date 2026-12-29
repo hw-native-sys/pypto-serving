@@ -29,6 +29,14 @@ spec.loader.exec_module(diag)
 
 
 class TestDiagnosticContext(unittest.TestCase):
+    def setUp(self):
+        os.environ["PYPTO_SERVING_PD_DIAG"] = "1"
+        diag.refresh()
+
+    def tearDown(self):
+        os.environ.pop("PYPTO_SERVING_PD_DIAG", None)
+        diag.refresh()
+
     def test_batch_members_keep_independent_request_steps(self):
         a = SimpleNamespace(request_id="a", diag_request_step=0, diag_queue_enter_ns=None)
         b = SimpleNamespace(request_id="b", diag_request_step=0, diag_queue_enter_ns=None)
@@ -41,7 +49,7 @@ class TestDiagnosticContext(unittest.TestCase):
                          [{"a": 1}, {"a": 2, "b": 1}, {"b": 2}])
 
     def test_router_dispatch_uses_two_elapsed_intervals_from_one_clock(self):
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
+        with patch.object(diag, "_emit") as emit:
             with patch.object(diag.time, "perf_counter_ns", side_effect=[115, 125]):
                 for role in ("prefill", "decode"):
                     headers = {}
@@ -54,7 +62,7 @@ class TestDiagnosticContext(unittest.TestCase):
             self.assertEqual(emit.call_count, 2)
 
     def test_nested_measurements_keep_request_and_restore_scope(self):
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
+        with patch.object(diag, "_emit") as emit:
             with diag.request_scope("request-1"):
                 with diag.measure("render"):
                     pass
@@ -65,15 +73,40 @@ class TestDiagnosticContext(unittest.TestCase):
 
 
     def test_disabled_measurement_does_not_read_clock(self):
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "0"}), patch.object(
-            diag.time, "perf_counter_ns"
-        ) as clock:
-            with diag.measure("tokenizer"):
+        os.environ["PYPTO_SERVING_PD_DIAG"] = "0"
+        diag.refresh()
+        try:
+            with patch.object(diag.time, "perf_counter_ns") as clock:
+                with diag.measure("tokenizer"):
+                    self.assertIsNone(diag.now_ns())
+                clock.assert_not_called()
+        finally:
+            os.environ["PYPTO_SERVING_PD_DIAG"] = "1"
+            diag.refresh()
+
+    def test_disabled_helpers_do_not_read_clocks_or_emit(self):
+        os.environ["PYPTO_SERVING_PD_DIAG"] = "0"
+        os.environ[diag._TRACE_ROLE] = "mixed"
+        diag.refresh()
+        try:
+            with patch.object(diag.time, "perf_counter_ns") as clock, patch.object(
+                diag.time, "time_ns"
+            ) as wall, patch.object(diag, "_emit") as emit:
                 self.assertIsNone(diag.now_ns())
-            clock.assert_not_called()
+                self.assertEqual(diag.now_ns_paired(), (None, None))
+                self.assertFalse(diag.standalone())
+                diag.interval("x", 1, end_ns=2)
+                clock.assert_not_called()
+                wall.assert_not_called()
+                emit.assert_not_called()
+            diag._emit({"span": "x"})
+        finally:
+            os.environ.pop(diag._TRACE_ROLE, None)
+            os.environ["PYPTO_SERVING_PD_DIAG"] = "1"
+            diag.refresh()
 
     def test_failed_measurement_preserves_exception_and_explicit_request(self):
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
+        with patch.object(diag, "_emit") as emit:
             with self.assertRaisesRegex(ValueError, "invalid input"):
                 with diag.measure("tokenize", rid="request-2"):
                     raise ValueError("invalid input")
@@ -83,34 +116,25 @@ class TestDiagnosticContext(unittest.TestCase):
 
 
     def test_schedule_components_are_scoped(self):
-        @diag.schedule_part("lookup")
-        def lookup():
-            return 42
-
-        self.assertEqual(lookup(), 42)
         with diag.schedule_parts(True) as parts:
-            self.assertEqual(lookup(), 42)
-        self.assertEqual(len(parts), 1)
+            part = diag.begin_schedule_part("lookup")
+            self.assertIsNotNone(part)
+            diag.end_schedule_part(part)
         self.assertEqual(parts[0][0], "lookup")
-        lookup()
-        self.assertEqual(len(parts), 1)
+        self.assertIsNone(diag.begin_schedule_part("lookup"))
 
     def test_worker_result_carries_the_logged_interval(self):
         worker = SimpleNamespace(config=SimpleNamespace(executor_kwargs={"execution_role": "prefill"}))
         cmd = SimpleNamespace(step_id=3, prefill_requests=[SimpleNamespace(request_id="request-1")])
-
-        @diag.worker_step
-        def run(worker, cmd):
+        with patch.object(diag, "_emit") as emit:
+            state = diag.begin_worker_step(worker, cmd)
             self.assertEqual(diag.worker_step_id(), 3)
             diag.record_sample_ready("request-1")
-            return SimpleNamespace()
-
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
-            result = run(worker, cmd)
+            bounds, sampled = diag.end_worker_step(state)
         log = emit.call_args.args[0]
-        self.assertEqual(result.worker_interval_ns, (log["start_ns"], log["end_ns"]))
-        self.assertLessEqual(log["start_ns"], result.sample_ready_ns["request-1"])
-        self.assertLessEqual(result.sample_ready_ns["request-1"], log["end_ns"])
+        self.assertEqual(bounds, (log["start_ns"], log["end_ns"]))
+        self.assertLessEqual(log["start_ns"], sampled["request-1"])
+        self.assertLessEqual(sampled["request-1"], log["end_ns"])
         self.assertIsNone(diag.worker_step_id())
 
     def test_stream_timing_skips_frames_without_generated_content(self):
@@ -119,22 +143,17 @@ class TestDiagnosticContext(unittest.TestCase):
         self.assertTrue(diag.has_generated_content({"choices": [{"text": "hello"}]}))
         self.assertTrue(diag.has_generated_content({"choices": [{"delta": {"content": "hello"}}]}))
 
-    def test_decode_timing_keeps_first_token_and_first_three_steps(self):
+    def test_decode_timing_keeps_first_three_steps(self):
         timing = diag.DecodeTiming("request-1", 0)
-        with patch.dict(os.environ, {"PYPTO_SERVING_PD_DIAG": "1"}), patch.object(diag, "_emit") as emit:
-            with timing.detokenizer(True):
-                pass
+        with patch.object(diag, "_emit") as emit:
             for step in range(1, 5):
                 timing.record_step(SimpleNamespace(
                     step_id=step, decode_forward_ns=(1, 2), decode_sampling_fused=False,
                     decode_sampling_ns={"request-1": (2, 3)},
                 ))
-                with timing.detokenizer(True):
-                    pass
         events = [call.args[0] for call in emit.call_args_list]
         self.assertEqual([row["step_id"] for row in events if row["span"] == "forward"], [1, 2, 3])
-        self.assertEqual([row["decode_step"] for row in events if row["span"] == "detokenizer"], [0, 1, 2, 3])
-        self.assertEqual(sum(row["span"] == "decode_ttft" for row in events), 1)
+        self.assertEqual([row["decode_step"] for row in events if row["span"] == "sampling"], [1, 2, 3])
 
     def test_prefill_intervals_render_step_and_transfer_rows(self):
         workspace = Path(__file__).resolve().parents[3]
@@ -165,14 +184,6 @@ class TestDiagnosticContext(unittest.TestCase):
                 span("schedule.lookup", 12, 13, **step),
                 span("worker.forward", 15, 20, pid=2, step_id=1, request_ids=[request]),
                 span("sampling", 18, 19, request_id=request, pid=2, step_id=1),
-                span("device.forward", 16, 18, pid=2, step_id=1, request_ids=[request],
-                     tp_rank=0, device_id=4),
-                span("device.forward", 16, 19, pid=2, step_id=1, request_ids=[request],
-                     tp_rank=1, device_id=5),
-                span("device.sampling", 19, 20, pid=2, step_id=1, request_ids=[request],
-                     tp_rank=0, device_id=4),
-                span("device.forward", 16, 19, pid=7, step_id=1, request_ids=[request],
-                     tp_rank=2, device_id=7),
                 span("wait_for_save", 20, 29, **chunk),
                 span("wait_for_save.prepare", 20, 22, **chunk),
                 span("wait_for_save.put", 22, 29, **chunk),
@@ -187,23 +198,15 @@ class TestDiagnosticContext(unittest.TestCase):
             text = report.read_text(encoding="utf-8")
             self.assertIn("req-&lt;test&gt;", text)
             self.assertIn("Original step ID 1", text)
-            self.assertEqual(text.count('<tr data-request="1">'), 3)
+            self.assertEqual(text.count('<tr data-request="1">'), 2)
             self.assertIn('<td class="step">0</td>', text)
-            self.assertIn('<td class="step" rowspan="2">1</td>', text)
-            request_row, worker_row, peer_row = text.split('<tr data-request="1">')[1:]
-            self.assertIn('data-stage="device_forward">2.000', worker_row)
-            self.assertIn('data-stage="device_forward">3.000', peer_row)
-            self.assertIn('data-stage="sampling">Device 1.000<br>Host 1.000', worker_row)
-            self.assertIn('data-stage="sampling">-</td>', peer_row)
-            self.assertIn("device 4", worker_row)
-            self.assertIn("device 5", peer_row)
-            self.assertNotIn('data-stage="put_wait"', peer_row)
+            self.assertIn('<td class="step">1</td>', text)
+            request_row, worker_row = text.split('<tr data-request="1">')[1:]
             self.assertNotIn('data-stage="schedule"', text)
-            self.assertIn('data-stage="device_forward">-</td>', request_row)
             self.assertIn('data-stage="lookup">1.000</td>', request_row)
-            self.assertIn('data-stage="put_wait" rowspan="2">5.000', worker_row)
-            self.assertIn('data-stage="put_finalize" rowspan="2">3.000', worker_row)
-            self.assertLess(worker_row.index('data-stage="tp"'), worker_row.index('data-stage="device_forward"'))
+            self.assertIn('data-stage="put_wait">5.000</td>', worker_row)
+            self.assertIn('data-stage="put_finalize">3.000</td>', worker_row)
+            self.assertIn('data-stage="sampling">Host 1.000</td>', worker_row)
             for key, value in (
                 ("req_resolve", "2.000"), ("add_request", "6.000"), ("queue_time", "1.000"),
                 ("hash", "1.000"), ("detokenizer", "-"),
