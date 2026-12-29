@@ -195,6 +195,125 @@ def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split, role):
         assert not ring.records and result.worker_interval_ns is None and not result.sample_ready_ns
 
 
+def _spy_metrics():
+    calls = []
+
+    class Metrics:
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                calls.append((name, args, kwargs))
+            return call
+
+    return Metrics(), calls
+
+
+def test_pd_stream_error_event_records_error_finish_reason(monkeypatch):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+    metrics, calls = _spy_metrics()
+
+    async def run():
+        async def iterator():
+            yield b'data: {"choices":[{"text":"x"}]}\n\n'
+            yield b'data: {"error":{"message":"decode failed"}}\n\n'
+            yield b"data: [DONE]\n\n"
+
+        return [chunk async for chunk in Server.stream(iterator(), "rid", 1, metrics, enabled=True)]
+
+    chunks = asyncio.run(run())
+    assert chunks[-1] == b"data: [DONE]\n\n" and b"decode failed" in chunks[1]
+    finishes = [args for name, args, _ in calls if name == "finish_request"]
+    assert finishes and finishes[-1][2] == "error"
+
+
+def test_pd_stream_cancel_records_finished_aborted(monkeypatch):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+    metrics, calls = _spy_metrics()
+
+    async def run():
+        async def iterator():
+            yield b'data: {"choices":[{"text":"x"}]}\n\n'
+            await asyncio.Event().wait()
+
+        stream = Server.stream(iterator(), "rid", 1, metrics, enabled=True)
+        first = await anext(stream)
+        await stream.aclose()
+        return first
+
+    assert asyncio.run(run()).startswith(b"data: ")
+    finishes = [args for name, args, _ in calls if name == "finish_request"]
+    assert finishes and finishes[-1][2] == "finished_aborted"
+
+
+def test_router_stream_prefill_error_records_upstream_status(monkeypatch):
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    ring = transport.DiagnosticRing()
+    monkeypatch.setattr(transport, "_ring", ring)
+
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        peers.p_hold = asyncio.Event()
+        peers.errors["p0"] = httpx.Response(422, json={"detail": "prefill failed"})
+        router = peers.router(cfg)
+        body = json.dumps({"prompt": "hi", "stream": True}).encode()
+
+        async def receive():
+            nonlocal body
+            if body is not None:
+                message, body = {"type": "http.request", "body": body}, None
+                return message
+            await asyncio.Event().wait()
+
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/v1/completions",
+                                "headers": [(b"x-session-id", b"c")]}, receive)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(req, "/v1/completions")
+            assert response.status_code == 200
+            first = await anext(response.body_iterator)
+            peers.p_hold.set()
+            body_out = first + "".join([part async for part in response.body_iterator])
+            assert body_out.endswith("data: [DONE]\n\n")
+
+    asyncio.run(run())
+    rows = [json.loads(payload) for _, payload in ring.records]
+    proxy = [row for row in rows if row.get("span") == "pd_proxy_request"]
+    assert len(proxy) == 1
+    assert proxy[0]["status"] == "error"
+    assert proxy[0]["http_status"] == 422
+
+
+def test_prefill_reclaim_failure_marks_worker_forward_error(monkeypatch):
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    ring = transport.DiagnosticRing()
+    monkeypatch.setattr(transport, "_ring", ring)
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.config = SimpleNamespace(executor_kwargs={"execution_role": "prefill"})
+
+    def fail(_pending):
+        raise RuntimeError("reclaim failed")
+
+    worker.executor = SimpleNamespace(reclaim_prepared_prefill=fail)
+    work = SimpleNamespace(
+        cmd=SimpleNamespace(step_id=9, prefill_requests=[SimpleNamespace(request_id="r")]),
+        scheduled=[], batch=None, pending=object(), diag_started_ns=pd_diag.now_ns(),
+    )
+    result = worker._reclaim_pending_prefill(work)
+    assert result.error == "reclaim failed"
+    rows = [json.loads(payload) for _, payload in ring.records]
+    forward = [row for row in rows if row["span"] == "worker.forward"]
+    assert forward and forward[-1]["status"] == "error"
+
+
 def test_pd_stream_disabled_does_not_parse_or_record(monkeypatch):
     from pypto_serving.pd import integration
 
@@ -486,7 +605,7 @@ def test_pd_metrics_single_source_and_monotonic_clock(monkeypatch):
                 timestamp = kwargs["arrival_monotonic"]
             assert before - 1 <= timestamp <= after + 1, (role, name, timestamp)
         finish_call = next((args, kwargs) for name, args, kwargs in calls if name == "finish_request")
-        assert finish_call[0][2] == "stop"
+        assert finish_call[0][2] == ("length" if role == "decode" else "stop")
         assert "timestamp" in finish_call[1]
         assert finish_call[1]["timestamp"] is not None
 

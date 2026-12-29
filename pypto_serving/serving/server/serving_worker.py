@@ -1123,7 +1123,9 @@ class WorkerProcess:
             raise
         if state is None:
             return result
-        bounds, sampled = pd_diag.end_worker_step(state)
+        bounds, sampled = pd_diag.end_worker_step(
+            state, status="error" if result.error or result.executor_fatal else "ok"
+        )
         return DiagnosticStepResult(
             new_tokens=result.new_tokens, error=result.error, step_id=result.step_id,
             num_draft_tokens=result.num_draft_tokens, executor_fatal=result.executor_fatal,

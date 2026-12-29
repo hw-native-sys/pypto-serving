@@ -229,6 +229,43 @@ async def _check_async_llm_engine_generates_structured_offline_batch():
         await engine.generate_result("streaming", GenerateConfig(stream=True))
 
 
+def test_offline_generate_complete_marks_error_lifecycle(monkeypatch, tmp_path):
+    import json
+
+    from pypto_serving.observability import pd_diag, pd_diag_transport as transport
+    from pypto_serving.observability.servingbench_trace import trace_session
+
+    class ErrorCore(_ResultCore):
+        async def add_request(self, request_id, prompt, config, *, on_queued=None, prompt_token_ids=None):
+            if on_queued is not None:
+                on_queued()
+            yield TokenOutput(finished=True, finish_reason="error")
+
+    async def run():
+        engine = AsyncLLMEngine(
+            EngineConfig(
+                model_id="model",
+                model_dir="/tmp/model",
+                parallel_config=ParallelConfig(devices=(0,)),
+            ),
+            tokenizer=_Tokenizer(),
+            core_factory=ErrorCore,
+        )
+        with pytest.raises(RuntimeError, match="Generation failed"):
+            await engine.generate_result("hello", GenerateConfig(max_new_tokens=2, stream=False))
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+    pd_diag.refresh()
+    with trace_session("offline", 1):
+        asyncio.run(run())
+    data = json.loads(next(tmp_path.rglob("trace.json")).read_text())
+    lifecycle = [event["args"]["record"] for event in data["traceEvents"]
+                 if event["name"] == "generate_complete"]
+    assert lifecycle and lifecycle[0]["status"] == "error"
+
+
 async def _collect_outputs(outputs):
     return [output async for output in outputs]
 

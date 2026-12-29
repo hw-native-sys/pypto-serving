@@ -778,6 +778,7 @@ class PDCoordinator:
                 usage_seen = None
                 finish_seen = ""
                 first_output_ns = None
+                stream_http_status = None
                 try:
                     retirement.begin()
                     async for line in response.aiter_lines():
@@ -830,12 +831,18 @@ class PDCoordinator:
                     error = (RouterError(503, "pd_protocol_error", str(exc))
                              if isinstance(exc, ValueError) else failure(exc,
                                  timeout_code="pd_operation_timeout", protocol_code="pd_protocol_error"))
+                    upstream = getattr(exc, "upstream", None)
+                    if upstream is None:
+                        upstream = getattr(error, "upstream", None)
+                    if upstream is not None:
+                        stream_http_status = getattr(upstream, "status_code", None)
                     yield "data: " + json.dumps({"error": {"message": str(error), "type": "pd_execution_error",
                         "code": error.code, "source": error.source}}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 finally:
                     try:
-                        emit_proxy_record(False, first_output_ns, usage_seen, finish_seen)
+                        emit_proxy_record(False, first_output_ns, usage_seen, finish_seen,
+                                          http_status=stream_http_status)
                     finally:
                         await retirement.wait()
             # An async generator's finally cannot retire a body that never starts.

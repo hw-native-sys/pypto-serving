@@ -47,6 +47,15 @@ from .worker import Progress, Services, WorkerSettings
 from pypto_serving.observability import pd_diag
 from pypto_serving.observability.servingbench_trace import trace_session
 
+_LOGGER_FINISH_REASONS = {"aborted": "finished_aborted", "abort": "finished_aborted"}
+
+
+def _normalize_finish_reason(value, default="stop"):
+    if not isinstance(value, str) or not value.strip():
+        return default
+    reason = value.strip().lower()
+    return _LOGGER_FINISH_REASONS.get(reason, reason)
+
 
 @dataclass(frozen=True)
 class Chunk:
@@ -363,17 +372,25 @@ class Server(ServingServer):
                 if metrics is not None:
                     ready_at = time.monotonic()
                     completion_tokens = 1
+                    finish_reason = "stop"
                     try:
                         decoded = json.loads(response.body)
-                        usage = decoded.get("usage") if isinstance(decoded, dict) else None
-                        value = usage.get("completion_tokens") if isinstance(usage, dict) else None
-                        if isinstance(value, int) and value > 0:
-                            completion_tokens = value
+                        if isinstance(decoded, dict):
+                            usage = decoded.get("usage")
+                            if isinstance(usage, dict):
+                                value = usage.get("completion_tokens")
+                                if isinstance(value, int) and value > 0:
+                                    completion_tokens = value
+                            choices = decoded.get("choices")
+                            if isinstance(choices, list) and choices:
+                                choice = choices[0]
+                                if isinstance(choice, dict):
+                                    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
                     except (ValueError, AttributeError, TypeError):
                         pass
                     metrics.record_output(0, binding.request, completion_tokens=completion_tokens,
                                           timestamp=ready_at)
-                    metrics.finish_request(0, binding.request, "stop", timestamp=ready_at)
+                    metrics.finish_request(0, binding.request, finish_reason, timestamp=ready_at)
             accepted = True
             return response
         finally:
@@ -398,7 +415,8 @@ class Server(ServingServer):
                 yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
                 yield b"data: [DONE]\n\n"
             return
-        finish_reason = "abort"
+        finish_reason = "finished_aborted"
+        saw_error = False
         output_count = 0
         last_output = None
         timing_outputs = request_id is not None
@@ -414,6 +432,8 @@ class Server(ServingServer):
                         except ValueError:
                             payload = None
                         if isinstance(payload, dict):
+                            if payload.get("error") is not None:
+                                saw_error = True
                             usage = payload.get("usage")
                             if isinstance(usage, dict):
                                 value = usage.get("completion_tokens")
@@ -435,7 +455,7 @@ class Server(ServingServer):
                                                       timestamp=time.monotonic())
                             timing_outputs = timing_outputs and output_count < 4
                     yield chunk
-            finish_reason = chunk_finish_reason.lower() if chunk_finish_reason else "stop"
+            finish_reason = "error" if saw_error else _normalize_finish_reason(chunk_finish_reason)
             if metrics is not None and usage_tokens > output_count:
                 metrics.record_output(0, request_id, completion_tokens=usage_tokens,
                                       timestamp=time.monotonic())

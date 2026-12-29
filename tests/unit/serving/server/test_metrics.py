@@ -138,6 +138,52 @@ def test_core_can_suppress_request_metrics_for_pd_single_source():
     assert core._request_stat_logger() is None
 
 
+def test_core_suppression_keeps_queue_and_schedule_metrics(monkeypatch):
+    import time
+
+    from pypto_serving.observability import pd_diag
+    from ..engine.test_async_pipeline import _async_pipeline_core
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+
+    async def run():
+        core, _ = _async_pipeline_core()
+        metrics = InMemoryStatLogger("m", [0])
+        core.set_stat_logger(metrics, 0)
+        core._request_metrics_enabled = False
+        metrics.start_request(0, "req", arrival_monotonic=time.monotonic(),
+                              num_prompt_tokens=1, max_tokens=1)
+        queued = asyncio.Event()
+        outputs = core.add_request(
+            "req", "hello", GenerateConfig(max_new_tokens=1),
+            prompt_token_ids=[1], on_queued=queued.set,
+        )
+        task = asyncio.create_task(anext(outputs))
+        await asyncio.wait_for(queued.wait(), 2)
+        state = metrics._requests[(0, "req")]
+        assert state.queued_monotonic is not None
+        assert core._try_dispatch_step()
+        assert state.scheduled_monotonic is not None
+        assert await core._await_and_apply_oldest()
+        ctx = core._request_contexts.get("req")
+        assert ctx is not None
+        ctx.worker_release_done.set()
+        assert (await asyncio.wait_for(task, 2)).finished
+        await outputs.aclose()
+        assert state.first_token_monotonic is None
+        assert metrics.snapshot()["replicas"][0]["counters"]["requests_finished"] == 0
+        now = time.monotonic()
+        metrics.record_output(0, "req", completion_tokens=1, timestamp=now)
+        metrics.finish_request(0, "req", "stop", timestamp=now + 0.001)
+        replica = metrics.snapshot()["replicas"][0]
+        for key in ("queue", "prefill", "inference"):
+            assert replica["vllm_histograms"][key]["count"] == 1
+        assert (0, "req") not in metrics._requests
+
+    asyncio.run(run())
+
+
 def test_metric_serialization_preserves_labels_and_distinct_latency_semantics():
     from prometheus_client.parser import text_string_to_metric_families
 

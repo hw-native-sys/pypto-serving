@@ -1068,7 +1068,7 @@ class ReplicaEngineCore:
             except BaseException:
                 self._request_contexts.pop(request_id, None)
                 raise
-            stat_logger = self._request_stat_logger()
+            stat_logger = getattr(self, "_stat_logger", None)
             if stat_logger is not None:
                 stat_logger.record_queued(getattr(self, "_engine_index", 0), request_id)
             logger.info(
@@ -1462,7 +1462,7 @@ class ReplicaEngineCore:
         if release_only_ids:
             self._worker_free_ids_by_step[self._step_counter] = release_only_ids
 
-        stat_logger = self._request_stat_logger()
+        stat_logger = getattr(self, "_stat_logger", None)
         if stat_logger is not None:
             scheduled_at = time.monotonic()
             for scheduled in scheduler_output.scheduled_requests:
@@ -2694,21 +2694,23 @@ class AsyncLLMEngine:
             raise ValueError("generate_result requires stream=False")
 
         request_id = self.generate_request_id()
-        final_output: TokenOutput | None = None
-        if pd_diag.standalone():
-            with pd_diag.lifecycle(request_id, "generate_complete"):
-                async for output in self.add_request(request_id, prompt, generate_config):
-                    if output.finished:
-                        final_output = output
-        else:
+
+        async def collect():
+            final_output: TokenOutput | None = None
             async for output in self.add_request(request_id, prompt, generate_config):
                 if output.finished:
                     final_output = output
+            if final_output is None:
+                raise RuntimeError(f"Generation for request {request_id!r} ended without a final output")
+            if final_output.finish_reason == "error":
+                raise RuntimeError(f"Generation failed for request {request_id!r}")
+            return final_output
 
-        if final_output is None:
-            raise RuntimeError(f"Generation for request {request_id!r} ended without a final output")
-        if final_output.finish_reason == "error":
-            raise RuntimeError(f"Generation failed for request {request_id!r}")
+        if pd_diag.standalone():
+            with pd_diag.lifecycle(request_id, "generate_complete"):
+                final_output = await collect()
+        else:
+            final_output = await collect()
 
         return GenerateResult(
             text=final_output.text,

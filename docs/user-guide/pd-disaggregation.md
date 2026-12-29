@@ -419,10 +419,14 @@ Router trace and the original peer traces:
 
 ```bash
 python -m pypto_serving.observability.servingbench_trace \
-  profile_out/servingbench/router-*/trace.json \
-  profile_out/servingbench/prefill-*/trace.json \
-  profile_out/servingbench/decode-*/trace.json
+  profile_out/servingbench/router-1234-0123456789abcdef0123456789abcdef/trace.json \
+  profile_out/servingbench/prefill-1234-0123456789abcdef0123456789abcdef/trace.json \
+  profile_out/servingbench/decode-1234-0123456789abcdef0123456789abcdef/trace.json
 ```
+
+Replace the PID and ring-run directory names with the three actual paths from
+your run. If more than one Router trace exists, run the command once per Router
+trace instead of passing a wildcard.
 
 Each sidecar is written next to its peer trace as
 `aligned-<router-run>.json`. Its metadata reports `selected_requests`,
@@ -441,9 +445,35 @@ pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
   --port 8899 --servingbench-trace
 
 pypto-serving-router --replicas examples/pd.json --servingbench-trace 20
-pypto-serving --model /path/to/Qwen3-14B --pd-role prefill --pd-node-id 0 --pd-config pd.json --servingbench-trace
-pypto-serving --model /path/to/Qwen3-14B --pd-role decode --pd-node-id 0 --pd-config pd.json --servingbench-trace
+
+pypto-serving --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
+  --backend npu --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+  --dp 4 --ep 16 --tp 4 --block-size 32 \
+  --max-model-len 655360 --max-num-batched-tokens 8192 \
+  --long-prefill-token-threshold 8192 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
+  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
+  --pd-config examples/pd.json --pd-role prefill --host 0.0.0.0 --port 8000 \
+  --servingbench-trace
+
+pypto-serving --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
+  --backend npu --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+  --dp 4 --ep 16 --tp 4 --block-size 32 \
+  --max-model-len 655360 --max-num-batched-tokens 2048 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
+  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
+  --pd-config examples/pd.json --pd-role decode --host 0.0.0.0 --port 8000 \
+  --servingbench-trace
 ```
+
+Omit `--pd-node-id` when the configuration has one node per role; set it to a
+distinct configured node ID if a role has multiple entries. The PD examples use
+DeepSeek V4 DSpark, which has a PD adapter; see
+[DSpark deployment](../models/deepseek-v4/dspark.md#prefilldecode-disaggregation).
 
 On orderly shutdown (including graceful SIGINT or SIGTERM), the API waits for
 worker diagnostics and writes

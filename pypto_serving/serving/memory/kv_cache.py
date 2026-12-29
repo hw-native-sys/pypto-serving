@@ -987,10 +987,7 @@ class KvCacheManager:
         candidate_filter=None,
         placement_score=None,
     ) -> tuple[dict[str, list[int]], int, int | None]:
-        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache or not self._group_pools:
-            if part is not None:
-                pd_diag.end_schedule_part(part)
             return {}, 0, None
         if request_id in self._group_request_partitions:
             raise ValueError(f"Request {request_id!r} already owns grouped KV cache blocks")
@@ -1010,15 +1007,10 @@ class KvCacheManager:
         if placement_score is not None and best_partition is not None:
             self._next_group_partition = (best_partition + 1) % self.group_partition_count
         if best_partition is None or not best_hit_tokens:
-            if part is not None:
-                pd_diag.end_schedule_part(part)
             return {}, 0, best_partition
-        result = self.claim_group_prefix_blocks(
+        return self.claim_group_prefix_blocks(
             request_id, best_blocks, best_hit_tokens, best_partition, load_tokens=load_tokens,
         )
-        if part is not None:
-            pd_diag.end_schedule_part(part)
-        return result
 
     def claim_group_prefix_blocks(self, request_id, blocks, boundary, partition, *, load_tokens=None):
         """Take ownership of a match selected in the current scheduler pass."""
@@ -1046,7 +1038,15 @@ class KvCacheManager:
         return ({name: [pool.local_block_id(block) for block in blocks[name] if block is not None]
                  for name, pool in self._group_pools.items()}, boundary, partition)
 
-    def select_group_prefix_blocks(
+    def select_group_prefix_blocks(self, *args, **kwargs):
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
+        try:
+            return self._select_group_prefix_blocks_impl(*args, **kwargs)
+        finally:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
+
+    def _select_group_prefix_blocks_impl(
         self, block_hashes, *, max_cache_hit_tokens, shareable_group_names=None, partition=None,
         lookup=None, shared_checkpoint_boundaries=(), score=None, preferred_partition=None,
         equivalent_partitions=(), partitions=None, load_tokens=None,

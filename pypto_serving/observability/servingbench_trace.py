@@ -85,8 +85,9 @@ def _owners(row):
     return []
 
 
-def select_requests(records, limit, *, manifest=None, oldest_seq=None, overwritten=0):
+def select_requests(records, limit, *, manifest=None, oldest_seq=None, overwritten=0, dropped=False):
     """Group only at shutdown. Explicit membership wins over ambiguous step IDs."""
+    truncated = bool(overwritten or dropped)
     first, entries, ends, routers = {}, {}, set(), set()
     unassigned = 0
     for seq, row in records:
@@ -132,7 +133,8 @@ def select_requests(records, limit, *, manifest=None, oldest_seq=None, overwritt
                 members = row["request_ids"]
                 kept = [rid for rid in members if isinstance(rid, str) and _logical(rid) in chosen]
                 if len(kept) != len(members):
-                    row = dict(row, request_ids=kept, shared_batch_size=len(members))
+                    row = dict(row, request_ids=kept)
+                    row.setdefault("shared_batch_size", len(members))
             if isinstance(row.get("request_steps"), dict):
                 row = dict(row, request_steps={
                     rid: step for rid, step in row["request_steps"].items()
@@ -147,7 +149,7 @@ def select_requests(records, limit, *, manifest=None, oldest_seq=None, overwritt
             reasons.append("order_unknown")
         if key not in ends:
             reasons.append("missing_completion")
-        if overwritten:
+        if truncated:
             reasons.append("possibly_truncated")
         if reasons:
             incomplete[key] = reasons
@@ -161,7 +163,7 @@ def select_requests(records, limit, *, manifest=None, oldest_seq=None, overwritt
         "missing_completion": [k for k in wanted if k in first and k not in ends],
         "unassigned_records": unassigned,
         "incomplete_requests": incomplete,
-        "possibly_truncated": bool(overwritten),
+        "possibly_truncated": truncated,
         "exported": len(selected),
         "first_seq": selected[0][0] if selected else None,
         "last_seq": selected[-1][0] if selected else None,
@@ -210,6 +212,8 @@ def _export(role, limit):
         drops = metadata.setdefault("dropped_records", {})
         for kind, count in worker_drops.items():
             drops[kind] = drops.get(kind, 0) + count
+    drops = metadata.get("dropped_records") or {}
+    dropped = any(drops.values())
     if not records:
         _LOG.warning("ServingBench %s ring is empty, no trace written", role)
         return
@@ -218,10 +222,10 @@ def _export(role, limit):
         limit,
         oldest_seq=metadata.get("first_seq"),
         overwritten=metadata.get("overwritten", 0),
+        dropped=dropped,
     )
     metadata.update(selection)
-    drops = metadata.get("dropped_records") or {}
-    if any(drops.values()):
+    if dropped:
         metadata["possibly_truncated"] = True
         metadata["drop_reasons"] = sorted(kind for kind, count in drops.items() if count)
         _LOG.warning("ServingBench %s trace is incomplete: dropped %s", role, drops)
@@ -314,10 +318,20 @@ def align_peer(router_path, peer_path):
         raise ValueError("peer trace is already aligned")
     records = [(e["args"]["seq"], e["args"]["record"]) for e in peer["traceEvents"]]
     peer_limit = metadata.get("limit")
+    peer_drops = metadata.get("dropped_records") or {}
+    peer_truncated = bool(metadata.get("possibly_truncated")) or any(peer_drops.values())
     selected, info = select_requests(
         records, 0, manifest=router["selected_requests"],
         oldest_seq=metadata.get("first_seq"), overwritten=metadata.get("overwritten", 0),
+        dropped=peer_truncated,
     )
+    peer_incomplete = metadata.get("incomplete_requests") or {}
+    if isinstance(peer_incomplete, dict):
+        for key, reasons in info["incomplete_requests"].items():
+            for reason in peer_incomplete.get(key, ()):
+                if isinstance(reason, str) and reason not in reasons:
+                    reasons.append(reason)
+    info["possibly_truncated"] = bool(info["possibly_truncated"] or peer_truncated)
     info["limit"] = router.get("limit", 0)
     info["peer_limit"] = peer_limit
     metadata.update(info, router_run=router["run"])

@@ -39,6 +39,86 @@ def ring(monkeypatch, tmp_path):
     return result
 
 
+def test_router_imports_without_prometheus_client(tmp_path):
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        "import sys\n"
+        "sys.modules['prometheus_client'] = None\n"
+        "sys.modules['prometheus_client.core'] = None\n"
+        "import pypto_serving.router.app as router\n"
+        "parser = router.build_parser()\n"
+        "args = parser.parse_args(['--replicas', 'example'])\n"
+        "assert args.servingbench_trace is None\n"
+        "args = parser.parse_args(['--replicas', 'example', '--servingbench-trace', '3'])\n"
+        "assert args.servingbench_trace == 3\n"
+        "from pypto_serving.router.config import ReplicaSpec, RouterConfig\n"
+        "cfg = RouterConfig(replicas=(\n"
+        "    ReplicaSpec('p', '192.0.2.10', 8000, role='prefill'),\n"
+        "    ReplicaSpec('d', '192.0.2.20', 8001, role='decode'),\n"
+        "))\n"
+        "router_app = router.ServingRouter(cfg, client_factory=lambda _: object())\n"
+        "assert router_app.config.is_pd\n"
+        "from pypto_serving.observability.servingbench_trace import trace_session\n"
+        "with trace_session('router', None):\n"
+        "    pass\n"
+        "print('ok')\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_existing_shared_batch_size_is_preserved():
+    rows = [
+        (1, dict(span="schedule", request_ids=["a", "b"], shared_batch_size=7)),
+        (2, dict(span="http_complete", request_id="a", start_ns=1, end_ns=2)),
+    ]
+    selected, _ = select_requests(rows, 1)
+    assert selected[0][1]["request_ids"] == ["a"]
+    assert selected[0][1]["shared_batch_size"] == 7
+
+
+def test_dropped_records_mark_selected_requests_possibly_truncated():
+    rows = [
+        (1, dict(span="request.entry", request_id="a", start_ns=10)),
+        (2, dict(span="http_complete", request_id="a", start_ns=10, end_ns=20)),
+    ]
+    _, metadata = select_requests(rows, 0, dropped=True)
+    assert metadata["possibly_truncated"] is True
+    assert metadata["incomplete_requests"] == {"a": ["possibly_truncated"]}
+
+
+def test_align_peer_preserves_peer_loss_markers(tmp_path):
+    router_path = tmp_path / "router.json"
+    peer_path = tmp_path / "peer.json"
+    router_path.write_text(json.dumps({
+        "metadata": {"role": "router", "run": "0" * 32, "selected_requests": ["a"], "limit": 0},
+        "traceEvents": [],
+    }))
+    record = {"event": "span", "span": "http_complete", "role": "decode", "pid": 1,
+              "request_id": "a", "start_ns": 1, "end_ns": 2, "emit_mono_ns": 3, "wall_ns": 4}
+    peer_path.write_text(json.dumps({
+        "metadata": {
+            "role": "decode", "selection": "retained", "overwritten": 0, "first_seq": 1,
+            "dropped_records": {"queue_full": 1}, "possibly_truncated": True,
+            "incomplete_requests": {"a": ["possibly_truncated"]},
+        },
+        "traceEvents": [{"args": {"seq": 1, "record": record}}],
+    }))
+    aligned = align_peer(router_path, peer_path)
+    metadata = json.loads(aligned.read_text())["metadata"]
+    assert metadata["selected_requests"] == ["a"]
+    assert metadata["possibly_truncated"] is True
+    assert metadata["incomplete_requests"]["a"] == ["possibly_truncated"]
+
+
 @pytest.mark.parametrize("cli, required", [(serving, "--model"), (router, "--replicas")])
 def test_option(cli, required):
     parser = cli.build_parser()
@@ -516,6 +596,7 @@ def test_dropped_records_are_marked_in_metadata(ring, monkeypatch):
     assert metadata["dropped_records"]["oversized"] == 1
     assert metadata["drop_reasons"] == ["oversized"]
     assert metadata["possibly_truncated"] is True
+    assert metadata["incomplete_requests"] == {"ok": ["possibly_truncated"]}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")

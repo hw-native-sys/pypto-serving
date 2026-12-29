@@ -27,7 +27,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
-from pypto_serving.observability.servingbench_trace import add_trace_argument, trace_session
 from pypto_serving.router.config import (
     DEFAULT_AFFINITY_SLACK,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -529,6 +528,8 @@ def create_router_app(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from pypto_serving.observability.servingbench_trace import add_trace_argument
+
     parser = argparse.ArgumentParser(
         prog="pypto-serving-router",
         description=(
@@ -657,6 +658,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("  WARNING: /replicas is unauthenticated; it can start processes on other hosts")
     elif args.admin_token is not None and not os.environ.get(ADMIN_TOKEN_ENV):
         print(f"  NOTE: --admin-token is visible in ps; prefer {ADMIN_TOKEN_ENV}")
+
+    from pypto_serving.observability.servingbench_trace import trace_session
 
     with trace_session("router", args.servingbench_trace) as install_trace:
         try:

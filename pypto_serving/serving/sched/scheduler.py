@@ -1995,7 +1995,7 @@ class Scheduler:
         victim.num_output_placeholders = 0
         victim.terminal_prefill_in_flight = False
         self.running = [r for r in self.running if r.request_id != victim.request_id]
-        if self.config.stop_after_prefill and pd_diag.ENABLED:
+        if pd_diag.ENABLED and (self.config.stop_after_prefill or pd_diag.standalone()):
             victim.diag_queue_enter_ns = pd_diag.now_ns()
         self.waiting.appendleft(victim)
         return {
