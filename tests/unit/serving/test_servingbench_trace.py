@@ -548,8 +548,10 @@ def test_signal_shutdown_exports_trace(tmp_path, sig):
     env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
     import subprocess
     import sys as _sys
-    subprocess.run([_sys.executable, "-c", script, str(marker), sig], cwd=tmp_path, env=env,
-                   check=True, timeout=30)
+    result = subprocess.run([_sys.executable, "-c", script, str(marker), sig], cwd=tmp_path, env=env,
+                            check=False, timeout=30)
+    # Uvicorn replays a captured signal after graceful shutdown, so SIGTERM may exit 143.
+    assert result.returncode in (0, 143, -15, 130, -2), result.returncode
     path, = (tmp_path / "profile_out").rglob("trace.json")
     data = json.loads(path.read_text())
     assert data["metadata"]["retained_requests"] == 1

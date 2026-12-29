@@ -375,6 +375,43 @@ def test_router_stream_error_records_once_and_api_path(monkeypatch):
     assert "ttft_ms" not in proxy[0]
 
 
+def test_router_prefill_error_records_upstream_status(monkeypatch):
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    ring = transport.DiagnosticRing()
+    monkeypatch.setattr(transport, "_ring", ring)
+
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        prefill = next(r.name for r in cfg.replicas if r.role == "prefill")
+        peers.errors = {prefill: httpx.Response(500, text="prefill failure")}
+        router = peers.router(cfg)
+        body = json.dumps({"prompt": "hi", "stream": False}).encode()
+
+        async def receive():
+            nonlocal body
+            if body is not None:
+                message, body = {"type": "http.request", "body": body}, None
+                return message
+            await asyncio.Event().wait()
+
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/v1/completions",
+                                "headers": [(b"x-session-id", b"c")]}, receive)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(req, "/v1/completions")
+            assert response.status_code == 500
+
+    asyncio.run(run())
+    rows = [json.loads(payload) for _, payload in ring.records]
+    proxy = [row for row in rows if row.get("span") == "pd_proxy_request"]
+    assert len(proxy) == 1
+    assert proxy[0]["status"] == "error"
+    assert proxy[0]["http_status"] == 500
+
+
 def test_router_disabled_preserves_headers_and_enabled_sets_diagnostic_headers(monkeypatch):
     from starlette.requests import Request as StarletteRequest
 

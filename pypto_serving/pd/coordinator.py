@@ -844,10 +844,10 @@ class PDCoordinator:
                                      headers=response_headers(response, session_id, decoded=True))
         except BaseException as exc:
             if diag_start is not None and not emitted and not isinstance(exc, _DecodeAtCapacity):
-                emit_proxy_record(
-                    False, None, None, "",
-                    http_status=response.status_code if response is not None else None,
-                )
+                upstream = getattr(exc, "upstream", None)
+                http_status = (upstream.status_code if upstream is not None
+                               else response.status_code if response is not None else None)
+                emit_proxy_record(False, None, None, "", http_status=http_status)
             await retirement.wait()
             if isinstance(exc, _DecodeAtCapacity) and not retired:
                 raise RouterError(503, "pd_retirement_unconfirmed", "Previous PD attempt could not be retired") from exc
