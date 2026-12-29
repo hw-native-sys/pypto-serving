@@ -30,6 +30,7 @@ from pypto_serving.model.deepseek_v41.encoding import (
     resolve_chat_kwargs as resolve_v41_chat_kwargs,
 )
 from pypto_serving.model.model_family import read_model_config
+from pypto_serving.observability.pd_diag_transport import install_routes as install_pd_diag_routes
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import (
@@ -508,6 +509,7 @@ class ServingServer:
         )
 
     def _register_routes(self) -> None:
+        install_pd_diag_routes(self.app)
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)

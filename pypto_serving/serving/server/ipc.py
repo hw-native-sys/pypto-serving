@@ -192,6 +192,11 @@ class StepResult(msgspec.Struct, tag="step"):
     step_id: int = 0
     num_draft_tokens: dict[str, int] = msgspec.field(default_factory=dict)
     executor_fatal: bool = False
+    worker_interval_ns: tuple[int, int] | None = None
+    sample_ready_ns: dict[str, int] = msgspec.field(default_factory=dict)
+    decode_forward_ns: tuple[int, int] | None = None
+    decode_sampling_ns: dict[str, tuple[int, int]] = msgspec.field(default_factory=dict)
+    decode_sampling_fused: bool = False
 
 
 class ReleaseResult(msgspec.Struct, tag="release"):

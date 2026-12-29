@@ -32,7 +32,7 @@ import msgspec
 
 from pypto_serving.config.parallel import ParallelConfig
 from pypto_serving.config.types import GenerateConfig, GenerateResult, RuntimeConfig
-from pypto_serving.observability import InMemoryStatLogger, IterationStats, SchedulerStats
+from pypto_serving.observability import InMemoryStatLogger, IterationStats, SchedulerStats, pd_diag
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.engine.detokenizer import (
     DetokBatchResult,
@@ -434,6 +434,7 @@ class _RequestContext:
     # request instead of one per token. Stop-string detection still runs every
     # step; only publishing is deferred (cf. vLLM's FINAL_ONLY output kind).
     stream: bool = True
+    decode_timing: pd_diag.DecodeTiming | None = None
     output_parser: object | None = None
     output_parser_spec: OutputParserSpec | None = None
     use_external_detokenizer: bool = True
@@ -1186,6 +1187,8 @@ class ReplicaEngineCore:
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
         worker_release_ack: asyncio.Event | None = None,
+        diag_request_start_ns: int | None = None,
+        diag_kv_ready_ns: int | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Continue from an initialized cache lease using normal output delivery."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -1217,8 +1220,11 @@ class ReplicaEngineCore:
             output_parser_spec=output_parser_spec,
             use_external_detokenizer=use_external,
             worker_release_ack=worker_release_ack,
+            decode_timing=(pd_diag.DecodeTiming(request_id, diag_request_start_ns)
+                           if diag_request_start_ns is not None else None),
         )
         self._request_contexts[request_id] = ctx
+        pd_diag.interval("add_request", diag_kv_ready_ns, rid=request_id, role="decode")
         if use_external:
             batch, _ = self._build_detok_batch(
                 [first_output],
@@ -1352,10 +1358,14 @@ class ReplicaEngineCore:
         """
         if getattr(self, "_executor_fatal_error", None) is not None:
             return False
-        with profile_span("scheduler.schedule", cat="scheduler"):
-            scheduler_output = self.scheduler.schedule(
-                allow_reject_stalled=not self._batch_queue
-            )
+        config = getattr(self.scheduler, "config", None)
+        schedule_start = pd_diag.now_ns() if getattr(config, "stop_after_prefill", False) else None
+        with pd_diag.schedule_parts(schedule_start is not None) as parts:
+            with profile_span("scheduler.schedule", cat="scheduler"):
+                scheduler_output = self.scheduler.schedule(
+                    allow_reject_stalled=not self._batch_queue
+                )
+        schedule_end = pd_diag.now_ns() if schedule_start is not None else None
         for request_id, reason in scheduler_output.rejected_requests.items():
             logger.warning("request %s rejected during scheduling: %s", request_id, reason)
             ctx = self._request_contexts.get(request_id)
@@ -1395,6 +1405,13 @@ class ReplicaEngineCore:
                     self.scheduler.discard_scheduled_request(scheduled)
                 raise
             self._input_queue.put(encoded)
+        if schedule_end is not None:
+            scheduler_output.diag_step_id = self._step_counter
+            scheduler_output.diag_submit_ns = schedule_end
+            pd_diag.record_schedule(
+                scheduler_output, schedule_start, schedule_end, parts,
+                engine_index=getattr(self, "_engine_index", 0),
+            )
         reregistered_ids = {
             request.request_id for request in step_cmd.new_requests
         }
@@ -1471,11 +1488,30 @@ class ReplicaEngineCore:
             req_id: (tokens[0] if len(tokens) == 1 else tokens)
             for req_id, tokens in step_result.new_tokens.items()
         }
+        if getattr(scheduler_output, "diag_step_id", None) is not None:
+            received = pd_diag.now_ns()
+            scheduler_output.diag_result_ns = received
+            submitted = scheduler_output.diag_submit_ns
+            worker_bounds = step_result.worker_interval_ns
+            # Both processes use the same host monotonic clock. The step ID
+            # has already been validated against the in-flight command.
+            if worker_bounds and submitted is not None and received is not None:
+                worker_start, worker_end = worker_bounds
+                if submitted <= worker_start <= worker_end <= received:
+                    scheduler_output.diag_worker_end_ns = worker_end
+                    scheduler_output.diag_sample_ready_ns = step_result.sample_ready_ns
+                    pd_diag.interval(
+                        "schedule.dispatch", submitted, end_ns=worker_start, step_id=step_id,
+                        engine_index=getattr(self, "_engine_index", 0),
+                        request_ids=[row.request.request_id for row in scheduler_output.scheduled_requests],
+                    )
         with profile_span(
             "scheduler.process_step_output",
             cat="scheduler",
             args={"new_tokens": len(new_tokens)},
         ):
+            if step_result.decode_forward_ns is not None:
+                self._record_pd_decode_step(scheduler_output, step_result)
             self._process_step_output(
                 scheduler_output,
                 new_tokens,
@@ -1494,6 +1530,13 @@ class ReplicaEngineCore:
                 ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
+
+    def _record_pd_decode_step(self, scheduler_output, result):
+        for scheduled in scheduler_output.scheduled_requests:
+            rid = scheduled.request.request_id
+            ctx = self._request_contexts.get(rid)
+            if ctx is not None and ctx.decode_timing is not None and not scheduled.is_prefill:
+                ctx.decode_timing.record_step(result)
 
     async def _get_live_raw_and_result(self):
         """Return the next non-discarded ``(raw, decoded)`` StepResult pair, draining stale ones.
@@ -1919,8 +1962,13 @@ class ReplicaEngineCore:
                 ctx.detok_synced_tokens = output_count
             else:
                 new_token_ids = ()
+            timing = getattr(ctx, "decode_timing", None)
+            diag_step = None
+            if timing is not None and timing.step <= 3 and req_output.new_token_id is not None:
+                diag_step = (timing.step, timing.step_id, timing.start_ns)
             items.append(
                 DetokTokenItem(
+                    diag_step=diag_step,
                     request_id=req_id,
                     new_token_id=req_output.new_token_id,
                     output_count=output_count,
@@ -2121,6 +2169,11 @@ class ReplicaEngineCore:
         pre_freed_ids = result.pre_freed_ids
         if registered is None:
             registered = getattr(self, "_detok_registered_req_ids", None)
+        for rid, step, step_id, arrival, start, end in result.diag_intervals:
+            pd_diag.interval("detokenizer", start, end_ns=end, rid=rid, role="decode",
+                             step_id=step_id, decode_step=step)
+            if step == 0:
+                pd_diag.interval("decode_ttft", arrival, end_ns=end, rid=rid, role="decode")
         for item in result.outputs:
             ctx = self._request_contexts.get(item.request_id)
             if (

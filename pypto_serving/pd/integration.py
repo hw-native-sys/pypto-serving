@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import socket
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -42,6 +43,7 @@ from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExha
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
+from pypto_serving.observability import pd_diag
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,9 @@ class Chunk:
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
     prefix_hit: int | None = None
+    diag_ready_ns: int | None = None
+    diag_step_id: int | None = None
+    diag_sample_ready_ns: int | None = None
 
 
 class PrefillCore(ReplicaEngineCore):
@@ -123,8 +128,23 @@ class Server(ServingServer):
             prompt, config = self.prepare_completion(public)
             parser = constraint = None
         self.service.adapter.validate(config)
+        rid = entry.binding.request
+        tokenizer_start = pd_diag.now_ns()
         tokens = tuple(await asyncio.get_running_loop().run_in_executor(
             self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+        tokenizer_end = pd_diag.now_ns() if tokenizer_start is not None else None
+        pd_diag.interval("req_resolve", entry.diag_request_start_ns, end_ns=tokenizer_start, rid=rid)
+        pd_diag.interval("tokenizer", tokenizer_start, end_ns=tokenizer_end, rid=rid)
+        entry.diag_tokenizer_end_ns = tokenizer_end
+        metrics = getattr(self.real_engine, "metrics", None)
+        if metrics is not None:
+            # The metrics clock is independent of the diag switch: fall back to
+            # the plain monotonic clock when the diag samplers are disabled.
+            metrics.start_request(0, rid,
+                                  arrival_monotonic=(entry.diag_request_start_ns / 1e9
+                                                     if entry.diag_request_start_ns is not None
+                                                     else time.monotonic()),
+                                  num_prompt_tokens=len(tokens))
         explicit_limit = (
             (public.max_completion_tokens is not None or public.max_tokens is not None)
             if kind == "chat"
@@ -228,6 +248,8 @@ class Server(ServingServer):
         return await self.handle(request, "chat")
 
     async def handle(self, request, kind):
+        resolve_started = pd_diag.now_ns()
+        metrics = getattr(self.real_engine, "metrics", None)
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
         context = json.loads(request.headers.get("x-pd-context", "{}"))
@@ -248,8 +270,15 @@ class Server(ServingServer):
             public = model_cls.model_validate(raw)
             input_digest = digest(raw)
         entry = self.service.register_http(binding, raw, input_digest=input_digest)
+        pd_diag.record_router_duration(request.headers, binding.request, self.service.role)
+        if self.service.role == "decode":
+            entry.diag_request_start_ns = resolve_started
+            entry.diag_resolve_end_ns = pd_diag.now_ns()
+            pd_diag.interval("req_resolve", resolve_started, end_ns=entry.diag_resolve_end_ns,
+                             rid=binding.request, role="decode")
         if self.service.role == "prefill":
             try:
+                entry.diag_request_start_ns = resolve_started
                 entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
                 def completed(task):
                     entry.transferred.set()
@@ -266,8 +295,20 @@ class Server(ServingServer):
                     await self.service.abort(entry)
                     await asyncio.shield(entry.task)
                     raise
-                return JSONResponse(dict(request=binding.request, status="ready"))
+                response = JSONResponse(dict(request=binding.request, status="ready"))
+                pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="prefill")
+                if metrics is not None:
+                    finished_at = (entry.diag_tokenizer_end_ns / 1e9
+                                   if entry.diag_tokenizer_end_ns is not None
+                                   else time.monotonic())
+                    metrics.record_output(0, binding.request, completion_tokens=1,
+                                          timestamp=finished_at)
+                    metrics.finish_request(0, binding.request, "stop",
+                                           timestamp=finished_at)
+                return response
             except BaseException as exc:
+                if metrics is not None:
+                    metrics.finish_request(0, binding.request, "error")
                 if isinstance(exc, asyncio.CancelledError):
                     await self.service.abort(entry)
                 if entry.error is None:
@@ -282,6 +323,12 @@ class Server(ServingServer):
             if entry.cancelled:
                 raise RequestCancelled("request cancelled")
             continuation = entry.continuation
+            if metrics is not None:
+                metrics.start_request(0, binding.request,
+                                      arrival_monotonic=(resolve_started / 1e9
+                                                         if resolve_started is not None
+                                                         else time.monotonic()),
+                                      num_prompt_tokens=len(continuation.tokens))
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
             if kind == "chat":
@@ -290,24 +337,60 @@ class Server(ServingServer):
             else:
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
-                response.body_iterator = self.stream(response.body_iterator)
+                response.body_iterator = self.stream(
+                    response.body_iterator, binding.request, resolve_started, metrics)
+            else:
+                pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="decode")
+                if metrics is not None:
+                    metrics.record_output(0, binding.request, completion_tokens=1)
+                    metrics.finish_request(0, binding.request, "stop")
             return response
         except BaseException:
+            if metrics is not None:
+                metrics.finish_request(0, binding.request, "error")
             entry.response_closed = True
             await self.service.abort(entry)
             raise
 
     @staticmethod
-    async def stream(iterator):
+    async def stream(iterator, request_id=None, resolve_started=None, metrics=None):
         from contextlib import aclosing
+        finish_reason = "abort"
         try:
+            output_count = 0
+            last_output = None
+            timing_outputs = request_id is not None and pd_diag.enabled()
             async with aclosing(iterator):
                 async for chunk in iterator:
+                    prefix = b"data: " if isinstance(chunk, bytes) else "data: "
+                    if (metrics is not None or timing_outputs) and chunk.startswith(prefix):
+                        try:
+                            payload = json.loads(chunk[6:])
+                        except ValueError:
+                            payload = None
+                        if pd_diag.has_generated_content(payload):
+                            now = pd_diag.now_ns()
+                            if timing_outputs:
+                                pd_diag.interval("output_interval", last_output, end_ns=now, rid=request_id,
+                                                 role="decode", output_index=output_count)
+                            last_output = now
+                            output_count += 1
+                            if metrics is not None:
+                                metrics.record_output(0, request_id, completion_tokens=output_count,
+                                                      timestamp=now / 1e9 if now is not None
+                                                      else time.monotonic())
+                            timing_outputs = timing_outputs and output_count < 4
                     yield chunk
+            pd_diag.interval("http_complete", resolve_started, rid=request_id, role="decode")
+            finish_reason = "stop"
         except Exception as exc:
+            finish_reason = "error"
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
             yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
             yield b"data: [DONE]\n\n"
+        finally:
+            if metrics is not None:
+                metrics.finish_request(0, request_id, finish_reason)
 
 
 class Application:
@@ -378,11 +461,19 @@ class Application:
                         first = first[0] if first else None
                     if final and first is None:
                         raise RuntimeError("final Prefill has no sampled first token")
+                    if final:
+                        sampled = output.diag_sample_ready_ns.get(rid)
+                        if sampled is not None:
+                            pd_diag.interval("prefill_ttft", entry.diag_request_start_ns,
+                                             end_ns=sampled, rid=rid, step_id=output.diag_step_id)
                     if scheduled.cache_partition is None:
                         raise RuntimeError("Prefill has no cache partition")
                     result = Chunk(rid, entry.produced_chunks, scheduled.num_computed_tokens,
                         end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens)
+                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens,
+                        diag_ready_ns=output.diag_worker_end_ns,
+                        diag_sample_ready_ns=(output.diag_sample_ready_ns.get(rid) if final else None),
+                        diag_step_id=output.diag_step_id)
                     self.service.pins.retain(result, snapshot=scheduled.group_block_snapshot)
                     scheduled.group_block_snapshot = None
                     results.append((entry, result))

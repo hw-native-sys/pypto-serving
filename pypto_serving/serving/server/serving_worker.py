@@ -59,6 +59,7 @@ from pypto_serving.serving.server.ipc import (
     encode_result,
 )
 from pypto_serving.serving.utils.prefill import pack_prefill_batch
+from pypto_serving.observability import pd_diag, pd_diag_transport
 from pypto_serving.tools.profile import configure_profiler, get_profiler, profile_span
 
 if TYPE_CHECKING:
@@ -97,6 +98,7 @@ class _PendingDecodeOutput:
     buffer_slot: int
     batch: DecodeBatch
     started_ns: int = 0
+    diag_started_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class _PendingPrefillOutput:
     pending: object
     buffer_slot: int
     batch: PrefillBatch | None = None
+    diag_started_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +175,11 @@ class WorkerProcess:
 
     _decode_metrics: DecodeStepRecorder | None = None
     _eplb_attempt = 0
+
+    def _decode_diag_start(self):
+        if getattr(getattr(self, "config", None), "executor_kwargs", {}).get("execution_role") == "decode":
+            return pd_diag.now_ns()
+        return None
 
     def __init__(
         self,
@@ -714,6 +722,7 @@ class WorkerProcess:
                 try:
                     with profile_span("WorkerProcess.dispatch_prefill", cat="worker",
                                       args={"step_id": cmd.step_id, "buffer_slot": prepared.buffer_slot}):
+                        diag_started_ns = pd_diag.now_ns()
                         pending = self.executor.dispatch_prepared_prefill(
                             self.model_record.runtime_model, prepared.prefill_batch,
                             prepared.prefill_prepared,
@@ -730,7 +739,7 @@ class WorkerProcess:
                     output_work_queue.put(_PendingPrefillOutput(
                         cmd=cmd, scheduled=tuple(cmd.prefill_requests),
                         pending=pending, buffer_slot=prepared.buffer_slot,
-                        batch=prepared.prefill_batch,
+                        batch=prepared.prefill_batch, diag_started_ns=diag_started_ns,
                     ))
                 except Exception as exc:
                     logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
@@ -756,6 +765,7 @@ class WorkerProcess:
                             tuple(cmd.decode_requests),
                         )
                         started_ns = self._decode_metrics.start() if self._decode_metrics else 0
+                        diag_started_ns = self._decode_diag_start()
                         model = self.model_record.runtime_model
                         try:
                             pending = self.executor.dispatch_prepared_decode(model, dispatch_batch, prepared.prepared)
@@ -785,6 +795,7 @@ class WorkerProcess:
                             buffer_slot=prepared.buffer_slot,
                             batch=dispatch_batch,
                             started_ns=started_ns,
+                            diag_started_ns=diag_started_ns,
                         )
                     )
                 except Exception as exc:
@@ -1090,11 +1101,18 @@ class WorkerProcess:
             and not batch.stop_token_masks
         )
 
+    @pd_diag.worker_step
     def _reclaim_pending_prefill(self, work: _PendingPrefillOutput) -> StepResult:
         try:
             with profile_span("WorkerProcess.reclaim_prefill", cat="worker",
                               args={"step_id": work.cmd.step_id}):
                 prefill_result = self.executor.reclaim_prepared_prefill(work.pending)
+                if pd_diag.worker_step_id() is not None:
+                    pd_diag.interval(
+                        "forward", work.diag_started_ns, step_id=work.cmd.step_id, scope="executor_wall",
+                        request_ids=[request.request_id for request in work.scheduled],
+                        sampling_included=prefill_result.sampled_token_ids is not None,
+                    )
                 new_tokens: dict[str, list[int]] = {}
                 if work.batch is not None and work.batch.has_terminal_chunk:
                     self._consume_prefill_result(
@@ -1198,9 +1216,12 @@ class WorkerProcess:
                 args={"step_id": work.cmd.step_id},
             ):
                 decode_result = self.executor.reclaim_prepared_decode(work.pending)
+                diag_end = pd_diag.now_ns() if work.diag_started_ns is not None else None
+                forward = (work.diag_started_ns, diag_end) if diag_end is not None else None
+                samples = {} if forward else None
                 new_tokens: dict[str, list[int]] = {}
                 num_draft_tokens = self._consume_decode_result(
-                    work.scheduled, decode_result, new_tokens, batch=work.batch
+                    work.scheduled, decode_result, new_tokens, batch=work.batch, diag_samples=samples,
                 )
                 for req_id, tokens in new_tokens.items():
                     if tokens:
@@ -1212,7 +1233,11 @@ class WorkerProcess:
                     num_draft_tokens=num_draft_tokens, mode="async",
                 )
             return StepResult(
-                new_tokens=new_tokens, step_id=work.cmd.step_id, num_draft_tokens=num_draft_tokens
+                new_tokens=new_tokens, step_id=work.cmd.step_id, num_draft_tokens=num_draft_tokens,
+                decode_forward_ns=forward, decode_sampling_ns=samples or {},
+                decode_sampling_fused=forward is not None and (
+                    decode_result.accepted_token_ids is not None or decode_result.sampled_token_ids is not None
+                ),
             )
         except Exception as exc:
             logger.error("Worker decode reclaim failed: %s", exc, exc_info=True)
@@ -1439,6 +1464,7 @@ class WorkerProcess:
         if request_ids:
             self.output_queue.put(encode_result(ReleaseResult(request_ids, step_id)))
 
+    @pd_diag.worker_step
     def _execute_step(
         self,
         cmd: StepCommand,
@@ -1448,6 +1474,7 @@ class WorkerProcess:
         runtime_model = self.model_record.runtime_model
         new_tokens: dict[str, list[int]] = {}
         num_draft_tokens: dict[str, int] = {}
+        decode_diag = {} if cmd.decode_requests and self._decode_diag_start() is not None else None
 
         with profile_span(
             "WorkerProcess.execute_step",
@@ -1496,6 +1523,7 @@ class WorkerProcess:
                     prepared_decode=prepared_decode,
                     step_id=cmd.step_id,
                     prefill_requests=len(cmd.prefill_requests),
+                    diag=decode_diag,
                 )
 
         # Retain the tokens just sampled so a following pipelined decode step can
@@ -1504,7 +1532,8 @@ class WorkerProcess:
             if tokens:
                 self._record_last_tokens(req_id, tokens)
 
-        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens)
+        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens,
+                          **(decode_diag or {}))
 
     def _record_last_tokens(self, request_id: str, tokens: list[int]) -> None:
         """Remember the latest sampled token for async placeholder resolution."""
@@ -1651,6 +1680,8 @@ class WorkerProcess:
             cat="worker",
             args={"batch_size": len(scheduled), "request_ids": [pr.request_id for pr in scheduled]},
         ):
+            diag_step = pd_diag.worker_step_id()
+            diag_start = pd_diag.now_ns() if diag_step is not None else None
             batch = (prepared.prefill_batch if prepared is not None
                      else self._make_prefill_batch(scheduled, runtime_model))
             assert batch is not None
@@ -1667,6 +1698,12 @@ class WorkerProcess:
                 )
             else:
                 prefill_result = self.executor.run_prefill(runtime_model, batch)
+            if diag_start is not None:
+                pd_diag.interval(
+                    "forward", diag_start, step_id=diag_step, scope="executor_wall",
+                    request_ids=[request.request_id for request in scheduled],
+                    sampling_included=prefill_result.sampled_token_ids is not None,
+                )
 
             self._consume_prefill_result(scheduled, prefill_result, batch, runtime_model, new_tokens)
 
@@ -1712,6 +1749,7 @@ class WorkerProcess:
                     allowed_token_bitmask=allowed_bitmask,
                 )
                 new_tokens[pr.request_id] = [token_id]
+                pd_diag.record_sample_ready(pr.request_id)
                 if constraint_state is not None:
                     constraint_state.accept((token_id,))
                 self._accept_output_tokens(pr.request_id, 1)
@@ -1908,6 +1946,7 @@ class WorkerProcess:
         prepared_decode: _PreparedDecodeWork | None = None,
         step_id: int = 0,
         prefill_requests: int = 0,
+        diag: dict | None = None,
     ) -> dict[str, int]:
         with profile_span(
             "WorkerProcess.batch_decode",
@@ -1924,6 +1963,7 @@ class WorkerProcess:
                 allow_device_greedy_sampling=allow_device_greedy_sampling,
                 allow_device_topk_sampling=allow_device_topk_sampling,
             )
+            diag_start = pd_diag.now_ns() if diag is not None else None
             if prepared_decode is None:
                 started_ns = self._decode_metrics.start() if self._decode_metrics else 0
                 decode_result = self.executor.run_decode(runtime_model, batch)
@@ -1949,7 +1989,15 @@ class WorkerProcess:
                         runtime_model, batch, buffer_slot=prepared_decode.buffer_slot,
                     )
                     decode_result = self.executor.run_prepared_decode(runtime_model, batch, prepared)
-            num_draft_tokens = self._consume_decode_result(scheduled, decode_result, new_tokens, batch=batch)
+            samples = None
+            if diag_start is not None:
+                diag.update(decode_forward_ns=(diag_start, pd_diag.now_ns()), decode_sampling_ns={},
+                             decode_sampling_fused=(decode_result.accepted_token_ids is not None
+                                                    or decode_result.sampled_token_ids is not None))
+                samples = diag["decode_sampling_ns"]
+            num_draft_tokens = self._consume_decode_result(
+                scheduled, decode_result, new_tokens, batch=batch, diag_samples=samples
+            )
             if self._decode_metrics:
                 self._decode_metrics.record(
                     step_id=step_id, started_ns=started_ns,
@@ -1967,6 +2015,7 @@ class WorkerProcess:
         new_tokens: dict[str, list[int]],
         *,
         batch: DecodeBatch | None = None,
+        diag_samples: dict | None = None,
     ) -> dict[str, int]:
         """Convert a runner result to tokens on either serial or reclaim lane."""
         if decode_result.accepted_token_ids is not None:
@@ -2000,6 +2049,9 @@ class WorkerProcess:
             allowed_bitmask = self._host_constraint_bitmask(
                 constraint_state, decode_result, allow_device_greedy_sampling,
             )
+            diag_start = (pd_diag.now_ns() if diag_samples is not None
+                          and not (allow_device_greedy_sampling and decode_result.sampled_token_ids is not None)
+                          else None)
             token_id = self._sample_result_row(
                 decode_result,
                 logits,
@@ -2010,6 +2062,8 @@ class WorkerProcess:
                 allow_device_topk_sampling=allow_device_topk_sampling,
                 allowed_token_bitmask=allowed_bitmask,
             )
+            if diag_start is not None:
+                diag_samples[dr.request_id] = (diag_start, pd_diag.now_ns())
             new_tokens[dr.request_id] = [token_id]
             if constraint_state is not None:
                 constraint_state.accept((token_id,))
@@ -2068,20 +2122,22 @@ class WorkerProcess:
                 )
             return int(flat[row_idx].item())
         candidates = getattr(result, "sampling_candidates", None)
-        if allow_device_topk_sampling and candidates is not None:
-            return self.sampler.sample_from_candidates(
-                candidates,
-                row_idx,
-                params,
-                request_id,
-            )
-        if logits is None or logits.numel() == 0:
-            raise ValueError("host sampling requires logits when device sampling is unavailable")
-        if allowed_token_bitmask is not None:
-            return self.sampler.sample(
-                logits, params, request_id, allowed_token_bitmask=allowed_token_bitmask,
-            )
-        return self.sampler.sample(logits, params, request_id)
+        step_id = pd_diag.worker_step_id()
+        with pd_diag.measure("sampling", rid=request_id, active=step_id is not None, step_id=step_id):
+            if allow_device_topk_sampling and candidates is not None:
+                return self.sampler.sample_from_candidates(
+                    candidates,
+                    row_idx,
+                    params,
+                    request_id,
+                )
+            if logits is None or logits.numel() == 0:
+                raise ValueError("host sampling requires logits when device sampling is unavailable")
+            if allowed_token_bitmask is not None:
+                return self.sampler.sample(
+                    logits, params, request_id, allowed_token_bitmask=allowed_token_bitmask,
+                )
+            return self.sampler.sample(logits, params, request_id)
 
     def _accept_output_tokens(self, request_id: str, count: int) -> None:
         lengths = getattr(self, "_accepted_output_lengths", {})
@@ -2195,10 +2251,12 @@ def _worker_entry(
     cache_capacity,
     profile_output_queue: mp.Queue | None = None,
     services_factory=None,
+    diagnostic_queue=None,
 ):
     """Entry point for the worker subprocess."""
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    pd_diag_transport.set_worker_queue(diagnostic_queue)
 
     # Spawned workers do not inherit the parent's logging config; configure a
     # stderr handler so per-stage progress logs (weight load, preflight) are
@@ -2274,6 +2332,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     input_queue = ctx.Queue()
     output_queue = ctx.Queue()
     profile_output_queue = ctx.Queue()
+    diagnostic_queue = ctx.Queue(maxsize=256) if pd_diag.enabled() else None
     ready_event = ctx.Event()
     cache_capacity = ctx.Array("q", 3 + len(config.resolve_runtime_config().kv_cache_groups))
 
@@ -2287,6 +2346,7 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
             cache_capacity,
             profile_output_queue,
             services_factory,
+            diagnostic_queue,
         ),
         daemon=False,
     )
@@ -2295,6 +2355,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     if on_starting is not None:
         on_starting()
     process.start()
+    if diagnostic_queue is not None:
+        pd_diag_transport.receive_worker_records(diagnostic_queue, process)
     return (
         process,
         input_queue,

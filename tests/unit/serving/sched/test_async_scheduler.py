@@ -212,6 +212,28 @@ def _prefill_scheduler(*, num_blocks=8, block_size=128, prefix_cache=False, **co
     return Scheduler(SchedulerConfig(enable_prefix_cache=prefix_cache, **config), manager)
 
 
+@pytest.mark.parametrize("prefix_cache", [False, True])
+def test_prefill_admission_covers_time_to_queue_excluding_hash(monkeypatch, prefix_cache):
+    from pypto_serving.observability import pd_diag
+
+    scheduler = _prefill_scheduler(prefix_cache=prefix_cache)
+    request = Request("req", [1, 2, 3], max_new_tokens=1)
+    records = []
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    monkeypatch.setattr(pd_diag, "_emit", records.append)
+    start = pd_diag.now_ns()
+    with pd_diag.request_scope(request.request_id, admission_ns=start):
+        scheduler.add_request(request)
+
+    ordered = sorted(records, key=lambda record: record["start_ns"])
+    assert [record["span"] for record in ordered] == (
+        ["add_request", "hash", "add_request"] if prefix_cache else ["add_request"]
+    )
+    assert ordered[0]["start_ns"] == start
+    assert all(a["end_ns"] == b["start_ns"] for a, b in zip(ordered, ordered[1:]))
+    assert ordered[-1]["end_ns"] == request.diag_queue_enter_ns
+
+
 def _grouped_scheduler(
     *,
     num_blocks=64,

@@ -61,6 +61,8 @@ class DetokTokenItem:
     finished: bool
     finish_reason: str
     new_token_ids: tuple[int, ...] = ()
+    # Freeze the ordinal before dispatch. The engine can advance while this batch is queued.
+    diag_step: tuple[int, int | None, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class DetokBatchResult:
 
     outputs: tuple[DetokOutputItem, ...]
     pre_freed_ids: frozenset[str] = frozenset()
+    diag_intervals: tuple[tuple[str, int, int | None, int, int, int], ...] = ()
 
 
 @dataclass
@@ -184,6 +187,7 @@ class DetokenizerEngine:
                 generation=reg.generation,
             )
 
+        diag_intervals = []
         for item in batch.items:
             if item.request_id in failed_registrations:
                 continue
@@ -202,6 +206,8 @@ class DetokenizerEngine:
             hit_stop_string = False
             stop_output_count: int | None = None
 
+            if item.diag_step is not None:
+                start_ns = time.perf_counter_ns()
             needs_plain_detok = bool(state.stop_strings) or state.output_parser is None
             if needs_plain_detok:
                 previous_text = state.detok_text
@@ -340,6 +346,8 @@ class DetokenizerEngine:
                 stop_output_count=stop_output_count,
                 generation=state.generation,
             )
+            if item.diag_step is not None:
+                diag_intervals.append((item.request_id, *item.diag_step, start_ns, time.perf_counter_ns()))
             prev_idx = result_index_by_req.get(item.request_id)
             if prev_idx is None:
                 result_index_by_req[item.request_id] = len(results)
@@ -348,7 +356,7 @@ class DetokenizerEngine:
                 results[prev_idx] = self._coalesce_output_items(results[prev_idx], out_item)
 
         return DetokBatchResult(
-            outputs=tuple(results),
+            outputs=tuple(results), diag_intervals=tuple(diag_intervals),
             pre_freed_ids=batch.pre_freed_ids,
         )
 

@@ -1,0 +1,6 @@
+{
+  "fetcher_url": "http://127.0.0.1:19300",
+  "interface": "pd_diag/v1",
+  "poll_seconds": 5,
+  "max_bytes": 4194304
+}

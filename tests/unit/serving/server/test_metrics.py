@@ -45,8 +45,11 @@ def test_metrics_routes_expose_prometheus_and_json():
 
 @pytest.mark.parametrize("reclaim", [False, True])
 @pytest.mark.parametrize("counts", [[7, 0], None])
-def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(reclaim, counts):
+@pytest.mark.parametrize("role", ["mixed", "decode"])
+def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(monkeypatch, reclaim, counts, role):
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
     worker = WorkerProcess.__new__(WorkerProcess)
+    worker.config = SimpleNamespace(executor_kwargs={"execution_role": role})
     worker._batch_builder = lambda *a, **kw: worker._make_decode_batch(*a, **kw)
     result = DecodeResult(None, None, accepted_token_ids=[[11, 12, 13], [21]], num_draft_tokens=counts)
     worker.executor = SimpleNamespace(
@@ -63,6 +66,7 @@ def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(rec
     if reclaim:
         step = worker._reclaim_pending_decode(SimpleNamespace(
             cmd=command, pending=object(), scheduled=scheduled, batch=None,
+            diag_started_ns=worker._decode_diag_start(),
         ))
     else:
         step = worker._execute_step(command)
@@ -71,6 +75,9 @@ def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(rec
     assert wire.step_id == 42
     assert wire.new_tokens == {"spec": [11, 12, 13], "fallback": [21]}
     assert wire.num_draft_tokens == ({"spec": 7, "fallback": 0} if counts else {})
+    assert (wire.decode_forward_ns is not None) == (role == "decode")
+    assert wire.decode_sampling_fused == (role == "decode")
+    assert wire.decode_sampling_ns == {}
 
 
 def test_step_result_defaults_to_no_speculation():

@@ -1183,12 +1183,21 @@ def test_mixed_decode_does_not_overwrite_prepared_next_step():
 
 
 @pytest.mark.parametrize('stage', ['setup', 'start', 'success'])
-def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypatch, stage):
+@pytest.mark.parametrize('diagnostics', [False, True])
+def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypatch, stage, diagnostics):
     from pypto_serving.serving.server import serving_worker
     events = []
-    def queue():
+    monkeypatch.setenv('PYPTO_SERVING_PD_DIAG', str(int(diagnostics)))
+    drains = []
+    monkeypatch.setattr(serving_worker.pd_diag_transport, 'receive_worker_records',
+                        lambda q, p: drains.append((q, p)))
+    diagnostic_queue = object()
+    def queue(maxsize=0):
         if stage == 'setup':
             raise ValueError('before process creation')
+        if maxsize:
+            assert maxsize == 256
+            return diagnostic_queue
         return object()
     def start():
         events.append('start')
@@ -1204,6 +1213,7 @@ def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypat
         with pytest.raises(ValueError):
             serving_worker.spawn_worker(config, on_starting=lambda: events.append('starting'))
     assert events == ([] if stage == 'setup' else ['starting', 'start'])
+    assert drains == ([(diagnostic_queue, process)] if diagnostics and stage == 'success' else [])
 
 
 def test_sync_prepared_worker_waits_for_committed_tokens_and_slot_release(monkeypatch):

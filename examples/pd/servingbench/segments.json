@@ -1,0 +1,254 @@
+{
+  "version": 2,
+  "config_id": "pypto-pd-v1",
+  "line": {
+    "record_version": 2
+  },
+  "sides": {
+    "prefill": {
+      "name": "P",
+      "total_label": "prefill TTFT",
+      "ttft": [
+        {
+          "id": "router",
+          "proc": "proxy",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "router"
+            }
+          ]
+        },
+        {
+          "id": "req_resolve",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "req_resolve"
+            }
+          ]
+        },
+        {
+          "id": "tokenizer",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "tokenizer"
+            }
+          ]
+        },
+        {
+          "id": "pd_prepare_wait",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "pd_prepare_wait"
+            }
+          ]
+        },
+        {
+          "id": "add_request",
+          "proc": "engine",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "add_request"
+            }
+          ]
+        },
+        {
+          "id": "hash",
+          "proc": "engine",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "hash"
+            },
+            {
+              "event": "pypto_span",
+              "field": "schedule.hash"
+            }
+          ]
+        },
+        {
+          "id": "schedule",
+          "proc": "engine",
+          "src": null,
+          "children": [
+            {
+              "id": "queue_time",
+              "proc": "engine",
+              "src": [
+                {
+                  "event": "pypto_span",
+                  "field": "schedule.queue_time"
+                }
+              ]
+            },
+            {
+              "id": "lookup",
+              "proc": "engine",
+              "src": [
+                {
+                  "event": "pypto_span",
+                  "field": "schedule.lookup"
+                }
+              ]
+            },
+            {
+              "id": "alloc",
+              "proc": "engine",
+              "src": [
+                {
+                  "event": "pypto_span",
+                  "field": "schedule.alloc"
+                }
+              ]
+            },
+            {
+              "id": "dispatch",
+              "proc": "engine",
+              "src": [
+                {
+                  "event": "pypto_span",
+                  "field": "schedule.dispatch"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "forward",
+          "proc": "worker",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "forward"
+            }
+          ]
+        },
+        {
+          "id": "kv_handoff_wait",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "kv_handoff_wait"
+            }
+          ]
+        },
+        {
+          "id": "sampling",
+          "proc": "worker",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "sampling"
+            }
+          ]
+        }
+      ]
+    },
+    "decode": {
+      "name": "D",
+      "total_label": "decode TTFT",
+      "ttft": [
+        {
+          "id": "router",
+          "proc": "proxy",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "router"
+            }
+          ]
+        },
+        {
+          "id": "req_resolve",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "req_resolve"
+            }
+          ]
+        },
+        {
+          "id": "prepare",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "prepare"
+            }
+          ]
+        },
+        {
+          "id": "wait_for_kv",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "wait_for_kv"
+            }
+          ]
+        },
+        {
+          "id": "add_request",
+          "proc": "engine",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "add_request"
+            }
+          ]
+        },
+        {
+          "id": "detokenizer",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "detokenizer"
+            }
+          ]
+        }
+      ],
+      "tpot": [
+        {
+          "id": "forward",
+          "proc": "worker",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "forward"
+            }
+          ]
+        },
+        {
+          "id": "sampling",
+          "proc": "worker",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "sampling"
+            }
+          ]
+        },
+        {
+          "id": "detokenizer",
+          "proc": "api",
+          "src": [
+            {
+              "event": "pypto_span",
+              "field": "detokenizer"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

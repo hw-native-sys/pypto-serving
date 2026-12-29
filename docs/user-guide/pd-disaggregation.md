@@ -343,6 +343,105 @@ Each record contains one decode batch's Host dispatch-to-result-consumption dura
 
 Prepared synchronous and asynchronous paths exclude explicit input preparation. The `sync_unprepared` path may include preparation inside the executor; analyze it separately. Records also identify commands that schedule both prefill and decode. Compare like-for-like paths and batch sizes, and enable the same collection settings on all deployments being compared. The sink records no prompt or tensor data.
 
+### ServingBench request diagnostics
+
+Set `PYPTO_SERVING_PD_DIAG=1` **before starting each of the Router, Prefill and Decode
+processes**. Keep the usual model launch commands, platform, topology and runtime
+settings. The switch defaults to off. Restart all three processes with it unset to
+disable collection and remove the diagnostic route. Restrict access to trusted
+clients because the route exposes request IDs, hostnames and process metadata.
+
+An ordinary single-server launch also exposes the route when enabled. Mixed-role
+workers do not emit the PD request breakdown. For single-server batch measurements
+use the independent Decode Step Metrics setting above. The usual Prometheus and
+JSON metrics routes remain available independently.
+
+#### Read one source
+
+Poll each source separately. For example, on the example Prefill port:
+
+```bash
+curl -i 'http://127.0.0.1:17101/pd_diag/v1/lines?max_bytes=65536'
+curl -i "http://127.0.0.1:17101/pd_diag/v1/lines?run=$RUN&after=$LAST&max_bytes=65536"
+```
+
+Use the previous response's `X-PD-Run` and `X-PD-Last-Seq` as RUN and LAST.
+An empty run starts from the oldest retained record. HTTP 409 means the source
+restarted. Reset its cursor and read again. Each line contains sequence number,
+`pypto` and a version 2 JSON event separated by tabs. Stop paging at
+`X-PD-Head-Seq`. A first record can exceed the requested page size so a reader
+can advance. The maximum page setting is 4 MiB.
+
+Each API process keeps a 24 MiB byte ring in memory. Compare the prior cursor
+with `X-PD-First-Seq` to identify gaps. `X-PD-Overwritten` counts ring evictions
+since startup. It excludes records over 64 KiB and drops at a full 256-entry
+worker queue. Poll before stopping the processes.
+
+#### Interpret events
+
+* The Router forwards paired entry clocks and elapsed dispatch time. Its
+  `pd_proxy_request` closes the request with Router E2E and TTFT, and
+  `request_summary` carries usage and finish reason when available. Streaming
+  TTFT starts at Router entry and ends at the first generated content. A
+  non-streaming response only provides whole-response timing.
+* Prefill measures resolution, tokenization, peer preparation, admission,
+  prefix hashing, queueing, scheduling, lookup, allocation, dispatch, worker
+  execution, forward, host sampling and DDR restoration when applicable.
+  Shared steps carry request-local ordinals. Prefill TTFT ends at the first
+  sampled ID. Final KV handoff runs from sample readiness to acknowledgement.
+  Continuous chunk scheduling has no explicit resume boundary for a non-final
+  handoff. Executor wall time includes waiting. Device observations require
+  executor instrumentation and cannot be inferred from wall time.
+* Decode measures resolution, preparation, KV wait, admission and first-token
+  detokenization. The first three decode steps include forward, separate
+  sampling where applicable and detokenization. The first three generated
+  output intervals exclude empty and usage-only frames. Both nodes report
+  HTTP completion. Fused sampling is marked on forward.
+* Use durations within their clock domain. The producer samples
+  `emit_mono_ns` and `wall_ns` together to align buffered events. Keep host
+  clocks synchronized for cross-host views.
+
+#### Run the downstream tools
+
+Use a separate writable copy of `examples/pd/servingbench` and a Linux
+ServingBench checkout containing `panel2-v4/v4.2/pd-diag-fetcher/pd_fetcher.py`.
+Set `SERVINGBENCH_ROOT` to the checkout root. Update `fetcher.json` with the
+three addresses (defaults P 17101, D 17102 and Router 17110). Keep the
+Router's configured input role `prefill` and `proxy_source.enabled=false`.
+The adapter forwards Router closure records to the upstream proxy parser.
+Keep `segments.json` next to the configuration.
+
+```bash
+cfg=$(mktemp -d)
+cp examples/pd/servingbench/* "$cfg/"
+python tools/pd_diag_fetcher.py --servingbench "$SERVINGBENCH_ROOT" --config "$cfg/fetcher.json"
+```
+
+Run these commands in another shell with the same `cfg` path. Configure
+`ingest.json` (Fetcher HTTP port 19300) and `clickhouse.env` first. Replace
+the demo password and provision a writer with insert, read and segment
+column creation rights. Keep credentials outside the repository. Use a
+dedicated database because init creates tables and updates retention.
+
+```bash
+python tools/pd_ingest.py init --dir "$cfg"
+python tools/pd_ingest.py check --dir "$cfg"
+python tools/pd_ingest.py run --dir "$cfg"
+```
+
+Ingest resumes from the larger stored request/status sequence and exposes
+`/status` and `/metrics` on port 19400. Check `request_doc FINAL`, `status_doc`
+and `segment_def` in `pypto_pd`. In Grafana import the three supplied
+`pypto-*.json` dashboards. Configure the ClickHouse plugin with datasource
+UID `pypto-clickhouse` and scrape both model servers' `/metrics` with Prometheus
+using datasource UID `pypto-prometheus`. Match the dashboard queries to
+your database name and scrape labels.
+
+For legacy text logs containing `[PD_DIAG] ` followed by version 2 JSON, run
+`python tools/pd_metrics_report.py prefill.log -o report.html`. The report
+expects marked log records. Raw tab-separated pages need their JSON column
+prefixed with that marker. Missing measurements remain unavailable.
+
 ## Execution, extension and shutdown
 
 The common Router refreshes PD descriptors through its existing background health monitor. It becomes ready only when a compatible healthy P/D pair exists. Ordinary session-affine routing is unchanged; PD retains round-robin pair selection without session pinning. The PD coordinator fixes a pair per request and sends two ordinary generation POSTs concurrently. P prepares input once; D reserves shared read-only prefix and writable suffix/state. P sends token IDs and generation/parser settings once; D derives its Prefix hashes locally from the agreed model layout. After each confirmed prefill chunk, P submits a rank-mapped transfer only when pages need copying. Empty chunks still confirm sequence progress without creating a native job or pinning source pages. Transfer-process communication and an independent progress channel overlap subsequent computation; taking a terminal result also retires its job record, without an extra command through the compute worker. D validates all required regions, commits through CacheManager, accepts the grammar seed, and adopts the request into ordinary speculative decode. Final request-local state is transferred even on a complete D prefix hit; output does not wait for P's source cleanup. Full-history compressed KV and index pages stream incrementally. Rolling target KV is sent at final handoff: its receive range covers the Decode tail and, where resident, the latest reusable Prefix checkpoint. The receiver validates that range and uses its actual publication floor, so uncopied older pages are never published. Physical ring periods and kernel shapes are unchanged. Final state and bootstrap hidden remain mandatory, including on a full D Prefix hit.
