@@ -147,6 +147,17 @@ admits later requests only if they can finish in the current batch and leave
 a request slot available. The scheduler reassesses the decision at each
 admission attempt and does not pin cache pages while waiting.
 
+For chunked DeepSeek V4 Flash Prefill with prefix caching, DDR off and
+DPLB off, the scheduler favors reusable HBM prefixes. It uses the existing
+idle-group preference when a hit saves no work. The optional
+`pd.prefill_hbm_admission_limit` caps running plus prepared requests across
+all groups (default 8, bounded by physical capacity). Unassigned requests
+hold no pages. When the preferred group is busy, at most one later request
+that can finish this round can fill a free slot. The skipped head keeps its
+position and consumes one bypass opportunity. The Router's
+`pd.prefill_inflight_limit` remains independent. DDR, DPLB and V4.1 keep
+their own placement and admission rules.
+
 On Decode, `--enable-dplb` ranks groups by assigned request count for short
 prompts and by assigned KV length for long prompts. Both include reservations
 waiting for Prefill and requests restoring KV before reservation. Ties on the
