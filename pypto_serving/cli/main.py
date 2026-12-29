@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from pypto_serving.cli.engine_config import build_serving_engine_config
 from pypto_serving.config.types import GenerateConfig, RuntimeConfig
+from pypto_serving.observability.servingbench_trace import add_trace_argument
 from pypto_serving.observability.access_log import create_uvicorn_log_config
 from pypto_serving.serving.utils.env import (
     configure_runtime_logging,
@@ -51,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    add_trace_argument(parser)
     # Model
     parser.add_argument("--model", required=True, help="Path to the model directory.")
     parser.add_argument("--served-model-name", default=None, help="Model name used in the API. Defaults to the model directory name.")
@@ -696,7 +698,10 @@ def _format_parallelism(config: EngineConfig) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.servingbench_trace is not None and (not args.pd_role or args.prompt):
+        parser.error("--servingbench-trace requires online --pd-role prefill or decode")
     _warn_deprecated_serving_profile_env(args)
 
     with _startup_log_context(enabled=not args.show_startup_logs):

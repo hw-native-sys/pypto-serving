@@ -356,6 +356,35 @@ workers do not emit the PD request breakdown. For single-server batch measuremen
 use the independent Decode Step Metrics setting above. The usual Prometheus and
 JSON metrics routes remain available independently.
 
+#### Save a local Perfetto trace at shutdown
+
+Append `--servingbench-trace` to each participating PD Router, Prefill or Decode
+command. It enables the same diagnostic route and collection for that process
+and its workers. The Router does not change the settings of external nodes.
+Without this flag, even an enabled diagnostic route writes no trace.
+Mixed HTTP serving, offline generation and ordinary replica routing lack these
+PD events and reject this option.
+
+Use `--servingbench-trace 50` for the **earliest 50 raw records still in the
+ring**, in ascending sequence order. For example, if sequences 81 through 200
+remain, the file contains 81 through 130, even if a fetcher already read them.
+The count is per process and must be positive. A larger count or the bare flag
+exports everything retained. There is no live file or additional history.
+
+On orderly shutdown (including graceful SIGINT or SIGTERM), the API waits for
+worker diagnostics and writes
+`profile_out/servingbench/<role>-<pid>-<ring-run>/trace.json` under its working
+directory. An empty ring logs a warning and creates no file. An undrained
+receiver after five seconds logs an error and skips export. Forced termination
+can lose the trace. Protect these files like the diagnostic route.
+
+Open each file separately in Perfetto. Each event has `args.seq`, `args.source`
+and the full original JSON in `args.record`. File metadata includes the ring run,
+head, overwrite count, retained and exported counts, and exported sequence bounds.
+Local intervals use monotonic microseconds on synthetic lanes to show overlap.
+Records without both local bounds appear as instants at emission. Use the raw
+clock fields for cross-host analysis.
+
 #### Read one source
 
 Poll each source separately. For example, on the example Prefill port:

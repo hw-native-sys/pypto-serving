@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
+from pypto_serving.observability.servingbench_trace import add_trace_argument, trace_session
 from pypto_serving.router.config import (
     DEFAULT_AFFINITY_SLACK,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -535,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
             "replicas, keeping each conversation on the replica that holds its KV."
         ),
     )
+    add_trace_argument(parser)
     parser.add_argument("--replicas", required=True, metavar="PATH",
                         help='JSON file describing existing replicas and/or launchable hosts: '
                              '{"replicas": [...], "hosts": [...]}.')
@@ -608,6 +610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "replace_after_seconds": args.replace_after,
             }.items() if value is not None},
         )
+        if args.servingbench_trace is not None and not config.is_pd:
+            raise ValueError("--servingbench-trace requires a PD router")
         if config.is_pd and args.state_file is not None:
             raise ValueError("PD replicas are externally managed; --state-file is not applicable")
     except ValueError as exc:
@@ -654,16 +658,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.admin_token is not None and not os.environ.get(ADMIN_TOKEN_ENV):
         print(f"  NOTE: --admin-token is visible in ps; prefer {ADMIN_TOKEN_ENV}")
 
-    try:
-        app = create_router_app(
-            config,
-            state_path=Path(args.state_file) if args.state_file else None,
-            admin_token=admin_token,
-        )
-    except ValueError as exc:
-        print(f"error: {exc}")
-        return 1
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=120)
+    with trace_session("router", args.servingbench_trace) as install_trace:
+        try:
+            app = create_router_app(
+                config,
+                state_path=Path(args.state_file) if args.state_file else None,
+                admin_token=admin_token,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}")
+            return 1
+        install_trace(app)
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=120)
     return 0
 
 

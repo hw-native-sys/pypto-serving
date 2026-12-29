@@ -11,6 +11,7 @@
 """Bounded diagnostic transport for the API process and its spawned workers."""
 
 from collections import deque
+from itertools import islice
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from queue import Empty, Full
 import threading
 import time
 import uuid
+from weakref import WeakSet
 
 MAX_RECORD_BYTES = 64 * 1024
 MAX_READ_BYTES = 4 * 1024 * 1024
@@ -32,6 +34,19 @@ class DiagnosticRing:
         self.records = deque()
         self.size = self.head = self.overwritten = 0
         self.lock = threading.Lock()
+        self.receivers = WeakSet()
+
+    def snapshot(self, limit):
+        """Copy references to the oldest retained payloads without paging or consuming them."""
+        with self.lock:
+            count = len(self.records)
+            records = list(islice(self.records, min(limit, count) if limit else count))
+            return records, {
+                "run": self.run, "head_seq": self.head, "overwritten": self.overwritten,
+                "retained": count, "exported": len(records),
+                "first_seq": records[0][0] if records else None,
+                "last_seq": records[-1][0] if records else None,
+            }
 
     def append(self, payload):
         with self.lock:
@@ -97,20 +112,30 @@ def emit(row):
 
 
 def receive_worker_records(queue, process):
+    ring = _ring
+
     def drain():
         try:
             while True:
                 try:
-                    _ring.append(queue.get(timeout=0.25))
+                    ring.append(queue.get(timeout=0.25))
                 except Empty:
                     if not process.is_alive():
-                        break
+                        # The feeder may have flushed between the timeout and process exit.
+                        while True:
+                            try:
+                                ring.append(queue.get_nowait())
+                            except Empty:
+                                return
         except (EOFError, OSError, ValueError):
             _LOG.debug("Diagnostic worker queue closed", exc_info=True)
         finally:
             queue.close()
 
-    threading.Thread(target=drain, name="pypto-pd-diag-recv", daemon=True).start()
+    receiver = threading.Thread(target=drain, name="pypto-pd-diag-recv", daemon=True)
+    with ring.lock:
+        ring.receivers.add(receiver)
+        receiver.start()
 
 
 def install_routes(app):

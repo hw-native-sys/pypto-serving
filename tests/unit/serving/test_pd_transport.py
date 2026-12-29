@@ -21,6 +21,7 @@ import pytest
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.observability import InMemoryStatLogger, pd_diag
 from pypto_serving.observability import pd_diag_transport as transport
+from pypto_serving.observability.servingbench_trace import trace_session
 from pypto_serving.pd.integration import Server
 from pypto_serving.serving.engine.async_engine import TokenOutput
 from pypto_serving.serving.server.server import ServingServer
@@ -57,9 +58,22 @@ def test_switch_and_cursor(monkeypatch):
     assert asyncio.run(query(server.app, after=-1)).status_code == 400
 
 
-def test_three_sources(monkeypatch):
+def test_three_sources(monkeypatch, tmp_path):
     """Real Router, P/D HTTP handlers and rings. Substitute model execution and handoff."""
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    monkeypatch.chdir(tmp_path)
+
+    async def read_and_export(role, app):
+        with trace_session(role, 0):
+            page = await query(app)
+        path, = tmp_path.glob(f"profile_out/servingbench/{role}-*/trace.json")
+        trace = json.loads(path.read_text())
+        assert trace["metadata"]["run"] == page.headers["x-pd-run"]
+        assert [event["args"] for event in trace["traceEvents"]] == [
+            dict(seq=int(seq), source=source, record=json.loads(payload))
+            for seq, source, payload in (line.split("\t") for line in page.text.splitlines())
+        ]
+        return page
 
     async def run():
         cfg = config()
@@ -71,7 +85,7 @@ def test_three_sources(monkeypatch):
         async with router.app.router.lifespan_context(router.app):
             response = await router.proxy.forward(request({"prompt": "hi", "stream": True}), "/v1/completions")
             assert "answer" in "".join([part async for part in response.body_iterator])
-        pages = {"router": await query(router.app)}
+        pages = {"router": await read_and_export("router", router.app)}
         for outgoing in peers.requests:
             node = peers.nodes[outgoing.url.host]
             monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
@@ -100,7 +114,7 @@ def test_three_sources(monkeypatch):
                 result = await client.post("/v1/completions", headers=outgoing.headers, content=outgoing.content)
                 assert result.status_code == 200, result.text
             await server.close_inputs()
-            pages[node.role] = await query(server.app)
+            pages[node.role] = await read_and_export(node.role, server.app)
         return pages
 
     pages = asyncio.run(run())

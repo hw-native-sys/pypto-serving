@@ -44,6 +44,7 @@ from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
 from pypto_serving.observability import pd_diag
+from pypto_serving.observability.servingbench_trace import trace_session
 
 
 @dataclass(frozen=True)
@@ -543,14 +544,16 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(
-        engine_config,
-        config,
-        args.pd_role,
-        endpoint,
-        load_tokenizer(engine_config.model_dir),
-        generate,
-        chat_default_max_new_tokens=chat_default_max_new_tokens,
-    )
-    access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
-    uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)
+    with trace_session(args.pd_role, args.servingbench_trace) as install_trace:
+        application = Application(
+            engine_config,
+            config,
+            args.pd_role,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
+        access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
+        install_trace(application.app)
+        uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)
