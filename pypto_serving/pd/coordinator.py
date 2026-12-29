@@ -299,6 +299,10 @@ class PDCoordinator:
             raise RuntimeError("policy selected an ineligible P/D pair")
         p, d = pair
         binding = Binding.create(p, d, payload)
+        trace_id = pd_diag.attempt_id(binding.request)
+        if trace_id != binding.request:
+            binding = msgspec.structs.replace(binding, request=trace_id)
+            pd_diag.interval("router.attempt", pd_diag.now_ns(), rid=trace_id, role="router")
         endpoints = tuple(self.registry.state(n.node_id).spec for n in (p, d))
         release = self.registry.acquire(*(endpoint.name for endpoint in endpoints))
         self.registry.record_route(*(e.name for e in endpoints))
@@ -365,8 +369,9 @@ class PDCoordinator:
             if not isinstance(payload, dict):
                 raise ValueError("request must be a JSON object")
             payload["stream"] = _STREAM.validate_python(payload.get("stream", False))
-            return await self._forward(request, path, owner, payload, session_id,
-                                       diag_start=diag_start, diag_start_unix=diag_start_unix)
+            with pd_diag.router_entry(diag_start):
+                return await self._forward(request, path, owner, payload, session_id,
+                                           diag_start=diag_start, diag_start_unix=diag_start_unix)
         except ClientDisconnect:
             return Response(status_code=499)
         except (RouterError, ValueError, RuntimeError, asyncio.TimeoutError, OSError, httpx.HTTPError) as exc:

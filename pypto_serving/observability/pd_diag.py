@@ -13,6 +13,7 @@ import contextvars
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
+from itertools import count
 import os
 import socket
 import time
@@ -20,6 +21,10 @@ import uuid
 
 _HOST = socket.gethostname()
 _RUN = uuid.uuid4().hex[:12]
+http_id = contextvars.ContextVar("servingbench_http_id", default=None)
+_ORDER = count()
+_ENTRY = contextvars.ContextVar("router_entry", default=None)
+_TRACE_ROLE = "PYPTO_SERVING_BENCH_TRACE_ROLE"
 _RID = contextvars.ContextVar("pd_diag_request", default=None)
 _ADMISSION = contextvars.ContextVar("pd_diag_admission", default=None)
 _PARTS = contextvars.ContextVar("pd_diag_schedule_parts", default=None)
@@ -35,6 +40,50 @@ ROUTER_HEADERS = (ROUTER_DURATION_HEADER, ROUTER_ENTRY_MONO_HEADER, ROUTER_ENTRY
 
 def enabled():
     return os.environ.get("PYPTO_SERVING_PD_DIAG") == "1"
+
+
+def standalone():
+    return os.environ.get(_TRACE_ROLE) in ("mixed", "offline")
+
+
+@contextmanager
+def router_entry(start):
+    """Keep ingress order across async admission retries, including equal clock ticks."""
+    if start is None or os.environ.get(_TRACE_ROLE) != "router":
+        yield
+        return
+    key = f"sb-{_RUN}-{start}-{next(_ORDER)}"
+    first = f"{key}.{uuid.uuid4().hex}"
+    token = _ENTRY.set((key, first))
+    try:
+        interval("router.entry", start, end_ns=start, rid=first, role="router")
+        yield
+    finally:
+        _ENTRY.reset(token)
+
+
+def attempt_id(original):
+    # Retain a unique nonce per attempt. Carry the ordering key through existing
+    # request IDs, even when the dispatch span has fallen out of a peer ring.
+    entry = _ENTRY.get()
+    if not entry:
+        return original
+    key, first = entry
+    if first:
+        _ENTRY.set((key, None))
+        return first
+    return f"{key}.{original}"
+
+
+@contextmanager
+def lifecycle(request_id, kind):
+    if not standalone():
+        yield
+        return
+    start = now_ns()
+    interval("request.entry", start, end_ns=start, rid=request_id)
+    with measure(kind, rid=request_id, start_ns=start):
+        yield
 
 
 def now_ns():
@@ -97,12 +146,13 @@ class DecodeTiming:
     def record_step(self, result):
         self.step += 1
         self.step_id = result.step_id
-        if self.step > 3:
+        if self.step > 3 and not standalone():
             return
         fields = self._fields()
         start, end = result.decode_forward_ns
-        interval("forward", start, end_ns=end, sampling_included=result.decode_sampling_fused,
-                 scope="executor_wall", **fields)
+        if not standalone():
+            interval("forward", start, end_ns=end, sampling_included=result.decode_sampling_fused,
+                     scope="executor_wall", **fields)
         if self.request_id in result.decode_sampling_ns:
             start, end = result.decode_sampling_ns[self.request_id]
             interval("sampling", start, end_ns=end, **fields)
@@ -143,6 +193,8 @@ def _emit(fields):
     try:
         row = {"version": 2, "event": "span", "host": _HOST, "pid": os.getpid(),
                "run_id": _RUN, "role": "prefill", **fields}
+        if standalone():
+            row["role"] = os.environ[_TRACE_ROLE]
         pd_diag_transport.emit(row)
     except Exception:
         pass
@@ -151,6 +203,10 @@ def _emit(fields):
 def worker_step_id():
     state = _WORKER_STEP.get()
     return state[0] if state is not None else None
+
+
+def is_prefill_member(request_id):
+    return request_id in _WORKER_STEP.get()[1]
 
 
 def record_sample_ready(request_id):
@@ -188,7 +244,7 @@ def worker_step(function):
         cmd = getattr(work, "cmd", work)
         config = getattr(worker, "config", None)
         role = getattr(config, "executor_kwargs", {}).get("execution_role")
-        if role != "prefill" or not enabled() or not cmd.prefill_requests:
+        if not enabled() or (role != "prefill" and not standalone()) or not cmd.prefill_requests:
             return function(worker, *args, **kwargs)
         members = [request.request_id for request in cmd.prefill_requests]
         token = _WORKER_STEP.set((cmd.step_id, members))

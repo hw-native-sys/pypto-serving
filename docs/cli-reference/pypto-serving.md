@@ -159,6 +159,16 @@ verification reserves 16 × (K + 1) rows, from 32 to 128.
 | `--profile` | off | Enable `/start_profile` and `/stop_profile`, or profile the offline generation window. |
 | `--profile-output PATH` | `./profile_out` | Profile output directory or JSON path. |
 | `--profile-level LEVELS` | `e2e,kernel` | Comma-separated profile levels. |
+| `--servingbench-trace [N]` | off | Enable the in-memory ServingBench ring for HTTP mixed or offline generation and export the earliest `N` distinct logical requests (all when omitted) at graceful shutdown under `profile_out/servingbench/`. |
+
+`--servingbench-trace` does not require `--profile` and does not start the
+separate profiling recorder. A missing count exports all retained requests from
+the original ring; a positive count selects requests by entry order and keeps
+all retained events of each selected logical request. Without the option,
+collection remains under the existing `PYPTO_SERVING_PD_DIAG` behavior and no
+trace file is written. See [ServingBench request
+diagnostics](../user-guide/pd-disaggregation.md#servingbench-request-diagnostics)
+for selection, metadata, shutdown and PD alignment rules.
 
 ## Help Output
 

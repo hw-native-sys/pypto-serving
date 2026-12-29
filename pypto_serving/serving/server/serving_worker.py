@@ -177,7 +177,7 @@ class WorkerProcess:
     _eplb_attempt = 0
 
     def _decode_diag_start(self):
-        if getattr(getattr(self, "config", None), "executor_kwargs", {}).get("execution_role") == "decode":
+        if getattr(getattr(self, "config", None), "executor_kwargs", {}).get("execution_role") == "decode" or pd_diag.standalone():
             return pd_diag.now_ns()
         return None
 
@@ -2123,6 +2123,9 @@ class WorkerProcess:
             return int(flat[row_idx].item())
         candidates = getattr(result, "sampling_candidates", None)
         step_id = pd_diag.worker_step_id()
+        if pd_diag.standalone() and step_id is not None and not pd_diag.is_prefill_member(request_id):
+            # A serial step may also contain decode rows, timed in its StepResult.
+            step_id = None
         with pd_diag.measure("sampling", rid=request_id, active=step_id is not None, step_id=step_id):
             if allow_device_topk_sampling and candidates is not None:
                 return self.sampler.sample_from_candidates(

@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING
 
 from pypto_serving.cli.engine_config import build_serving_engine_config
 from pypto_serving.config.types import GenerateConfig, RuntimeConfig
-from pypto_serving.observability.servingbench_trace import add_trace_argument
+from pypto_serving.observability import pd_diag
+from pypto_serving.observability.servingbench_trace import add_trace_argument, trace_session
 from pypto_serving.observability.access_log import create_uvicorn_log_config
 from pypto_serving.serving.utils.env import (
     configure_runtime_logging,
@@ -466,6 +467,7 @@ def run_serve(
     host: str = "0.0.0.0",
     port: int = 8000,
     chat_default_max_new_tokens: int | None = None,
+    install_trace=None,
 ) -> None:
     import logging
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -506,6 +508,9 @@ def run_serve(
     async def shutdown():
         await async_engine.stop()
         merge_profile()
+
+    if install_trace is not None:
+        install_trace(app)
 
     print(f"Starting PyPTO serving on {host}:{port}")
     print(f"  Model: {model_id} (loaded in worker process)")
@@ -665,17 +670,18 @@ async def _generate_stream(
     request_id = engine.generate_request_id()
     previous_text = ""
     token_count = 0
-    async for output in engine.add_request(request_id, prompt, generate_config):
-        delta = output.text[len(previous_text):] if output.text else ""
-        previous_text = output.text or previous_text
-        if output.token_id is not None:
-            token_count += 1
-        if delta:
-            print(delta, end="", flush=True)
-        if output.finished:
-            print()
-            print(f"finish_reason: {engine.normalize_finish_reason(output.finish_reason)}")
-            token_count = output.completion_tokens or token_count
+    with pd_diag.lifecycle(request_id, "generate_complete"):
+        async for output in engine.add_request(request_id, prompt, generate_config):
+            delta = output.text[len(previous_text):] if output.text else ""
+            previous_text = output.text or previous_text
+            if output.token_id is not None:
+                token_count += 1
+            if delta:
+                print(delta, end="", flush=True)
+            if output.finished:
+                print()
+                print(f"finish_reason: {engine.normalize_finish_reason(output.finish_reason)}")
+                token_count = output.completion_tokens or token_count
     return token_count
 
 
@@ -700,8 +706,8 @@ def _format_parallelism(config: EngineConfig) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.servingbench_trace is not None and (not args.pd_role or args.prompt):
-        parser.error("--servingbench-trace requires online --pd-role prefill or decode")
+    if args.servingbench_trace is not None and args.pd_role and args.prompt:
+        parser.error("--pd-role cannot trace offline prompts")
     _warn_deprecated_serving_profile_env(args)
 
     with _startup_log_context(enabled=not args.show_startup_logs):
@@ -724,15 +730,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.pd_config or args.pd_node_id:
         raise ValueError("PD options require --pd-role")
     elif args.prompt:
-        run_generate(config, prompts=args.prompt, generate_config=generate_config)
+        with trace_session("offline", args.servingbench_trace):
+            run_generate(config, prompts=args.prompt, generate_config=generate_config)
     else:
-        run_serve(
-            config,
-            generate_config,
-            host=args.host,
-            port=args.port,
-            chat_default_max_new_tokens=chat_default_max_new_tokens,
-        )
+        with trace_session("mixed", args.servingbench_trace) as install:
+            run_serve(
+                config,
+                generate_config,
+                host=args.host,
+                port=args.port,
+                chat_default_max_new_tokens=chat_default_max_new_tokens,
+                **({"install_trace": install} if args.servingbench_trace is not None else {}),
+            )
     return 0
 
 

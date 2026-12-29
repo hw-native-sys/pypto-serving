@@ -77,6 +77,7 @@ One slot per group of `devices_per_replica` devices, taken from `devices` in ord
 | `--no-replace-dead` | off | Leave a replica that died where it is, devices and all. What you want while investigating one. |
 | `--state-file PATH` | none | Records launched replicas so a restarted router can adopt them instead of paying for a fresh model load. |
 | `--admin-token TOKEN` | none | Require `Authorization: Bearer TOKEN` on `/replicas`. |
+| `--servingbench-trace [N]` | off | PD Router only: enable the in-memory ServingBench ring and export the earliest `N` logical requests (all when omitted) at graceful shutdown. See [ServingBench request diagnostics](../user-guide/pd-disaggregation.md#servingbench-request-diagnostics). |
 
 PD nodes are externally managed and use round-robin routing without session affinity.
 Explicit `--session-ttl`, `--affinity-slack`, `--initial-replicas`, `--max-replicas`,

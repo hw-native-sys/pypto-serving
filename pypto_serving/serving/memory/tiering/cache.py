@@ -465,7 +465,7 @@ class TieredCache:
         shared_with = ({self.loads[key].request for key in missing if key not in fresh}
                        if self.trace is not None else set())
         targets, target_pin = {}, None
-        diag_started = pd_diag.now_ns() if self.diag_prefill else None
+        diag_started = pd_diag.now_ns() if self.diag_prefill or pd_diag.standalone() else None
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(

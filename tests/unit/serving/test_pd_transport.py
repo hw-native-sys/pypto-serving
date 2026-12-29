@@ -58,16 +58,20 @@ def test_switch_and_cursor(monkeypatch):
     assert asyncio.run(query(server.app, after=-1)).status_code == 400
 
 
-def test_three_sources(monkeypatch, tmp_path):
+@pytest.mark.parametrize("traced", [True, False])
+def test_three_sources(monkeypatch, tmp_path, traced):
     """Real Router, P/D HTTP handlers and rings. Substitute model execution and handoff."""
     monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
     monkeypatch.chdir(tmp_path)
+
+    manifests = []
 
     async def read_and_export(role, app):
         with trace_session(role, 0):
             page = await query(app)
         path, = tmp_path.glob(f"profile_out/servingbench/{role}-*/trace.json")
         trace = json.loads(path.read_text())
+        manifests.append(trace["metadata"]["selected_requests"])
         assert trace["metadata"]["run"] == page.headers["x-pd-run"]
         assert [event["args"] for event in trace["traceEvents"]] == [
             dict(seq=int(seq), source=source, record=json.loads(payload))
@@ -82,12 +86,16 @@ def test_three_sources(monkeypatch, tmp_path):
                              '"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\ndata: [DONE]\n\n')
         router = peers.router(cfg)
         monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
+        if traced:
+            monkeypatch.setenv(pd_diag._TRACE_ROLE, "router")
         async with router.app.router.lifespan_context(router.app):
             response = await router.proxy.forward(request({"prompt": "hi", "stream": True}), "/v1/completions")
             assert "answer" in "".join([part async for part in response.body_iterator])
         pages = {"router": await read_and_export("router", router.app)}
         for outgoing in peers.requests:
             node = peers.nodes[outgoing.url.host]
+            if traced:
+                monkeypatch.setenv(pd_diag._TRACE_ROLE, node.role)
             monkeypatch.setattr(transport, "_ring", transport.DiagnosticRing())
             engine = SimpleNamespace(config=SimpleNamespace(model_id="model"), tokenizer=None,
                                      metrics=InMemoryStatLogger("model", [0]),
@@ -122,7 +130,12 @@ def test_three_sources(monkeypatch, tmp_path):
     rows = {side: [json.loads(line.split("\t")[2]) for line in page.text.splitlines()]
             for side, page in pages.items()}
     assert len({row["request_id"] for batch in rows.values() for row in batch}) == 1
-    assert {row["span"] for row in rows["router"]} == {"end_to_end_ttft", "request_summary", "pd_proxy_request"}
+    assert manifests[0] == manifests[1] == manifests[2]
+    expected = {"end_to_end_ttft", "request_summary", "pd_proxy_request"}
+    if traced:
+        expected.update(("router.entry", "router.attempt"))
+        assert manifests[0][0].startswith("sb-")
+    assert {row["span"] for row in rows["router"]} == expected
     assert {row["span"] for row in rows["prefill"]} == {"router", "req_resolve", "tokenizer", "http_complete"}
     assert {row["span"] for row in rows["decode"]} == {"router", "req_resolve", "output_interval", "http_complete"}
     check_downstream(rows)
@@ -171,7 +184,8 @@ def check_downstream(rows):
 
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("split", [True, False])
-def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split):
+@pytest.mark.parametrize("role", ["prefill", "mixed"])
+def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split, role):
     from pypto_serving.serving.memory.kv_cache import KvCacheManager
     from pypto_serving.serving.server.ipc import (
         NewRequestData, PrefillRequest, StepCommand, decode_result, encode_result,
@@ -184,7 +198,9 @@ def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split):
     monkeypatch.setattr(transport, "_ring", ring)
     model = _model(max_batch_size=1)
     worker = WorkerProcess.__new__(WorkerProcess)
-    worker.config = SimpleNamespace(executor_kwargs={"execution_role": "prefill"})
+    if enabled and role == "mixed":
+        monkeypatch.setenv(pd_diag._TRACE_ROLE, role)
+    worker.config = SimpleNamespace(executor_kwargs={"execution_role": role})
     worker._services = None
     worker._last_tokens = {}
     worker.executor = _DeviceTopkExecutor(KvCacheManager(), token_id=7)
@@ -207,6 +223,7 @@ def test_prefill_worker_events_and_ipc(monkeypatch, enabled, split):
     result = decode_result(encode_result(step))
     assert result.new_tokens == {"r": [7]}
     if enabled:
+        assert all(json.loads(payload)["role"] == role for _, payload in ring.records)
         start, end = result.worker_interval_ns
         assert start <= result.sample_ready_ns["r"] <= end
         assert [json.loads(payload)["span"] for _, payload in ring.records] == [

@@ -352,24 +352,92 @@ disable collection and remove the diagnostic route. Restrict access to trusted
 clients because the route exposes request IDs, hostnames and process metadata.
 
 An ordinary single-server launch also exposes the route when enabled. Mixed-role
-workers do not emit the PD request breakdown. For single-server batch measurements
-use the independent Decode Step Metrics setting above. The usual Prometheus and
-JSON metrics routes remain available independently.
+workers do not emit the PD request breakdown. For single-server batch
+measurements use the independent Decode Step Metrics setting above. The usual
+Prometheus and JSON metrics routes remain available independently.
 
 #### Save a local Perfetto trace at shutdown
 
-Append `--servingbench-trace` to each participating PD Router, Prefill or Decode
-command. It enables the same diagnostic route and collection for that process
-and its workers. The Router does not change the settings of external nodes.
-Without this flag, even an enabled diagnostic route writes no trace.
-Mixed HTTP serving, offline generation and ordinary replica routing lack these
-PD events and reject this option.
+Append `--servingbench-trace` to a single-machine HTTP, offline generate, or
+participating PD Router, Prefill or Decode command. It enables the same
+in-memory ServingBench ring and query collection for that process and its
+workers. Without this flag no trace is written and the additional single-server
+instrumentation is not enabled; an existing `PYPTO_SERVING_PD_DIAG=1` setting
+keeps its original collection behavior.
 
-Use `--servingbench-trace 50` for the **earliest 50 raw records still in the
-ring**, in ascending sequence order. For example, if sequences 81 through 200
-remain, the file contains 81 through 130, even if a fetcher already read them.
-The count is per process and must be positive. A larger count or the bare flag
-exports everything retained. There is no live file or additional history.
+For single-machine HTTP and offline generation, tracing adds the real request
+lifecycle and the available single-server instrumentation without a second
+tracing system: `request.entry`, `tokenizer`, `add_request`, `hash`, scheduler
+`schedule`, `schedule.*`, `schedule.queue_time`, `schedule.dispatch`, cache
+lookup/allocation and `kv.ddr_restore`, `forward`, `worker.forward`, device
+observations, `sampling`, `detokenizer`, `first_output`, `output_interval`, and
+`http_complete` or `generate_complete`. Existing worker IPC and span names are
+reused.
+
+`--servingbench-trace N` selects the **earliest N distinct logical requests**
+in request-entry order that are still identifiable in the ring. A logical
+request keeps all of its related events still retained in the ring; events are
+not counted as requests and are written in their original ring sequence order.
+For example, with N=50, if 100 logical requests remain, the export contains all
+retained events for the 50 earliest entrants, not the first 50 raw records. A
+bare `--servingbench-trace` exports all retained requests. If fewer than N
+requests remain, all of them are kept; N must be positive. Records already
+evicted by the fixed ring cannot be recovered. Requests completed out of order
+are still ordered by entry time, retries of one Router request count once, and
+shared batch/step events are trimmed to the selected members and carry
+`shared_batch_size` plus the selected `request_steps`. Records without any
+request ID stay only in the bare full export and are counted in
+`unassigned_records`.
+
+The export metadata records the selection (`selection`, `limit`,
+`retained_requests`, `selected_requests`, `missing_requests`,
+`order_unknown`, `missing_completion`, `unassigned_records`,
+`incomplete_requests`, `possibly_truncated`, exported counts and sequence
+bounds). Requests with an unknown entry order, no observed completion, or
+possible loss from an overwritten ring are listed with reasons in
+`incomplete_requests`; `possibly_truncated` is true whenever the ring dropped
+any earlier records. Missing IDs and incomplete requests are never guessed
+into another request.
+
+For PD, the Router entry key is embedded in the request ID sent to Prefill and
+Decode, so all three roles group retries and requests consistently and peers
+can use the same entry order while their events are retained. The Router's
+export is authoritative for the selected set. If an independent peer process
+lacks some Router-selected events (for example after local eviction or a peer
+restart), its local N cannot recreate them. Run Prefill and Decode bare to keep
+their full retained rings, then derive verifiable per-role sidecars from the
+Router trace and the original peer traces:
+
+```bash
+python examples/servingbench_trace_align.py \
+  profile_out/servingbench/router-*/trace.json \
+  profile_out/servingbench/prefill-*/trace.json \
+  profile_out/servingbench/decode-*/trace.json
+```
+
+The same helper is available as
+`python -m pypto_serving.observability.servingbench_trace`.
+
+Each sidecar is written next to its peer trace as
+`aligned-<router-run>.json`. Its metadata reports `selected_requests`,
+`missing_requests`, `peer_limit` and the same incomplete-request markers. If a
+peer was already locally limited, alignment can only include the subset still
+present and marks the rest in `missing_requests`; it does not silently assume
+the three local N selections agree.
+
+Example single-machine and PD launches:
+
+```bash
+pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
+  --prompt 'Huawei is' --servingbench-trace 20
+
+pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
+  --port 8899 --servingbench-trace
+
+pypto-serving-router --replicas examples/pd.json --servingbench-trace 20
+pypto-serving --pd-role prefill --pd-node-id 0 --pd-config pd.json --servingbench-trace
+pypto-serving --pd-role decode --pd-node-id 0 --pd-config pd.json --servingbench-trace
+```
 
 On orderly shutdown (including graceful SIGINT or SIGTERM), the API waits for
 worker diagnostics and writes
@@ -378,12 +446,14 @@ directory. An empty ring logs a warning and creates no file. An undrained
 receiver after five seconds logs an error and skips export. Forced termination
 can lose the trace. Protect these files like the diagnostic route.
 
-Open each file separately in Perfetto. Each event has `args.seq`, `args.source`
-and the full original JSON in `args.record`. File metadata includes the ring run,
-head, overwrite count, retained and exported counts, and exported sequence bounds.
-Local intervals use monotonic microseconds on synthetic lanes to show overlap.
-Records without both local bounds appear as instants at emission. Use the raw
-clock fields for cross-host analysis.
+Open each file separately in Perfetto, or use the aligned sidecars for one
+per-role selection. Each event has `args.seq`, `args.source` and the full
+original JSON in `args.record`. File metadata includes the ring run, head,
+overwrite count, retained and exported counts, exported sequence bounds, and
+the selection and completeness markers above. Local intervals use monotonic
+microseconds on synthetic lanes to show overlap. Records without both local
+bounds appear as instants at emission. Use the raw clock fields for cross-host
+analysis.
 
 #### Read one source
 
@@ -426,6 +496,12 @@ worker queue. Poll before stopping the processes.
   sampling where applicable and detokenization. The first three generated
   output intervals exclude empty and usage-only frames. Both nodes report
   HTTP completion. Fused sampling is marked on forward.
+* Single-machine HTTP and offline traces use roles `mixed` and `offline` and the
+  same event schema. Their `request.entry`/`http_complete` or
+  `generate_complete` bracket one logical request; `tokenizer`, `add_request`,
+  `schedule`, scheduler parts, cache restoration when applicable, forward,
+  sampling, detokenization and output intervals describe the available stages
+  between them.
 * Use durations within their clock domain. The producer samples
   `emit_mono_ns` and `wall_ns` together to align buffered events. Keep host
   clocks synchronized for cross-host views.
