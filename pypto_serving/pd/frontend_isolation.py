@@ -24,6 +24,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import signal
 import socket
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable
@@ -36,6 +37,7 @@ from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.engine.async_engine import TokenOutput
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.server.frontend_engine import (
+    _CORE_SHUTDOWN_TIMEOUT_SECONDS,
     _token_output_to_wire,
     _wire_to_token_output,
 )
@@ -524,6 +526,11 @@ def _pd_decode_core_entry(
 ) -> None:
     from pypto_serving.serving.utils.env import configure_runtime_logging
 
+    # Ignore process-group SIGINT/SIGTERM so cooperative shutdown runs through
+    # ShutdownCoreCmd / socket EOF and cleanly tears down PD workers.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
     logging.basicConfig(level=logging.INFO)
     configure_runtime_logging()
     if getattr(engine_config, "profile_config", None) is not None:
@@ -744,7 +751,7 @@ class PDDecodeFrontendClient:
         self._process = None
         if proc is None:
             return True
-        await asyncio.to_thread(proc.join, 30.0)
+        await asyncio.to_thread(proc.join, _CORE_SHUTDOWN_TIMEOUT_SECONDS)
         if proc.is_alive():
             proc.terminate()
             await asyncio.to_thread(proc.join, 5.0)

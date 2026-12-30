@@ -24,6 +24,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import signal
 import socket
 from typing import Any, AsyncIterator, Callable
 
@@ -32,6 +33,10 @@ import msgspec
 from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.engine.async_engine import (
+    LOOP_DRAIN_GRACE_SECONDS,
+    WORKER_KILL_GRACE_SECONDS,
+    WORKER_SHUTDOWN_TIMEOUT_SECONDS,
+    WORKER_TERM_GRACE_SECONDS,
     AsyncLLMEngine,
     EngineConfig,
     TokenOutput,
@@ -62,6 +67,17 @@ from pypto_serving.serving.server.frontend_ipc import (
 from pypto_serving.tools.profile import configure_profiler, merge_profile
 
 logger = logging.getLogger(__name__)
+
+# Outlast AsyncLLMEngine.stop()'s cooperative + escalation worker teardown
+# budget so the frontend never kills EngineCore while serving-worker is still
+# releasing NPU devices and /dev/shm segments.
+_CORE_SHUTDOWN_TIMEOUT_SECONDS = (
+    WORKER_SHUTDOWN_TIMEOUT_SECONDS
+    + WORKER_TERM_GRACE_SECONDS
+    + WORKER_KILL_GRACE_SECONDS
+    + LOOP_DRAIN_GRACE_SECONDS
+    + 5.0
+)
 
 
 def _token_output_to_wire(request_id: str, output: TokenOutput) -> TokenDeltaMsg:
@@ -256,6 +272,12 @@ def _engine_core_entry(
 ) -> None:
     from pypto_serving.serving.utils.env import configure_runtime_logging
 
+    # Ignore process-group SIGINT/SIGTERM so cooperative shutdown is driven by
+    # ShutdownCoreCmd (or parent socket EOF) and AsyncLLMEngine.stop() always
+    # finishes reaping serving-worker and NPU shared-memory segments.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
     configure_runtime_logging()
     if getattr(config, "profile_config", None) is not None:
         configure_profiler(
@@ -422,7 +444,7 @@ class FrontendEngineClient:
         proc = self._process
         self._process = None
         if proc is not None:
-            await asyncio.to_thread(proc.join, 15.0)
+            await asyncio.to_thread(proc.join, _CORE_SHUTDOWN_TIMEOUT_SECONDS)
             if proc.is_alive():
                 proc.terminate()
                 await asyncio.to_thread(proc.join, 5.0)
