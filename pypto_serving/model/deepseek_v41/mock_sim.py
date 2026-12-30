@@ -1088,8 +1088,6 @@ class V41MockPDExtension:
         self.ranks = runner.dp_size
         self.tp = 1
         self.use_dspark = runner.runtime.num_speculative_tokens > 0
-        # Match real V41Extension: DSpark requires worker drain before reserve_state.
-        self.reserve_state_requires_drain = self.use_dspark
         self.transfer = WorkerRuntime(settings, self, progress_channel)
         self.transfer.owners = tuple(
             _MockA5Owner(settings, rank, timing=runner.timing)
@@ -1191,6 +1189,11 @@ class V41MockPDExtension:
             for request in request_ids:
                 self._source_slots.pop(request, None)
 
+    def is_host_only_command(self, operation):
+        from .pd import V41Adapter
+
+        return operation in V41Adapter.independent_state_operations
+
     def handle(self, operation: str, value):
         from .pd import STATE
 
@@ -1199,13 +1202,7 @@ class V41MockPDExtension:
             request = value["request"]
             partition = value["partition"]
             prompt_len = value["prompt_len"]
-            # Drain any in-flight work before calling ledger.reserve_import, which requires no pending step.
             with runner._lock:
-                while runner._in_flight_prefills > 0 or runner._in_flight_decodes > 0:
-                    if runner._in_flight_prefills > 0:
-                        runner._prefill_cond.wait()
-                    else:
-                        runner._decode_cond.wait()
                 owner = runner.ledger.reserve_import(request, partition, prompt_len)
                 if owner is None:
                     return {"capacity_exhausted": True}
@@ -1215,14 +1212,9 @@ class V41MockPDExtension:
             if set(value["pages"]) != {g.name for g in runner.bindings.cache_groups}:
                 raise ValueError("imported V4.1 pages must match all cache groups")
             with runner._lock:
-                while runner._in_flight_prefills > 0 or runner._in_flight_decodes > 0:
-                    if runner._in_flight_prefills > 0:
-                        runner._prefill_cond.wait()
-                    else:
-                        runner._decode_cond.wait()
                 runner.ledger.commit_import(
                     request,
-                    tokens,
+                    value.get("prompt_len", tokens),
                     value["pages"],
                     value["hit"],
                 )
