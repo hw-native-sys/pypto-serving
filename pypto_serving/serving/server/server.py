@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import dataclasses
 import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -538,19 +539,27 @@ class ServingServer:
         })
 
     async def _metrics(self) -> Response:
+        rendered = self.engine.metrics.render_prometheus()
+        if inspect.isawaitable(rendered):
+            rendered = await rendered
         return Response(
-            content=self.engine.metrics.render_prometheus(),
+            content=rendered,
             media_type="text/plain; version=0.0.4",
         )
 
     async def _metrics_json(self) -> JSONResponse:
-        return JSONResponse(self.engine.metrics.snapshot())
+        snap = self.engine.metrics.snapshot()
+        if inspect.isawaitable(snap):
+            snap = await snap
+        return JSONResponse(snap)
 
     async def _reset_prefix_cache(self) -> JSONResponse:
         if not self.engine.is_ready():
             return JSONResponse({"status": "not_ready"}, status_code=503)
         try:
             cleared = self.engine.reset_prefix_cache()
+            if inspect.isawaitable(cleared):
+                cleared = await cleared
         except RuntimeError as exc:
             return JSONResponse({"status": "error", "error": str(exc)}, status_code=400)
         if cleared is None:
