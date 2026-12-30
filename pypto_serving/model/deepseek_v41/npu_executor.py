@@ -246,22 +246,13 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
                 runner.build_options = replace(
                     build_options,
                     exportable_cache_fields=extension.exportable_cache_fields,
-                    chip_service_factories=extension.chip_service_factories(),
                 )
             pages = runner.preflight()
             if extension is not None:
                 extension.transfer.worker_ready()
             if self.cache_offload_factory is not None:
-                if extension is None:
-                    self._cache_offload = self.cache_offload_factory(runner=runner)
-                else:
-                    owners = extension.transfer.owners
-                    fabric_owners = (
-                        ()
-                        if owners and all(getattr(o, "native_export", False) is True for o in owners)
-                        else owners
-                    )
-                    self._cache_offload = self.cache_offload_factory(runner=runner, fabric_owners=fabric_owners)
+                self._cache_offload = self.cache_offload_factory(runner=runner)
+                if extension is not None:
                     extension.cache_offload = self._cache_offload
         except Exception:
             if not runner.closed:

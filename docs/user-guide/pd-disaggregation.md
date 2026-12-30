@@ -353,8 +353,8 @@ the Router can revoke a broken pair while other pairs stay available.
 Mooncake reserves a separate probe slot per Prefill node. After a probe
 disconnects, the same slot requires a matching stop or 600 seconds of
 isolation before reuse. The maintenance fence stays in place until a
-matching acknowledgement or drained shutdown. A5 `fabric_v2` retains
-its own receiver grants.
+matching acknowledgement or drained shutdown. A5 `fabric_v2` checks the sender registry at
+handshake and uses native Simpler buffer leases within a trusted SuperPoD.
 
 New HTTP, begin and plan operations recheck readiness. Completion, abort
 and stop confirmation still validate identity and native proofs during drain.

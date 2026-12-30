@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Native A3 Fabric V2 writes from the existing per-rank transfer process."""
+"""Native Fabric V2 registrations and mappings shared by the A3 and A5 data processes."""
 
 import ctypes as ct
 
@@ -15,18 +15,21 @@ import msgspec
 from .hccs_native import load
 from .transfer import ExportOwner, Region, TransferError, acl_function, check_acl
 
-def _validate(export, offset=0, size=None):
+
+def _validate(export, offset=0, size=None, alignment=64):
     if (export.handle_type != "fabric" or export.shareable_handle
             or not isinstance(export.fabric_handle, bytes) or len(export.fabric_handle) != 128
             or not 0 <= export.superpod_id < 0xFFFFFFFF):
-        raise ValueError("HCCS requires a native Fabric V2 export")
-    if size is not None and (type(offset) is not int or offset < 0 or size <= 0 or (offset | size) % 64
+        raise ValueError("Expected a native Fabric V2 export")
+    if size is not None and (type(offset) is not int or offset < 0 or size <= 0 or (offset | size) % alignment
                              or not offset + size <= export.logical_bytes <= export.mapping_bytes):
         raise ValueError("Fabric view outside logical allocation")
 
 
-class FabricReceiver(ExportOwner):
-    """D lends its buffers. Only P needs an independent ACL context and stream."""
+class FabricExportOwner(ExportOwner):
+    """Export a backing once per consumer and describe each view by its byte range."""
+
+    alignment = 64
 
     def start(self, device_id):
         self.device_id = device_id
@@ -36,17 +39,19 @@ class FabricReceiver(ExportOwner):
         if exported.device_id != self.device_id:
             raise ValueError("Fabric export belongs to a different device")
         offset = int(getattr(tensor, "byte_offset", 0))
-        _validate(exported, offset, tensor.nbytes)
+        _validate(exported, offset, tensor.nbytes, self.alignment)
         handle = dict(fabric=msgspec.msgpack.encode(exported), offset=offset)
         return Region(self.boot, self.rank, name, tensor.nbytes, handle)
-
-    def call(self, operation, **payload):
-        if operation != "profile":
-            raise ValueError("Fabric receiver cannot submit writes")
 
     def close(self, *, startup_failed=False):
         if self.retained:
             raise RuntimeError("cannot retire live Fabric exports")
+
+
+class FabricReceiver(FabricExportOwner):
+    def call(self, operation, **payload):
+        if operation != "profile":
+            raise ValueError("Fabric receiver cannot submit writes")
 
 
 class _Stream:
@@ -72,17 +77,21 @@ class _Stream:
         check_acl(self.destroy(self.stream), "destroy HCCS stream", uncertain=True)
 
 
-class HCCS:
+class Fabric:
+    """Check descriptors at setup and import only the D buffers selected by a plan."""
+
+    alignment = 64
+
     @staticmethod
     def check_available():
         from simpler.buffer_export import BufferExport
 
         if not hasattr(BufferExport, "handle_type") or not hasattr(BufferExport, "fabric_handle"):
-            raise ValueError("HCCS requires Simpler Fabric V2 BufferExport support")
-        load()  # Compile once here, before the worker and all rank processes spawn.
+            raise ValueError("Fabric V2 requires native Simpler BufferExport support (simpler#3626)")
+        return load()  # Compile once here, before the worker and all rank processes spawn.
 
-    def __init__(self, hostname):
-        self.rank = self.superpod_id = self.stream = None
+    def __init__(self):
+        self.rank = self.superpod_id = None
         self.local, self.remote, self.targets = {}, {}, {}
         self.uncertain = False
 
@@ -99,21 +108,23 @@ class HCCS:
         self.local[name] = address, extent
         return Region(boot, rank, name, extent, {})  # Source addresses and handles stay on P.
 
-    def install(self, regions):
+    def _view(self, region):
         from simpler.buffer_export import BufferExport
 
+        export = BufferExport(**msgspec.msgpack.decode(region.handle["fabric"]))
+        _validate(export, region.handle["offset"], region.extent, self.alignment)
+        return export
+
+    def install(self, regions):
         for region in regions:
-            export = BufferExport(**msgspec.msgpack.decode(region.handle["fabric"]))
-            _validate(export, region.handle["offset"], region.extent)
+            export = self._view(region)
             if export.superpod_id != self.superpod_id:
-                raise ValueError("HCCS peers must share a SuperPoD")
+                raise ValueError("Fabric peers must share a SuperPoD")
             if self.remote.get(region.key, region) != region:
                 raise ValueError("Fabric registration changed within the same boot")
         self.remote.update((r.key, r) for r in regions)
 
-    def _address(self, peer, descriptor):
-        # Import only the allocations actually selected by rank_mapping, once per D boot.
-        maps = self.targets.setdefault(peer, {})
+    def _address(self, maps, descriptor):
         if descriptor not in maps:
             from simpler.buffer_export import BufferExport, BufferMapping, BufferImportError
 
@@ -130,31 +141,21 @@ class HCCS:
                 raise TransferError("Fabric import failed before submission") from exc
         return maps[descriptor][1]
 
-    def write(self, peer, copies):
+    def _batch(self, peer, copies, **options):
         if self.uncertain:
-            raise TransferError("HCCS completion unknown", uncertain=True)
-        if not copies:
-            return
+            raise TransferError("Fabric completion unknown", uncertain=True)
+        targets = self.targets.setdefault(peer, {})
 
         def resolve(sr, dr, name):
             if sr != self.rank:
                 raise ValueError("Fabric source rank differs from data process")
             address, extent = self.local[name]
             dst = self.remote[peer, dr, name]
-            base = self._address(peer, dst.handle["fabric"])
+            base = self._address(targets, dst.handle["fabric"])
             return address, base + dst.handle["offset"], extent, dst.extent
 
         # Resolve and validate the whole batch before any DMA becomes possible.
-        batch = load().Batch(copies, resolve)
-        if self.stream is None:
-            self.stream = _Stream()
-        try:
-            self.stream.write(batch)
-        except Exception as exc:
-            self.uncertain = True
-            if isinstance(exc, TransferError):
-                raise
-            raise TransferError("HCCS completion unknown", uncertain=True) from exc
+        return load().Batch(copies, resolve, **options)
 
     def _unmap(self, maps, key):
         try:
@@ -166,7 +167,7 @@ class HCCS:
 
     def detach(self, peer):
         if self.uncertain:
-            raise TransferError("HCCS completion unknown", uncertain=True)
+            raise TransferError("Fabric completion unknown", uncertain=True)
         maps = self.targets.get(peer, {})
         for key in tuple(maps):
             self._unmap(maps, key)
@@ -175,13 +176,36 @@ class HCCS:
 
     def release(self):
         if self.uncertain:
-            raise TransferError("HCCS completion unknown", uncertain=True)
+            raise TransferError("Fabric completion unknown", uncertain=True)
         for peer in tuple(self.targets):
             self.detach(peer)
+        self.local.clear()
+        self.remote.clear()
+
+
+class HCCS(Fabric):
+    def __init__(self, hostname):
+        super().__init__()
+        self.stream = None
+
+    def write(self, peer, copies):
+        batch = self._batch(peer, copies)
+        if not copies:
+            return
+        if self.stream is None:
+            self.stream = _Stream()
+        try:
+            self.stream.write(batch)
+        except Exception as exc:
+            self.uncertain = True
+            if isinstance(exc, TransferError):
+                raise
+            raise TransferError("HCCS completion unknown", uncertain=True) from exc
+
+    def release(self):
+        super().release()
         if self.stream is not None:
             self.uncertain = True
             self.stream.close()
             self.stream = None
             self.uncertain = False
-        self.local.clear()
-        self.remote.clear()

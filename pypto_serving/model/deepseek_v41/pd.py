@@ -13,8 +13,6 @@ from functools import cached_property
 from math import prod
 from threading import Lock
 
-from pypto_serving.pd.a5_fabric import native_fabric_export_available, overlay_fabric_available
-from pypto_serving.pd.a5_owner import A5Owner
 from pypto_serving.pd.adapter import ModelAdapter, cache_prefix
 from pypto_serving.pd.load_balancing import decode_soft_skew_score
 from pypto_serving.pd.planner import Geometry
@@ -130,7 +128,8 @@ class V41Adapter(ModelAdapter):
             raise ValueError("V4.1 transfer geometry must cover all cache fields")
         if draft is not None and draft.blocks < V41Adapter.state_slot_capacity(geometry):
             raise ValueError("V4.1 draft window must cover all request state slots")
-        layout = digest(("v41-packed-pending-pair-v1", tuple(by_name[c.name].layout for c in components)))
+        # Older A5 nodes exchange a private packed descriptor instead of a native BufferExport.
+        layout = digest(("v41-packed-pending-pair-v2", tuple(by_name[c.name].layout for c in components)))
         return Contract("deepseek-v4.1-flash", model, layout, components)
 
     @staticmethod
@@ -174,16 +173,6 @@ class V41Extension:
         if self.cache_offload is None:
             raise RuntimeError("V4.1 PD cache offload is not configured")
         self.cache_offload.model_ready()
-
-    def chip_service_factories(self):
-        use_native = native_fabric_export_available() and not overlay_fabric_available()
-        self.transfer.owners = tuple(
-            A5Owner(self.transfer.settings, rank, device, native_export=use_native)
-            for rank, device in enumerate(self.runner.device_ids)
-        )
-        if use_native:
-            return None
-        return {owner.rank: owner.factory for owner in self.transfer.owners}
 
     @cached_property
     def region_specs(self):

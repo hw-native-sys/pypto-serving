@@ -1118,11 +1118,11 @@ def test_fabric_v2_peer_hot_swap_detaches_retired_boot_beyond_peer_capacity():
     model = SimpleNamespace(ranks=1, tp=1, regions=lambda: {"kv": None})
     settings = WorkerSettings("p-boot", "host", "fabric_v2", capacity=4, peer_capacity=2, role="prefill")
     runtime = WorkerRuntime(settings, model)
-    owner = A5Owner(settings, 0, 0, native_export=True)
+    owner = A5Owner(settings, 0)
     evicted = []
     owner.data = SimpleNamespace(
         channel=SimpleNamespace(
-            call=lambda op, **kw: evicted.append(kw["peer"]) if op == "evict" else None
+            call=lambda op, **kw: evicted.append(kw["peer"]) if op == "detach" else None
         )
     )
     runtime.owners = (owner,)
@@ -1151,7 +1151,7 @@ def test_fabric_v2_peer_hot_swap_detaches_retired_boot_beyond_peer_capacity():
                 boot = f"d-boot-{idx}"
                 reg = dict(
                     geometry=[],
-                    regions=[msgspec.to_builtins(Region(boot, 0, "kv", 4096, {"fabric": b"\x00" * 144, "offset": 0}))],
+                    regions=[msgspec.to_builtins(Region(boot, 0, "kv", 4096, {"fabric": b"descriptor", "offset": 0}))],
                     topology=msgspec.to_builtins(Topology.for_tp(1, 1)),
                 )
                 peer = msgspec.structs.replace(d, boot=boot, registry=digest(reg))

@@ -1023,8 +1023,6 @@ class _MockStackedTensor:
 class _MockA5Owner:
     """Zero-NPU Fabric V2 rank transfer owner with calibrated per-rank serialization."""
 
-    native_export = True
-
     def __init__(self, settings, rank: int, *, timing: V41MockTimingConfig) -> None:
         self.settings = settings
         self.rank = rank
@@ -1102,9 +1100,6 @@ class V41MockPDExtension:
         return type("_MockWorker", (), {
             "dc": type("_MockDC", (), {"device_ids": self.runner.device_ids})(),
         })()
-
-    def chip_service_factories(self):
-        return None
 
     def geometry(self):
         if self._geometry is None:
