@@ -82,19 +82,23 @@ checkpoints, and per-model constraints) in the corresponding guide under
 shared mechanisms, configuration, and lifecycle, linking to `docs/models/` for
 per-model setup.
 
+Avoid introducing new environment variables unless necessary; prefer CLI flags
+or existing configuration fields. When adding or changing an operator-facing
+environment variable, update `docs/cli-reference/environment-variables.md` in
+the same PR.
+
 ## NPU Verification
 
-Device verification usually runs through `task-submit`. Preserve the runtime
-environment variables used by the examples unless the task explicitly changes
-them:
+Device verification usually runs through `task-submit`. Preserve the ring
+sizing options used by the examples unless the task explicitly changes them:
 
 ```bash
 task-submit --device auto --max-time 0 --run \
-  "PTO2_RING_HEAP=536870912 PTO2_RING_TASK_WINDOW=131072 PTO2_RING_DEP_POOL=131072 \
-  pypto-serving --model /data/linyifan/models/Qwen3-14B \
+  "pypto-serving --model /data/linyifan/models/Qwen3-14B \
     --prompt 'Huawei is' \
     --platform a2a3 \
     --max-model-len 512 \
+    --ring-heap 536870912 --ring-task-window 131072 --ring-dep-pool 131072 \
     --generate-config '{\"max_new_tokens\": 5}'"
 ```
 

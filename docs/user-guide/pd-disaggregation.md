@@ -29,7 +29,7 @@ Use the same `pd.provider` on the Router, P and D. On A3,
 can choose [native HCCS](#native-hccs-on-a3) (`"provider": "hccs"`, using
 native Fabric V2) and skip the Mooncake installation and RoCE setup below.
 On A5, use `"provider": "fabric_v2"` (also native Fabric V2; see
-[DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5)).
+[DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v41/deployment.md#deepseek-v41-flash-on-ascend-a5)).
 
 ### Mooncake on A3
 
@@ -102,8 +102,8 @@ addresses or Fabric handles.
 Model-specific Prefill/Decode launch commands and constraints live in each model's deployment guide:
 
 - [DeepSeek V4 Flash DSpark on A2/A3](../models/deepseek-v4/dspark.md#prefilldecode-disaggregation)
-- [DeepSeek V4.1 Flash on A3](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-a3)
-- [DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v4/v41-deployment.md#deepseek-v41-flash-on-ascend-a5)
+- [DeepSeek V4.1 Flash on A3](../models/deepseek-v41/deployment.md#deepseek-v41-flash-on-a3)
+- [DeepSeek V4.1 Flash on Ascend A5](../models/deepseek-v41/deployment.md#deepseek-v41-flash-on-ascend-a5)
 
 ## Expert load balancing
 
