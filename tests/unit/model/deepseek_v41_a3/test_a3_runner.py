@@ -659,6 +659,7 @@ def test_w8a8_l3_param_contract_matches_runner_bindings(monkeypatch, caplog):
         if param.default is inspect._empty
     ]
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.ep_size = 16
     runner.dp_size = 4
     runner.tp_size = 4
@@ -893,6 +894,7 @@ def test_run_speculative_decode_subwaves_and_multichunk_prefill_over_8192():
 
     # 1) Verify speculative decode with 3 requests on DP 0 splits into 2 verify subwaves (2+1) and updates Engram/draft_cache.
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 4
     runner.tp_size = 4
     runner.ep_size = 16
@@ -1088,6 +1090,7 @@ def test_decode_dispatch_batches_embedding_and_engram_across_dp_partitions():
     )
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 2
     runner.tp_size = 1
     runner.ep_size = 2
@@ -1159,6 +1162,7 @@ def _make_lightweight_prefill_runner(*, has_draft_cache: bool = True, prefill_ca
     )
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 2
     runner.tp_size = 2
     runner.ep_size = 4
@@ -1770,6 +1774,7 @@ def test_fused_dspark_2slot_async_pipeline_handoff_fallback_quarantine_and_timin
     from pypto_serving.model.deepseek_v41_a3.timing import A3StepTimingTracker
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.tp_size = 1
     runner.dp_size = 2
     runner.ep_size = 2
@@ -1989,6 +1994,7 @@ def test_device_control_drains_in_flight_decode_before_copy_to():
             events.append(f"drain:{self.tag}")
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner._lock = threading.RLock()
     runner._device_io_lock = threading.RLock()
     runner._in_flight_prefill = None
@@ -2023,6 +2029,7 @@ def test_stochastic_fallback_accepts_optimistic_async_seq_lens():
     from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, RequestState
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 2
     runner.tp_size = 1
     runner.ep_size = 2
@@ -2217,6 +2224,7 @@ def test_fallback_syncs_engram_tail_and_async_stale_seed_raises_for_reprepare():
     )
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 2
     runner.tp_size = 1
     runner.ep_size = 2
@@ -2488,6 +2496,7 @@ def test_a3_runner_hardening_lock_order_slot_retention_submit_failure_timing_and
 
     # 1. reserve_request must not hold _lock while calling _flush_quarantined_slots -> device_control().
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.dp_size = 1
     runner.tp_size = 1
     runner.ep_size = 1
@@ -2687,6 +2696,7 @@ def _make_stub_a3_runner(**overrides):
     from pypto_serving.model.deepseek_v41_a3.npu_runner import A3ModelRunner, PREFILL_CAPACITY
 
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     defaults = {
         "model_dir": Path("."),
         "model_path": Path("."),

@@ -257,6 +257,7 @@ def test_serving_worker_a3_host_constraints_and_async_late_bind():
 
 def test_a3_fused_dspark_routes_constrained_batches_to_fallback_on_prepare_and_late_bind():
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.fused_dspark = True
     constraint = _HostMaskConstraint([10, 11], vocab_size=64)
     batch = DecodeBatch(
@@ -352,6 +353,7 @@ def test_a3_dspark_subnormal_temperature_fallback_respects_grammar_mask():
 
 def test_a3_runner_speculative_decode_truncates_invalid_drafts_via_constraint():
     runner = object.__new__(A3ModelRunner)
+    runner.enable_dplb = False
     runner.speculative = True
     runner.fused_dspark = False
     runner.device_engram_forward = False
