@@ -15,6 +15,7 @@ authors = [
 dependencies = []
 
 [project.optional-dependencies]
+vision = ["Pillow>=10"]
 pd = [
   "fastapi",
   "httptools",

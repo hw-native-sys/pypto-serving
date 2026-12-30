@@ -190,6 +190,10 @@ def _precompile(*, platform, dp, max_num_batched_tokens, max_num_seqs, num_specu
         compiled["decode"] = decode_program
     prefill_program, _ = compile_prefill_fwd(compiler, root, prefill_topology, dspark=use_dspark)
     compiled["prefill"] = prefill_program
+    if os.environ.get("PYPTO_V41_VISION") == "1":
+        compiled["vision_prefill"], _ = compile_prefill_fwd(
+            compiler, root, prefill_topology, dspark=use_dspark, vision=True,
+        )
     elapsed = time.perf_counter() - started
     _LOG.info("V4.1 CPU precompile finished in %.2fs (%d programs)", elapsed, len(compiled))
 

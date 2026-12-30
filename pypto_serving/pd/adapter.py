@@ -81,9 +81,9 @@ TENSORS = dict(zip((c.name for c in CACHE_COMPONENTS), (
     "hca_compress_state", "csa_compress_state", "csa_inner_compress_state")))
 
 
-def cache_prefix(tokens, cache):
+def cache_prefix(tokens, cache, *, cache_salt=b""):
     groups = tuple(g.name for g in cache.group_specs if g.sliding_window is None)
-    hashes = (cache.compute_group_block_hashes(tokens, group_names=groups)
+    hashes = (cache.compute_group_block_hashes(tokens, group_names=groups, cache_salt=cache_salt)
               if cache.enable_prefix_cache else {})
     return Prefix(len(tokens), cache.group_prefix_cache_alignment, hashes)
 

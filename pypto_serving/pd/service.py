@@ -265,7 +265,8 @@ class Service:
 
     def register_http(self, binding, payload, *, input_digest=None):
         actual_digest = digest(payload) if input_digest is None else input_digest
-        if actual_digest != binding.input_digest:
+        expected = (binding.decode_input_digest if self.role == "decode" else "") or binding.input_digest
+        if actual_digest != expected:
             raise ValueError("HTTP input differs from routed request")
         entry = self.entry(binding, create=True)
         if entry.cancelled:
@@ -331,8 +332,12 @@ class Service:
                 raise NodeUnavailable("PD node is unavailable")
             if requirements is None:
                 tokens = entry.continuation.tokens
+                salt = entry.continuation.cache_salt
+                prefix_options = {"cache_salt": salt} if salt else {}
                 if len(tokens) >= 4096:
-                    entry.prefix = await asyncio.to_thread(self.adapter.prefix_spec, tokens, self.cache)
+                    entry.prefix = await asyncio.to_thread(
+                        self.adapter.prefix_spec, tokens, self.cache, **prefix_options,
+                    )
                     if entry.cancelled:
                         raise RequestCancelled("request cancelled during prefix hashing")
                     if not self.is_ready():
@@ -341,7 +346,7 @@ class Service:
                     if not partitions:
                         break
                 else:
-                    entry.prefix = self.adapter.prefix_spec(tokens, self.cache)
+                    entry.prefix = self.adapter.prefix_spec(tokens, self.cache, **prefix_options)
                 requirements = self.admission.requirements(prompt_tokens, max_new_tokens, entry.prefix)
             score = (getattr(self.adapter, "decode_score", None)
                      if getattr(self.config, "decode_prefix_balance", False) else None)
@@ -784,6 +789,8 @@ class Service:
                                 pages=entry.reservation.block_ids_by_group,
                                 hit=entry.reservation.prefix_hit_tokens,
                             )
+                        if entry.continuation.image_end:
+                            commit_payload["image_end"] = entry.continuation.image_end
                         entry.state_task = asyncio.create_task(self.worker("commit_state", commit_payload))
                         await asyncio.shield(entry.state_task)
                     except Exception as exc:
@@ -1108,7 +1115,7 @@ class Service:
                     raise ValueError("destination acknowledged a different plan")
             await asyncio.sleep(.01)
 
-    async def prefill(self, entry, continuation, peer):
+    async def prefill(self, entry, continuation, peer, *, multimodal_inputs=()):
         entry.normalized_digest = digest(continuation)
         request = entry.binding.request
         config = GenerateConfig(**continuation.config)
@@ -1120,6 +1127,8 @@ class Service:
             async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
                                                   on_queued=(lambda: self.core.scheduler.prioritize_new(request))
                                                   if entry.binding.retry_prefill else None,
+                                                  multimodal_inputs=list(multimodal_inputs),
+                                                  cache_salt=continuation.cache_salt,
                                                   constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
                                                                    if continuation.constraint else None)):
                 pass

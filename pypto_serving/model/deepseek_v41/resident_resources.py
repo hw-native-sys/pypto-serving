@@ -245,7 +245,7 @@ def _with_outer_calendar_hash(run_config, outer_hash: int | None):
     return replace(run_config, outer_calendar_hash=outer_hash)
 
 
-def _select_disable_pgo_programs(programs, prefill_program):
+def _select_disable_pgo_programs(programs, prefill_program, vision_program=None):
     """Return V4.1 programs that should opt out of A5 Calendar PGO.
 
     Dynamic serving hits frequent Calendar PGO cache misses and multi-second
@@ -260,7 +260,7 @@ def _select_disable_pgo_programs(programs, prefill_program):
     decode_active = _is_calendar_pgo_active(_v41_calendar_pgo_mode("decode"))
     disabled = []
     for prog in programs:
-        if prefill_program is not None and prog is prefill_program:
+        if prog is prefill_program or prog is vision_program:
             if not prefill_active:
                 disabled.append(prog)
         elif not decode_active:
@@ -915,7 +915,7 @@ class PrefillForwardSegment:
             self.close()
             raise
 
-    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None):
+    def _build_arguments(self, *, metadata=None, sampling_inputs=None, logits=None, sampled_ids=None, vision=None):
         meta = self.metadata if metadata is None else metadata
         arguments = dict(self.arguments)
         if meta is not self.metadata:
@@ -940,9 +940,13 @@ class PrefillForwardSegment:
             arguments["logits"] = logits
         if sampled_ids is not None and "sampled_ids" in self.param_names:
             arguments["sampled_ids"] = sampled_ids
-        return _bind_program_array_args(self.worker, self.program, self.param_names, arguments)
+        program = self.program
+        if vision is not None:
+            program = vision.program
+            arguments.update(embedding_weight=vision.embedding_weight, correction_bias=vision.routing_bias)
+        return _bind_program_array_args(self.worker, program, self.param_names, arguments)
 
-    def run(self, *, metadata=None, sampling_inputs=None, logits=None):
+    def run(self, *, metadata=None, sampling_inputs=None, logits=None, vision=None):
         with profile_span('v41.PrefillForwardSegment.run', cat='v41.host', level='verbose'):
             if self.failed:
                 raise RuntimeError("full prefill failed; recreate the worker before reuse")
@@ -950,15 +954,16 @@ class PrefillForwardSegment:
                 raise RuntimeError("full prefill requires a persistent worker")
             try:
                 arguments = self._build_arguments(
-                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits,
+                    metadata=metadata, sampling_inputs=sampling_inputs, logits=logits, vision=vision,
                 )
+                program = self.program if vision is None else vision.program
                 dispatch_cfg = getattr(self, "_dispatch_run_config", self.run_config)
                 if _needs_outer_calendar_hash(dispatch_cfg):
                     dispatch_cfg = _with_outer_calendar_hash(
                         dispatch_cfg, _compute_prefill_outer_calendar_hash(arguments),
                     )
                 with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
-                    self.worker.run(self.program.compiled,
+                    self.worker.run(program.compiled,
                                     *(arguments[name] for name in self.param_names),
                                     config=dispatch_cfg)
             except BaseException:
@@ -1447,7 +1452,7 @@ class V41ResidentResources:
     def __init__(self, programs, run_config, *, weight_bank, weight_layout, weight_slices, weight_param_names,
                  cache_plan, state_reset, page_resets, final_host,
                  prefill_host, topology, decode_head_program, decode_head_param_names,
-                 engram_host=None,
+                 engram_host=None, vision_host=None,
                  decode_input_host=None, decode_host=None, worker_factory=make_segment_worker,
                  prefill_program=None, prefill_param_names=None,
                  prefill_hosts=None, model_dir=None,
@@ -1467,6 +1472,7 @@ class V41ResidentResources:
                      + prefill_inherited
                      + (() if decode_host is None else decode_host.inherited_host_tensors)
                      + (() if engram_host is None else engram_host.inherited_host_tensors)
+                     + (() if vision_host is None else vision_host.inherited_host_tensors)
                      + final_host.all_host_tensors
                      + (() if dspark_host_resources is None
                         else dspark_host_resources.inherited_host_tensors())
@@ -1497,7 +1503,9 @@ class V41ResidentResources:
             if engram_host is not None and not use_external_engram:
                 worker_kwargs["window_sources"] = sources.enter_context(engram_host.window_sources.open())
             if worker_factory is make_segment_worker:
-                disable_pgo_programs = _select_disable_pgo_programs(programs, prefill_program)
+                disable_pgo_programs = _select_disable_pgo_programs(
+                    programs, prefill_program, getattr(vision_host, "program", None),
+                )
                 enable_pgo_programs = tuple(
                     prog for prog in programs if prog not in disable_pgo_programs
                 )
@@ -1521,6 +1529,7 @@ class V41ResidentResources:
                                final_host, dspark_host_resources, state_reset, page_resets)
         self.prefill_host = prefill_host
         self.engram_host = engram_host
+        self.vision_host = vision_host
         self.decode_host = decode_host
         self.dspark_host_resources = dspark_host_resources
         self.dspark_weights = None
@@ -2269,7 +2278,11 @@ class V41ResidentResources:
                                 "explicit input_embeddings is unsupported when prefill_fwd "
                                 "uses device embedding_weight"
                             )
-                        counts = host.stage_full(dispatch_step, None, self.engram_host)
+                        vision = getattr(self, "vision_host", None)
+                        if vision is not None and vision.overlaps(dispatch_step):
+                            counts = vision.stage(dispatch_step, host, self.engram_host)
+                        else:
+                            counts = host.stage_full(dispatch_step, None, self.engram_host)
                     else:
                         counts = host.stage_full(dispatch_step, embeddings, self.engram_host)
                 state = None
@@ -2348,8 +2361,10 @@ class V41ResidentResources:
             self.final.host.logits.zero_()
         slot = getattr(self, "_active_prefill_slot", 0)
         slot_meta = self.prefill_host_slot(slot)
+        vision = getattr(self, "vision_host", None)
+        extra = {"vision": vision} if vision is not None and vision.overlaps(step) else {}
         state = self._prefill_fwd.run(
-            metadata=slot_meta, sampling_inputs=sampling_inputs, logits=logits_buffer,
+            metadata=slot_meta, sampling_inputs=sampling_inputs, logits=logits_buffer, **extra,
         )
         self._record_first_dispatch("prefill")
         return state
@@ -3173,6 +3188,8 @@ class V41ResidentResources:
         self.release_request(key)
 
     def release_request(self, request_id):
+        if getattr(self, "vision_host", None) is not None:
+            self.vision_host.release_request(request_id)
         engram_host = getattr(self, "engram_host", None)
         if engram_host is not None:
             engram_host.release_request(request_id)
@@ -3181,6 +3198,7 @@ class V41ResidentResources:
         if self.closed:
             return
         self._step = self._group_counts = self._output_rows = None
+        self.vision_host = None
         cache = getattr(self, "_dspark_table_stage_cache", None)
         if cache is not None:
             cache.clear()

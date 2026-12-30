@@ -20,6 +20,16 @@ from pypto_serving.model.model_family import detect_model_family, read_model_con
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class MultimodalPrompt:
+    """Tokenized V4.1 chat and the image spans needed during prefill."""
+
+    text: str
+    token_ids: tuple[int, ...]
+    images: tuple[dict, ...]
+    cache_salt: bytes
+
+
 class TokenizerAdapter:
     """Minimal tokenizer interface required by the generation engine."""
 
@@ -256,6 +266,8 @@ def load_tokenizer(model_dir: str | Path, *, trust_remote_code: bool = False) ->
             str(model_path),
             trust_remote_code=trust_remote_code,
         )
+    if family == "deepseek_v41":
+        adapter.model_config = model_config
     generation_path = model_path / "generation_config.json"
     if isinstance(adapter, Glm53TokenizerAdapter) and generation_path.exists():
         eos = json.loads(generation_path.read_text()).get("eos_token_id")
