@@ -34,5 +34,6 @@ def build_copy_library(*, platform, groups):
     except BaseException:
         directory.cleanup()
         raise
-    # Smaller STORE slices bound the wait for LOAD behind an active batch.
-    return directory, {"store": 4 << 20, "load": 16 << 20} if batch_copy else None
+    # Large batches amortize owner RPC and aclrtMemcpyBatchAsync setup while
+    # keeping LOAD prioritized over STORE in the transfer scheduler.
+    return directory, {"store": 32 << 20, "load": 64 << 20} if batch_copy else None

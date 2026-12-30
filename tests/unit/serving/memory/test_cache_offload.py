@@ -507,13 +507,30 @@ def test_d_reserves_only_after_its_independent_history_restore(cancelled, v41):
         node.adapter, calls = adapter, []
         async def worker(operation, payload):
             calls.append(operation)
-            assert not tier.pending
+            if not v41:
+                assert not tier.pending
             return {'compressor': 0} if v41 else {'bootstrap': 0}
         node.worker = worker
         entry = node.register_http(Binding.create(source, destination, {}), {})
         task = asyncio.create_task(node.control(source, (), 'begin', dict(binding=msgspec.to_builtins(entry.binding),
             continuation=msgspec.to_builtins(Continuation(tuple(tokens), {'max_new_tokens': 32}, None, None)))))
         await until(lambda: bool(tier.loads))
+        if v41:
+            assert (await task).hit == 512 and calls == ['reserve_state']
+            assert entry.reservation is not None and entry.reservation.restore_pending
+            assert {name for _, name, _ in tier.loads} == set(history)
+            if cancelled:
+                await node.abort(entry, stopped=True)
+            for future in backend.waiting:
+                future.set_result(dict(bytes=1, stopped=True, native_completed=True))
+            await until(lambda: not tier.loads)
+            if not cancelled:
+                assert not cache.group_cache_reservation(entry.binding.request).restore_pending
+                await node.abort(entry, stopped=True)
+            node.finish(entry)
+            await session.close()
+            assert all(not block.ref_cnt for pool in cache._group_pools.values() for block in pool.blocks)
+            return
         assert entry.reservation is None and not calls
         assert {name for _, name, _ in tier.loads} == set(history)
         if cancelled:
@@ -586,3 +603,100 @@ def test_terminal_output_waits_for_real_ack_or_reports_ddr_failure(monkeypatch, 
             assert (await asyncio.wait_for(consumer, .2)).finished
         assert not session._failure.cancelled() and not core._request_contexts
     asyncio.run(run())
+
+
+def test_match_prefill_partitions_and_fast_decode_match_equivalence():
+    from pypto_serving.pd.load_balancing import decode_soft_skew_score
+
+    # V4.1-style full-history cache: window is non-prefix-cacheable; c2a/c1a are full-history.
+    groups = (
+        KVCacheGroupSpec("window", (0,), KVCacheSpec(16, 16, 1), 64, num_partitions=2,
+                         sliding_window=128, prefix_cacheable=False),
+        KVCacheGroupSpec("c2a", (1,), KVCacheSpec(64, 64, 1), 64, num_partitions=2),
+        KVCacheGroupSpec("c1a", (2,), KVCacheSpec(128, 128, 1), 64, num_partitions=2),
+    )
+    cache = KvCacheManager(enable_prefix_cache=True)
+    cache.init_groups(groups, max_batch_size=6, primary_num_blocks=64)
+    backend = Backend()
+    cache.tiering = TieredCache(cache, backend, 200_000)
+    tokens = prompt(0, 129)
+    warm(cache, tokens)
+    hashes = cache.compute_group_block_hashes(tokens)
+    fast = cache.tiering.match_prefill_partitions(hashes, 128, (0, 1))
+    assert fast is not None
+    for part in (0, 1):
+        (tables, hit, owner), fresh, size, needs_load = fast[part]
+        ref_tables, ref_hit, ref_owner = cache.tiering.match_prefix(hashes, 128, partition=part)
+        ref_fresh, ref_size, ref_needs_load = cache.tiering.restore_demand(ref_tables, part)
+        assert (hit, owner, size, needs_load) == (ref_hit, ref_owner, ref_size, ref_needs_load)
+        assert dict(fresh or {}) == dict(ref_fresh)
+        assert {k: len(v) for k, v in tables.items()} == {k: len(v) for k, v in ref_tables.items()}
+        assert "window" in tables and tables["window"] == []
+
+    # Verify _fast_decode_match matches slow match_prefix with decode_soft_skew_score.
+    score = decode_soft_skew_score(cache, {})
+    fast_decode = cache.tiering._fast_decode_match(hashes, 128, groups=None, partitions=(0, 1),
+                                                   placement_score=score)
+    slow_decode = cache.tiering.match_prefix(hashes, 128, partitions=(0, 1), token_count=128,
+                                             load_tokens=128, placement_score=score)
+    assert fast_decode is not None
+    assert fast_decode[1:] == slow_decode[1:] == (128, 0)
+
+    # Unsupported geometry (sliding-window prefix-cacheable group) safely falls back to None.
+    sliding_cache, sliding_tier, _ = fixture(partitions=2)
+    assert sliding_tier.match_prefill_partitions(
+        sliding_cache.compute_group_block_hashes(tokens), 128, (0, 1),
+    ) is None
+
+
+def test_cache_tier_pump_uses_store_many_batching():
+    class BatchBackend(Backend):
+        def __init__(self):
+            super().__init__()
+            self.store_many_calls = []
+
+        def store_many(self, copies):
+            self.store_many_calls.append(len(copies))
+            return tuple(self.store(h, src) for h, src in copies)
+
+    backend = BatchBackend()
+    tier = CacheTier(10, backend, lambda pin: None)
+    for idx in range(5):
+        tier.capture(f"k{idx}", ("g", 0, idx), 1, f"p{idx}")
+    tier.pump()
+    assert backend.store_many_calls == [5]
+
+
+def test_cache_tier_pump_bounds_reserve_per_tick_when_notify_set():
+    class BatchBackend(Backend):
+        def __init__(self):
+            super().__init__()
+            self.store_many_calls = []
+
+        def store_many(self, copies):
+            self.store_many_calls.append(len(copies))
+            return tuple(self.store(h, src) for h, src in copies)
+
+    backend = BatchBackend()
+    notifies = 0
+
+    def notify():
+        nonlocal notifies
+        notifies += 1
+
+    tier = CacheTier(100, backend, lambda pin: None, notify=notify, max_reserve=4)
+    for idx in range(10):
+        tier.capture(f"k{idx}", ("g", 0, idx), 1, f"p{idx}")
+    notifies = 0
+    tier.pump()
+    assert backend.store_many_calls == [4]
+    assert len(tier.queued) == 6
+    assert notifies == 1
+    tier.pump()
+    assert backend.store_many_calls == [4, 4]
+    assert len(tier.queued) == 2
+    assert notifies == 2
+    tier.pump()
+    assert backend.store_many_calls == [4, 4, 2]
+    assert not tier.queued
+    assert notifies == 2

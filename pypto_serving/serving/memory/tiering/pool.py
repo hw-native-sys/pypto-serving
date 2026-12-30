@@ -8,18 +8,114 @@
 # -----------------------------------------------------------------------------------------------------------
 """Aligned DDR extents; content identity and eviction stay in CacheTier."""
 
-from bisect import bisect_left
 import ctypes
 from pathlib import Path
 from mmap import PAGESIZE
 
 
 class Extents:
+    """O(1) boundary-tag coalescing + per-size slab extent allocator.
+
+    Groups allocations of each page size into contiguous slabs so mixed
+    cache groups (e.g. 69,632 B c2a and 49,152 B c1a) do not interleave
+    and checkerboard under steady-state LRU eviction, while boundary-tag
+    coalescing merges adjacent freed spans in strict O(1) without sorting.
+    """
+
+    _SLAB_PAGES = 64
+
     def __init__(self, capacity):
         if type(capacity) is not int or capacity < PAGESIZE:
             raise ValueError("DDR pool must hold at least one physical page")
-        self.free = [(0, capacity // PAGESIZE * PAGESIZE)]
-        self.allocations = {}
+        aligned = capacity // PAGESIZE * PAGESIZE
+        self._by_start: dict[int, int] = {0: aligned}
+        self._by_end: dict[int, int] = {aligned: 0}
+        self._buckets: dict[int, set[int]] = {aligned: {0}}
+        self._slabs: dict[int, tuple[int, int]] = {}
+        self.allocations: dict[object, tuple[tuple[int, int], ...]] = {}
+
+    @property
+    def free(self):
+        self._flush_slabs()
+        return sorted(self._by_start.items())
+
+    def _remove_free(self, offset: int, size: int) -> None:
+        del self._by_start[offset]
+        del self._by_end[offset + size]
+        bucket = self._buckets[size]
+        bucket.remove(offset)
+        if not bucket:
+            del self._buckets[size]
+
+    def _insert_free(self, offset: int, size: int) -> None:
+        left_start = self._by_end.get(offset)
+        if left_start is not None:
+            left_size = self._by_start[left_start]
+            self._remove_free(left_start, left_size)
+            offset = left_start
+            size += left_size
+        right_size = self._by_start.get(offset + size)
+        if right_size is not None:
+            self._remove_free(offset + size, right_size)
+            size += right_size
+        self._by_start[offset] = size
+        self._by_end[offset + size] = offset
+        bucket = self._buckets.get(size)
+        if bucket is None:
+            self._buckets[size] = {offset}
+        else:
+            bucket.add(offset)
+
+    def _flush_slabs(self) -> None:
+        if not self._slabs:
+            return
+        for cursor, remaining in self._slabs.values():
+            if remaining > 0:
+                self._insert_free(cursor, remaining)
+        self._slabs.clear()
+
+    def _alloc_from_buckets(self, size: int) -> int | None:
+        if not self._buckets:
+            return None
+        max_size = max(self._buckets)
+        if max_size < size:
+            return None
+        slab_bytes = size * self._SLAB_PAGES
+        if max_size >= slab_bytes:
+            offset = next(iter(self._buckets[max_size]))
+            self._remove_free(offset, max_size)
+            if max_size > slab_bytes:
+                self._insert_free(offset + slab_bytes, max_size - slab_bytes)
+            self._slabs[size] = (offset + size, slab_bytes - size)
+            return offset
+        best_size = min(k for k in self._buckets if k >= size)
+        offset = next(iter(self._buckets[best_size]))
+        self._remove_free(offset, best_size)
+        if best_size > size:
+            self._insert_free(offset + size, best_size - size)
+        return offset
+
+    def _alloc_one(self, size: int) -> int | None:
+        bucket = self._buckets.get(size)
+        if bucket:
+            offset = next(iter(bucket))
+            self._remove_free(offset, size)
+            return offset
+        slab = self._slabs.get(size)
+        if slab is not None:
+            cursor, remaining = slab
+            if remaining == size:
+                del self._slabs[size]
+            else:
+                self._slabs[size] = (cursor + size, remaining - size)
+            return cursor
+        offset = self._alloc_from_buckets(size)
+        if offset is not None:
+            return offset
+        if self._slabs:
+            self._flush_slabs()
+            return self._alloc_from_buckets(size)
+        return None
 
     def reserve(self, handle, copies, size):
         if handle in self.allocations or copies <= 0 or size <= 0:
@@ -27,35 +123,19 @@ class Extents:
         size = (size + PAGESIZE - 1) // PAGESIZE * PAGESIZE
         acquired = []
         for _ in range(copies):
-            for index, (offset, available) in enumerate(self.free):
-                if available >= size:
-                    acquired.append((offset, size))
-                    if available == size:
-                        self.free.pop(index)
-                    else:
-                        self.free[index] = offset + size, available - size
-                    break
-            else:
-                for extent in acquired:
-                    self._return(*extent)
+            offset = self._alloc_one(size)
+            if offset is None:
+                for extent_off, extent_sz in acquired:
+                    self._insert_free(extent_off, extent_sz)
                 return None
+            acquired.append((offset, size))
         result = tuple(acquired)
         self.allocations[handle] = result
         return result
 
-    def _return(self, offset, size):
-        index = bisect_left(self.free, (offset,))
-        if index and sum(self.free[index - 1]) == offset:
-            index -= 1
-            previous, available = self.free.pop(index)
-            offset, size = previous, size + available
-        if index < len(self.free) and offset + size == self.free[index][0]:
-            size += self.free.pop(index)[1]
-        self.free.insert(index, (offset, size))
-
     def release(self, handle):
         for offset, size in self.allocations.pop(handle):
-            self._return(offset, size)
+            self._insert_free(offset, size)
 
 
 def advise(address, size):

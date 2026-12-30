@@ -101,8 +101,13 @@ class _DecodeSoftSkewScore:
         imminent, active_tokens, assigned, tokens = self.loads[partition]
         excess = max(0, assigned - (self.min_assigned + self.max_skew))
         penalty = excess * self.penalty_tokens_per_excess
+        # Keep hot prefixes on their resident HBM DP rank instead of triggering
+        # cross-DP DDR restores on minor load differences, while still preferring
+        # any DDR hit over a cold miss (hit == 0).
+        ddr_penalty = min(hit // 2, 32768) if restore_bytes > 0 else 0
         return (
-            penalty - hit,
+            penalty + ddr_penalty - hit,
+            restore_bytes > 0,
             assigned,
             imminent,
             restore_bytes,

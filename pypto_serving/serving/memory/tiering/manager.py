@@ -9,11 +9,12 @@
 """Single-writer DDR residency, checkpoint membership and transfer references."""
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import count
 import time
 
 from .policy import LRU
+from pypto_serving.tools.profile import profile_span
 
 
 @dataclass
@@ -22,7 +23,7 @@ class PendingUnit:
     remaining: int
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Page:
     key: tuple
     handle: int
@@ -33,13 +34,16 @@ class Page:
     future: object = None
     ready: bool = False
     readers: int = 0
-    units: set = field(default_factory=set)
+    units: set | None = None
     queued_ns: int = 0
+
+
+_MAX_RESERVE_PER_PUMP = 256
 
 
 class CacheTier:
     def __init__(self, capacity, backend, release_pin, *, policy=None, clock=time.monotonic, trace=None,
-                 notify=None):
+                 notify=None, max_reserve=None):
         if type(capacity) is not int or capacity <= 0:
             raise ValueError("DDR capacity must be positive")
         self.capacity, self.backend, self.release_pin = capacity, backend, release_pin
@@ -56,6 +60,9 @@ class CacheTier:
         self.closing = False
         self.trace = trace
         self.notify = notify
+        self._max_reserve = (
+            _MAX_RESERVE_PER_PUMP if (max_reserve is None and notify is not None) else max_reserve
+        )
         self.on_store = None
         self.counters = dict(stored_bytes=0, loaded_bytes=0, evicted_bytes=0, stores=0, loads=0)
 
@@ -111,7 +118,10 @@ class CacheTier:
         for key in keys:
             page = self.pages[key]
             self.policy.on_remove(("page", page.handle))
-            page.units.add(identity)
+            if page.units is None:
+                page.units = {identity}
+            else:
+                page.units.add(identity)
         self.policy.on_publish(("unit", identity), self.clock())
 
     def lookup(self, key):
@@ -136,15 +146,16 @@ class CacheTier:
             if not page.units:
                 self.policy.on_access(("page", page.handle), now)
             # Equal sets can iterate differently. Use the last page's order.
-            units = page.units
+            units = page.units or ()
         for identity in units:
             self.policy.on_access(("unit", identity), now)
 
-    def acquire(self, keys):
+    def acquire(self, keys, *, touch=True):
         pages = tuple(self.lookup(key) for key in dict.fromkeys(keys))
         if self.closing or self.error or any(page is None for page in pages):
             raise ValueError("DDR content is unavailable")
-        self._touch_pages(pages)
+        if touch:
+            self._touch_pages(pages)
         for page in pages:
             page.readers += 1
         return pages
@@ -200,7 +211,10 @@ class CacheTier:
             if kind == "unit":
                 self.units.pop(identity)
                 for page in pages:
-                    page.units.remove(identity)
+                    if page.units is not None:
+                        page.units.remove(identity)
+                        if not page.units:
+                            page.units = None
             self._retire(tuple(page for page in pages if not page.units))
             self.revision += 1
             return True
@@ -249,23 +263,40 @@ class CacheTier:
                 self.trace.emit("store_reaped", pages=reaped_pages, bytes=reaped_bytes,
                                 max_source_pin_age_ns=max_pin_age_ns)
             self._reap_retired()
-            while self.queued and not self.closing:
-                page = self.queued[0]
-                if (self.used + page.charge > self.capacity
-                        or not self.backend.reserve(page.handle, page.source)):
-                    retiring = sum(old.charge for old, _ in self.retiring.values())
-                    if retiring and self.used + page.charge - retiring <= self.capacity:
+            with profile_span("tiering.pump_reserve", cat="tiering", level="verbose"):
+                reserved = []
+                limit = self._max_reserve
+                while self.queued and not self.closing:
+                    if limit is not None and len(reserved) >= limit:
                         break
-                    if self._evict():
-                        self._reap_retired()
-                        if self.retiring:
+                    page = self.queued[0]
+                    if (self.used + page.charge > self.capacity
+                            or not self.backend.reserve(page.handle, page.source)):
+                        retiring = sum(old.charge for old, _ in self.retiring.values())
+                        if retiring and self.used + page.charge - retiring <= self.capacity:
                             break
-                        continue
-                    break
-                self.queued.popleft()
-                self.used += page.charge
-                page.future = self.backend.store(page.handle, page.source)
-                self.inflight[page.handle] = page
+                        if self._evict():
+                            self._reap_retired()
+                            if self.retiring:
+                                break
+                            continue
+                        break
+                    self.queued.popleft()
+                    self.used += page.charge
+                    reserved.append(page)
+                if reserved:
+                    store_many = getattr(self.backend, "store_many", None)
+                    if store_many is not None and len(reserved) > 1:
+                        futures = store_many([(page.handle, page.source) for page in reserved])
+                        for page, future in zip(reserved, futures, strict=True):
+                            page.future = future
+                            self.inflight[page.handle] = page
+                    else:
+                        for page in reserved:
+                            page.future = self.backend.store(page.handle, page.source)
+                            self.inflight[page.handle] = page
+                    if self.queued and not self.closing and self.notify is not None:
+                        self.notify()
         except BaseException as error:
             self.error = error
             raise
@@ -278,7 +309,9 @@ class CacheTier:
             self.policy.on_remove(("unit", identity))
         self.units.clear()
         for page in self.pages.values():
-            page.units.clear()
+            if page.units is not None:
+                page.units.clear()
+                page.units = None
             if page.ready:
                 self.policy.on_publish(("page", page.handle), self.clock())
         while self.queued:

@@ -16,6 +16,7 @@ from math import ceil
 
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
 from pypto_serving.serving.sched.scheduler import RequestStatus, ScheduledRequest, Scheduler
+from pypto_serving.tools.profile import profile_span
 
 
 class _Assignment(Enum):
@@ -325,12 +326,16 @@ class PrefillScheduler(Scheduler):
                 headroom[partition][name] = max(headroom[partition].get(name, 0), growth)
         return work, headroom
 
-    def _candidate(self, request, match, token_budget, full, headroom, *, occupied, resident=False, history=None):
+    def _candidate(self, request, match, token_budget, full, headroom, *, occupied, resident=False, history=None,
+                   demand=None):
         tables, hit, partition = match
         cache = self.kv_cache_manager
         tiering = cache.tiering
-        fresh, size, needs_load = (tiering.restore_demand(tables, partition)
-                                   if tiering is not None and not resident else (None, 0, False))
+        if demand is not None:
+            fresh, size, needs_load = demand
+        else:
+            fresh, size, needs_load = (tiering.restore_demand(tables, partition)
+                                       if tiering is not None and not resident else (None, 0, False))
         history_demand = None
         if history:
             def measure(page):
@@ -404,13 +409,17 @@ class PrefillScheduler(Scheduler):
         if cache.enable_dplb:
             partitions = cache._rank_group_partitions(partitions, request.num_prompt_tokens)
         boundaries = None
+        fast_matches = None
         if (boundary and tiering is not None and tiering.has_offloaded_pages
                 and request.request_id not in self._hbm_fallback):
             if token_budget and not wait_for_prefix and not finish_only:
                 resident = self._resident_placement(request, token_budget, full, work, headroom, partitions)
                 if resident is not None:
                     return resident
-            boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary)
+            if not cache.enable_dplb:
+                fast_matches = tiering.match_prefill_partitions(hashes, boundary, partitions)
+            if fast_matches is None:
+                boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary)
         best, best_score = None, None
         deferred, deferred_score = None, None
         warm_wait = False
@@ -425,7 +434,11 @@ class PrefillScheduler(Scheduler):
 
             candidate_filter = feasible if cache.enable_dplb else None
             match = ({}, 0, partition)
-            if boundaries is not None:
+            precomputed_demand = None
+            if fast_matches is not None:
+                match, fresh, size, needs_load = fast_matches[partition]
+                precomputed_demand = (fresh, size, needs_load)
+            elif boundaries is not None:
                 match = tiering.match_prefix(hashes, boundary, partition=partition, score=False,
                                              checkpoint_boundaries=boundaries, candidate_filter=candidate_filter)
             elif boundary:
@@ -433,12 +446,13 @@ class PrefillScheduler(Scheduler):
                                                         partition=partition, candidate_filter=candidate_filter)
             if not match[1]:
                 match = {}, 0, partition
+                precomputed_demand = (None, 0, False)
             if match[1] and candidate is not None:
                 candidate = (match, *candidate[1:])
             else:
                 candidate = self._candidate(request, match, token_budget, full, headroom[partition],
-                                            occupied=bool(work[partition]))
-            if self._tiered_score and boundaries is not None and match[1] and (
+                                            occupied=bool(work[partition]), demand=precomputed_demand)
+            if self._tiered_score and (boundaries is not None or fast_matches is not None) and match[1] and (
                     candidate is None or (finish_only and candidate[2])):
                 # A shorter resident prefix can fit when a restore cannot.
                 local = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=boundary, partition=partition)
@@ -498,10 +512,12 @@ class PrefillScheduler(Scheduler):
             _, plan = self._deferred_plan
             self._deferred_plan = None
         elif not wait_for_prefix and not finish_only:
-            plan = self._choose_placement(request, token_budget)
+            with profile_span("scheduler.choose_placement", cat="scheduler", level="verbose"):
+                plan = self._choose_placement(request, token_budget)
         else:
-            plan = self._choose_placement(request, token_budget, wait_for_prefix=wait_for_prefix,
-                                          finish_only=finish_only)
+            with profile_span("scheduler.choose_placement", cat="scheduler", level="verbose"):
+                plan = self._choose_placement(request, token_budget, wait_for_prefix=wait_for_prefix,
+                                              finish_only=finish_only)
         if plan is _Assignment.WAIT_FOR_PREFIX:
             return plan
         if plan is None:

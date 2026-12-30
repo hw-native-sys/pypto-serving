@@ -20,6 +20,7 @@ from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
 from pypto_serving.serving.memory.tiering.cache import RestoreCancelled
+from pypto_serving.tools.profile import profile_span
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.tools.observe import record, span
 from .admission import DFirst
@@ -347,7 +348,7 @@ class Service:
                      if getattr(self.config, "decode_prefix_balance", False) else None)
             restored_partition = None
             tier = self.cache.tiering
-            overlap = tier is not None and self.adapter.overlap_decode_restore
+            overlap = tier is not None and self.adapter.overlap_decode_restore and tier.archive is None
             if tier is not None and not overlap:
                 try:
                     restored_partition = await self.cache.tiering.restore(
@@ -373,11 +374,13 @@ class Service:
             if score is not None:
                 requirements["placement_score"] = score(self.cache, self.requests, self.core.config)
             try:
-                if overlap:
-                    reservation = tier.reserve_decode(request, partitions, **requirements)
-                else:
-                    reservation = self.cache.reserve_group_cache(
-                        request, request, preferred_partition=restored_partition, partitions=partitions, **requirements)
+                with profile_span("pd.decode.reserve_cache", cat="pd", level="verbose"):
+                    if overlap:
+                        reservation = tier.reserve_decode(request, partitions, **requirements)
+                    else:
+                        reservation = self.cache.reserve_group_cache(
+                            request, request, preferred_partition=restored_partition,
+                            partitions=partitions, **requirements)
             except KVCacheCapacityError as exc:
                 raise CapacityExhausted(str(exc), stage=DECODE_RESERVATION) from exc
             entry.reservation = reservation
@@ -1114,12 +1117,21 @@ class Service:
         config = GenerateConfig(**continuation.config)
         self.adapter.validate(config)
         queue = self.chunks[request] = asyncio.Queue(maxsize=PREFILL_CHUNK_QUEUE_CAPACITY)
+        group_block_hashes = None
+        hash_task = None
+        if (self.cache.has_groups and self.cache.enable_prefix_cache
+                and len(continuation.tokens) >= 4096):
+            hash_task = asyncio.create_task(
+                asyncio.to_thread(self.cache.compute_group_block_hashes, continuation.tokens)
+            )
+            hash_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         async def consume():
             if entry.cancelled or entry.error is not None:
                 return
             async for _ in self.core.add_request(request, "", config, prompt_token_ids=continuation.tokens,
                                                   on_queued=(lambda: self.core.scheduler.prioritize_new(request))
                                                   if entry.binding.retry_prefill else None,
+                                                  group_block_hashes=group_block_hashes,
                                                   constraint_spec=(ConstraintSpec.from_wire(continuation.constraint)
                                                                    if continuation.constraint else None)):
                 pass
@@ -1139,6 +1151,11 @@ class Service:
                 placement = decode(await call("begin", continuation=continuation), Placement)
                 if entry.cancelled:
                     raise RequestCancelled("request cancelled")
+                if hash_task is not None:
+                    group_block_hashes = await hash_task
+                    hash_task = None
+                    if entry.cancelled:
+                        raise RequestCancelled("request cancelled")
                 peer_geometry = session.geometry
                 drain = asyncio.create_task(consume())
                 p_hit = None

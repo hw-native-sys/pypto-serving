@@ -868,8 +868,8 @@ class ReplicaEngineCore:
         gc.freeze()
         if thresholds[0] and thresholds[1] and thresholds[2]:
             new_gen0 = max(thresholds[0], 50_000)
-            new_gen1 = max(thresholds[1], 50)
-            new_gen2 = max(thresholds[2], 50)
+            new_gen1 = max(thresholds[1], 500)
+            new_gen2 = max(thresholds[2], 2000)
             gc.set_threshold(new_gen0, new_gen1, new_gen2)
         self._gc_frozen = True
         logger.info(
@@ -1337,12 +1337,21 @@ class ReplicaEngineCore:
                     # Nothing in flight and nothing to dispatch: flush any pending
                     # frees (e.g. a just-aborted request) and idle briefly.
                     await self._flush_pending_frees()
-                    self._maybe_trim_host_heap(idle=True)
+                    self._maybe_trim_host_heap(idle=self._engine_is_truly_idle())
                     await asyncio.sleep(self.config.engine_loop_interval)
         finally:
             self._flush_deferred_publish()
 
         logger.info("Engine loop stopped")
+
+    def _engine_is_truly_idle(self) -> bool:
+        """Return True only when no requests or tiered restores are active or waiting."""
+        if self._batch_queue or self.scheduler.running or self.scheduler.num_waiting_reqs:
+            return False
+        tiering = getattr(self.kv_cache_manager, "tiering", None)
+        if tiering is not None and (tiering.pending or tiering.loads):
+            return False
+        return True
 
     def _maybe_trim_host_heap(self, *, idle: bool) -> bool:
         """Periodically return freed multi-thread glibc arena pages to the OS."""

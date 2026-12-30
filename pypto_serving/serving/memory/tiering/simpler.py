@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from array import array
 import ctypes
 from functools import partial
 import logging
@@ -63,6 +64,7 @@ class NativeCopy:
             function = getattr(self.acl, name)
             function.argtypes, function.restype = args, ctypes.c_int
         self.regions = {}
+        self.group_layouts = {}
         self.fabric = None
         self.commands = (Span * BATCH_SPANS)()
         self.pool = None
@@ -146,6 +148,76 @@ class NativeCopy:
         self.native.copy_cache_batch.argtypes = [ctypes.POINTER(Span), ctypes.c_size_t, ctypes.c_int,
             ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t)]
         self.native.copy_cache_batch.restype = ctypes.c_int
+
+    def register_groups(self, layouts):
+        """Cache static per-group span geometry for compact copy_batch calls."""
+        self._check()
+        resolved = {}
+        for group_id, fields in layouts:
+            entries = []
+            host_offset = 0
+            for name, base, page_bytes, layers, pitch in fields:
+                _, address, extent, region = self.regions[name]
+                if (any(type(v) is not int for v in (base, page_bytes, layers, pitch))
+                        or base < 0 or page_bytes <= 0 or layers <= 0 or pitch < page_bytes):
+                    raise ValueError("invalid group copy layout")
+                entries.append((address, extent, region, base, host_offset, page_bytes, layers, pitch))
+                host_offset += layers * page_bytes
+            resolved[group_id] = (tuple(entries), host_offset)
+        self.group_layouts = resolved
+
+    def copy_batch_compact(self, operation, raw_pages):
+        """Compact binary variant of copy_batch with identical bounds and overlap checks."""
+        prepare_start_ns = time.monotonic_ns()
+        self._check()
+        if operation not in ("store", "load") or not raw_pages:
+            raise ValueError("invalid cache batch")
+        flat = array("Q")
+        flat.frombytes(raw_pages)
+        if len(flat) == 0 or len(flat) % 5:
+            raise ValueError("invalid compact cache batch payload")
+        num_pages = len(flat) // 5
+        pool_nbytes = self.pool.nbytes
+        pool_base = self.pool.base
+        commands = self.commands
+        group_layouts = self.group_layouts
+        ranges = []
+        handles = set()
+        count = total = 0
+        for idx in range(0, len(flat), 5):
+            handle = flat[idx]
+            offset = flat[idx + 1]
+            allocation = flat[idx + 2]
+            group_id = flat[idx + 3]
+            page_id = flat[idx + 4]
+            if (handle <= 0 or handle in handles
+                    or allocation <= 0 or offset + allocation > pool_nbytes):
+                raise ValueError("invalid DDR range or storage generation")
+            handles.add(handle)
+            ranges.append((offset, offset + allocation))
+            entries, page_size = group_layouts[group_id]
+            if not page_size or page_size > allocation:
+                raise ValueError("copy exceeds DDR allocation")
+            if count + len(entries) > BATCH_SPANS:
+                raise ValueError("too many compact copy spans")
+            host_base = pool_base + offset
+            for address, extent, region, base, host_offset, width, rows, pitch in entries:
+                device_offset = base + page_id * width
+                if device_offset + (rows - 1) * pitch + width > extent:
+                    raise ValueError("copy exceeds registered allocation")
+                commands[count] = Span(address + device_offset, host_base + host_offset,
+                                       width, rows, pitch, region)
+                count += 1
+            total += page_size
+        ranges.sort()
+        if total > BATCH_BYTES or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+            raise ValueError("overlapping DDR ranges or oversized native batch")
+        timing = (ctypes.c_uint64 * 3)()
+        planned = ctypes.c_size_t()
+        prepare_end_ns = time.monotonic_ns()
+        self._submit(count, 2 if operation == "store" else 1, timing, planned)
+        return (total, int(timing[0]), int(timing[1]), int(timing[2]),
+                prepare_start_ns, prepare_end_ns, int(planned.value), num_pages)
 
     def copy_batch(self, operation, pages):
         """All descriptors are validated before any native use of the shared pool."""
@@ -308,8 +380,12 @@ class CopyService:
                         result = provider.fabric_pid()
                     elif operation == "register":
                         result = provider.register(*payload)
+                    elif operation == "register_groups":
+                        result = provider.register_groups(payload)
                     elif operation == "copy_batch":
                         result = provider.copy_batch(*payload)
+                    elif operation == "copy_batch_compact":
+                        result = provider.copy_batch_compact(*payload)
                     elif operation == "upload":
                         result = provider.upload(*payload)
                     elif operation == "stop":

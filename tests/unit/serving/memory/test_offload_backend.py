@@ -250,7 +250,7 @@ def test_native_copy_defaults(monkeypatch, platform, windows, batch_copy):
     library, limits = native.build_copy_library(platform=platform, groups=groups)
     with library:
         assert ("-DPYPTO_A5_DDR_COPY" in commands[0]) is batch_copy
-        assert limits == ({"store": 4 << 20, "load": 16 << 20} if batch_copy else None)
+        assert limits == ({"store": 32 << 20, "load": 64 << 20} if batch_copy else None)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -519,3 +519,113 @@ def test_copy_owner_initialization_rolls_back_only_acquired_stages(monkeypatch, 
     else:
         assert retired.value
         service.close()
+
+
+def test_extents_segregated_buckets_coalesce_mixed_sizes():
+    from collections import deque
+    from pypto_serving.serving.memory.tiering.pool import Extents
+
+    total = 32 * 1024 * 1024
+    extents = Extents(total)
+    sizes = (69_632, 69_632, 49_152)
+    lru = deque()
+    handle = 1
+    # Fill pool to capacity with mixed c2a/c1a pages (verifies slab flushing on tight fit).
+    while True:
+        size = sizes[(handle - 1) % len(sizes)]
+        span = extents.reserve(handle, 1, size)
+        if span is None:
+            break
+        assert span[0][1] >= size
+        lru.append(handle)
+        handle += 1
+    assert lru
+    # Steady-state full-pool LRU eviction + mixed-size reallocation stays bounded and non-overlapping.
+    for _ in range(1000):
+        size = sizes[(handle - 1) % len(sizes)]
+        while extents.reserve(handle, 1, size) is None:
+            extents.release(lru.popleft())
+        lru.append(handle)
+        handle += 1
+    # Verify no overlapping allocations and full coalescence back to [(0, total)].
+    occupied = sorted(span for spans in extents.allocations.values() for span in spans)
+    assert all(a[0] + a[1] <= b[0] for a, b in zip(occupied, occupied[1:]))
+    for active in list(extents.allocations):
+        extents.release(active)
+    assert extents.free == [(0, total)]
+
+
+def test_native_copy_compact_matches_copy_batch_and_validates(monkeypatch):
+    from array import array
+    from pypto_serving.serving.memory.tiering.simpler import NativeCopy
+
+    monkeypatch.setattr(ctypes, "CDLL", Mock())
+    monkeypatch.setattr(NativeCopy, "_call", Mock())
+    copy = NativeCopy(0)
+    copy.pool = SimpleNamespace(base=10_000, nbytes=1 << 20)
+    copy.regions = {"k": ("mem", 100_000, 1 << 20, 0), "s": ("mem", 200_000, 1 << 20, 1)}
+    recorded = []
+
+    def fake_submit(count, direction, timing, planned):
+        recorded.append((direction, [
+            (copy.commands[i].device, copy.commands[i].host, copy.commands[i].width,
+             copy.commands[i].rows, copy.commands[i].pitch, copy.commands[i].region)
+            for i in range(count)
+        ]))
+        planned.value = count
+
+    monkeypatch.setattr(copy, "_submit", fake_submit)
+    copy.register_groups(((0, (("k", 64, 128, 2, 1024), ("s", 0, 16, 2, 128))),))
+    raw = array("Q", [1, 0, 4096, 0, 3, 2, 4096, 4096, 0, 5]).tobytes()
+    compact_res = copy.copy_batch_compact("store", raw)
+    assert compact_res[0] == 2 * (2 * 128 + 2 * 16)
+    assert compact_res[7] == 2
+
+    pages = [
+        (1, 0, 4096, [("k", 64 + 3 * 128, 0, 128, 2, 1024), ("s", 3 * 16, 256, 16, 2, 128)]),
+        (2, 4096, 4096, [("k", 64 + 5 * 128, 0, 128, 2, 1024), ("s", 5 * 16, 256, 16, 2, 128)]),
+    ]
+    copy.copy_batch("store", pages)
+    assert recorded[0] == recorded[1]
+
+    # Duplicate handle and overlapping DDR ranges must still be rejected.
+    dup = array("Q", [1, 0, 4096, 0, 0, 1, 4096, 4096, 0, 1]).tobytes()
+    with pytest.raises(ValueError, match="storage generation"):
+        copy.copy_batch_compact("store", dup)
+    overlap = array("Q", [1, 0, 4096, 0, 0, 2, 2048, 4096, 0, 1]).tobytes()
+    with pytest.raises(ValueError, match="overlapping"):
+        copy.copy_batch_compact("store", overlap)
+
+
+def test_simpler_backend_store_many_and_compact_dispatch():
+    from array import array
+
+    class CompactOwner(Owner):
+        supports_compact = True
+
+        def call(self, operation, payload=None):
+            self.calls.append((operation, payload))
+            if operation == "register_groups":
+                return None
+            if operation == "copy_batch_compact":
+                flat = array("Q")
+                flat.frombytes(payload[1])
+                count = len(flat) // 5
+                return (count * 264, 1, 2, 3, 0, 1, count * 2, count)
+            return super().call(operation, payload)
+
+    owners = [CompactOwner()]
+    groups = {"idx": (("k", 2, 16, 128, 0), ("scale", 2, 16, 4, 0))}
+    backend = SimplerBackend(owners, dict(tp=1, groups=groups), 16 * PAGESIZE)
+    try:
+        copies = [(i + 1, ("idx", 0, i)) for i in range(4)]
+        for handle, source in copies:
+            assert backend.reserve(handle, source)
+        futures = backend.store_many(copies)
+        assert [f.result(2)["bytes"] for f in futures] == [264] * 4
+        ops = [op for op, _ in owners[0].calls]
+        assert ops.count("register_groups") == 1
+        assert "copy_batch_compact" in ops
+        assert "copy_batch" not in ops
+    finally:
+        backend.close()
