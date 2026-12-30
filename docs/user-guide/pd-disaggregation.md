@@ -356,7 +356,12 @@ ring. This switch alone does not write a trace file on exit. Keep the usual
 model launch commands, platform, topology and runtime settings. Restart all
 three processes with it unset to disable collection and remove the diagnostic
 route. Restrict access to trusted clients because the route exposes request IDs,
-hostnames and process metadata.
+hostnames and process metadata. When the Router is configured with
+`--admin-token` (or `PYPTO_ROUTER_ADMIN_TOKEN`), its `/pd_diag/v1/lines` route
+requires the same `Authorization: Bearer <token>` header as the admin routes.
+Single-node Prefill and Decode serving has no admin-token concept, so its
+diagnostic route stays open and must be restricted by network or deployment
+policy.
 
 An ordinary single-server launch also exposes the route when enabled. Mixed-role
 workers do not emit the PD request breakdown. For single-server batch
@@ -498,6 +503,14 @@ Poll each source separately. For example, on the example Prefill port:
 ```bash
 curl -i 'http://127.0.0.1:17101/pd_diag/v1/lines?max_bytes=65536'
 curl -i "http://127.0.0.1:17101/pd_diag/v1/lines?run=$RUN&after=$LAST&max_bytes=65536"
+```
+
+When polling a Router started with `--admin-token` or
+`PYPTO_ROUTER_ADMIN_TOKEN`, add the bearer header:
+
+```bash
+curl -i -H "Authorization: Bearer $TOKEN" \
+  'http://127.0.0.1:8000/pd_diag/v1/lines?max_bytes=65536'
 ```
 
 Use the previous response's `X-PD-Run` and `X-PD-Last-Seq` as RUN and LAST.

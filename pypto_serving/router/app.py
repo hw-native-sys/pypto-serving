@@ -153,7 +153,7 @@ class ServingRouter:
         self.app = FastAPI(title="PyPTO Serving Router", lifespan=self._lifespan)
         from pypto_serving.observability.pd_diag_transport import install_routes
 
-        install_routes(self.app)
+        install_routes(self.app, authorize=self._authorized)
         self.app.state.router = self
 
         self.app.add_api_route("/health", self._health, methods=["GET"])

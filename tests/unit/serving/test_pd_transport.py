@@ -57,6 +57,47 @@ def test_switch_and_cursor(monkeypatch):
     assert asyncio.run(query(server.app, after=-1)).status_code == 400
 
 
+def test_router_diag_route_uses_admin_token_when_configured(monkeypatch):
+    from pypto_serving.router.app import ServingRouter
+    from pypto_serving.router.config import ReplicaSpec, RouterConfig
+
+    class _Client:
+        async def aclose(self):
+            pass
+
+    async def call(app, headers=None):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://test") as client:
+            return await client.get(LINES, headers=headers)
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+
+    def make_router(admin_token):
+        ring = transport.DiagnosticRing()
+        ring.append(b"hello")
+        monkeypatch.setattr(transport, "_ring", ring)
+        return ServingRouter(
+            RouterConfig(replicas=(ReplicaSpec("r", "127.0.0.1", 8000),)),
+            client_factory=lambda _c: _Client(),
+            admin_token=admin_token,
+        )
+
+    open_router = make_router(None)
+    response = asyncio.run(call(open_router.app))
+    assert response.status_code == 200
+    assert response.text == "1\tpypto\thello\n"
+
+    secured = make_router("s3cret")
+    for headers in (None, {"Authorization": "Bearer wrong"}, {"Authorization": "s3cret"}):
+        response = asyncio.run(call(secured.app, headers))
+        assert response.status_code == 401
+        assert response.json() == {"object": "error", "message": "admin token required"}
+    response = asyncio.run(call(secured.app, {"Authorization": "Bearer s3cret"}))
+    assert response.status_code == 200
+    assert response.text == "1\tpypto\thello\n"
+
+
 @pytest.mark.parametrize("traced", [True, False])
 def test_three_sources(monkeypatch, tmp_path, traced):
     """Real Router, P/D HTTP handlers and rings. Substitute model execution and handoff."""

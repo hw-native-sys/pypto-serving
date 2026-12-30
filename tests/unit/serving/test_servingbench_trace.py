@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import sys
+import time
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -387,6 +388,81 @@ def test_mixed_decode_forward_and_sampling(ring):
     assert data["metadata"]["incomplete_requests"] == {
         "r": ["order_unknown", "missing_completion"],
     }
+
+
+@pytest.mark.parametrize("mode", ["standalone", "disabled", "decode"])
+def test_long_prompt_tokenizer_and_hash_spans_are_separate(ring, monkeypatch, mode):
+    from pypto_serving.config.parallel import ParallelConfig
+    from pypto_serving.config.types import GenerateConfig
+    from pypto_serving.serving.engine import async_engine
+    from tests.unit.serving.engine.test_async_engine_replicas import _ResultCore, _Tokenizer
+
+    expected_hashes = {"group": [b"hash"]}
+    admitted = {}
+
+    class Core(_ResultCore):
+        async def add_request(self, request_id, prompt, config, *, on_queued=None,
+                              prompt_token_ids=None, **kwargs):
+            admitted["token_ids"] = list(prompt_token_ids)
+            admitted["hashes"] = kwargs.get("group_block_hashes")
+            if on_queued is not None:
+                on_queued()
+            yield async_engine.TokenOutput(
+                finished=True, finish_reason="FINISHED_LENGTH",
+                prompt_tokens=len(prompt_token_ids), completion_tokens=1, token_ids=(1,),
+            )
+
+    engine = async_engine.AsyncLLMEngine(
+        async_engine.EngineConfig(
+            model_id="test", model_dir="model", parallel_config=ParallelConfig(devices=(0,)),
+        ),
+        tokenizer=_Tokenizer(),
+        core_factory=Core,
+    )
+    core = engine._cores[0]
+    core.scheduler = SimpleNamespace(config=SimpleNamespace(enable_prefix_cache=True))
+
+    def tokenize(_prompt):
+        time.sleep(0.05)
+        return [1, 2, 3]
+
+    def compute_hashes(token_ids):
+        assert token_ids == [1, 2, 3]
+        time.sleep(0.25)
+        return expected_hashes
+
+    engine._tokenize_prompt = tokenize
+    core.kv_cache_manager = SimpleNamespace(has_groups=True, compute_group_block_hashes=compute_hashes)
+
+    async def run():
+        outputs = [
+            output async for output in engine.add_request(
+                "req-long", "x" * 4096, GenerateConfig(max_new_tokens=1),
+            )
+        ]
+        assert outputs and outputs[-1].finished
+
+    if mode == "standalone":
+        with trace_session("offline", 1):
+            asyncio.run(run())
+    elif mode == "decode":
+        with trace_session("decode", 0):
+            asyncio.run(run())
+    else:
+        asyncio.run(run())
+
+    assert admitted == {"token_ids": [1, 2, 3], "hashes": expected_hashes}
+    records = [json.loads(payload) for _, payload in ring.records]
+    spans = [record for record in records if record.get("span") in ("tokenizer", "hash")]
+    if mode != "standalone":
+        assert spans == []
+        return
+    assert [record["span"] for record in spans] == ["tokenizer", "hash"]
+    tokenizer_span, hash_span = spans
+    assert tokenizer_span["request_id"] == hash_span["request_id"] == "req-long"
+    assert tokenizer_span["end_ns"] <= hash_span["start_ns"]
+    assert hash_span["duration_ns"] >= 0.18e9
+    assert tokenizer_span["duration_ns"] * 2 < hash_span["duration_ns"]
 
 
 def test_concurrent_http_entry_order(ring):

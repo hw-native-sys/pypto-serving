@@ -189,15 +189,20 @@ def receive_worker_records(queue, process):
         ring.receivers.add(receiver)
 
 
-def install_routes(app):
+def install_routes(app, authorize=None):
     pd_diag.refresh()
     if not pd_diag.ENABLED:
         return
-    from fastapi import Query
-    from fastapi.responses import Response
+    from fastapi import Query, Request
+    from fastapi.responses import JSONResponse, Response
 
-    def lines(run: str = "", after: int = Query(0, ge=0),
+    def lines(request: Request, run: str = "", after: int = Query(0, ge=0),
               max_bytes: int = Query(MAX_READ_BYTES, gt=0, le=MAX_READ_BYTES)):
+        if authorize is not None and not authorize(request):
+            return JSONResponse(
+                status_code=401,
+                content={"object": "error", "message": "admin token required"},
+            )
         if run and run != _ring.run:
             return Response(status_code=409, headers={"X-PD-Run": _ring.run})
         body, headers = _ring.read(run, after, max_bytes)

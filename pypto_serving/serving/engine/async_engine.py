@@ -2748,8 +2748,15 @@ class AsyncLLMEngine:
     def kv_cache_manager(self) -> KvCacheManager:
         return self.single_core().kv_cache_manager
 
-    def _tokenize_prompt_with_hashes(self, prompt: str) -> tuple[list[int], dict[str, list[bytes]] | None]:
-        token_ids = self._tokenize_prompt(prompt)
+    def _tokenize_prompt_with_hashes(
+        self, prompt: str, request_id: str | None = None,
+    ) -> tuple[list[int], dict[str, list[bytes]] | None]:
+        rid = request_id if request_id is not None and pd_diag.standalone() else None
+        if rid is not None:
+            with pd_diag.measure("tokenizer", rid=rid):
+                token_ids = self._tokenize_prompt(prompt)
+        else:
+            token_ids = self._tokenize_prompt(prompt)
         group_hashes = None
         cores = getattr(self, "_cores", None)
         if cores:
@@ -2762,7 +2769,11 @@ class AsyncLLMEngine:
                 and sched.config.enable_prefix_cache
                 and kv_mgr.has_groups
             ):
-                group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+                if rid is not None:
+                    with pd_diag.measure("hash", rid=rid):
+                        group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+                else:
+                    group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
         return token_ids, group_hashes
 
     async def add_request(
@@ -2776,49 +2787,34 @@ class AsyncLLMEngine:
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
         group_block_hashes: dict[str, list[bytes]] | None = None
-        if pd_diag.standalone():
-            with pd_diag.measure("tokenizer", rid=request_id):
-                if len(prompt) >= 4096:
-                    pending = getattr(self, "_pending_tokenization", None)
-                    aborted_set = getattr(self, "_aborted_during_tokenization", None)
-                    if pending is not None:
-                        pending.add(request_id)
-                    aborted = False
-                    try:
-                        prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
-                            self._tokenize_prompt_with_hashes, prompt,
-                        )
-                    finally:
-                        if pending is not None:
-                            pending.discard(request_id)
-                        if aborted_set is not None:
-                            aborted = request_id in aborted_set
-                            aborted_set.discard(request_id)
-                    if aborted:
-                        return
+        if len(prompt) >= 4096:
+            pending = getattr(self, "_pending_tokenization", None)
+            aborted_set = getattr(self, "_aborted_during_tokenization", None)
+            if pending is not None:
+                pending.add(request_id)
+            aborted = False
+            try:
+                if pd_diag.standalone():
+                    prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
+                        self._tokenize_prompt_with_hashes, prompt, request_id,
+                    )
                 else:
-                    prompt_token_ids = self._tokenize_prompt(prompt)
-        else:
-            if len(prompt) >= 4096:
-                pending = getattr(self, "_pending_tokenization", None)
-                aborted_set = getattr(self, "_aborted_during_tokenization", None)
-                if pending is not None:
-                    pending.add(request_id)
-                aborted = False
-                try:
                     prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
                         self._tokenize_prompt_with_hashes, prompt,
                     )
-                finally:
-                    if pending is not None:
-                        pending.discard(request_id)
-                    if aborted_set is not None:
-                        aborted = request_id in aborted_set
-                        aborted_set.discard(request_id)
-                if aborted:
-                    return
-            else:
+            finally:
+                if pending is not None:
+                    pending.discard(request_id)
+                if aborted_set is not None:
+                    aborted = request_id in aborted_set
+                    aborted_set.discard(request_id)
+            if aborted:
+                return
+        elif pd_diag.standalone():
+            with pd_diag.measure("tokenizer", rid=request_id):
                 prompt_token_ids = self._tokenize_prompt(prompt)
+        else:
+            prompt_token_ids = self._tokenize_prompt(prompt)
         replica_idx = self._select_replica()
         self.metrics.start_request(
             replica_idx,
