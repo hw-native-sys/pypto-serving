@@ -30,6 +30,8 @@ from pypto_serving.model.deepseek_v41.encoding import (
     resolve_chat_kwargs as resolve_v41_chat_kwargs,
 )
 from pypto_serving.model.model_family import read_model_config
+from pypto_serving.observability import pd_diag
+from pypto_serving.observability.pd_diag_transport import install_routes as install_pd_diag_routes
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.constraints.provider import XGrammarProvider
 from pypto_serving.serving.engine.async_engine import (
@@ -460,6 +462,7 @@ class ServingServer:
         *,
         chat_default_max_new_tokens: int | None = None,
     ) -> None:
+        pd_diag.refresh()
         self.engine = async_engine
         self.model_id = model_id
         # Server-wide generate defaults. Fields the HTTP request omits fall
@@ -508,6 +511,7 @@ class ServingServer:
         )
 
     def _register_routes(self) -> None:
+        install_pd_diag_routes(self.app)
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
@@ -674,7 +678,7 @@ class ServingServer:
         return True if request.stream_options is None else request.stream_options.include_usage
 
     async def _completions(self, request: CompletionRequest) -> StreamingResponse | JSONResponse:
-        request_id = f"cmpl-{uuid.uuid4().hex[:8]}"
+        request_id = pd_diag.http_request_id() or f"cmpl-{uuid.uuid4().hex[:8]}"
         _, config = self.prepare_completion(request)
         return await self.completion_response(request_id, request, config)
 
@@ -807,7 +811,7 @@ class ServingServer:
         return prompt, config, output_parser_spec, constraint_spec
 
     async def _chat_completions(self, request: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
-        request_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+        request_id = pd_diag.http_request_id() or f"chatcmpl-{uuid.uuid4().hex[:8]}"
         prompt, config, output_parser_spec, constraint_spec = await self.prepare_chat(request)
         return await self.chat_response(request_id, request, prompt, config, output_parser_spec, constraint_spec)
 

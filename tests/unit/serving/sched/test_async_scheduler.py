@@ -212,6 +212,88 @@ def _prefill_scheduler(*, num_blocks=8, block_size=128, prefix_cache=False, **co
     return Scheduler(SchedulerConfig(enable_prefix_cache=prefix_cache, **config), manager)
 
 
+@pytest.mark.parametrize("prefix_cache", [False, True])
+def test_prefill_admission_covers_time_to_queue_excluding_hash(monkeypatch, prefix_cache):
+    from pypto_serving.observability import pd_diag
+
+    scheduler = _prefill_scheduler(prefix_cache=prefix_cache)
+    request = Request("req", [1, 2, 3], max_new_tokens=1)
+    records = []
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    monkeypatch.setattr(pd_diag, "_emit", records.append)
+    start = pd_diag.now_ns()
+    with pd_diag.request_scope(request.request_id, admission_ns=start):
+        scheduler.add_request(request)
+
+    ordered = sorted(records, key=lambda record: record["start_ns"])
+    assert [record["span"] for record in ordered] == (
+        ["add_request", "hash", "add_request"] if prefix_cache else ["add_request"]
+    )
+    assert ordered[0]["start_ns"] == start
+    assert all(a["end_ns"] == b["start_ns"] for a, b in zip(ordered, ordered[1:]))
+    assert ordered[-1]["end_ns"] == request.diag_queue_enter_ns
+
+
+def test_preemption_refreshes_diag_queue_entry_for_standalone_trace(monkeypatch):
+    from pypto_serving.observability import pd_diag
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    monkeypatch.setenv(pd_diag._TRACE_ROLE, "mixed")
+    pd_diag.refresh()
+    scheduler = _prefill_scheduler(
+        num_blocks=8, block_size=1, max_num_scheduled_tokens=2,
+        max_prefill_tokens_per_request=2, max_seq_len=16,
+    )
+    victim = Request(
+        "replay", [1, 2], max_new_tokens=3, status=RequestStatus.RUNNING,
+        num_computed_tokens=3, output_token_ids=[7, 8],
+    )
+    victim.diag_queue_enter_ns = None
+    scheduler.running = [victim]
+    scheduler.requests = {victim.request_id: victim}
+    result = scheduler._preempt_lowest_priority(
+        Request("other", [1], 1), set(), {}, SchedulerOutput()
+    )
+    assert result is not None
+    assert victim.status is RequestStatus.PREEMPTED
+    assert victim.diag_queue_enter_ns is not None
+
+
+def test_lookup_span_covers_selector_and_excludes_claim(monkeypatch):
+    from pypto_serving.observability import pd_diag
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    manager = KvCacheManager(block_size=1, enable_prefix_cache=True)
+    manager.init_groups(
+        (
+            KVCacheGroupSpec(
+                name="test",
+                layer_indices=(0,),
+                spec=KVCacheSpec(block_size=1, page_size_bytes=1),
+                max_blocks_per_seq=4,
+                num_blocks=16,
+            ),
+        ),
+        max_batch_size=2,
+    )
+    tokens = [1, 2, 3, 4]
+    hashes = manager.compute_group_block_hashes(tokens)
+    manager.ensure_group_blocks("seed", 4, partition=0)
+    manager.cache_group_blocks("seed", hashes, 4, {})
+    manager.release_all_group_requests("seed")
+    with pd_diag.schedule_parts(True) as parts:
+        blocks, hit, _ = manager.acquire_group_prefix_blocks("req", hashes, max_cache_hit_tokens=4)
+    assert hit == 4 and blocks
+    assert [name for name, _, _ in parts] == ["lookup"]
+
+    empty = KvCacheManager(block_size=1, enable_prefix_cache=False)
+    with pd_diag.schedule_parts(True) as early:
+        assert empty.select_group_prefix_blocks({}, max_cache_hit_tokens=4) == ({}, 0, None)
+    assert [name for name, _, _ in early] == ["lookup"]
+
+
 def _grouped_scheduler(
     *,
     num_blocks=64,

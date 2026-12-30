@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import socket
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -43,6 +44,17 @@ from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, Binding, CapacityExha
 from .scheduler import PrefillScheduler
 from .service import ExecutionError, Service
 from .worker import Progress, Services, WorkerSettings
+from pypto_serving.observability import pd_diag
+from pypto_serving.observability.servingbench_trace import trace_session
+
+_LOGGER_FINISH_REASONS = {"aborted": "finished_aborted", "abort": "finished_aborted"}
+
+
+def _normalize_finish_reason(value, default="stop"):
+    if not isinstance(value, str) or not value.strip():
+        return default
+    reason = value.strip().lower()
+    return _LOGGER_FINISH_REASONS.get(reason, reason)
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,9 @@ class Chunk:
     partition: int
     state_slots: dict[str, int] = field(default_factory=dict)
     prefix_hit: int | None = None
+    diag_ready_ns: int | None = None
+    diag_step_id: int | None = None
+    diag_sample_ready_ns: int | None = None
 
 
 class PrefillCore(ReplicaEngineCore):
@@ -124,8 +139,24 @@ class Server(ServingServer):
             prompt, config = self.prepare_completion(public)
             parser = constraint = None
         self.service.adapter.validate(config)
-        tokens = tuple(await asyncio.get_running_loop().run_in_executor(
-            self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+        rid = entry.binding.request if pd_diag.ENABLED else None
+        if pd_diag.ENABLED:
+            tokenizer_start = pd_diag.now_ns()
+            tokens = tuple(await asyncio.get_running_loop().run_in_executor(
+                self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
+            tokenizer_end = pd_diag.now_ns() if tokenizer_start is not None else None
+            pd_diag.interval("req_resolve", entry.diag_request_start_ns, end_ns=tokenizer_start, rid=rid)
+            pd_diag.interval("tokenizer", tokenizer_start, end_ns=tokenizer_end, rid=rid)
+            entry.diag_tokenizer_end_ns = tokenizer_end
+            metrics = getattr(self.real_engine, "metrics", None)
+            if metrics is not None:
+                arrival = getattr(entry, "metrics_arrival_monotonic", None)
+                metrics.start_request(0, rid,
+                                      arrival_monotonic=(arrival if arrival is not None else time.monotonic()),
+                                      num_prompt_tokens=len(tokens))
+        else:
+            tokens = tuple(await asyncio.get_running_loop().run_in_executor(
+                self._tokenizer_pool, copy_context().run, self.real_engine._tokenize_prompt, prompt))
         explicit_limit = (
             (public.max_completion_tokens is not None or public.max_tokens is not None)
             if kind == "chat"
@@ -229,6 +260,10 @@ class Server(ServingServer):
         return await self.handle(request, "chat")
 
     async def handle(self, request, kind):
+        diag = pd_diag.ENABLED
+        resolve_started = pd_diag.now_ns() if diag else None
+        arrival_monotonic = time.monotonic() if diag else None
+        metrics = getattr(self.real_engine, "metrics", None) if diag else None
         if not self.service.is_ready():
             raise NodeUnavailable("PD node is unavailable")
         context = json.loads(request.headers.get("x-pd-context", "{}"))
@@ -249,8 +284,20 @@ class Server(ServingServer):
             public = model_cls.model_validate(raw)
             input_digest = digest(raw)
         entry = self.service.register_http(binding, raw, input_digest=input_digest)
+        if diag:
+            if arrival_monotonic is not None:
+                entry.metrics_arrival_monotonic = arrival_monotonic
+            pd_diag.record_router_duration(request.headers, binding.request, self.service.role)
+        if self.service.role == "decode":
+            if diag:
+                entry.diag_request_start_ns = resolve_started
+                entry.diag_resolve_end_ns = pd_diag.now_ns()
+                pd_diag.interval("req_resolve", resolve_started, end_ns=entry.diag_resolve_end_ns,
+                                 rid=binding.request, role="decode")
         if self.service.role == "prefill":
             try:
+                if diag:
+                    entry.diag_request_start_ns = resolve_started
                 entry.task = asyncio.create_task(self._prefill(entry, public, kind, peer))
                 def completed(task):
                     entry.transferred.set()
@@ -261,6 +308,8 @@ class Server(ServingServer):
                     await entry.transferred.wait()
                     if entry.error is not None:
                         if isinstance(entry.error, CapacityExhausted):
+                            if metrics is not None:
+                                metrics.finish_request(0, binding.request, "error", timestamp=time.monotonic())
                             return await self.capacity_exhausted(request, entry.error)
                         raise entry.error
                     if entry.task.done():
@@ -269,8 +318,19 @@ class Server(ServingServer):
                     await self.service.abort(entry)
                     await asyncio.shield(entry.task)
                     raise
-                return JSONResponse(dict(request=binding.request, status="ready"))
+                ready_at = time.monotonic() if diag else None
+                response = JSONResponse(dict(request=binding.request, status="ready"))
+                if diag:
+                    pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="prefill")
+                    if metrics is not None:
+                        metrics.record_output(0, binding.request, completion_tokens=1,
+                                              timestamp=ready_at)
+                        metrics.finish_request(0, binding.request, "stop",
+                                               timestamp=ready_at)
+                return response
             except BaseException as exc:
+                if metrics is not None:
+                    metrics.finish_request(0, binding.request, "error", timestamp=time.monotonic())
                 if isinstance(exc, asyncio.CancelledError):
                     await self.service.abort(entry)
                 if entry.error is None:
@@ -288,6 +348,12 @@ class Server(ServingServer):
             if entry.cancelled:
                 raise RequestCancelled("request cancelled")
             continuation = entry.continuation
+            if metrics is not None:
+                metrics.start_request(0, binding.request,
+                                      arrival_monotonic=(arrival_monotonic
+                                                         if arrival_monotonic is not None
+                                                         else time.monotonic()),
+                                      num_prompt_tokens=len(continuation.tokens))
             from pypto_serving.config.types import GenerateConfig
             config = GenerateConfig(**continuation.config)
             if kind == "chat":
@@ -296,25 +362,112 @@ class Server(ServingServer):
             else:
                 response = await self.completion_response(binding.request, public, config)
             if isinstance(response, StreamingResponse):
-                response.body_iterator = self.stream(response.body_iterator)
+                if diag:
+                    response.body_iterator = self.stream(
+                        response.body_iterator, binding.request, resolve_started, metrics, enabled=True)
+                else:
+                    response.body_iterator = self.stream(response.body_iterator)
+            elif diag:
+                pd_diag.interval("http_complete", resolve_started, rid=binding.request, role="decode")
+                if metrics is not None:
+                    ready_at = time.monotonic()
+                    completion_tokens = 1
+                    finish_reason = "stop"
+                    try:
+                        decoded = json.loads(response.body)
+                        if isinstance(decoded, dict):
+                            usage = decoded.get("usage")
+                            if isinstance(usage, dict):
+                                value = usage.get("completion_tokens")
+                                if isinstance(value, int) and value > 0:
+                                    completion_tokens = value
+                            choices = decoded.get("choices")
+                            if isinstance(choices, list) and choices:
+                                choice = choices[0]
+                                if isinstance(choice, dict):
+                                    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
+                    except (ValueError, AttributeError, TypeError):
+                        pass
+                    metrics.record_output(0, binding.request, completion_tokens=completion_tokens,
+                                          timestamp=ready_at)
+                    metrics.finish_request(0, binding.request, finish_reason, timestamp=ready_at)
             accepted = True
             return response
         finally:
             if not accepted:
+                if metrics is not None:
+                    metrics.finish_request(0, binding.request, "error", timestamp=time.monotonic())
                 entry.response_closed = True
                 await self.service.abort(entry)
 
     @staticmethod
-    async def stream(iterator):
+    async def stream(iterator, request_id=None, resolve_started=None, metrics=None, *, enabled=None):
         from contextlib import aclosing
+        if enabled is None:
+            enabled = pd_diag.ENABLED and (request_id is not None or metrics is not None)
+        if not enabled:
+            try:
+                async with aclosing(iterator):
+                    async for chunk in iterator:
+                        yield chunk
+            except Exception as exc:
+                kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
+                yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
+                yield b"data: [DONE]\n\n"
+            return
+        finish_reason = "finished_aborted"
+        saw_error = False
+        output_count = 0
+        last_output = None
+        timing_outputs = request_id is not None
+        chunk_finish_reason = ""
+        usage_tokens = 0
         try:
             async with aclosing(iterator):
                 async for chunk in iterator:
+                    prefix = b"data: " if isinstance(chunk, bytes) else "data: "
+                    if chunk.startswith(prefix):
+                        try:
+                            payload = json.loads(chunk[6:])
+                        except ValueError:
+                            payload = None
+                        if isinstance(payload, dict):
+                            if payload.get("error") is not None:
+                                saw_error = True
+                            usage = payload.get("usage")
+                            if isinstance(usage, dict):
+                                value = usage.get("completion_tokens")
+                                if isinstance(value, int) and value > usage_tokens:
+                                    usage_tokens = value
+                            for choice in payload.get("choices") or ():
+                                reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+                                if reason:
+                                    chunk_finish_reason = reason
+                        if pd_diag.has_generated_content(payload):
+                            now = pd_diag.now_ns()
+                            if timing_outputs:
+                                pd_diag.interval("output_interval", last_output, end_ns=now, rid=request_id,
+                                                 role="decode", output_index=output_count)
+                            last_output = now
+                            output_count += 1
+                            if metrics is not None:
+                                metrics.record_output(0, request_id, completion_tokens=output_count,
+                                                      timestamp=time.monotonic())
+                            timing_outputs = timing_outputs and output_count < 4
                     yield chunk
+            finish_reason = "error" if saw_error else _normalize_finish_reason(chunk_finish_reason)
+            if metrics is not None and usage_tokens > output_count:
+                metrics.record_output(0, request_id, completion_tokens=usage_tokens,
+                                      timestamp=time.monotonic())
+            pd_diag.interval("http_complete", resolve_started, rid=request_id, role="decode")
         except Exception as exc:
+            finish_reason = "error"
             kind = exc.code if isinstance(exc, RequestCancelled) else "pd_execution_error"
             yield b"data: " + msgspec.json.encode({"error": {"message": str(exc), "type": kind}}) + b"\n\n"
             yield b"data: [DONE]\n\n"
+        finally:
+            if metrics is not None:
+                metrics.finish_request(0, request_id, finish_reason, timestamp=time.monotonic())
 
 
 class Application:
@@ -343,6 +496,9 @@ class Application:
                                        **scheduling)
                                if role == "prefill" else Scheduler),
             worker_factory=partial(spawn_worker, services_factory=Services)))
+        if pd_diag.ENABLED:
+            for core in getattr(self.engine, "_cores", ()):
+                core._request_metrics_enabled = False
         self.core = self.engine.single_core()
         self.service = Service(config, endpoint, role, self.adapter, self.core, progress)
         if role == "prefill":
@@ -388,11 +544,25 @@ class Application:
                         first = first[0] if first else None
                     if final and first is None:
                         raise RuntimeError("final Prefill has no sampled first token")
+                    if final and pd_diag.ENABLED:
+                        sampled = (output.diag_sample_ready_ns or {}).get(rid)
+                        if sampled is not None:
+                            pd_diag.interval("prefill_ttft", entry.diag_request_start_ns,
+                                             end_ns=sampled, rid=rid, step_id=output.diag_step_id)
                     if scheduled.cache_partition is None:
                         raise RuntimeError("Prefill has no cache partition")
+                    diag_ready = output.diag_worker_end_ns if pd_diag.ENABLED else None
+                    diag_sample_ready = (
+                        (output.diag_sample_ready_ns or {}).get(rid)
+                        if final and pd_diag.ENABLED else None
+                    )
+                    diag_step_id = output.diag_step_id if pd_diag.ENABLED else None
                     result = Chunk(rid, entry.produced_chunks, scheduled.num_computed_tokens,
                         end, final, first, {k: tuple(v) for k, v in scheduled.block_ids_by_group.items()},
-                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens)
+                        scheduled.cache_partition, prefix_hit=request.prefix_cache_hit_tokens,
+                        diag_ready_ns=diag_ready,
+                        diag_sample_ready_ns=diag_sample_ready,
+                        diag_step_id=diag_step_id)
                     self.service.pins.retain(result, snapshot=scheduled.group_block_snapshot)
                     scheduled.group_block_snapshot = None
                     results.append((entry, result))
@@ -462,14 +632,16 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(
-        engine_config,
-        config,
-        args.pd_role,
-        endpoint,
-        load_tokenizer(engine_config.model_dir),
-        generate,
-        chat_default_max_new_tokens=chat_default_max_new_tokens,
-    )
-    access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
-    uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)
+    with trace_session(args.pd_role, args.servingbench_trace) as install_trace:
+        application = Application(
+            engine_config,
+            config,
+            args.pd_role,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
+        access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
+        install_trace(application.app)
+        uvicorn.run(application.app, host=args.host, port=args.port, access_log=access_log)

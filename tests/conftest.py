@@ -10,6 +10,14 @@
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _reset_pd_diag_cache():
+    from pypto_serving.observability import pd_diag
+
+    pd_diag.refresh()
+    yield
+
+
 @pytest.fixture(scope="session")
 def qwen38_engine():
     """Load the checkpoint once when accuracy and serving run together."""

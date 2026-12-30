@@ -24,6 +24,7 @@ from pypto_serving.config.types import KVCacheGroupSpec, KvAllocation, ModelConf
 from pypto_serving.tools.profile import profile_span
 from .checkpoint import GroupCheckpointWriter, GroupPrefixCheckpoints
 from .reservation import GroupCacheReservation, GroupedCacheReservations
+from pypto_serving.observability import pd_diag
 
 
 NONE_HASH = hashlib.sha256(b"pypto-serving-prefix-root/v1").digest()
@@ -63,10 +64,15 @@ def _hash_payload(parent_hash, length, payload):
 
 def hash_block_tokens(parent_hash: bytes, token_ids: tuple[int, ...]) -> bytes:
     """Return a stable chained digest suitable for cross-process identity."""
-    payload = _packed_tokens(token_ids)
-    if payload is None:
-        payload = struct.pack(f">{len(token_ids)}q", *map(int, token_ids))
-    return _hash_payload(parent_hash, len(token_ids), payload)
+    part = pd_diag.begin_schedule_part("hash") if pd_diag.ENABLED else None
+    try:
+        payload = _packed_tokens(token_ids)
+        if payload is None:
+            payload = struct.pack(f">{len(token_ids)}q", *map(int, token_ids))
+        return _hash_payload(parent_hash, len(token_ids), payload)
+    finally:
+        if part is not None:
+            pd_diag.end_schedule_part(part)
 
 
 @dataclass(slots=True)
@@ -492,14 +498,21 @@ class KvCacheManager:
 
     def get_cached_block(self, block_hash: bytes) -> KVCacheBlock | None:
         """Return and reference a cached block for one block hash."""
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return None
         block = self.hash_to_block.get(block_hash)
         if block is None:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return None
         if block.ref_cnt == 0:
             self.free_queue.remove(block)
         block.ref_cnt += 1
+        if part is not None:
+            pd_diag.end_schedule_part(part)
         return block
 
     def cache_block(self, block: KVCacheBlock, block_hash: bytes) -> None:
@@ -932,7 +945,10 @@ class KvCacheManager:
 
     def group_history_prefix_hit(self, block_hashes, max_tokens):
         """Find a shared full-history boundary for sparse state publication."""
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
         if not self.enable_prefix_cache:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
             return 0
         history = [pool for pool in self._group_pools.values()
                    if pool.spec.prefix_cacheable and pool.spec.sliding_window is None]
@@ -948,7 +964,10 @@ class KvCacheManager:
                     count += 1
                 candidate = min(candidate, count * page)
             best = max(best, candidate)
-        return best // self.group_prefix_cache_alignment * self.group_prefix_cache_alignment
+        result = best // self.group_prefix_cache_alignment * self.group_prefix_cache_alignment
+        if part is not None:
+            pd_diag.end_schedule_part(part)
+        return result
 
     def acquire_group_prefix_blocks(
         self,
@@ -1019,7 +1038,15 @@ class KvCacheManager:
         return ({name: [pool.local_block_id(block) for block in blocks[name] if block is not None]
                  for name, pool in self._group_pools.items()}, boundary, partition)
 
-    def select_group_prefix_blocks(
+    def select_group_prefix_blocks(self, *args, **kwargs):
+        part = pd_diag.begin_schedule_part("lookup") if pd_diag.ENABLED else None
+        try:
+            return self._select_group_prefix_blocks_impl(*args, **kwargs)
+        finally:
+            if part is not None:
+                pd_diag.end_schedule_part(part)
+
+    def _select_group_prefix_blocks_impl(
         self, block_hashes, *, max_cache_hit_tokens, shareable_group_names=None, partition=None,
         lookup=None, shared_checkpoint_boundaries=(), score=None, preferred_partition=None,
         equivalent_partitions=(), partitions=None, load_tokens=None,

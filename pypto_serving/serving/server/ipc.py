@@ -29,6 +29,8 @@ from typing import Any, Union
 
 import msgspec
 
+from pypto_serving.observability import pd_diag
+
 # Sentinel for a decode input token the worker must resolve from its own cache.
 # Under async (pipelined) scheduling the engine builds step N+1 before step N's
 # sampled token is known, so it sends this placeholder and the worker substitutes
@@ -193,6 +195,25 @@ class StepResult(msgspec.Struct, tag="step"):
     num_draft_tokens: dict[str, int] = msgspec.field(default_factory=dict)
     executor_fatal: bool = False
 
+    def __getattr__(self, name):
+        if name in ("worker_interval_ns", "decode_forward_ns"):
+            return None
+        if name in ("sample_ready_ns", "decode_sampling_ns"):
+            return {}
+        if name == "decode_sampling_fused":
+            return False
+        raise AttributeError(name)
+
+
+class DiagnosticStepResult(StepResult):
+    """StepResult carrying optional timing fields only when diagnostics are on."""
+
+    worker_interval_ns: tuple[int, int] | None = None
+    sample_ready_ns: dict[str, int] = msgspec.field(default_factory=dict)
+    decode_forward_ns: tuple[int, int] | None = None
+    decode_sampling_ns: dict[str, tuple[int, int]] = msgspec.field(default_factory=dict)
+    decode_sampling_fused: bool = False
+
 
 class ReleaseResult(msgspec.Struct, tag="release"):
     """Confirmed request releases, independent of this command's forward result."""
@@ -224,7 +245,12 @@ class ControlResult(msgspec.Struct, tag="control"):
 _cmd_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
 _cmd_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(Command)
 _result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
-_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(Union[StepResult, ReleaseResult])
+_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(
+    Union[DiagnosticStepResult, ReleaseResult]
+)
+_base_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(
+    Union[StepResult, ReleaseResult]
+)
 _profile_result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
 _profile_result_decoder: msgspec.msgpack.Decoder = msgspec.msgpack.Decoder(ProfileResult)
 _control_result_encoder: msgspec.msgpack.Encoder = msgspec.msgpack.Encoder()
@@ -248,7 +274,8 @@ def encode_result(result: StepResult | ReleaseResult) -> bytes:
 
 def decode_result(data: bytes) -> StepResult | ReleaseResult:
     """Decode bytes from the output queue into a typed step result."""
-    return _result_decoder.decode(data)
+    decoder = _result_decoder if pd_diag.ENABLED else _base_result_decoder
+    return decoder.decode(data)
 
 
 def encode_profile_result(result: ProfileResult) -> bytes:

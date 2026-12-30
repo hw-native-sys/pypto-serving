@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 import logging
 import time
 
+from pypto_serving.observability import pd_diag
+
 from ..kv_cache import KVCacheCapacityError
 from .archive import FilePage, FileReadError
 from .manager import CacheTier, Page
@@ -55,6 +57,7 @@ class PendingPrefix:
     snapshot: object
     loads: tuple
     started_ns: int = 0
+    diag_started_ns: int | None = None
     remaining: int = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     on_complete: Callable[[str, bool], None] | None = None
@@ -62,10 +65,11 @@ class PendingPrefix:
 
 
 class TieredCache:
-    def __init__(self, cache, backend, capacity, *, trace=None, notify=None):
+    def __init__(self, cache, backend, capacity, *, trace=None, notify=None, diag_prefill=False):
         self.cache, self.backend = cache, backend
         self.fanout = getattr(backend, "fanout", 1)
         self.trace = trace
+        self.diag_prefill = diag_prefill
         self.tier = CacheTier(capacity, backend, cache.release_group_block_snapshot, trace=trace, notify=notify)
         self.archive = None
         self.pending, self.loads = {}, {}
@@ -464,6 +468,11 @@ class TieredCache:
         fresh = {key: page for key, page in missing.items() if key not in shared} if shared else missing
         source_pin = self.cache.pin_cached_group_blocks(resident, selected)
         targets, target_pin = {}, None
+        diag_started = (
+            pd_diag.now_ns()
+            if pd_diag.ENABLED and (self.diag_prefill or pd_diag.standalone())
+            else None
+        )
         try:
             if fresh:
                 targets, target_pin = self.cache.reserve_group_restore_pages(
@@ -493,7 +502,7 @@ class TieredCache:
             for load in shared.values():
                 load.waiters |= {request}
             pending = self.pending[request] = PendingPrefix(hashes, tokens, boundary, selected, source_pin,
-                tuple(missing), started_ns=started_ns,
+                tuple(missing), started_ns=started_ns, diag_started_ns=diag_started,
                 remaining=len(missing) - sum(load.ready for load in shared.values()), on_complete=on_complete,
                 failed=any(load.failed for load in shared.values()))
             if self.trace is not None:
@@ -570,6 +579,9 @@ class TieredCache:
                 self._finish_load(key)
             else:
                 load.waiters -= {request}
+        if completed and pending.diag_started_ns is not None:
+            pd_diag.interval("kv.ddr_restore", pending.diag_started_ns, rid=request,
+                             pages=len(pending.loads), prefix_tokens=pending.boundary)
         if self.trace is not None:
             event = "restore_ready" if completed else "restore_fallback" if pending.failed else "restore_cancelled"
             self.trace.emit(event,

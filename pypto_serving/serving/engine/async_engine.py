@@ -32,7 +32,7 @@ import msgspec
 
 from pypto_serving.config.parallel import ParallelConfig
 from pypto_serving.config.types import GenerateConfig, GenerateResult, RuntimeConfig
-from pypto_serving.observability import InMemoryStatLogger, IterationStats, SchedulerStats
+from pypto_serving.observability import InMemoryStatLogger, IterationStats, SchedulerStats, pd_diag
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.engine.detokenizer import (
     DetokBatchResult,
@@ -434,6 +434,7 @@ class _RequestContext:
     # request instead of one per token. Stop-string detection still runs every
     # step; only publishing is deferred (cf. vLLM's FINAL_ONLY output kind).
     stream: bool = True
+    decode_timing: pd_diag.DecodeTiming | None = None
     output_parser: object | None = None
     output_parser_spec: OutputParserSpec | None = None
     use_external_detokenizer: bool = True
@@ -611,6 +612,7 @@ class ReplicaEngineCore:
         self._init_timeout = worker_init_timeout_seconds()
         self._step_timeout = worker_step_timeout_seconds()
         self._stat_logger: InMemoryStatLogger | None = None
+        self._request_metrics_enabled = True
         self._engine_index = int(config.dp_rank)
 
     def set_stat_logger(
@@ -621,6 +623,11 @@ class ReplicaEngineCore:
         """Attach the API-process metrics publisher for this replica."""
         self._stat_logger = stat_logger
         self._engine_index = engine_index
+
+    def _request_stat_logger(self):
+        if not getattr(self, "_request_metrics_enabled", True):
+            return None
+        return getattr(self, "_stat_logger", None)
 
     def _record_scheduler_stats(self, output: SchedulerOutput | None = None) -> None:
         stat_logger = getattr(self, "_stat_logger", None)
@@ -1051,7 +1058,13 @@ class ReplicaEngineCore:
             )
             self._request_contexts[request_id] = ctx
             try:
-                self.scheduler.add_request(request)
+                if pd_diag.standalone():
+                    start = pd_diag.now_ns()
+                    ctx.decode_timing = pd_diag.DecodeTiming(request_id, start)
+                    with pd_diag.request_scope(request_id, admission_ns=start):
+                        self.scheduler.add_request(request)
+                else:
+                    self.scheduler.add_request(request)
             except BaseException:
                 self._request_contexts.pop(request_id, None)
                 raise
@@ -1141,7 +1154,7 @@ class ReplicaEngineCore:
                 if not ctx.terminal_output_queued:
                     self._schedule_detok_release(request_id)
                     self.scheduler.abort_request(request_id)
-                    stat_logger = getattr(self, "_stat_logger", None)
+                    stat_logger = self._request_stat_logger()
                     if stat_logger is not None:
                         stat_logger.finish_request(
                             getattr(self, "_engine_index", 0),
@@ -1168,7 +1181,7 @@ class ReplicaEngineCore:
         self._schedule_detok_release(request_id)
         self.scheduler.abort_request(request_id)
         self._record_scheduler_stats()
-        stat_logger = getattr(self, "_stat_logger", None)
+        stat_logger = self._request_stat_logger()
         if stat_logger is not None:
             stat_logger.finish_request(
                 getattr(self, "_engine_index", 0),
@@ -1201,6 +1214,8 @@ class ReplicaEngineCore:
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
         worker_release_ack: asyncio.Event | None = None,
+        diag_request_start_ns: int | None = None,
+        diag_kv_ready_ns: int | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Continue from an initialized cache lease using normal output delivery."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -1232,8 +1247,12 @@ class ReplicaEngineCore:
             output_parser_spec=output_parser_spec,
             use_external_detokenizer=use_external,
             worker_release_ack=worker_release_ack,
+            decode_timing=(pd_diag.DecodeTiming(request_id, diag_request_start_ns)
+                           if diag_request_start_ns is not None else None),
         )
         self._request_contexts[request_id] = ctx
+        if pd_diag.ENABLED:
+            pd_diag.interval("add_request", diag_kv_ready_ns, rid=request_id, role="decode")
         if use_external:
             batch, _ = self._build_detok_batch(
                 [first_output],
@@ -1367,10 +1386,25 @@ class ReplicaEngineCore:
         """
         if getattr(self, "_executor_fatal_error", None) is not None:
             return False
-        with profile_span("scheduler.schedule", cat="scheduler"):
-            scheduler_output = self.scheduler.schedule(
-                allow_reject_stalled=not self._batch_queue
-            )
+        schedule_start = None
+        if pd_diag.ENABLED:
+            config = getattr(self.scheduler, "config", None)
+            if getattr(config, "stop_after_prefill", False) or pd_diag.standalone():
+                schedule_start = pd_diag.now_ns()
+        if schedule_start is not None:
+            with pd_diag.schedule_parts(True) as parts:
+                with profile_span("scheduler.schedule", cat="scheduler"):
+                    scheduler_output = self.scheduler.schedule(
+                        allow_reject_stalled=not self._batch_queue
+                    )
+            schedule_end = pd_diag.now_ns()
+        else:
+            parts = None
+            with profile_span("scheduler.schedule", cat="scheduler"):
+                scheduler_output = self.scheduler.schedule(
+                    allow_reject_stalled=not self._batch_queue
+                )
+            schedule_end = None
         for request_id, reason in scheduler_output.rejected_requests.items():
             logger.warning("request %s rejected during scheduling: %s", request_id, reason)
             ctx = self._request_contexts.get(request_id)
@@ -1410,6 +1444,13 @@ class ReplicaEngineCore:
                     self.scheduler.discard_scheduled_request(scheduled)
                 raise
             self._input_queue.put(encoded)
+        if schedule_end is not None:
+            scheduler_output.diag_step_id = self._step_counter
+            scheduler_output.diag_submit_ns = schedule_end
+            pd_diag.record_schedule(
+                scheduler_output, schedule_start, schedule_end, parts,
+                engine_index=getattr(self, "_engine_index", 0),
+            )
         reregistered_ids = {
             request.request_id for request in step_cmd.new_requests
         }
@@ -1486,11 +1527,30 @@ class ReplicaEngineCore:
             req_id: (tokens[0] if len(tokens) == 1 else tokens)
             for req_id, tokens in step_result.new_tokens.items()
         }
+        if getattr(scheduler_output, "diag_step_id", None) is not None:
+            received = pd_diag.now_ns()
+            scheduler_output.diag_result_ns = received
+            submitted = scheduler_output.diag_submit_ns
+            worker_bounds = step_result.worker_interval_ns
+            # Both processes use the same host monotonic clock. The step ID
+            # has already been validated against the in-flight command.
+            if worker_bounds and submitted is not None and received is not None:
+                worker_start, worker_end = worker_bounds
+                if submitted <= worker_start <= worker_end <= received:
+                    scheduler_output.diag_worker_end_ns = worker_end
+                    scheduler_output.diag_sample_ready_ns = step_result.sample_ready_ns
+                    pd_diag.interval(
+                        "schedule.dispatch", submitted, end_ns=worker_start, step_id=step_id,
+                        engine_index=getattr(self, "_engine_index", 0),
+                        request_ids=[row.request.request_id for row in scheduler_output.scheduled_requests],
+                    )
         with profile_span(
             "scheduler.process_step_output",
             cat="scheduler",
             args={"new_tokens": len(new_tokens)},
         ):
+            if step_result.decode_forward_ns is not None:
+                self._record_pd_decode_step(scheduler_output, step_result)
             self._process_step_output(
                 scheduler_output,
                 new_tokens,
@@ -1509,6 +1569,19 @@ class ReplicaEngineCore:
                 ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
+
+    def _record_pd_decode_step(self, scheduler_output, result):
+        if pd_diag.standalone():
+            start, end = result.decode_forward_ns
+            pd_diag.interval("forward", start, end_ns=end, sampling_included=result.decode_sampling_fused,
+                             scope="executor_wall", step_id=result.step_id, phase="decode",
+                             request_ids=[s.request.request_id for s in scheduler_output.scheduled_requests
+                                          if not s.is_prefill])
+        for scheduled in scheduler_output.scheduled_requests:
+            rid = scheduled.request.request_id
+            ctx = self._request_contexts.get(rid)
+            if ctx is not None and ctx.decode_timing is not None and not scheduled.is_prefill:
+                ctx.decode_timing.record_step(result)
 
     async def _get_live_raw_and_result(self):
         """Return the next non-discarded ``(raw, decoded)`` StepResult pair, draining stale ones.
@@ -1838,7 +1911,7 @@ class ReplicaEngineCore:
                     ctx.queue.put_nowait(
                         TokenOutput(finished=True, finish_reason="error")
                     )
-                stat_logger = getattr(self, "_stat_logger", None)
+                stat_logger = self._request_stat_logger()
                 if stat_logger is not None:
                     stat_logger.finish_request(
                         getattr(self, "_engine_index", 0),
@@ -1934,8 +2007,13 @@ class ReplicaEngineCore:
                 ctx.detok_synced_tokens = output_count
             else:
                 new_token_ids = ()
+            timing = getattr(ctx, "decode_timing", None)
+            diag_step = None
+            if timing is not None and (timing.step <= 3 or pd_diag.standalone()) and req_output.new_token_id is not None:
+                diag_step = (timing.step, timing.step_id, timing.start_ns)
             items.append(
                 DetokTokenItem(
+                    diag_step=diag_step,
                     request_id=req_id,
                     new_token_id=req_output.new_token_id,
                     output_count=output_count,
@@ -1991,7 +2069,7 @@ class ReplicaEngineCore:
             return
         affected = tuple(registered)
         registered.clear()
-        stat_logger = getattr(self, "_stat_logger", None)
+        stat_logger = self._request_stat_logger()
         engine_index = getattr(self, "_engine_index", 0)
         for req_id in affected:
             ctx = self._request_contexts.pop(req_id, None)
@@ -2131,11 +2209,17 @@ class ReplicaEngineCore:
         release_worker: bool = True,
     ) -> None:
         """Deliver one detokenized batch onto request queues and apply stop/error updates."""
-        stat_logger = getattr(self, "_stat_logger", None)
+        stat_logger = self._request_stat_logger()
         engine_index = getattr(self, "_engine_index", 0)
         pre_freed_ids = result.pre_freed_ids
         if registered is None:
             registered = getattr(self, "_detok_registered_req_ids", None)
+        if pd_diag.ENABLED:
+            for rid, step, step_id, arrival, start, end in result.diag_intervals:
+                pd_diag.interval("detokenizer", start, end_ns=end, rid=rid, role="decode",
+                                 step_id=step_id, decode_step=step)
+                if step == 0 and not pd_diag.standalone():
+                    pd_diag.interval("decode_ttft", arrival, end_ns=end, rid=rid, role="decode")
         for item in result.outputs:
             ctx = self._request_contexts.get(item.request_id)
             if (
@@ -2610,15 +2694,23 @@ class AsyncLLMEngine:
             raise ValueError("generate_result requires stream=False")
 
         request_id = self.generate_request_id()
-        final_output: TokenOutput | None = None
-        async for output in self.add_request(request_id, prompt, generate_config):
-            if output.finished:
-                final_output = output
 
-        if final_output is None:
-            raise RuntimeError(f"Generation for request {request_id!r} ended without a final output")
-        if final_output.finish_reason == "error":
-            raise RuntimeError(f"Generation failed for request {request_id!r}")
+        async def collect():
+            final_output: TokenOutput | None = None
+            async for output in self.add_request(request_id, prompt, generate_config):
+                if output.finished:
+                    final_output = output
+            if final_output is None:
+                raise RuntimeError(f"Generation for request {request_id!r} ended without a final output")
+            if final_output.finish_reason == "error":
+                raise RuntimeError(f"Generation failed for request {request_id!r}")
+            return final_output
+
+        if pd_diag.standalone():
+            with pd_diag.lifecycle(request_id, "generate_complete"):
+                final_output = await collect()
+        else:
+            final_output = await collect()
 
         return GenerateResult(
             text=final_output.text,
@@ -2656,8 +2748,15 @@ class AsyncLLMEngine:
     def kv_cache_manager(self) -> KvCacheManager:
         return self.single_core().kv_cache_manager
 
-    def _tokenize_prompt_with_hashes(self, prompt: str) -> tuple[list[int], dict[str, list[bytes]] | None]:
-        token_ids = self._tokenize_prompt(prompt)
+    def _tokenize_prompt_with_hashes(
+        self, prompt: str, request_id: str | None = None,
+    ) -> tuple[list[int], dict[str, list[bytes]] | None]:
+        rid = request_id if request_id is not None and pd_diag.standalone() else None
+        if rid is not None:
+            with pd_diag.measure("tokenizer", rid=rid):
+                token_ids = self._tokenize_prompt(prompt)
+        else:
+            token_ids = self._tokenize_prompt(prompt)
         group_hashes = None
         cores = getattr(self, "_cores", None)
         if cores:
@@ -2670,7 +2769,11 @@ class AsyncLLMEngine:
                 and sched.config.enable_prefix_cache
                 and kv_mgr.has_groups
             ):
-                group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+                if rid is not None:
+                    with pd_diag.measure("hash", rid=rid):
+                        group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
+                else:
+                    group_hashes = kv_mgr.compute_group_block_hashes(token_ids)
         return token_ids, group_hashes
 
     async def add_request(
@@ -2691,9 +2794,14 @@ class AsyncLLMEngine:
                 pending.add(request_id)
             aborted = False
             try:
-                prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
-                    self._tokenize_prompt_with_hashes, prompt,
-                )
+                if pd_diag.standalone():
+                    prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
+                        self._tokenize_prompt_with_hashes, prompt, request_id,
+                    )
+                else:
+                    prompt_token_ids, group_block_hashes = await run_in_tokenize_pool(
+                        self._tokenize_prompt_with_hashes, prompt,
+                    )
             finally:
                 if pending is not None:
                     pending.discard(request_id)
@@ -2702,6 +2810,9 @@ class AsyncLLMEngine:
                     aborted_set.discard(request_id)
             if aborted:
                 return
+        elif pd_diag.standalone():
+            with pd_diag.measure("tokenizer", rid=request_id):
+                prompt_token_ids = self._tokenize_prompt(prompt)
         else:
             prompt_token_ids = self._tokenize_prompt(prompt)
         replica_idx = self._select_replica()
@@ -2748,8 +2859,16 @@ class AsyncLLMEngine:
             prompt = ""
             prompt_token_ids = None
             group_block_hashes = None
+            previous_output = pd_diag.now_ns() if pd_diag.standalone() else None
+            first = True
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
+                    if previous_output is not None:
+                        end = pd_diag.now_ns()
+                        pd_diag.interval("first_output" if first else "output_interval", previous_output,
+                                         end_ns=end, rid=request_id, finished=output.finished)
+                        first = False
+                        previous_output = end
                     if not self._core_records_metrics[replica_idx]:
                         self.metrics.record_output(
                             replica_idx, request_id, completion_tokens=output.completion_tokens,

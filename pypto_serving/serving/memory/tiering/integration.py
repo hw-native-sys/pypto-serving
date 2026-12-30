@@ -114,7 +114,8 @@ class Session:
                                  batch_bytes=self.batch_bytes, restore_windows=self.file_owner is not None)
         self._loop = asyncio.get_running_loop()
         self._failure = self._loop.create_future()
-        self.cache = TieredCache(manager, backend, backend.capacity, trace=self.trace, notify=self._notify)
+        self.cache = TieredCache(manager, backend, backend.capacity, trace=self.trace, notify=self._notify,
+                                 diag_prefill=self.core.config.executor_kwargs.get("execution_role") == "prefill")
         if self.file_owner is not None:
             from .archive import SSDArchive
 

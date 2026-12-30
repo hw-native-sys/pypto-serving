@@ -45,8 +45,14 @@ def test_metrics_routes_expose_prometheus_and_json():
 
 @pytest.mark.parametrize("reclaim", [False, True])
 @pytest.mark.parametrize("counts", [[7, 0], None])
-def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(reclaim, counts):
+@pytest.mark.parametrize("role", ["mixed", "decode"])
+def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(monkeypatch, reclaim, counts, role):
+    from pypto_serving.observability import pd_diag
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
     worker = WorkerProcess.__new__(WorkerProcess)
+    worker.config = SimpleNamespace(executor_kwargs={"execution_role": role})
     worker._batch_builder = lambda *a, **kw: worker._make_decode_batch(*a, **kw)
     result = DecodeResult(None, None, accepted_token_ids=[[11, 12, 13], [21]], num_draft_tokens=counts)
     worker.executor = SimpleNamespace(
@@ -63,6 +69,7 @@ def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(rec
     if reclaim:
         step = worker._reclaim_pending_decode(SimpleNamespace(
             cmd=command, pending=object(), scheduled=scheduled, batch=None,
+            diag_started_ns=worker._decode_diag_start(),
         ))
     else:
         step = worker._execute_step(command)
@@ -71,6 +78,9 @@ def test_worker_preserves_speculation_metadata_in_serial_and_reclaim_results(rec
     assert wire.step_id == 42
     assert wire.new_tokens == {"spec": [11, 12, 13], "fallback": [21]}
     assert wire.num_draft_tokens == ({"spec": 7, "fallback": 0} if counts else {})
+    assert (wire.decode_forward_ns is not None) == (role == "decode")
+    assert wire.decode_sampling_fused == (role == "decode")
+    assert wire.decode_sampling_ns == {}
 
 
 def test_step_result_defaults_to_no_speculation():
@@ -78,6 +88,100 @@ def test_step_result_defaults_to_no_speculation():
 
     result = decode_result(msgspec.msgpack.encode({"type": "step", "new_tokens": {"r": [1]}, "step_id": 9}))
     assert result.num_draft_tokens == {}
+
+
+_BASELINE_LATENCY_BUCKETS = (
+    0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0,
+    2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
+)
+_BASELINE_REQUEST_BUCKETS = (
+    0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0,
+    40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0,
+)
+
+
+def test_default_prometheus_buckets_match_baseline_when_diagnostics_off(monkeypatch):
+    from pypto_serving.observability import pd_diag
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "0")
+    pd_diag.refresh()
+    logger = InMemoryStatLogger("m", [0], max_model_len=4096)
+    replica = logger.snapshot()["replicas"][0]
+    assert tuple(bucket["le"] for bucket in replica["histograms"]["ttft"]["buckets"]) == (
+        _BASELINE_LATENCY_BUCKETS
+    )
+    for key in ("queue", "prefill"):
+        assert tuple(bucket["le"] for bucket in replica["vllm_histograms"][key]["buckets"]) == (
+            _BASELINE_REQUEST_BUCKETS
+        )
+
+
+def test_default_prometheus_buckets_are_refined_when_diagnostics_on(monkeypatch):
+    from pypto_serving.observability import pd_diag
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+    logger = InMemoryStatLogger("m", [0], max_model_len=4096)
+    replica = logger.snapshot()["replicas"][0]
+    assert len(replica["histograms"]["ttft"]["buckets"]) > len(_BASELINE_LATENCY_BUCKETS)
+    for key in ("queue", "prefill"):
+        assert len(replica["vllm_histograms"][key]["buckets"]) > len(_BASELINE_REQUEST_BUCKETS)
+
+
+def test_core_can_suppress_request_metrics_for_pd_single_source():
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._stat_logger = InMemoryStatLogger("m", [0])
+    assert core._request_stat_logger() is core._stat_logger
+    core._request_metrics_enabled = False
+    assert core._request_stat_logger() is None
+
+
+def test_core_suppression_keeps_queue_and_schedule_metrics(monkeypatch):
+    import time
+
+    from pypto_serving.observability import pd_diag
+    from ..engine.test_async_pipeline import _async_pipeline_core
+
+    monkeypatch.setenv("PYPTO_SERVING_PD_DIAG", "1")
+    pd_diag.refresh()
+
+    async def run():
+        core, _ = _async_pipeline_core()
+        metrics = InMemoryStatLogger("m", [0])
+        core.set_stat_logger(metrics, 0)
+        core._request_metrics_enabled = False
+        metrics.start_request(0, "req", arrival_monotonic=time.monotonic(),
+                              num_prompt_tokens=1, max_tokens=1)
+        queued = asyncio.Event()
+        outputs = core.add_request(
+            "req", "hello", GenerateConfig(max_new_tokens=1),
+            prompt_token_ids=[1], on_queued=queued.set,
+        )
+        task = asyncio.create_task(anext(outputs))
+        await asyncio.wait_for(queued.wait(), 2)
+        state = metrics._requests[(0, "req")]
+        assert state.queued_monotonic is not None
+        assert core._try_dispatch_step()
+        assert state.scheduled_monotonic is not None
+        assert await core._await_and_apply_oldest()
+        ctx = core._request_contexts.get("req")
+        assert ctx is not None
+        ctx.worker_release_done.set()
+        assert (await asyncio.wait_for(task, 2)).finished
+        await outputs.aclose()
+        assert state.first_token_monotonic is None
+        assert metrics.snapshot()["replicas"][0]["counters"]["requests_finished"] == 0
+        now = time.monotonic()
+        metrics.record_output(0, "req", completion_tokens=1, timestamp=now)
+        metrics.finish_request(0, "req", "stop", timestamp=now + 0.001)
+        replica = metrics.snapshot()["replicas"][0]
+        for key in ("queue", "prefill", "inference"):
+            assert replica["vllm_histograms"][key]["count"] == 1
+        assert (0, "req") not in metrics._requests
+
+    asyncio.run(run())
 
 
 def test_metric_serialization_preserves_labels_and_distinct_latency_semantics():

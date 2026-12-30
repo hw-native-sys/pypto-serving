@@ -343,6 +343,225 @@ Each record contains one decode batch's Host dispatch-to-result-consumption dura
 
 Prepared synchronous and asynchronous paths exclude explicit input preparation. The `sync_unprepared` path may include preparation inside the executor; analyze it separately. Records also identify commands that schedule both prefill and decode. Compare like-for-like paths and batch sizes, and enable the same collection settings on all deployments being compared. The sink records no prompt or tensor data.
 
+### ServingBench request diagnostics
+
+Diagnostics are off by default. When neither `PYPTO_SERVING_PD_DIAG=1` nor
+`--servingbench-trace` is set, the serving processes do not open
+`/pd_diag/v1/lines` and the diagnostic instrumentation does not change normal
+behavior or performance.
+
+Set `PYPTO_SERVING_PD_DIAG=1` **before starting each of the Router, Prefill and
+Decode processes** to open `/pd_diag/v1/lines` and collect the ServingBench
+ring. This switch alone does not write a trace file on exit. Keep the usual
+model launch commands, platform, topology and runtime settings. Restart all
+three processes with it unset to disable collection and remove the diagnostic
+route. Restrict access to trusted clients because the route exposes request IDs,
+hostnames and process metadata. When the Router is configured with
+`--admin-token` (or `PYPTO_ROUTER_ADMIN_TOKEN`), its `/pd_diag/v1/lines` route
+requires the same `Authorization: Bearer <token>` header as the admin routes.
+Single-node Prefill and Decode serving has no admin-token concept, so its
+diagnostic route stays open and must be restricted by network or deployment
+policy.
+
+An ordinary single-server launch also exposes the route when enabled. Mixed-role
+workers do not emit the PD request breakdown. For single-server batch
+measurements use the independent Decode Step Metrics setting above. The usual
+Prometheus and JSON metrics routes remain available independently.
+
+#### Save a local Perfetto trace at shutdown
+
+Append `--servingbench-trace` to a single-machine HTTP, offline generate, or
+participating PD Router, Prefill or Decode command (PD `--pd-role prefill` and
+`--pd-role decode` commands accept it alongside `--model`). It enables the same
+in-memory ServingBench ring and query collection for that process and its
+workers, automatically opens `/pd_diag/v1/lines`, and writes
+`profile_out/servingbench/<role>-<pid>-<ring-run>/trace.json` after an orderly
+shutdown. Without this flag no trace is written; an existing
+`PYPTO_SERVING_PD_DIAG=1` setting keeps the query route without writing a trace.
+
+For single-machine HTTP and offline generation, tracing adds the real request
+lifecycle and the available single-server instrumentation without a second
+tracing system: `request.entry`, `tokenizer`, `add_request`, `hash`, scheduler
+`schedule`, `schedule.*`, `schedule.queue_time`, `schedule.dispatch`, cache
+lookup/allocation and `kv.ddr_restore`, `forward`, `worker.forward`, `sampling`,
+`detokenizer`, `first_output`, `output_interval`, and `http_complete` or
+`generate_complete`. Existing worker IPC and span names are reused.
+
+`--servingbench-trace N` selects the **earliest N distinct logical requests**
+in request-entry order that are still identifiable in the ring. A logical
+request keeps all of its related events still retained in the ring; events are
+not counted as requests and are written in their original ring sequence order.
+For example, with N=50, if 100 logical requests remain, the export contains all
+retained events for the 50 earliest entrants, not the first 50 raw records. A
+bare `--servingbench-trace` exports all retained requests. If fewer than N
+requests remain, all of them are kept; N must be positive. Records already
+evicted by the fixed ring cannot be recovered. Requests completed out of order
+are still ordered by entry time, retries of one Router request count once, and
+shared batch/step events are trimmed to the selected members and carry
+`shared_batch_size` plus the selected `request_steps`. Records without any
+request ID stay only in the bare full export and are counted in
+`unassigned_records`.
+
+The export metadata records the selection (`selection`, `limit`,
+`retained_requests`, `selected_requests`, `missing_requests`,
+`order_unknown`, `missing_completion`, `unassigned_records`,
+`incomplete_requests`, `possibly_truncated`, exported counts and sequence
+bounds). Requests with an unknown entry order, no observed completion, or
+possible loss from an overwritten or dropping ring are listed with reasons in
+`incomplete_requests`; `possibly_truncated` is true whenever the ring dropped
+any earlier records, and `dropped_records` / `drop_reasons` record oversized or
+full-queue drops. Missing IDs and incomplete requests are never guessed
+into another request.
+
+For PD, the Router entry key is embedded in the request ID sent to Prefill and
+Decode, so all three roles group retries and requests consistently and peers
+can use the same entry order while their events are retained. The Router's
+export is authoritative for the selected set. If an independent peer process
+lacks some Router-selected events (for example after local eviction or a peer
+restart), its local N cannot recreate them. Run Prefill and Decode bare to keep
+their full retained rings, then derive verifiable per-role sidecars from the
+Router trace and the original peer traces:
+
+```bash
+python -m pypto_serving.observability.servingbench_trace \
+  profile_out/servingbench/router-1234-0123456789abcdef0123456789abcdef/trace.json \
+  profile_out/servingbench/prefill-1234-0123456789abcdef0123456789abcdef/trace.json \
+  profile_out/servingbench/decode-1234-0123456789abcdef0123456789abcdef/trace.json
+```
+
+Replace the PID and ring-run directory names with the three actual paths from
+your run. If more than one Router trace exists, run the command once per Router
+trace instead of passing a wildcard.
+
+Each sidecar is written next to its peer trace as
+`aligned-<router-run>.json`. Its metadata reports `selected_requests`,
+`missing_requests`, `peer_limit` and the same incomplete-request markers. If a
+peer was already locally limited, alignment can only include the subset still
+present and marks the rest in `missing_requests`; it does not silently assume
+the three local N selections agree.
+
+Example single-machine and PD launches:
+
+```bash
+pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
+  --prompt 'Huawei is' --servingbench-trace 20
+
+pypto-serving --model /path/to/Qwen3-14B --platform a2a3 --device 0 \
+  --port 8899 --servingbench-trace
+
+pypto-serving-router --replicas examples/pd.json --servingbench-trace 20
+
+pypto-serving --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
+  --backend npu --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+  --dp 4 --ep 16 --tp 4 --block-size 32 \
+  --max-model-len 655360 --max-num-batched-tokens 8192 \
+  --long-prefill-token-threshold 8192 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
+  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
+  --pd-config examples/pd.json --pd-role prefill --host 0.0.0.0 --port 8000 \
+  --servingbench-trace
+
+pypto-serving --model /path/to/dsv4-flash-dspark-w8a8 --served-model-name dsv4 \
+  --backend npu --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+  --dp 4 --ep 16 --tp 4 --block-size 32 \
+  --max-model-len 655360 --max-num-batched-tokens 2048 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --ring-heap 1073741824,1073741824,1073741824,1073741824 \
+  --generate-config '{"max_new_tokens":131072,"temperature":0}' \
+  --pd-config examples/pd.json --pd-role decode --host 0.0.0.0 --port 8000 \
+  --servingbench-trace
+```
+
+Omit `--pd-node-id` when the configuration has one node per role; set it to a
+distinct configured node ID if a role has multiple entries. The PD examples use
+DeepSeek V4 DSpark, which has a PD adapter; see
+[DSpark deployment](../models/deepseek-v4/dspark.md#prefilldecode-disaggregation).
+
+On orderly shutdown (including graceful SIGINT or SIGTERM), the API waits for
+worker diagnostics and writes
+`profile_out/servingbench/<role>-<pid>-<ring-run>/trace.json` under its working
+directory. An empty ring logs a warning and creates no file. An undrained
+receiver after five seconds logs an error and skips export. Forced termination
+can lose the trace. Protect these files like the diagnostic route.
+
+Open each file separately in Perfetto, or use the aligned sidecars for one
+per-role selection. Each event has `args.seq`, `args.source` and the full
+original JSON in `args.record`. File metadata includes the ring run, head,
+overwrite count, retained and exported counts, exported sequence bounds, and
+the selection and completeness markers above. Local intervals use monotonic
+microseconds on synthetic lanes to show overlap. Records without both local
+bounds appear as instants at emission. Use the raw clock fields for cross-host
+analysis.
+
+#### Read one source
+
+Poll each source separately. For example, on the example Prefill port:
+
+```bash
+curl -i 'http://127.0.0.1:17101/pd_diag/v1/lines?max_bytes=65536'
+curl -i "http://127.0.0.1:17101/pd_diag/v1/lines?run=$RUN&after=$LAST&max_bytes=65536"
+```
+
+When polling a Router started with `--admin-token` or
+`PYPTO_ROUTER_ADMIN_TOKEN`, add the bearer header:
+
+```bash
+curl -i -H "Authorization: Bearer $TOKEN" \
+  'http://127.0.0.1:8000/pd_diag/v1/lines?max_bytes=65536'
+```
+
+Use the previous response's `X-PD-Run` and `X-PD-Last-Seq` as RUN and LAST.
+An empty run starts from the oldest retained record. HTTP 409 means the source
+restarted. Reset its cursor and read again. Each line contains sequence number,
+`pypto` and a version 2 JSON event separated by tabs. Stop paging at
+`X-PD-Head-Seq`. A first record can exceed the requested page size so a reader
+can advance. The maximum page setting is 4 MiB.
+
+Each API process keeps a 24 MiB byte ring in memory. Compare the prior cursor
+with `X-PD-First-Seq` to identify gaps. `X-PD-Overwritten` counts ring evictions
+since startup. It excludes records over 64 KiB and drops at a full 256-entry
+worker queue. Poll before stopping the processes.
+
+#### Interpret events
+
+* The Router forwards paired entry clocks and elapsed dispatch time. Its
+  `pd_proxy_request` closes the request with Router E2E and TTFT, and
+  `request_summary` carries usage and finish reason when available. Streaming
+  TTFT starts at Router entry and ends at the first generated content. A
+  non-streaming response only provides whole-response timing.
+* Prefill measures resolution, tokenization, peer preparation, admission,
+  prefix hashing, queueing, scheduling, lookup, allocation, dispatch, worker
+  execution, forward, host sampling and DDR restoration when applicable.
+  Shared steps carry request-local ordinals. Prefill TTFT ends at the first
+  sampled ID. Final KV handoff runs from sample readiness to acknowledgement.
+  Continuous chunk scheduling has no explicit resume boundary for a non-final
+  handoff. Executor wall time includes waiting; separate device-side timing
+  observations are not emitted.
+* Decode measures resolution, preparation, KV wait, admission and first-token
+  detokenization. The first three decode steps include forward, separate
+  sampling where applicable and detokenization. The first three generated
+  output intervals exclude empty and usage-only frames. Both nodes report
+  HTTP completion. Fused sampling is marked on forward.
+* Single-machine HTTP and offline traces use roles `mixed` and `offline` and the
+  same event schema. Their `request.entry`/`http_complete` or
+  `generate_complete` bracket one logical request; `tokenizer`, `add_request`,
+  `schedule`, scheduler parts, cache restoration when applicable, forward,
+  sampling, detokenization and output intervals describe the available stages
+  between them.
+* Use durations within their clock domain. The producer samples
+  `emit_mono_ns` and `wall_ns` together to align buffered events. Keep host
+  clocks synchronized for cross-host views.
+
+#### Offline dashboards and collection tools
+
+Offline ServingBench dashboards and collection tools are distributed
+separately and are not part of this repository. The runtime
+`/pd_diag/v1/lines` route, `--servingbench-trace` export and trace alignment
+module above are the supported in-repository interfaces.
+
 ## Execution, extension and shutdown
 
 The common Router refreshes PD descriptors through its existing background health monitor. It becomes ready only when a compatible healthy P/D pair exists. Ordinary session-affine routing is unchanged; PD retains round-robin pair selection without session pinning. The PD coordinator fixes a pair per request and sends two ordinary generation POSTs concurrently. P prepares input once; D reserves shared read-only prefix and writable suffix/state. P sends token IDs and generation/parser settings once; D derives its Prefix hashes locally from the agreed model layout. After each confirmed prefill chunk, P submits a rank-mapped transfer only when pages need copying. Empty chunks still confirm sequence progress without creating a native job or pinning source pages. Transfer-process communication and an independent progress channel overlap subsequent computation; taking a terminal result also retires its job record, without an extra command through the compute worker. D validates all required regions, commits through CacheManager, accepts the grammar seed, and adopts the request into ordinary speculative decode. Final request-local state is transferred even on a complete D prefix hit; output does not wait for P's source cleanup. Full-history compressed KV and index pages stream incrementally. Rolling target KV is sent at final handoff: its receive range covers the Decode tail and, where resident, the latest reusable Prefix checkpoint. The receiver validates that range and uses its actual publication floor, so uncopied older pages are never published. Physical ring periods and kernel shapes are unchanged. Final state and bootstrap hidden remain mandatory, including on a full D Prefix hit.

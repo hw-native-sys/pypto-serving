@@ -173,7 +173,7 @@ def test_prefill_timeout_precedes_full_queue(monkeypatch):
         cfg = config()
         proxy = Peers(cfg).router(cfg).proxy
 
-        async def blocked(request, path, owner, payload, session_id, waiter, deadline):
+        async def blocked(request, path, owner, payload, session_id, waiter, deadline, **timing):
             proxy.reservations.put(ReservationWaiter())
             monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: deadline)
             raise _PrefillAtCapacity
