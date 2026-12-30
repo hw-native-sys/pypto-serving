@@ -653,6 +653,7 @@ class A3ModelRunner:
             ring_dep_pool=ring_dep_pool,
             ring_task_window=ring_task_window,
             include_prefill="prefill" in self.phases,
+            routed_int4=bool(getattr(w8a8_cfg, "ROUTED_INT4", False)),
         )
         self.programs = compile_a3_programs(
             self._modules,

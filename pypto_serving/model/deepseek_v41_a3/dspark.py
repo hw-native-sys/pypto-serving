@@ -28,6 +28,7 @@ from .weights import (
     pack_projection_int8_nz,
     pack_shared_gate_up,
     projection_int8_nz_shape,
+    unpack_int4_rows,
 )
 
 DSPARK_SPEC_TOKENS = 5
@@ -156,6 +157,45 @@ def _quantize_symmetric_int8_rows(weight_out_in: torch.Tensor) -> tuple[torch.Te
     return quantized, scale.squeeze(-1).contiguous()
 
 
+def _load_drafter_int8_projection(cp: Checkpoint, stem: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Load an INT8, packed W4A8 INT4, or BF16/FP32 MTP projection as (int8 [N, K], fp32 [N])."""
+    raw = cp.tensor(f"{stem}.weight")
+    if raw.ndim != 2:
+        raise ValueError(f"expected a 2D projection matrix: {stem}")
+    if raw.dtype == torch.int8:
+        scale_raw = cp.tensor(f"{stem}.weight_scale")
+        if scale_raw.dtype != torch.float32 or scale_raw.ndim not in (1, 2) or (
+            scale_raw.ndim == 2 and scale_raw.shape[1] != 1
+        ):
+            raise ValueError(
+                f"expected per-output-channel FP32 scales for {stem}: "
+                f"weight={tuple(raw.shape)}, scale={tuple(scale_raw.shape)} dtype={scale_raw.dtype}"
+            )
+        known_tensors = getattr(cp, "weight_map", getattr(cp, "tensors", None))
+        offset_key = f"{stem}.weight_offset"
+        if known_tensors is None or offset_key in known_tensors:
+            offset = cp.tensor(offset_key)
+            if offset.shape != scale_raw.shape or bool(torch.count_nonzero(offset)):
+                raise ValueError(f"only symmetric zero-offset W8A8/W4A8 is supported: {stem}")
+        scale = scale_raw.reshape(-1)
+        quant_desc = getattr(cp, "quant_description", {})
+        quant_type = quant_desc.get(f"{stem}.weight")
+        if quant_type == "W4A8_DYNAMIC" and scale.numel() == raw.shape[0] * 2:
+            raw = unpack_int4_rows(raw)
+        elif quant_type == "W4A8_DYNAMIC" and scale.numel() == raw.shape[0]:
+            if int(raw.min().item()) < -8 or int(raw.max().item()) > 7:
+                raise ValueError(f"unpacked W4A8 matrix values out of [-8, 7]: {stem}")
+        if scale.numel() != raw.shape[0]:
+            raise ValueError(
+                f"expected per-output-channel FP32 scales for {stem}: "
+                f"weight={tuple(raw.shape)}, scale={tuple(scale_raw.shape)}"
+            )
+        if not bool(torch.isfinite(scale).all()) or bool((scale <= 0).any()):
+            raise ValueError(f"invalid quantization scales: {stem}")
+        return raw.contiguous(), scale.contiguous()
+    return _quantize_symmetric_int8_rows(raw)
+
+
 class DSparkA3Weights:
     """Load, shard, and upload 1017 MTP/DSpark weights from a W8A8 checkpoint."""
 
@@ -203,10 +243,11 @@ class DSparkA3Weights:
         wkv_list = []
         kv_norm_list = []
         for layer in range(DSPARK_DRAFT_LAYERS):
-            raw_wkv = cp.tensor(f"mtp.{layer}.attn.wkv.weight")
+            wkv_stem = f"mtp.{layer}.attn.wkv"
+            raw_wkv = cp.tensor(f"{wkv_stem}.weight")
             if raw_wkv.dtype == torch.int8:
-                scale = cp.tensor(f"mtp.{layer}.attn.wkv.weight_scale").float()
-                raw_wkv = (raw_wkv.float() * scale).bfloat16()
+                wkv_i8, wkv_scale = _load_drafter_int8_projection(cp, wkv_stem)
+                raw_wkv = (wkv_i8.float() * wkv_scale[:, None]).bfloat16()
             else:
                 raw_wkv = raw_wkv.bfloat16()
             wkv_list.append(
@@ -277,11 +318,12 @@ class DSparkA3Weights:
                 ("wq_a", wq_a_list, wq_a_scale_list, dims.q_lora_rank),
                 ("wkv", wkv_list, wkv_scale_list, dims.head_dim),
             ):
-                raw = cp.tensor(f"{p}.attn.{proj_name}.weight")
+                proj_stem = f"{p}.attn.{proj_name}"
+                raw = cp.tensor(f"{proj_stem}.weight")
                 if bf16_qa:
                     if raw.dtype == torch.int8:
-                        sc = cp.tensor(f"{p}.attn.{proj_name}.weight_scale").float()
-                        raw = (raw.float() * sc).bfloat16()
+                        w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem)
+                        raw = (w_i8.float() * sc_vec[:, None]).bfloat16()
                     else:
                         raw = raw.bfloat16()
                     out_list.append(
@@ -291,24 +333,21 @@ class DSparkA3Weights:
                     )
                     scale_list.append(torch.ones((1, width), dtype=torch.float32))
                 else:
-                    if raw.dtype == torch.int8:
-                        sc = cp.tensor(f"{p}.attn.{proj_name}.weight_scale").float().reshape(1, width)
-                        w_i8 = raw
-                    else:
-                        w_i8, sc_vec = _quantize_symmetric_int8_rows(raw)
-                        sc = sc_vec.reshape(1, width)
+                    w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem)
                     out_list.append(pack_projection_int8_nz(w_i8.t().contiguous()))
-                    scale_list.append(sc.contiguous())
+                    scale_list.append(sc_vec.reshape(1, width).contiguous())
 
             # wq_b is always INT8 NZ TP-sharded across heads.
-            wq_b_raw = cp.tensor(f"{p}.attn.wq_b.weight")
+            wq_b_stem = f"{p}.attn.wq_b"
+            wq_b_raw = cp.tensor(f"{wq_b_stem}.weight")
             h_begin = tp_rank * local_h * dims.head_dim
             h_end = (tp_rank + 1) * local_h * dims.head_dim
-            wq_b_slice = wq_b_raw[h_begin:h_end]
-            if wq_b_slice.dtype == torch.int8:
-                wq_b_s = cp.tensor(f"{p}.attn.wq_b.weight_scale").float().reshape(-1)[h_begin:h_end]
+            if wq_b_raw.dtype == torch.int8:
+                wq_b_full, wq_b_s_full = _load_drafter_int8_projection(cp, wq_b_stem)
+                wq_b_slice = wq_b_full[h_begin:h_end]
+                wq_b_s = wq_b_s_full[h_begin:h_end]
             else:
-                wq_b_slice, wq_b_s = _quantize_symmetric_int8_rows(wq_b_slice)
+                wq_b_slice, wq_b_s = _quantize_symmetric_int8_rows(wq_b_raw[h_begin:h_end])
             wq_b_list.append(pack_projection_int8_nz(wq_b_slice.t().contiguous()))
             wq_b_scale_list.append(wq_b_s.reshape(1, local_h * dims.head_dim).contiguous())
 
@@ -343,14 +382,14 @@ class DSparkA3Weights:
             # Shared expert (optional in MTP checkpoints; exact zeros when absent as in 1017).
             sh_prefix = f"{p}.ffn.shared_experts"
             if f"{sh_prefix}.w1.weight" in cp.weight_map:
-                w1 = cp.tensor(f"{sh_prefix}.w1.weight").to(torch.int8)
-                w3 = cp.tensor(f"{sh_prefix}.w3.weight").to(torch.int8)
-                w2 = cp.tensor(f"{sh_prefix}.w2.weight").to(torch.int8)
+                w1, w1_s = _load_drafter_int8_projection(cp, f"{sh_prefix}.w1")
+                w3, w3_s = _load_drafter_int8_projection(cp, f"{sh_prefix}.w3")
+                w2, w2_s = _load_drafter_int8_projection(cp, f"{sh_prefix}.w2")
                 shared_w13_list.append(pack_shared_gate_up(w1, w3, dims))
-                shared_w1_s.append(cp.tensor(f"{sh_prefix}.w1.weight_scale").float().reshape(1, -1))
-                shared_w3_s.append(cp.tensor(f"{sh_prefix}.w3.weight_scale").float().reshape(1, -1))
+                shared_w1_s.append(w1_s.reshape(1, -1))
+                shared_w3_s.append(w3_s.reshape(1, -1))
                 shared_w2_list.append(pack_projection_int8_nz(w2.t().contiguous()))
-                shared_w2_s.append(cp.tensor(f"{sh_prefix}.w2.weight_scale").float().reshape(1, -1))
+                shared_w2_s.append(w2_s.reshape(1, -1))
             else:
                 shared_w13_list.append(
                     torch.zeros(
@@ -416,12 +455,15 @@ class DSparkA3Weights:
             p = f"mtp.{layer}"
             for e in range(expert_begin, expert_begin + local_experts):
                 ep = f"{p}.ffn.experts.{e}"
-                routed_w1.append(cp.tensor(f"{ep}.w1.weight").to(torch.int8))
-                routed_w1_s.append(cp.tensor(f"{ep}.w1.weight_scale").float().reshape(-1))
-                routed_w2.append(cp.tensor(f"{ep}.w2.weight").to(torch.int8))
-                routed_w2_s.append(cp.tensor(f"{ep}.w2.weight_scale").float().reshape(-1))
-                routed_w3.append(cp.tensor(f"{ep}.w3.weight").to(torch.int8))
-                routed_w3_s.append(cp.tensor(f"{ep}.w3.weight_scale").float().reshape(-1))
+                w1, w1_s = _load_drafter_int8_projection(cp, f"{ep}.w1")
+                w2, w2_s = _load_drafter_int8_projection(cp, f"{ep}.w2")
+                w3, w3_s = _load_drafter_int8_projection(cp, f"{ep}.w3")
+                routed_w1.append(w1)
+                routed_w1_s.append(w1_s)
+                routed_w2.append(w2)
+                routed_w2_s.append(w2_s)
+                routed_w3.append(w3)
+                routed_w3_s.append(w3_s)
         return {
             "routed_w1": torch.stack(routed_w1, dim=0).contiguous(),
             "routed_w1_scale": torch.stack(routed_w1_s, dim=0).contiguous(),

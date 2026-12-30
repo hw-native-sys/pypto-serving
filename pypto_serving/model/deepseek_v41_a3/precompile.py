@@ -28,6 +28,7 @@ def precompile_v41_a3_programs(
     checkpoint: str | Path | None = None,
     input_dtype: str = "I8",
     rms_norm_eps: float = 1e-6,
+    routed_weight_dtype: str = "I8",
     tp_size: int = 4,
     dp_size: int = 4,
     ep_size: int = 16,
@@ -45,7 +46,11 @@ def precompile_v41_a3_programs(
     attention_format = (
         AttentionFormat.read(checkpoint)
         if checkpoint is not None
-        else AttentionFormat(input_dtype=input_dtype, rms_norm_eps=rms_norm_eps)
+        else AttentionFormat(
+            input_dtype=input_dtype,
+            rms_norm_eps=rms_norm_eps,
+            routed_weight_dtype=routed_weight_dtype,
+        )
     )
     include_context = bool(dspark or capture_prefill_tail)
     include_drafter = bool(dspark and "decode" in phases)
@@ -78,6 +83,10 @@ def precompile_v41_a3_programs(
     run_config = build_a3_run_config(
         device_ids=list(range(ep_size)),
         pypto_build_dir=pypto_build_dir,
+        include_prefill="prefill" in phases,
+        routed_int4=bool(
+            getattr(modules.get("config"), "ROUTED_INT4", attention_format.routed_weight_dtype == "I4")
+        ),
     )
     return compile_a3_programs(
         modules,
@@ -97,6 +106,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--input-dtype", choices=["I8", "BF16"], default="I8")
     parser.add_argument("--rms-norm-eps", type=float, default=1e-6)
+    parser.add_argument("--routed-dtype", choices=["I8", "I4"], default="I8")
     parser.add_argument("--tp", type=int, choices=[1, 2, 4], default=4)
     parser.add_argument("--dp", type=int, default=4)
     parser.add_argument("--ep", type=int, default=16)
@@ -129,6 +139,7 @@ def main(argv: list[str] | None = None) -> None:
         checkpoint=args.checkpoint,
         input_dtype=args.input_dtype,
         rms_norm_eps=args.rms_norm_eps,
+        routed_weight_dtype=args.routed_dtype,
         tp_size=args.tp,
         dp_size=args.dp,
         ep_size=args.ep,
