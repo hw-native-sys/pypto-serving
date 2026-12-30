@@ -868,8 +868,8 @@ class ReplicaEngineCore:
         gc.freeze()
         if thresholds[0] and thresholds[1] and thresholds[2]:
             new_gen0 = max(thresholds[0], 50_000)
-            new_gen1 = max(thresholds[1], 500)
-            new_gen2 = max(thresholds[2], 2000)
+            new_gen1 = max(thresholds[1], 50)
+            new_gen2 = max(thresholds[2], 50)
             gc.set_threshold(new_gen0, new_gen1, new_gen2)
         self._gc_frozen = True
         logger.info(
