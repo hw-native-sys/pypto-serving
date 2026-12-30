@@ -17,8 +17,8 @@ from pathlib import Path
 import ssl
 from tempfile import NamedTemporaryFile
 
-from .hccs import PROBE, PROBE_RANKS, PROBE_WIDTH
-from .protocol import Binding, Copy, NodeUnavailable, Plan, digest, receive, send
+from .link import probe_plan
+from .protocol import NodeUnavailable, digest, receive, send
 from .transfer import TransferError
 
 logger = logging.getLogger(__name__)
@@ -187,13 +187,7 @@ class FabricPeers:
 
     async def _probe(self, peer):
         service = self.service
-        node = service.node
-        mapping = tuple(sorted({pair for src in range(len(node.topology.groups))
-                                for dst in range(len(peer.topology.groups))
-                                for pair in service.adapter.mapping(node.topology, peer.topology, src, dst)}))
-        slot = service.config.prefill.index(service.endpoint) * PROBE_RANKS
-        copies = tuple(Copy(PROBE, i, j, 0, (slot + i) * PROBE_WIDTH, PROBE_WIDTH) for i, j in mapping)
-        plan = Plan(Binding.create(node, peer, {}), "", 0, 0, 0, False, mapping, copies, ())
+        plan = probe_plan(service, peer)
         job = digest(plan)
         if not (await service.worker("reserve_write", dict(key="out:" + job)))["admitted"]:
             raise NodeUnavailable("Prefill transfer lane is busy")
@@ -208,7 +202,7 @@ class FabricPeers:
             completion.check(job, ())
         except ValueError as exc:
             raise TransferError("unconfirmed Fabric probe completion", uncertain=True) from exc
-        return len(mapping)
+        return len(plan.mapping)
 
     async def detach(self, peer, target, retired=None):
         if tuple(target) != self.service.node.key:

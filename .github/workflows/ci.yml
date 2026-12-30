@@ -38,6 +38,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    if: inputs.platform == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Classify changed paths
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail_open() {
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "$1 -> full CI"
+            exit 0
+          }
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
+            fail_open "event '$EVENT_NAME' is not a pull request"
+          fi
+          if ! [[ "${CHANGED_FILES:-}" =~ ^[0-9]+$ ]] || [ "$CHANGED_FILES" -le 0 ] || [ "$CHANGED_FILES" -gt 3000 ]; then
+            fail_open "changed file count '${CHANGED_FILES:-}' exceeds API limit or is unavailable"
+          fi
+          if ! rows=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv'); then
+            fail_open "failed to list pull request files"
+          fi
+          if [ -z "$rows" ]; then
+            fail_open "pull request file list is empty"
+          fi
+          returned=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
+          if [ "$returned" -lt "$CHANGED_FILES" ]; then
+            fail_open "returned $returned of $CHANGED_FILES changed files"
+          fi
+          paths=$(printf '%s\n' "$rows" | tr '\t' '\n' | sed '/^$/d')
+          non_docs=$(printf '%s\n' "$paths" | grep -Ev '^(docs/|mkdocs\.yml$|[^/]+\.md$)' || true)
+          if [ -n "$non_docs" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "non-doc changes detected -> full CI"
+          else
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            echo "docs-only PR -> skipping hardware tests"
+          fi
+
   pre-commit:
     if: inputs.platform == ''
     runs-on: ubuntu-latest
@@ -54,7 +105,10 @@ jobs:
           extra_args: --all-files
 
   unit-tests:
-    if: inputs.platform == '' || inputs.platform == 'a2a3'
+    needs: [changes]
+    if: >-
+      !cancelled() && (inputs.platform == 'a2a3' ||
+      (inputs.platform == '' && needs.changes.outputs.docs_only != 'true'))
     runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "arm64", "npu"]') }}
     # Shared devices can stay occupied for more than an hour. Let Qwen guards
     # wait within this job budget, with separate 30-minute execution limits.
@@ -294,7 +348,10 @@ jobs:
           checkout-path: dist-checkout
 
   v41-a5-smoke:
-    if: inputs.platform == '' || inputs.platform == 'a5'
+    needs: [changes]
+    if: >-
+      !cancelled() && (inputs.platform == 'a5' ||
+      (inputs.platform == '' && needs.changes.outputs.docs_only != 'true'))
     # The A5 runner must provide PYPTO_DSV41_MODEL_DIR.
     # It may also provide PYPTO_V41_PREPACKED_WEIGHTS for the same DP4 checkpoint.
     runs-on: ${{ fromJSON(inputs.runner-labels || '["self-hosted", "linux", "npu-a5", "dt"]') }}

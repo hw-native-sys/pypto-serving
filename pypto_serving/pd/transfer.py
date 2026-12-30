@@ -44,6 +44,10 @@ class TransferError(RuntimeError):
         self.uncertain = uncertain
 
 
+class SubmitRejected(TransferError):
+    """A temporary rejection before any rank of this Plan was submitted."""
+
+
 def acl_function(lib, name, *argtypes):
     function = getattr(lib, name)
     function.argtypes = argtypes
@@ -104,6 +108,11 @@ else:
         self.poisoned = False
         self.local, self.remote = {}, {}
         self.engine = (engine_factory or importlib.import_module("mooncake.engine").TransferEngine)()
+        # TENT scatter requires transport cancellation support. Keep its regular batch API.
+        tent = any(os.environ.get(name, "0") not in ("0", "false", "off", "no")
+                   for name in ("MC_USE_TENT", "MC_USE_TEV1"))
+        self.ticketed = not tent and callable(getattr(self.engine, "scatter_transfer_sync_write_with_ticket", None))
+        self.unfinished_ticket = None
         self._code(self.engine.initialize(hostname, "P2PHANDSHAKE", "ascend", ""))
         port = int(self.engine.get_rpc_port())
         if not 0 < port < 65536:
@@ -151,22 +160,38 @@ else:
 
     def write(self, peer, copies):
         self._check()
-        with span(logger, "pd.provider.lower", log=False, thread_cpu=True,
-                  peer=peer, segments=len(copies)):
-            source, destination, lengths, endpoints = self._lower(peer, copies)
         if not copies:
             return
+        with span(logger, "pd.provider.lower", log=False, thread_cpu=True,
+                  peer=peer, segments=len(copies)):
+            endpoint, args = self._lower(peer, copies)
+        native = "scatter_transfer_sync_write_with_ticket" if self.ticketed else "batch_transfer_sync_write"
+        byte_count = sum(copy.length for copy in copies) if self.ticketed else sum(args[-1])
         try:
-            with span(logger, "MooncakeTransferEngine.batch_transfer_sync_write", cat="native-transfer",
-                      log=False, segments=len(copies), bytes=sum(lengths)):
-                self._code(self.engine.batch_transfer_sync_write(
-                    endpoints.pop(), source, destination, lengths), uncertain=True)
+            with span(logger, "MooncakeTransferEngine." + native, cat="native-transfer",
+                      log=False, segments=len(copies), bytes=byte_count):
+                result = getattr(self.engine, native)(endpoint, *args)
+                if self.ticketed:
+                    # Retain an unfinished ticket: its destructor can block while DMA is in flight.
+                    self.unfinished_ticket = result
+                    if result.drained is not True:
+                        raise TransferError("Mooncake write has not drained", uncertain=True)
+                    self.unfinished_ticket = None
+                    if result.status.name == "FAILED_DRAINED":
+                        raise TransferError("Mooncake write failed and drained")
+                    if result.status.name != "COMPLETED":
+                        raise TransferError("Mooncake write returned an unknown status", uncertain=True)
+                else:
+                    self._code(result, uncertain=True)
         except BaseException as exc:
+            if isinstance(exc, TransferError) and not exc.uncertain:
+                raise
             self.poisoned = True
             raise TransferError(f"native completion uncertain: {exc}", uncertain=True) from exc
 
     def _lower(self, peer, copies):
         source, destination, lengths, endpoints = [], [], [], set()
+        fragments = {} if self.ticketed else None
         for copy in copies:
             src = self.local[copy.component]
             dst = self.remote[peer, copy.destination_rank, copy.component]
@@ -174,13 +199,23 @@ else:
                     or copy.length <= 0 or copy.source_offset + copy.length > src.extent
                     or copy.destination_offset + copy.length > dst.extent):
                 raise ValueError("transfer exceeds registered owner/region")
-            source.append(src.handle["address"] + copy.source_offset)
-            destination.append(dst.handle["address"] + copy.destination_offset)
-            lengths.append(copy.length)
+            if fragments is None:
+                source.append(src.handle["address"] + copy.source_offset)
+                destination.append(dst.handle["address"] + copy.destination_offset)
+                lengths.append(copy.length)
+            else:
+                item = fragments.get(dst.key)
+                if item is None:
+                    item = fragments[dst.key] = (src.handle["address"], src.extent,
+                        dst.handle["address"], dst.extent, [], [], [])
+                item[4].append(copy.source_offset)
+                item[5].append(copy.destination_offset)
+                item[6].append(copy.length)
             endpoints.add(dst.handle["endpoint"])
-        if copies and len(endpoints) != 1:
+        if len(endpoints) != 1:
             raise ValueError("one native batch must target one rank owner")
-        return source, destination, lengths, endpoints
+        args = (source, destination, lengths) if fragments is None else tuple(zip(*fragments.values()))
+        return endpoints.pop(), args
 
     def release(self):
         self._check()

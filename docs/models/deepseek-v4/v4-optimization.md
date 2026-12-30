@@ -12,14 +12,14 @@ interfaces to Lib that made them possible.
 
 ## Compare A3 settings
 
-Check the model adapter before reusing a deployment command. For example,
-four P groups with 16 slots each take `--max-num-seqs 16` on V4 DSpark and
-`--max-num-seqs 64` on V4.1. Both take `--max-num-batched-tokens 8192` for
-an 8K budget per group.
+Check the CLI for the build you are testing. Four P groups with 16 slots
+each need `--max-num-seqs 16` when the flag is per DP group. The historical
+V4.1 A3 runs used a node-wide flag and passed 64 for the same capacity.
+Both models use `--max-num-batched-tokens 8192` for an 8K budget per group.
 
-| Explicit PD setting | V4 Flash DSpark | [V4.1 Flash](v41-a3-optimization.md) |
+| Explicit PD setting | V4 Flash DSpark | [V4.1 Flash](../deepseek-v41/a3-optimization.md) |
 | --- | --- | --- |
-| `--max-num-seqs` | Per DP group | Whole node |
+| `--max-num-seqs` | Per DP group | See [flag scope by build](../deepseek-v41/a3-optimization.md#check-the-scope-of-each-setting) |
 | `--max-num-batched-tokens` | Per DP group | Per DP group |
 | P prefix recovery | Resume at a usable checkpoint | Replay up to 128 tokens before the history hit |
 | Local DDR | Compressed history, index and checkpoint data | Complete C1A/C2A history with indices and scales |
@@ -369,7 +369,7 @@ in that group**. A targeted test held 16 slots on the hot group and placed
 the 17th request elsewhere. With all 256 held, the next request waited and
 woke on release. A temporary refusal before placement can return to the
 Router queue, moving from position 5 toward 1 under the original deadline.
-The current Router can also [queue before dispatch](v41-a3-optimization.md#identify-where-admission-stopped)
+The current Router can also [queue before dispatch](../deepseek-v41/a3-optimization.md#identify-where-admission-stopped)
 when D reports a running limit. Count those waits separately from retries.
 
 In a combined placement and admission revision at C128, drafter lease errors
@@ -440,18 +440,17 @@ the [worker](../../../pypto_serving/serving/server/serving_worker.py) registers
 fresh IDs while reclaiming earlier results. A command waits at the registration
 barrier if any new ID is still cached or pending Prefill or Decode reclaim.
 
-**Candidate V4 policy.** [#442](https://github.com/hw-native-sys/pypto-serving/pull/442)
-proposes a separate limit on running plus prepared requests for grouped,
-chunked P with prefix caching on, DDR off and DPLB off. Its 16-slot example
-uses eight early bindings. The candidate's `pd.prefill_hbm_admission_limit`
-key is rejected by the [current PD configuration](../../../pypto_serving/pd/config.py).
-Requests waiting globally hold no P pages. The candidate prefers a long
-reusable local prefix, but an idle group can win when the hit would be
-replayed or saves only one alignment block without saving a chunk.
+**V4 HBM-only policy.** [#442](https://github.com/hw-native-sys/pypto-serving/pull/442)
+limits running plus prepared requests for grouped, chunked P with prefix
+caching on, DDR off and DPLB off. The [PD setting](../../../pypto_serving/pd/config.py)
+`pd.prefill_hbm_admission_limit` defaults to eight across the node. Requests
+waiting globally hold no P pages. V4 prefers a long reusable local prefix,
+but an idle group can win when the hit would be replayed or saves only one
+alignment block without saving a chunk. V4.1 uses its own placement policy.
 
 For example, a 256K prompt with a reusable 248K prefix needs one 8K chunk
 on its home group and 32 chunks on a cold group. Waiting one round can be
-cheaper than immediately occupying an idle group. The candidate can fill
+cheaper than immediately occupying an idle group. The scheduler can fill
 that group with a request that finishes this round. It allows one bypass
 per round, shrinks the five-request lookahead after each bypass and resets
 the window when the head changes.
@@ -463,10 +462,10 @@ near 96%. For 86 matched turns with bounded timestamp uncertainty, about 93%
 of the TTFT saving preceded the first transfer plan. That interval includes
 queueing, preparation and first-chunk work. **This is whole-stack evidence.**
 Serving, Lib and the runtime changed. The measured build used 16 admissions
-during warmup and eight during measurement. The candidate applies its limit
+during warmup and eight during measurement. The merged policy applies its limit
 from startup. The run needed additional cleanup after measurement.
 
-Link verification, retry and failure retirement in the same candidate need
+Link verification, retry and failure retirement in #442 need
 separate reliability checks. A faster healthy-path benchmark cannot establish
 safe handling of a lost completion.
 
@@ -594,7 +593,7 @@ aiperf profile \
 client that paused issuance only during warmup at 96 in-flight requests.
 Each completed 146 warmup requests and then measured at concurrency 128.
 Record stock `C=128` runs separately because their warmup pacing differs.
-The [V4.1 example](v41-a3-optimization.md#read-an-agentx-result) uses a
+The [V4.1 example](../deepseek-v41/a3-optimization.md#read-an-agentx-result) uses a
 different seed and explicit stochastic sampling. V4 DSpark PD rejects
 `temperature:1.0`.
 

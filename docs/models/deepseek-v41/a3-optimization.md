@@ -7,9 +7,9 @@ one step. Counting hits or occupied slots alone misses both effects.
 
 This guide follows W8A8 on two A3 nodes with 16 devices each, separate
 Prefill (P) and Decode (D), and DSpark K5. Use the
-[deployment guide](v41-deployment.md#deepseek-v41-flash-on-a3) for launch
-and precompile commands. The [V4 Flash guide](v4-optimization.md) covers
-an earlier cache design. The [V4.1 host optimization guide](v41-optimization.md)
+[deployment guide](deployment.md#deepseek-v41-flash-on-a3) for launch
+and precompile commands. The [V4 Flash guide](../deepseek-v4/v4-optimization.md) covers
+an earlier cache design. The [V4.1 host optimization guide](optimization.md)
 covers the common scheduling and output paths.
 
 The examples below distinguish hardware measurements, Host replays and
@@ -18,18 +18,22 @@ within each experiment and recheck the result on your deployment.
 
 ## Check the scope of each setting
 
-When moving from [V4 DSpark](v4-optimization.md#compare-a3-settings), recompute
-the flags for the desired capacity. The large V4.1 example uses these values.
+For the same deployment, a per-DP CLI takes the slot count per group.
+The historical [V4.1 A3 build](https://github.com/hw-native-sys/pypto-serving/pull/527)
+used a node-wide sequence count. Use the [deployment examples](deployment.md#deepseek-v41-flash-on-a3)
+from your checked-out revision to choose the correct units.
 
 | Setting | P, DP4 × TP4 | D, DP8 × TP2 |
 | --- | --- | --- |
-| `--max-num-seqs` per node | 64 gives 16 slots per group | 512 gives 64 slots per group |
+| Resident capacity | 64 per node, 16 per group | 512 per node, 64 per group |
+| `--max-num-seqs` on a per-DP CLI | 16 | 64 |
+| `--max-num-seqs` on a node-wide CLI | 64 | 512 |
 | `--max-num-batched-tokens` per group | 8,192 gives 32,768 per node | 512 gives 4,096 per node, subject to the fused graph width |
 | Reusable history | Complete C1A/C2A pages and bounded replay | Independent local hits can skip P writes |
 | DSpark K5 | Capture the handoff tail and sample the first token | Verify drafts with greedy or stochastic sampling |
 
-Set `--max-num-seqs 512` explicitly on D. With K5 and device Engram,
-omitting the option defaults to 128 requests on TP2 or 256 on TP1.
+Set the D limit explicitly for this deployment. With K5 and device Engram,
+omitting it defaults to 128 requests per node on TP2 or 256 on TP1.
 
 ## Pick a measurement from the symptom
 
@@ -570,7 +574,7 @@ per-user output rates with and without the initial wait, and total input
 and output rates. Include reasoning in TTFT when the first reasoning
 token starts the stream. Time to visible answer is a separate measure.
 
-One historical run used the [large A3 deployment](v41-deployment.md#deepseek-v41-flash-on-a3)
+One historical run used the [large A3 deployment](deployment.md#deepseek-v41-flash-on-a3)
 with DP4 × TP4 P (64 slots), DP8 × TP2 D (512 slots), 1M context,
 device Engram, prefix caching, HCCS, 512 GB of DDR per node and D FusedMoE.
 This was a pre-merge build (Serving `8fd791a7`, Lib `019d61f8`).

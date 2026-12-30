@@ -26,7 +26,7 @@ class _Assignment(Enum):
 
 class PrefillScheduler(Scheduler):
     def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False,
-                 short_turns=False, tiered_score=None):
+                 short_turns=False, tiered_score=None, fill_gaps=False):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
         # Limit early placement, not the physical slots or the ready/continuation queues.
         if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
@@ -36,10 +36,12 @@ class PrefillScheduler(Scheduler):
         self._short_turns = short_turns
         self._tiered_score = tiered_score
         self._progress = {}  # request -> (chunks since last yield, turns yielded)
+        self._fill_gaps = fill_gaps
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
         self.waiting_window = waiting_window
+        self._displaced = {}
         self._waiting_head = None
         self._lookahead = 0
         self._next_partition = 0
@@ -53,6 +55,14 @@ class PrefillScheduler(Scheduler):
     @property
     def num_waiting_reqs(self):
         return len(self.waiting) + len(self._prepared)
+
+    def prioritize_new(self, request_id):
+        # Called synchronously by on_queued immediately after add_request.
+        if self.waiting[-1].request_id != request_id:
+            raise RuntimeError("Prefill retry was not at the tail of waiting")
+        if self.waiting[0].request_id == self._waiting_head:
+            self._displaced[self._waiting_head] = self._lookahead
+        self.waiting.rotate(1)
 
     def _schedule(self, output, *, allow_reject_stalled):
         cache = self.kv_cache_manager
@@ -123,7 +133,7 @@ class PrefillScheduler(Scheduler):
     def _track_waiting_head(self, request):
         if request.request_id != self._waiting_head:
             self._waiting_head = request.request_id
-            self._lookahead = self.waiting_window - 1
+            self._lookahead = self._displaced.pop(request.request_id, self.waiting_window - 1)
 
     def _can_scan_waiting(self, deferred):
         self._track_waiting_head((deferred or self.waiting)[0])
@@ -204,15 +214,27 @@ class PrefillScheduler(Scheduler):
             if self._blocked == admission_state:
                 return
             join_batch = output is not None and bool(output.scheduled_requests)
-            if join_batch and not any(self._group_budget(p, token_budget) and not self._ready.get(p)
-                                      for p in range(len(self._remaining))):
-                self._after_dispatch = busy_prefix_partitions
-                return
-            admission = self._try_assign(head, token_budget, join_batch=join_batch,
+            fill = self._fill_gaps and output is not None and self._lookahead > 0 and len(self.waiting) > 1
+            if (join_batch or fill) and not any(self._group_budget(p, token_budget) and not self._ready.get(p)
+                                                for p in range(len(self._remaining))):
+                if join_batch:
+                    self._after_dispatch = busy_prefix_partitions
+                    return
+                fill = False
+            admission = self._try_assign(head, token_budget, join_batch=join_batch or fill,
                                          wait_for_prefix=busy_prefix_partitions)
             if admission is None:
-                self._after_dispatch = busy_prefix_partitions
-                return
+                # The best partition is busy. Only a request that finishes
+                # this round may use a gap. Never bind the skipped head.
+                if fill and self._try_bypass(
+                    output, token_budget, join_batch=True, finish_only=True
+                ) is _Assignment.ASSIGNED:
+                    return
+                if join_batch:
+                    self._after_dispatch = busy_prefix_partitions
+                    return
+                # No batch to publish. Consume the deferred head plan now.
+                admission = self._try_assign(head, token_budget, join_batch=False)
             if admission is _Assignment.ASSIGNED:
                 self.waiting.popleft()
                 if output is not None:
@@ -224,21 +246,27 @@ class PrefillScheduler(Scheduler):
                 if output is not None and not output.scheduled_requests:
                     self._blocked = admission_state
                 return
-            for request in islice(self.waiting, 1, self._lookahead + 1):
-                bypass = self._try_assign(request, token_budget, join_batch=join_batch, finish_only=finish_only)
-                if bypass is None:
-                    self._after_dispatch = busy_prefix_partitions
-                    return
-                if bypass is _Assignment.ASSIGNED:
-                    self.waiting.remove(request)
-                    self._lookahead -= 1
-                    if output is not None:
-                        self._take_ready(output, token_budget)
-                    break
+            if self._try_bypass(output, token_budget, join_batch=join_batch, finish_only=finish_only) is None:
+                self._after_dispatch = busy_prefix_partitions
+                return
             # An idle engine may poll repeatedly before any group progresses.
             if output is not None and not output.scheduled_requests:
                 self._blocked = (self._admission_state(), busy_prefix_partitions)
             return
+
+    def _try_bypass(self, output, token_budget, *, join_batch, finish_only):
+        for request in islice(self.waiting, 1, self._lookahead + 1):
+            bypass = self._try_assign(request, token_budget, join_batch=join_batch, finish_only=finish_only)
+            if bypass is None:
+                return None
+            if bypass is _Assignment.ASSIGNED:
+                self._deferred_plan = None
+                self.waiting.remove(request)
+                self._lookahead -= 1
+                if output is not None:
+                    self._take_ready(output, token_budget)
+                return bypass
+        return _Assignment.BLOCKED
 
     def _busy_prefix_partitions(self, output):
         if not self.kv_cache_manager.enable_dplb or not self._continuing:
@@ -514,6 +542,8 @@ class PrefillScheduler(Scheduler):
                 self._mark_ready(request_id)
                 self._hbm_fallback.discard(request_id)
         except KVCacheCapacityError:
+            # A failed gap fill may have changed the head's candidate pages.
+            self._deferred_plan = None
             self._release_waiting_prefix_blocks(request)
             return _Assignment.BLOCKED
         except BaseException:
@@ -536,6 +566,7 @@ class PrefillScheduler(Scheduler):
 
     def _free_request_blocks(self, request):
         request_id = request.request_id
+        self._displaced.pop(request_id, None)
         self._progress.pop(request_id, None)
         if request.status.is_finished:
             self._hbm_fallback.discard(request_id)

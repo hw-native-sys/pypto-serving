@@ -110,19 +110,21 @@ nav:
       - DeepSeek V4:
           - Overview: models/deepseek-v4/index.md
           - V4 Flash Optimization on A3: models/deepseek-v4/v4-optimization.md
-          - V4.1 Deployment: models/deepseek-v4/v41-deployment.md
-          - V4.1 Optimization: models/deepseek-v4/v41-optimization.md
-          - V4.1 Flash Optimization on A3: models/deepseek-v4/v41-a3-optimization.md
           - MTP Deployment: models/deepseek-v4/mtp.md
           - DSpark Deployment: models/deepseek-v4/dspark.md
           - DSpark Tool Constraints: models/deepseek-v4/tool-constraints.md
           - Internals:
               - MTP: models/deepseek-v4/mtp-internals.md
               - DSpark: models/deepseek-v4/dspark-internals.md
+      - DeepSeek V4.1:
+          - Deployment: models/deepseek-v41/deployment.md
+          - Optimization: models/deepseek-v41/optimization.md
+          - A3 Serving Optimization: models/deepseek-v41/a3-optimization.md
   - Reference:
       - HTTP API: api-reference/http.md
       - CLI: cli-reference/pypto-serving.md
       - Router CLI: cli-reference/pypto-serving-router.md
+      - Environment Variables: cli-reference/environment-variables.md
   - Developer Guide:
       - Architecture: developer-guide/architecture.md
       - Profiling: developer-guide/profile.md

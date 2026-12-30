@@ -501,7 +501,8 @@ def test_pd_extension_matches_drain_and_async_release_semantics(monkeypatch):
     try:
         dc_ex.register_model("dsv41", SimpleNamespace(config=model_cfg, runtime=runtime))
         (dc_ext,) = dc_ex.runtime_extensions()
-        assert dc_ext.reserve_state_requires_drain is True
+        assert all(dc_ext.is_host_only_command(op) for op in V41Adapter.independent_state_operations)
+        assert not dc_ext.is_host_only_command("discard_state")
         assert dc_ex.supports_async_finished_release is False
     finally:
         dc_ex.close()
