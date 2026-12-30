@@ -1184,8 +1184,42 @@ class ReplicaEngineCore:
         await ctx.queue.put(
             TokenOutput(finished=True, finish_reason="FINISHED_ABORTED")
         )
+        # Remove any deferred prefilled first-token output for this aborted request.
+        pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+        if pending_first is not None:
+            pending_first.pop(request_id, None)
         # See note in add_request's finally block: schedule worker-side cleanup.
         self._schedule_worker_free(request_id)
+
+    @staticmethod
+    def _align_prefilled_first_token_enabled() -> bool:
+        raw = os.environ.get("PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    def _emit_prefilled_first_outputs(self, first_outputs: Sequence[Any]) -> None:
+        if not first_outputs:
+            return
+        detok = self._detok_external_ready()
+        if detok is not None:
+            pre_freed = {
+                out.request_id for out in first_outputs if getattr(out, "finished", False)
+            }
+            pending_releases = getattr(self, "_detok_pending_releases", None)
+            released = tuple(pending_releases) if pending_releases else ()
+            if pending_releases:
+                pending_releases.clear()
+            build_kwargs: dict[str, Any] = {
+                "registered": self._detok_registered_req_ids,
+                "pre_freed_ids": pre_freed,
+            }
+            if released:
+                build_kwargs["released_ids"] = released
+            batch, _ = self._build_detok_batch(first_outputs, **build_kwargs)
+            if batch.items or batch.released_ids:
+                detok.submit_batch(batch)
+                self._detok_pending_batches += 1
+        else:
+            self._publish_outputs(first_outputs, release_worker=False)
 
     async def add_prefilled_request(
         self,
@@ -1240,20 +1274,25 @@ class ReplicaEngineCore:
             worker_release_ack=worker_release_ack,
         )
         self._request_contexts[request_id] = ctx
-        if use_external:
-            batch, _ = self._build_detok_batch(
-                [first_output],
-                registered=self._detok_registered_req_ids,
-                pre_freed_ids={request_id} if first_output.finished else set(),
-            )
-            if getattr(self, "_detok_pending_releases", None):
-                batch.released_ids.extend(self._detok_pending_releases)
-                self._detok_pending_releases.clear()
-            if batch.items or batch.released_ids:
-                detok.submit_batch(batch)
-                self._detok_pending_batches += 1
+        # When Decode already has in-flight pipelined steps, deferring a
+        # non-terminal streaming first_token until the immediately preceding
+        # step finishes (just as this request's first Decode step begins on
+        # device) aligns TTST to ~1 Decode step and coalesces detok IPC.
+        should_align = (
+            self._align_prefilled_first_token_enabled()
+            and stream
+            and not first_output.finished
+            and not stop_strings
+            and bool(getattr(self, "_batch_queue", None))
+        )
+        if should_align:
+            pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+            if pending_first is None:
+                pending_first = {}
+                self._pending_prefilled_first_outputs = pending_first
+            pending_first[request_id] = first_output
         else:
-            self._publish_outputs([first_output], release_worker=False)
+            self._emit_prefilled_first_outputs([first_output])
         if first_output.finished or ctx.terminal_output_queued:
             # Publication can also finish the first token through a stop
             # string. No Decode execution was scheduled; externally reserved
@@ -1440,6 +1479,27 @@ class ReplicaEngineCore:
         # sync mode.
         self.scheduler.advance_after_schedule(scheduler_output)
 
+        # Bind any deferred prefilled first-token outputs for requests scheduled
+        # in this step to the immediately preceding in-flight step (or emit
+        # immediately if this step starts executing right away).
+        pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+        if pending_first:
+            newly_scheduled_first = []
+            for scheduled in scheduler_output.scheduled_requests:
+                first_out = pending_first.pop(scheduled.request.request_id, None)
+                if first_out is not None:
+                    newly_scheduled_first.append(first_out)
+            if newly_scheduled_first:
+                if self._batch_queue:
+                    prev_step_id = self._batch_queue[-1][0]
+                    by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+                    if by_step is None:
+                        by_step = {}
+                        self._aligned_first_outputs_by_step = by_step
+                    by_step.setdefault(prev_step_id, []).extend(newly_scheduled_first)
+                else:
+                    self._emit_prefilled_first_outputs(newly_scheduled_first)
+
         self._batch_queue.append((self._step_counter, scheduler_output))
         if requires_initial_step:
             if not hasattr(self, "_initialization_steps"):
@@ -1492,6 +1552,11 @@ class ReplicaEngineCore:
             req_id: (tokens[0] if len(tokens) == 1 else tokens)
             for req_id, tokens in step_result.new_tokens.items()
         }
+        aligned_by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+        aligned_first = aligned_by_step.pop(step_id, None) if aligned_by_step else None
+        process_kwargs = {"defer_publish": defer_publish}
+        if aligned_first:
+            process_kwargs["prepended_outputs"] = aligned_first
         with profile_span(
             "scheduler.process_step_output",
             cat="scheduler",
@@ -1501,7 +1566,7 @@ class ReplicaEngineCore:
                 scheduler_output,
                 new_tokens,
                 step_result.num_draft_tokens,
-                defer_publish=defer_publish,
+                **process_kwargs,
             )
         return True
 
@@ -1822,9 +1887,14 @@ class ReplicaEngineCore:
             self._discard_result_step_ids.add(failed_step_id)
         # Any remaining in-flight batches depend on the failed step; drop them.
         # Their results are still in transit and must be drained.
+        aligned_by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+        if aligned_by_step is not None:
+            aligned_by_step.pop(failed_step_id, None)
         while self._batch_queue:
             sid, batch = self._batch_queue.popleft()
             getattr(self, "_initialization_steps", set()).discard(sid)
+            if aligned_by_step is not None:
+                aligned_by_step.pop(sid, None)
             for request_id in getattr(self, "_worker_free_ids_by_step", {}).pop(sid, ()):
                 self._schedule_worker_free(request_id)
             self._discard_result_step_ids.add(sid)
@@ -2247,6 +2317,7 @@ class ReplicaEngineCore:
         num_draft_tokens: dict[str, int] | None = None,
         *,
         defer_publish: bool = False,
+        prepended_outputs: Sequence[Any] | None = None,
     ) -> None:
         """Process worker results: update scheduler state, push tokens to request queues."""
         stat_logger = getattr(self, "_stat_logger", None)
@@ -2281,6 +2352,8 @@ class ReplicaEngineCore:
             iteration.num_iteration_tokens = scheduler_output.num_prefill_tokens + sum(
                 output.new_token_id is not None for output in request_outputs
             )
+        if prepended_outputs:
+            request_outputs = [*prepended_outputs, *request_outputs]
 
         if defer_publish:
             if getattr(self, "_deferred_publish", None) is not None:

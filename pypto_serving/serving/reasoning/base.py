@@ -204,6 +204,10 @@ class TokenTerminalScanner:
 class TokenReasoningParser:
     """Base class for parsers driven by token-level reasoning terminals."""
 
+    # Pure reasoning parsers never raise mid-stream in feed(), so consecutive
+    # MTP tokens within one step can be detokenized and fed as one chunk.
+    coalesce_safe: bool = True
+
     def __init__(
         self, tokenizer, spec: OutputParserSpec, *, vocabulary: TerminalVocabulary | None = None,
     ) -> None:

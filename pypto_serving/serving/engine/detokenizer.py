@@ -184,7 +184,52 @@ class DetokenizerEngine:
                 generation=reg.generation,
             )
 
+        # Coalesce consecutive items for the same request within one step when
+        # no stop_strings require per-token boundary checks (e.g. MTP speculative
+        # decoding emitting 3-6 tokens per step), cutting tokenizer.decode calls.
+        coalesced_items: list[DetokTokenItem] = []
         for item in batch.items:
+            if (
+                coalesced_items
+                and coalesced_items[-1].request_id == item.request_id
+                and not coalesced_items[-1].finished
+            ):
+                state = self._states.get(item.request_id)
+                parser_coalesce_ok = (
+                    state is not None
+                    and (
+                        state.output_parser is None
+                        or getattr(state.output_parser, "coalesce_safe", False)
+                    )
+                )
+                if state is not None and not state.stop_strings and parser_coalesce_ok:
+                    prev = coalesced_items[-1]
+                    prev_ids = (
+                        prev.new_token_ids
+                        if prev.new_token_ids
+                        else (() if prev.new_token_id is None else (prev.new_token_id,))
+                    )
+                    curr_ids = (
+                        item.new_token_ids
+                        if item.new_token_ids
+                        else (() if item.new_token_id is None else (item.new_token_id,))
+                    )
+                    coalesced_items[-1] = DetokTokenItem(
+                        request_id=item.request_id,
+                        new_token_id=(
+                            item.new_token_id
+                            if item.new_token_id is not None
+                            else prev.new_token_id
+                        ),
+                        output_count=item.output_count,
+                        finished=item.finished,
+                        finish_reason=item.finish_reason,
+                        new_token_ids=prev_ids + curr_ids,
+                    )
+                    continue
+            coalesced_items.append(item)
+
+        for item in coalesced_items:
             if item.request_id in failed_registrations:
                 continue
             state = self._states.get(item.request_id)
