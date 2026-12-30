@@ -473,7 +473,10 @@ def test_worker_release_does_not_remove_a_later_same_id_registration():
 
     assert released == ["req"]
     # The release snapshot predates the first registration of this ID.
-    assert worker._release_finished_request_state(["req"], expected_cache_entries={}) == ["req"]
+    assert worker._release_finished_request_state(["req", "reserved"], expected_cache_entries={}) == [
+        "req", "reserved",
+    ]
+    assert released == ["req", "reserved"]
     assert worker._req_cache["req"] is replacement
     assert worker._last_tokens["req"] == [7]
 

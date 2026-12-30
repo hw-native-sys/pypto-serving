@@ -52,7 +52,9 @@ class LinkVerifier:
         self.service = service
         self.verified = {}
         self.lock = asyncio.Lock()
-        self.active = None
+        self.active = {}  # Each configured P has a disjoint probe region on D.
+        self.orphans = {}
+        self.expired = set()
         self.stops = {}
 
     async def verify(self, expected, peer):
@@ -140,34 +142,54 @@ class LinkVerifier:
         plan_digest = payload["plan_digest"]
         owner = peer.key, plan_digest
         permit = dict(key="in:" + plan_digest)
+        name = peer.node_id
         async with self.lock:
             if operation == "link_end":
-                if self.active == owner:
+                if owner in self.expired:
                     await self.service.worker("release_write", permit)
-                    self.active = None
+                    self.expired.remove(owner)
+                elif self.active.get(name) == owner:
+                    await self.service.worker("release_write", permit)
+                    del self.active[name]
+                    timer = self.orphans.pop(name, None)
+                    if timer is not None:
+                        timer.cancel()
                     if payload.get("verified") is True:
-                        self.verified[peer.node_id] = peer.key
+                        self.verified[name] = peer.key
                 elif payload.get("verified") is True:
                     raise ValueError("link completion does not match the active probe")
                 return
-            if closed.is_set() or not self.service.is_ready() or self.active is not None:
+            if closed.is_set() or not self.service.is_ready() or name in self.active:
                 raise NodeUnavailable("Decode link probe buffer is unavailable")
-            # Remember the identity before reserve_write can yield or lose its reply.
-            self.verified.pop(peer.node_id, None)
-            self.active = owner
+            self.verified.pop(name, None)
+            self.active[name] = owner
             try:
                 admitted = (await self.service.worker("reserve_write", permit))["admitted"]
             except TransferError as exc:
                 if not exc.uncertain:
-                    self.active = None
+                    del self.active[name]
                 raise
             if not admitted:
-                self.active = None
+                del self.active[name]
                 raise NodeUnavailable("Decode transfer lane is busy")
             if closed.is_set() or not self.service.is_ready():
                 await self.service.worker("release_write", permit)
-                self.active = None
+                del self.active[name]
                 raise NodeUnavailable("Decode link probe buffer is unavailable")
+
+    def orphan(self, peer, plan_digest, timeout):
+        name, owner = peer.node_id, (peer.key, plan_digest)
+        if self.active.get(name) == owner and name not in self.orphans:
+            self.orphans[name] = asyncio.create_task(self._expire(name, owner, timeout))
+
+    async def _expire(self, name, owner, timeout):
+        await asyncio.sleep(timeout)
+        async with self.lock:
+            if self.active.get(name) == owner:
+                # Reuse only this P's dedicated scratch. Keep its maintenance
+                # fence until the matching stop arrives or the receiver closes.
+                self.expired.add(self.active.pop(name))
+                del self.orphans[name]
 
     def disconnect(self, peer, connection):
         if self.verified.get(peer.node_id) is connection:

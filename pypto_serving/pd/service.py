@@ -81,6 +81,7 @@ class Request:
     mapping: tuple = ()
     normalized_digest: str = ""
     control_closed: asyncio.Event | None = None
+    awaiting_begin: asyncio.Event | None = None
     state_task: object = None
     completing: bool = False
     validating: bool = False
@@ -484,6 +485,7 @@ class Service:
         slots = asyncio.Semaphore(self.config.capacity * 2)
         session_peer = None
         link_only = False
+        probe = None
         try:
             hello = await asyncio.wait_for(receive(reader), self.config.handoff_timeout)
             peer = decode(hello["node"], Node)
@@ -522,13 +524,22 @@ class Service:
 
             if not link_only:
                 session_peer = peer
+                # HTTP can beat the first handshake. A replacement takes
+                # over those waiters, while subsequent POSTs may belong to
+                # another connection and remain owned by their Router.
+                for entry in self.requests.values():
+                    if entry.control_closed is None and entry.binding.prefill == peer.key:
+                        entry.awaiting_begin = closed
 
             async def dispatch(message):
+                nonlocal probe
                 try:
                     async with slots:
                         op = message["op"]
                         if link_only:
                             value = await self.links.control(peer, op, message["payload"], closed)
+                            if op == "link_begin":
+                                probe = message["payload"]["plan_digest"]
                         elif self.fabric and op == "link_ready":
                             value = {}
                         else:
@@ -571,11 +582,10 @@ class Service:
                                 self.cache.tiering.cancel(entry.binding.request)
                 # Consume any complete/abort already read from the socket.
                 await asyncio.gather(*tasks, return_exceptions=True)
-                if link_only:
-                    if self.links.active is not None and self.links.active[0] == peer.key:
-                        logger.warning("link probe permit retained after control disconnect")
+                if probe is not None:
+                    self.links.orphan(peer, probe, QUARANTINE_RECLAIM_SECONDS)
                 elif session_peer is not None:
-                    await self._retire_disconnected(closed, session_peer.key)
+                    await self._retire_disconnected(closed)
             finally:
                 try:
                     writer.close()
@@ -584,13 +594,10 @@ class Service:
                 finally:
                     self.connections.pop(writer, None)
 
-    async def _retire_disconnected(self, closed, peer_key=None):
-        # A generation POST can beat begin. Wake that HTTP waiter as well, but
-        # never retire a request owned by another control session.
+    async def _retire_disconnected(self, closed):
         lost = [entry for entry in self.requests.values()
-                if not (entry.source_done.is_set() or entry.quarantine_expired)
-                and (entry.control_closed is closed or
-                     (entry.control_closed is None and entry.binding.prefill == peer_key))]
+                if (entry.control_closed or entry.awaiting_begin) is closed
+                and not (entry.source_done.is_set() or entry.quarantine_expired)]
         for entry in lost:
             self.fail(entry, TransferError("peer control lost", uncertain=self._write_pending(entry)))
         results = await asyncio.gather(*(self.abort(entry) for entry in lost), return_exceptions=True)
@@ -625,6 +632,7 @@ class Service:
             if entry.control_closed is not None or entry.continuation is not None or entry.cancelled:
                 raise ValueError("handoff already begun")
             entry.control_closed = closed
+            entry.awaiting_begin = None
             if not entry.http.is_set():
                 events = (entry.http, entry.source_done) if closed is None else (entry.http, entry.source_done, closed)
                 waits = tuple(asyncio.create_task(event.wait()) for event in events)
@@ -978,11 +986,14 @@ class Service:
             source_quarantine = self.role == "prefill" and entry.binding.request in self.pins.active
             if (self.node.provider == "mooncake" and entry.quarantine_task is None
                     and (receive_quarantine or source_quarantine)):
-                entry.retired = asyncio.Event()
-                entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
+                self._start_quarantine(entry)
         self.observe("request.cancelled" if isinstance(error, RequestCancelled) else "request.error",
                      entry, error=type(error).__name__,
                      uncertain=isinstance(error, TransferError) and error.uncertain)
+
+    def _start_quarantine(self, entry):
+        entry.retired = asyncio.Event()
+        entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
 
     async def _expire_quarantine(self, entry):
         done = entry.retired if self.role == "prefill" else entry.source_done
@@ -1029,7 +1040,11 @@ class Service:
         if entry.completing:
             return  # Complete still owns the local state commit and will retire the lease.
         if not (stopped or quarantine_expired) and self._write_pending(entry):
-            # HTTP cancellation is not proof for an authorized, pending Plan.
+            # An HTTP abort may be the only notice of a silent sender. Fence
+            # the lease before acknowledging it, without asking for replay.
+            if self.node.provider == "mooncake" and entry.pending is not None and entry.quarantine_task is None:
+                self.cache.quarantine_group_cache(entry.binding.request)
+                self._start_quarantine(entry)
             return
         entry.quarantine_expired |= quarantine_expired
         entry.pending = entry.pending_digest = None
@@ -1270,9 +1285,9 @@ class Service:
                         # The task may already carry the Prefill error we are
                         # handling. Drain it before notifying Decode of stop.
                         result, = await asyncio.gather(drain, return_exceptions=True)
-                        replay = (self.node.provider == "mooncake" and exc is failed_write
-                                  and result is None and not entry.cancelled
-                                  and self.is_ready())
+                        retryable = exc is failed_write or isinstance(exc, SubmitRejected)
+                        replay = (self.node.provider == "mooncake" and retryable
+                                  and result is None and not entry.cancelled and self.is_ready())
                 try:
                     ack = await call("abort", stopped=not uncertain, retry_prefill=replay)
                 except Exception:
@@ -1394,7 +1409,7 @@ class Service:
             if quarantines:
                 await asyncio.wait_for(asyncio.gather(*quarantines),
                                        QUARANTINE_RECLAIM_SECONDS + self.config.handoff_timeout)
-        if self.requests or self.pins.active or self.gated or self.links.active is not None:
+        if self.requests or self.pins.active or self.gated or self.links.active:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.fabric:
             await self.fabric.close()
@@ -1412,6 +1427,9 @@ class Service:
                 for writer in tuple(self.connections):
                     writer.close()
                 await asyncio.gather(*self.connections.values())
+                for owner in tuple(self.links.expired):
+                    await self.worker("release_write", dict(key="in:" + owner[1]))
+                    self.links.expired.remove(owner)
                 for request, (_, permit) in tuple(self.expired_receives.items()):
                     await self.worker("release_write", dict(key=permit))
                     self.expired_receives.pop(request, None)

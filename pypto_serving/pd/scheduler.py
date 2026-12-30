@@ -41,6 +41,7 @@ class PrefillScheduler(Scheduler):
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
         self.waiting_window = waiting_window
+        self._displaced = {}
         self._waiting_head = None
         self._lookahead = 0
         self._next_partition = 0
@@ -59,6 +60,8 @@ class PrefillScheduler(Scheduler):
         # Called synchronously by on_queued immediately after add_request.
         if self.waiting[-1].request_id != request_id:
             raise RuntimeError("Prefill retry was not at the tail of waiting")
+        if self.waiting[0].request_id == self._waiting_head:
+            self._displaced[self._waiting_head] = self._lookahead
         self.waiting.rotate(1)
 
     def _schedule(self, output, *, allow_reject_stalled):
@@ -130,7 +133,7 @@ class PrefillScheduler(Scheduler):
     def _track_waiting_head(self, request):
         if request.request_id != self._waiting_head:
             self._waiting_head = request.request_id
-            self._lookahead = self.waiting_window - 1
+            self._lookahead = self._displaced.pop(request.request_id, self.waiting_window - 1)
 
     def _can_scan_waiting(self, deferred):
         self._track_waiting_head((deferred or self.waiting)[0])
@@ -563,6 +566,7 @@ class PrefillScheduler(Scheduler):
 
     def _free_request_blocks(self, request):
         request_id = request.request_id
+        self._displaced.pop(request_id, None)
         self._progress.pop(request_id, None)
         if request.status.is_finished:
             self._hbm_fallback.discard(request_id)

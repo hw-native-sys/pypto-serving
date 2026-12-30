@@ -144,6 +144,12 @@ def test_hbm_busy_prefix_allows_one_finishing_request_without_binding_the_head()
     sched.prepare_after_dispatch()
     assert sched.waiting[0].request_id == "head" and sched.waiting[0].cache_partition is None
     assert sched._lookahead == 3
+    sched.add_request(Request("retry", [6], max_new_tokens=1))
+    sched.prioritize_new("retry")
+    sched._track_waiting_head(sched.waiting[0])
+    sched.abort_request("retry")
+    sched._track_waiting_head(sched.waiting[0])
+    assert sched._lookahead == 3
 
 
 @pytest.mark.parametrize("tiered,limit", [(False, 8), (True, 16)])

@@ -238,6 +238,30 @@ def test_owner_rejects_out_of_bounds_and_retains_unknown_registration():
     assert provider.local
 
 
+def test_mooncake_ticket_completion_and_tent(monkeypatch):
+    engine = Mock(initialize=Mock(return_value=0), get_rpc_port=Mock(return_value=1234),
+                  register_memory=Mock(return_value=0))
+    monkeypatch.delenv("MC_USE_TEV1", raising=False)
+    monkeypatch.setenv("MC_USE_TENT", "0")
+    provider = Mooncake("host", lambda: engine)
+    provider.register("local", 0, "kv", 4096, 1024)
+    provider.install((Region("peer", 1, "kv", 1024, {"endpoint": "peer:1", "address": 8192}),))
+    writes = (Copy("kv", 0, 1, 0, 0, 64), Copy("kv", 0, 1, 64, 128, 64))
+    scatter = engine.scatter_transfer_sync_write_with_ticket
+    ticket = scatter.return_value = SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
+    provider.write("peer", writes)
+    assert scatter.call_args.args[-3:] == (([0, 64],), ([0, 128],), ([64, 64],))
+    ticket.status.name = "FAILED_DRAINED"
+    for drained in (True, False):
+        ticket.drained = drained
+        with pytest.raises(TransferError) as error:
+            provider.write("peer", writes)
+        assert error.value.uncertain == provider.poisoned == (not ticket.drained)
+        assert provider.unfinished_ticket is (None if ticket.drained else ticket)
+    monkeypatch.setenv("MC_USE_TENT", "1")
+    assert not Mooncake("host", lambda: engine).ticketed
+
+
 @pytest.mark.parametrize("location", ["", ", location='cpu'"])
 def test_mooncake_preflight_requires_location_without_initializing(tmp_path, monkeypatch, location):
     package = tmp_path / "mooncake"
@@ -474,12 +498,18 @@ def test_explicit_abort_survives_control_and_http_without_poisoning_the_session(
                 probe = await sender.connect(receiver.node, link_only=True)
                 await probe.call("link_begin", payload)
                 await probe.close()
-                assert receiver.links.active == (sender.node.key, payload["plan_digest"])
+                assert receiver.links.active[sender.node.node_id] == (sender.node.key, payload["plan_digest"])
+                second = msgspec.structs.replace(sender.node, node_id="p2")
+                other_probe = dict(plan_digest="b" * 64)
+                await receiver.links.control(second, "link_begin", other_probe, asyncio.Event())
+                with pytest.raises(NodeUnavailable):
+                    await receiver.links.control(sender.node, "link_begin", other_probe, asyncio.Event())
+                await receiver.links.control(second, "link_end", other_probe, asyncio.Event())
                 cleanup = await sender.connect(receiver.node, link_only=True, install=False)
                 await cleanup.call("link_end", payload)
                 await cleanup.close()
-                assert receiver.links.active is None
-                assert [c.args[0] for c in receiver.worker.await_args_list] == ["reserve_write", "release_write"]
+                assert not receiver.links.active
+                assert [c.args[0] for c in receiver.worker.await_args_list] == ["reserve_write"] * 2 + ["release_write"] * 2
                 sender.adapter.mapping.return_value = ((0, 0),)
                 sender.worker.side_effect = lambda op, arg: arg if op == "submit" else {"admitted": True}
                 sender.progress.wait.side_effect = TransferError("probe failed")
@@ -636,9 +666,12 @@ def test_cancel_and_unknown_cannot_release_unconfirmed_native_writes():
         other = s.register_http(Binding.create(p, d, {}), {})
         entry.control_closed = other.control_closed = asyncio.Event()
         other.source_done.set()
+        await s.cancel_binding(binding)
+        assert entry.quarantine_task and s.status(binding.request)["reservation"]["state"] == "QUARANTINED"
+        unbound = s.register_http(Binding.create(p, d, {}), {})
         entry.control_closed.set()
         await s._retire_disconnected(entry.control_closed)
-        assert other.error is None and s.is_ready()
+        assert not unbound.cancelled and other.error is None and s.is_ready()
         s.fail(entry, RequestCancelled("late cancellation"))
         await s.abort(entry)
         status = s.status(binding.request)
@@ -796,7 +829,7 @@ def test_final_completion_retires_cancelled_decode():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["compute", "drained", "unknown", "decode_disconnect"])
+@pytest.mark.parametrize("failure", ["compute", "drained", "rejected", "unknown", "decode_disconnect"])
 def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, monkeypatch):
     if failure == "unknown":
         monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", .2)
@@ -844,7 +877,7 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, m
             if operation == "release_write":
                 return None
             submitted.append(payload)
-            if failure == "drained" and len(submitted) == 1:
+            if failure == "rejected" or (failure == "drained" and len(submitted) == 1):
                 raise SubmitRejected("queue full")
             return "job"
 
@@ -873,7 +906,7 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, m
         expected = {"compute": RuntimeError, "decode_disconnect": ConnectionError}
         with pytest.raises(expected.get(failure, PrefillReplay)) as caught:
             await asyncio.wait_for(source.prefill(sending, entry.continuation, destination.node), 3)
-        assert isinstance(caught.value, PrefillReplay) == (failure in ("drained", "unknown"))
+        assert isinstance(caught.value, PrefillReplay) == (failure in ("drained", "rejected", "unknown"))
         if failure == "unknown":
             assert caught.value.uncertain and source.gated and destination.is_ready() and request in source.pins.active
             assert case.d.group_cache_reservation(request).state.value == "QUARANTINED"
@@ -885,7 +918,7 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, m
         if failure == "decode_disconnect":
             assert local_retired.is_set()
             return
-        if failure == "drained":
+        if failure in ("drained", "rejected"):
             assert submitted == [first, first]
         assert entry.source_done.is_set() and case.d.group_cache_reservation(request) is None
         assert not destination.requests and not source.requests and not source.pins.active
@@ -1160,6 +1193,7 @@ def test_peer_control_loss_only_gates_decode_after_write_authorization(write_aut
 
             await send(writer, dict(node=p_node, registry=registry))
             _hello = await receive(reader)
+            unbound = decoder.register_http(Binding.create(p_node, decoder.node, {}), {})
             # Drop the control connection before any plan/complete arrives.
             writer.close()
             await writer.wait_closed()
@@ -1170,6 +1204,7 @@ def test_peer_control_loss_only_gates_decode_after_write_authorization(write_aut
 
         assert isinstance(entry.error, TransferError)
         assert entry.error.uncertain is write_authorized
+        assert not unbound.cancelled and unbound.error is None
         assert decoder.gated is write_authorized
         assert decoder.is_ready() is (not write_authorized)
 

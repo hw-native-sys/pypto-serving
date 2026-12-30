@@ -20,6 +20,7 @@ MAX_FRAME = 16 * 1024 * 1024
 CLOSING_HEADER = "x-pypto-pd-closing"
 MAX_RUNNING_HEADER = "x-pypto-pd-max-running-requests"
 LINK_PENDING_HEADER = "x-pypto-pd-link-pending"
+LINK_PEERS_HEADER = "x-pypto-pd-link-peers"
 DECODE_RESERVATION = "decode_reservation"
 PREFILL_REPLAY = "pd_prefill_replay"
 PREFILL_REPLAY_UNCERTAIN = "pd_prefill_replay_uncertain"

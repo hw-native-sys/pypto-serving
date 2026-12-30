@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 from starlette.requests import ClientDisconnect
 
 from pypto_serving.tools.observe import record
-from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, MAX_RUNNING_HEADER, LINK_PENDING_HEADER,
+from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, MAX_RUNNING_HEADER, LINK_PENDING_HEADER, LINK_PEERS_HEADER,
                        PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding, MAX_FRAME, Node,
                        RequestCancelled, VERSION, decode)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
@@ -80,9 +80,24 @@ def _has_output(line):
     for choice in data["choices"]:
         if isinstance(choice, dict):
             delta = choice.get("delta")
-            if choice.get("text") or (isinstance(delta, dict) and any(
+            if choice.get("finish_reason") is not None or choice.get("text") or (isinstance(delta, dict) and any(
                     delta.get(k) for k in ("content", "reasoning", "reasoning_content", "tool_calls"))):
                 return True
+    return False
+
+
+async def _read_until_output(lines, buffered, prefill):
+    """Read past role-only deltas without consuming unbounded SSE input."""
+    remaining = MAX_FRAME
+    async for line in lines:
+        buffered.append(line)
+        if prefill.done() or line == "data: [DONE]":
+            break
+        if _has_output(line):
+            return True
+        remaining -= len(line)
+        if remaining <= 0 or len(buffered) >= 64:
+            break  # Fall back to the normal Prefill acknowledgement.
     return False
 
 
@@ -121,6 +136,7 @@ class PDCoordinator:
         self.pair_ids = tuple((p.node_id, config.decode[(i + offset) % len(config.decode)].node_id)
                               for offset in range(len(config.decode)) for i, p in enumerate(config.prefill))
         self.verified_links, self.link_checks = {}, {}
+        self._link_epoch = {}
         self.link_probe_enabled = supports_link_probe(config.provider)
         self.link_cursor = 0
         self.active = {}
@@ -207,6 +223,7 @@ class PDCoordinator:
         timeout = self._timeout(PROBE_TIMEOUT_SECONDS, control=True)
         attempts = 1 if self.registry.state(spec.name).draining else PROBE_ATTEMPTS
         for attempt in range(attempts):
+            checked_at = self._link_epoch.get(spec.name)
             try:
                 response = await asyncio.wait_for(
                     self.probe_client.get(url, timeout=timeout), PROBE_TIMEOUT_SECONDS)
@@ -240,6 +257,13 @@ class PDCoordinator:
             self.models.add(node.contract.model)
             self.discovered.add(spec.name)
             self.registry.set_draining(spec.name, False)
+            # A link can finish while this GET is in flight. Ignore only
+            # older link state for this boot, never a later real disconnect.
+            current = self.nodes.get(spec.name)
+            newer = (current is not None and current.key == node.key
+                     and checked_at != self._link_epoch.get(spec.name))
+            if pending and newer:
+                return self.registry.state(spec.name).ready
             if pending:
                 # A live engine can handshake. Keep it out of admission until the probe succeeds.
                 self.registry.set_ready(spec.name, False)
@@ -247,6 +271,11 @@ class PDCoordinator:
                 node = msgspec.structs.replace(node, healthy=True)
             elif not node.healthy:
                 return self._unready(spec.name)
+            elif not newer and LINK_PEERS_HEADER in response.headers:
+                peers = set(decode(json.loads(response.headers[LINK_PEERS_HEADER]), list[str]))
+                for pair in tuple(self.verified_links):
+                    if spec.name in pair and peers.isdisjoint(pair):
+                        del self.verified_links[pair]
             self.nodes[spec.name] = node
             if self.reservations and self.config.prefill_inflight_limit is not None:
                 # HealthMonitor records readiness immediately after this probe returns.
@@ -308,6 +337,8 @@ class PDCoordinator:
             if not self.closing and self.nodes.get(p.node_id) == p and self.nodes.get(d.node_id) == d:
                 self.verified_links[pair] = p.key, d.key
                 for name in pair:
+                    self._link_epoch[name] = self._link_epoch.get(name, 0) + 1
+                    self.registry.state(name).failures = 0
                     self.registry.set_ready(name, True)
                 self._wake_slot_waiter()
                 self.reservations.wake_next()
@@ -703,7 +734,8 @@ class PDCoordinator:
         p, d, binding, endpoints, release = await self._admit_with_slot_wait(request, payload, admission_deadline)
         if replay:
             binding = msgspec.structs.replace(binding, retry_prefill=True)
-        p_task = d_task = response = watch = first_line = None
+        p_task = d_task = response = watch = preamble = None
+        buffered = []
         finished = False
         retired = False
         placed = False
@@ -713,12 +745,15 @@ class PDCoordinator:
             clean = True
             if watch is not None:
                 watch.cancel()
-            if first_line is not None:
-                first_line.cancel()
+            if preamble is not None:
+                preamble.cancel()
+            if finished and p_task is not None and not p_task.done():
+                # Decode retired the request before emitting its terminal event.
+                p_task.cancel()
             if not finished:
                 # Abort wakes D's rendezvous before its HTTP task is joined.
                 clean = await self.abort(binding, endpoints)
-            tasks = tuple(t for t in (p_task, d_task, watch, first_line) if t is not None)
+            tasks = tuple(t for t in (p_task, d_task, watch, preamble) if t is not None)
             if tasks:
                 try:
                     await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True),
@@ -777,8 +812,8 @@ class PDCoordinator:
                 disconnected = asyncio.create_task(wait_for_disconnect(request))
                 try:
                     signals = [p_task, disconnected]
-                    if first_line is not None:
-                        signals.append(first_line)
+                    if preamble is not None:
+                        signals.append(preamble)
                     while not p_task.done():
                         done, _ = await asyncio.wait(signals, return_when=asyncio.FIRST_COMPLETED,
                                                      timeout=max(0, admission_deadline - loop.time()))
@@ -787,10 +822,10 @@ class PDCoordinator:
                             raise ClientDisconnect()
                         if not done:
                             raise RouterError(503, "pd_operation_timeout", "PD handoff confirmation timed out")
-                        if first_line in done and not p_task.done():
-                            if _has_output(first_line.result()):
+                        if preamble in done and not p_task.done():
+                            if preamble.result():
                                 return  # D is generating. No replay after client output.
-                            signals.remove(first_line)
+                            signals.remove(preamble)
                 finally:
                     disconnected.cancel()
                     await asyncio.gather(disconnected, return_exceptions=True)
@@ -877,7 +912,7 @@ class PDCoordinator:
                 # HTTP headers alone only confirm placement. Keep recovery possible
                 # until P confirms handoff or D actually produces output.
                 if streaming and not p_task.done():
-                    first_line = asyncio.create_task(anext(lines, None))
+                    preamble = asyncio.create_task(_read_until_output(lines, buffered, p_task))
                 await ready()
             if not streaming:
                 body = await response.aread()
@@ -887,9 +922,9 @@ class PDCoordinator:
                 return result
 
             async def read_lines():
-                if first_line is not None:
-                    line = await first_line
-                    if line is not None:
+                if preamble is not None:
+                    await preamble
+                    for line in buffered:
                         yield line
                 async for line in lines:
                     yield line

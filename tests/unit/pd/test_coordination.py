@@ -324,10 +324,16 @@ def test_pending_descriptors_allow_verification_but_not_admission():
         cfg = config()
         peers = Peers(cfg)
         verified = False
+        delayed, arrived, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def handle(req):
             if req.url.path.endswith("/link"):
+                if verified:
+                    await arrived.wait()
                 return httpx.Response(200 if verified else 503, json={"ready": verified})
+            if delayed.is_set() and req.url.host == "p0":
+                arrived.set()
+                await resume.wait()
             node = msgspec.structs.replace(peers.nodes[req.url.host], healthy=False)
             return httpx.Response(503, headers={LINK_PENDING_HEADER: "1"}, json=msgspec.to_builtins(node))
 
@@ -338,8 +344,15 @@ def test_pending_descriptors_allow_verification_but_not_admission():
             assert not router.proxy.pairs() and not any(s.ready for s in router.registry.states)
             verified = True
             await router.health.probe_once()
+            delayed.set()
+            late = router.health.probe_node(router.registry.state("p0"))
             await asyncio.gather(*router.proxy.link_checks.values())
-            assert len(router.proxy.pairs()) == 1
+            resume.set()
+            await late
+            assert len(router.proxy.pairs()) == 1 and all(not s.failures for s in router.registry.states)
+            verified = False
+            await router.health.probe_once()
+            assert not router.proxy.pairs()
     asyncio.run(run())
 
 
@@ -453,6 +466,24 @@ def test_sse_error_keeps_stream_boundary(prefill_error):
             assert len(peers.requests) == 2
             assert_idle(router)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("delta", [{"delta": {"reasoning": "yes"}}, {"delta": {}, "finish_reason": "stop"}])
+def test_decode_output_retires_a_lost_prefill_reply(delta):
+    async def run():
+        cfg = config()
+        cfg.pd_options.update(handoff_timeout=3, request_timeout=4)
+        peers = Peers(cfg)
+        peers.p_hold = asyncio.Event()
+        peers.stream_body = ('data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
+                             'data: ' + json.dumps({"choices": [delta]}) + '\n\ndata: [DONE]\n\n')
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            response = await router.proxy.forward(request({"stream": True}), "/v1/chat/completions")
+            assert "".join([s async for s in response.body_iterator]) == peers.stream_body
+            assert not peers.p_hold.is_set()
+            assert_idle(router)
+    asyncio.run(asyncio.wait_for(run(), 2))
 
 
 def test_capacity_rejection_and_cancel_release():

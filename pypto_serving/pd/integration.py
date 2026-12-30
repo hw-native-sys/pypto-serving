@@ -38,7 +38,7 @@ from pypto_serving.serving.server.serving_worker import spawn_worker
 from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
 from .config import Config, log_context
-from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, LINK_PENDING_HEADER, PREFILL_REPLAY,
+from .protocol import (CLOSING_HEADER, MAX_RUNNING_HEADER, LINK_PENDING_HEADER, LINK_PEERS_HEADER, PREFILL_REPLAY,
                        PREFILL_REPLAY_UNCERTAIN, Binding, CapacityExhausted, Continuation, Node,
                        NodeUnavailable, RequestCancelled, decode, digest)
 from .scheduler import PrefillScheduler
@@ -227,10 +227,14 @@ class Server(ServingServer):
         if node is None:
             return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
         ready = self.service.is_ready()
-        if ready and supports_link_probe(node.provider) and not self.service.links.verified:
-            # Keep the identity discoverable so the Router can initiate the first probe.
-            headers[LINK_PENDING_HEADER] = "1"
-            ready = False
+        if ready and supports_link_probe(node.provider):
+            if not self.service.links.verified:
+                # Keep the identity discoverable so the Router can initiate the first probe.
+                headers[LINK_PENDING_HEADER] = "1"
+                ready = False
+            elif node.provider == "hccs":
+                # Other links can survive a single peer disconnect.
+                headers[LINK_PEERS_HEADER] = json.dumps(list(self.service.links.verified))
         return JSONResponse(msgspec.to_builtins(msgspec.structs.replace(node, healthy=ready)),
                             status_code=200 if ready else 503, headers=headers)
 
@@ -281,8 +285,10 @@ class Server(ServingServer):
                 entry.task.add_done_callback(completed)
                 try:
                     await entry.transferred.wait()
-                    if isinstance(entry.error, TransferError) and not entry.error.uncertain:
-                        await asyncio.shield(entry.task)  # Only this task can confirm both retirements.
+                    if isinstance(entry.error, TransferError) and (
+                            not entry.error.uncertain or isinstance(entry.error, PrefillReplay)):
+                        # Let P notify D of retirement or isolation before offering replay.
+                        await asyncio.shield(entry.task)
                     if entry.error is not None:
                         if isinstance(entry.error, CapacityExhausted):
                             return await self.capacity_exhausted(request, entry.error)
@@ -359,8 +365,12 @@ class Application:
         self.config = config
         self.engine_started = False
         parent, channel = socket.socketpair()
-        # One Prefill link check can share the independent transfer lane.
-        transfer_capacity = config.capacity + int(role == "prefill" and supports_link_probe(config.provider))
+        # Probe permits must not consume business capacity on a small receiver.
+        transfer_capacity = config.capacity
+        if role == "prefill" and supports_link_probe(config.provider):
+            transfer_capacity += 1
+        elif role == "decode" and config.provider == "mooncake":
+            transfer_capacity += len(config.prefill)
         progress = Progress(parent, config.handoff_timeout, transfer_capacity)
         self.channel, self.progress = channel, progress
         settings = WorkerSettings(self.boot, endpoint.transfer_hostname or endpoint.host,
@@ -477,7 +487,7 @@ class Application:
                 await self.service.close()
             except BaseException:
                 decode_work = self.service.has_decode_work()
-                if decode_work or self.service.links.active is not None:
+                if decode_work or self.service.links.active:
                     # Preserve control while Decode serves or a probe stop can still arrive.
                     cleanup.pop_all()
                 if decode_work:

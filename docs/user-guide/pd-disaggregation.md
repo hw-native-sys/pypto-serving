@@ -348,7 +348,13 @@ background. Mooncake writes dedicated scratch through the normal transfer
 owners. Native HCCS uses its existing authenticated session probe. A single
 verified peer allows the node descriptor to report ready, but the Router
 requires a successful check for each specific pair of boots and registries.
-A5 `fabric_v2` retains its own receiver grants.
+An HCCS descriptor lists connected peers in `x-pypto-pd-link-peers` so
+the Router can revoke a broken pair while other pairs stay available.
+Mooncake reserves a separate probe slot per Prefill node. After a probe
+disconnects, the same slot requires a matching stop or 600 seconds of
+isolation before reuse. The maintenance fence stays in place until a
+matching acknowledgement or drained shutdown. A5 `fabric_v2` retains
+its own receiver grants.
 
 New HTTP, begin and plan operations recheck readiness. Completion, abort
 and stop confirmation still validate identity and native proofs during drain.
@@ -396,6 +402,8 @@ a matching stop or drained shutdown. **Late DMA can corrupt reused pages.**
 This timer does not apply to native HCCS or A5 Fabric. Neither path switches
 transport after an uncertain write.
 
-For a planned shutdown, drain in the order above. On Linux, SIGINT or
-SIGTERM to the Mooncake CLI interrupts local requests and stops its worker
-tree before releasing local DDR storage. This does not confirm remote writes.
+For a planned shutdown, drain in the order above. On Linux, the Mooncake
+CLI handles SIGTERM by draining HTTP requests and closing the service within
+`PYPTO_GRACEFUL_SHUTDOWN_TIMEOUT`. SIGINT, a second signal, a timeout or
+failed teardown interrupts local requests and stops the local worker tree
+before releasing DDR storage. This does not confirm remote writes.

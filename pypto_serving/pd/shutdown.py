@@ -126,13 +126,29 @@ def serve(application, host, port, *, access_log=False):
     timeout = max(1, round(graceful_shutdown_timeout_seconds()))
 
     class NodeServer(uvicorn.Server):
-        stop_requested = False
+        forcing = False
 
         def handle_exit(self, sig, frame):
-            if not self.stop_requested:
-                self.stop_requested = True
-                asyncio.get_running_loop().call_soon_threadsafe(_exit_node, application)
+            loop = asyncio.get_running_loop()
+            if sig == signal.SIGTERM and not self.should_exit and not self.forcing:
+                # Let Uvicorn drain HTTP and run lifespan, including Service.close().
+                # Its own graceful timeout does not cover lifespan shutdown.
+                self.should_exit = True
+                loop.call_later(timeout, self.force_stop)
+            else:
+                loop.call_soon_threadsafe(self.force_stop)
+
+        def force_stop(self):
+            if not self.forcing:
+                self.forcing = True
+                _exit_node(application)
 
     config = uvicorn.Config(application.app, host=host, port=port, access_log=access_log,
                             timeout_graceful_shutdown=timeout)
-    NodeServer(config).run()
+    server = NodeServer(config)
+    try:
+        server.run()
+    finally:
+        if server.should_exit and application.engine_started:
+            # Startup interrupted or lifespan teardown refused.
+            server.force_stop()
