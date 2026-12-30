@@ -527,14 +527,36 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(
-        engine_config,
-        config,
-        args.pd_role,
-        endpoint,
-        load_tokenizer(engine_config.model_dir),
-        generate,
-        chat_default_max_new_tokens=chat_default_max_new_tokens,
-    )
+    isolate_frontend = getattr(args, "isolate_frontend", None)
+    if isolate_frontend is None:
+        raw_isolate = os.environ.get("PYPTO_SERVING_ISOLATE_FRONTEND", "").strip().lower()
+        isolate_frontend = raw_isolate in ("1", "true", "yes", "on")
+    if isolate_frontend and args.pd_role == "decode":
+        from .frontend_isolation import IsolatedDecodeApplication
+
+        logger.info("PD Decode frontend process isolation enabled")
+        application = IsolatedDecodeApplication(
+            engine_config,
+            config,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
+    else:
+        if isolate_frontend and args.pd_role == "prefill":
+            logger.info(
+                "Frontend isolation applies to standalone serving and PD Decode; "
+                "running PD Prefill in-process"
+            )
+        application = Application(
+            engine_config,
+            config,
+            args.pd_role,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
     access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
     serve(application, args.host, args.port, access_log=access_log)

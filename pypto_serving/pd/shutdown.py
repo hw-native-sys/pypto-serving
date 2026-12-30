@@ -106,7 +106,7 @@ def _exit_node(application):
     try:
         application.service.closing = True
         _kill_workers()
-        if application.core._cache_tiering is not None:
+        if application.core is not None and application.core._cache_tiering is not None:
             application.core._cache_tiering.release_storage()
         _stop_tracker()
         logger.info("PD signal stop complete with local workers and DDR backing retired")
