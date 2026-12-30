@@ -278,6 +278,7 @@ def _engine_core_entry(
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     configure_runtime_logging()
     if getattr(config, "profile_config", None) is not None:
         configure_profiler(

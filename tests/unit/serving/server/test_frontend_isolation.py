@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import logging
 import os
 from types import SimpleNamespace
 
@@ -44,7 +45,11 @@ class _FakeMetrics:
         self._core_pid = core_pid
 
     def snapshot(self) -> dict:
-        return {"core_pid": self._core_pid, "requests_running": 0}
+        return {
+            "core_pid": self._core_pid,
+            "root_log_level": logging.getLogger().getEffectiveLevel(),
+            "requests_running": 0,
+        }
 
     def render_prometheus(self) -> str:
         return f"pypto_core_pid {self._core_pid}\n"
@@ -172,8 +177,10 @@ def test_isolated_frontend_process_serves_http_sse_and_rpcs():
                 assert r_health.status_code == 200
                 r_snap = await http.get("/metrics/json")
                 assert r_snap.status_code == 200
-                core_pid = r_snap.json()["core_pid"]
+                snap = r_snap.json()
+                core_pid = snap["core_pid"]
                 assert core_pid != os.getpid()
+                assert snap["root_log_level"] == logging.INFO
 
                 r_prom = await http.get("/metrics")
                 assert r_prom.status_code == 200
