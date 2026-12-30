@@ -15,24 +15,6 @@ import msgspec
 from .hccs_native import load
 from .transfer import ExportOwner, Region, TransferError, acl_function, check_acl
 
-PROBE = "link_probe"
-PROBE_WIDTH = 64
-PROBE_RANKS = 16  # Each A3 Prefill endpoint can have either 8 or 16 senders.
-
-
-def probe_regions(runtime, owners, settings):
-    """Keep link checks disjoint from KV pages and from other Prefill nodes."""
-    import torch
-
-    if len(owners) > PROBE_RANKS:
-        raise ValueError("HCCS topology exceeds the A3 probe stride")
-    slots = 1 if settings.role == "prefill" else PROBE_RANKS * settings.peer_capacity
-    zeros = torch.zeros(PROBE_WIDTH * slots, dtype=torch.uint8)
-    return tuple(owner.register(runtime, runtime.alloc_tensor(
-        zeros.shape, zeros.dtype, init=zeros, worker_id=owner.rank, exportable=True), PROBE)
-        for owner in owners)
-
-
 def _validate(export, offset=0, size=None):
     if (export.handle_type != "fabric" or export.shareable_handle
             or not isinstance(export.fabric_handle, bytes) or len(export.fabric_handle) != 128

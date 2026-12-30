@@ -149,7 +149,7 @@ class _ControlBarrier:
 
 @dataclass(frozen=True)
 class _RegistrationBarrier:
-    """Keep registration publication behind prior device and output consumers."""
+    """Drain prior consumers before replacing an existing registration."""
 
     completed: threading.Event
 
@@ -626,6 +626,9 @@ class WorkerProcess:
                 split_decode = self._can_split_decode_output(cmd, prepared)
                 defer_finished_release = bool(
                     split_decode and self._can_defer_finished_release_for_batch(cmd, prepared)
+                    # An unregistered ID has no cache entry to fence its next
+                    # dispatch. Keep its release on the FIFO device lane.
+                    and _MISSING_REQUEST not in release_cache_entries.values()
                 )
                 if (getattr(self.executor, "supports_async_decode_reclaim", False)
                         and not split_decode):
@@ -1389,14 +1392,26 @@ class WorkerProcess:
         released = []
         release_finished = getattr(self.executor, "release_finished_requests", None)
         if callable(release_finished):
-            release_finished(request_ids)
+            # A PD reservation may exist before registration. Retire it unless
+            # a later registration already owns that formerly missing ID.
+            owned = request_ids
+            if expected_cache_entries is not None and (
+                len(expected_cache_entries) < len(request_ids) or _MISSING_REQUEST in expected_cache_entries.values()
+            ):
+                owned = [rid for rid in request_ids if rid not in self._req_cache
+                         or expected_cache_entries.get(rid, _MISSING_REQUEST) is not _MISSING_REQUEST]
+            if owned:
+                release_finished(owned)
         for req_id in request_ids:
             if expected_cache_entries is not None:
                 expected = expected_cache_entries.get(req_id, _MISSING_REQUEST)
-                current = self._req_cache.get(req_id, _MISSING_REQUEST)
-                if current is not expected:
+                if expected is _MISSING_REQUEST:
+                    # A cancellation can arrive before this ID was registered.
+                    # Acknowledge it without touching a concurrent registration.
+                    released.append(req_id)
                     continue
-            self._req_cache.pop(req_id, None)
+                if self._req_cache.get(req_id) is not expected:
+                    continue
             getattr(self, "_req_sampling_params", {}).pop(req_id, None)
             self._last_tokens.pop(req_id, None)
             constraint_state = getattr(self, "_constraint_states", {}).pop(req_id, None)
@@ -1410,6 +1425,9 @@ class WorkerProcess:
             )
             if callable(release_sampler):
                 release_sampler([req_id])
+            # The prepare lane uses this entry to detect a previous incarnation.
+            # Keep it visible until all of that incarnation's state is retired.
+            self._req_cache.pop(req_id, None)
             released.append(req_id)
         return released
 
