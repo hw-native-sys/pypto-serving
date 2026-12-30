@@ -24,7 +24,7 @@ from starlette.requests import ClientDisconnect
 from pypto_serving.tools.observe import record
 from .protocol import (CLOSING_HEADER, DECODE_RESERVATION, MAX_RUNNING_HEADER, LINK_PENDING_HEADER, LINK_PEERS_HEADER,
                        PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN, Binding, MAX_FRAME, Node,
-                       RequestCancelled, VERSION, decode)
+                       RequestCancelled, VERSION, decode, digest)
 from .reservation_queue import RETRY_INTERVAL, ReservationQueue, ReservationWaiter
 from .link import supports_link_probe
 from pypto_serving.router.http import (
@@ -120,6 +120,27 @@ def _upstream_error(response, *, before_placement, request_id):
             if code in (PREFILL_REPLAY, PREFILL_REPLAY_UNCERTAIN) and body.get("request_id") == request_id:
                 return _PrefillReplay(code, response)
     return RouterError(response.status_code, "upstream_error", response.text, response)
+
+
+def _decode_payload(payload):
+    """D uses P's tokenized continuation. Keep image bytes and URLs on P only."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return payload
+    redacted = None
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "image_url" for part in content
+        ):
+            if redacted is None:
+                redacted = list(messages)
+            text = "".join(
+                part["text"] for part in content
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+            redacted[index] = dict(message, content=text)
+    return payload if redacted is None else dict(payload, messages=redacted)
 
 
 class PDCoordinator:
@@ -850,6 +871,10 @@ class PDCoordinator:
                 self.reservations.leave(waiter)
 
         try:
+            decode_payload = _decode_payload(payload)
+            if decode_payload is not payload:
+                binding = msgspec.structs.replace(binding, decode_input_digest=digest(decode_payload))
+
             def headers(peer):
                 return request_headers(request.headers, drop=("content-encoding", "content-type", "x-pd-context"),
                     extra={SESSION_HEADER: session_id,
@@ -866,7 +891,7 @@ class PDCoordinator:
                 json=payload, headers=headers(d), timeout=read_timeout, stream=False))
             p_task.add_done_callback(release_prefill)
             d_task = asyncio.create_task(send(self.client, self.registry, endpoints[1], path,
-                json=payload, headers=headers(p), timeout=read_timeout))
+                json=decode_payload, headers=headers(p), timeout=read_timeout))
             # JSON headers follow generation; SSE headers only acknowledge setup.
             streaming = payload["stream"]
             retrying = waiter is not None and waiter.position

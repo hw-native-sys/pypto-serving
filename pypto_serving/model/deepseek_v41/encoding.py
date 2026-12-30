@@ -638,6 +638,16 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
         if not kwargs.get("add_generation_prompt", True):
             raise ValueError("V4.1 currently supports add_generation_prompt=True only")
 
+        if any(
+            isinstance(message.get("content"), list)
+            and any(isinstance(block, Mapping) and block.get("type") == "image_url"
+                    for block in message["content"])
+            for message in messages
+        ):
+            from .vision_inputs import prepare_chat
+
+            return prepare_chat(messages, self, kwargs)
+
         resolved_kwargs, is_thinking = resolve_chat_kwargs(kwargs)
         mode = "thinking" if is_thinking else "chat"
         effort = None if mode == "chat" else resolved_kwargs.get("reasoning_effort")

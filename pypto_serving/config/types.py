@@ -533,6 +533,7 @@ class PrefillBatch:
 
     # Exact token history for runners restoring a request-private prefix checkpoint.
     prefix_token_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    multimodal_inputs: dict[str, list[dict]] = field(default_factory=dict)
 
     @property
     def has_terminal_chunk(self) -> bool:

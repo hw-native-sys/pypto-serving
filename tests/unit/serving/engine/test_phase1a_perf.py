@@ -426,3 +426,43 @@ def test_prepare_chat_offloads_structured_content_and_large_tools(monkeypatch):
     )
     asyncio.run(srv.prepare_chat(tool_call_req))
     assert len(pool_calls) == 3
+
+
+def test_multimodal_registration_is_sent_once_and_reused_across_chunks():
+    from types import SimpleNamespace
+
+    from pypto_serving.model.tokenizer import MultimodalPrompt
+    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine
+    from pypto_serving.serving.sched.scheduler import ScheduledRequest
+    from pypto_serving.serving.server.ipc import decode_command, encode_command
+    from pypto_serving.serving.server.serving_worker import WorkerProcess
+
+    image = dict(data=b"image-bytes", start=1, length=2, grid_h=1, grid_w=1)
+    prompt = MultimodalPrompt("example", (2, 9, 9, 3), (image,), b"x" * 32)
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    tokens = engine._tokenize_prompt(prompt)
+    assert tokens == [2, 9, 9, 3]
+    req = Request(request_id="picture", prompt_token_ids=tokens, max_new_tokens=8,
+                  multimodal_inputs=list(prompt.images), cache_salt=prompt.cache_salt)
+    text = Request(request_id="text", prompt_token_ids=[4, 5, 6, 7], max_new_tokens=8)
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._request_contexts = {}
+    core._worker_known_req_ids = set()
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._req_cache = {}
+    worker.executor = SimpleNamespace(supports_device_embedding=True)
+    model = SimpleNamespace(runtime=SimpleNamespace(device="cpu"))
+    for step in range(2):
+        scheduled = []
+        for block, item in enumerate((text, req)):
+            scheduled.append(ScheduledRequest(
+                request=item, num_new_tokens=2, num_computed_tokens=step * 2, is_prefill=True, block_ids=[block],
+            ))
+        cmd = core._build_step_command(SchedulerOutput(scheduled_requests=scheduled), [], step_id=step)
+        wire = encode_command(cmd)
+        assert wire.count(image["data"]) == (1 if step == 0 else 0)
+        decoded = decode_command(wire)
+        worker._req_cache.update((item.request_id, item) for item in decoded.new_requests)
+        batch = worker._make_prefill_batch(decoded.prefill_requests, model)
+        assert batch.multimodal_inputs == {"picture": [image]}
+        assert batch.chunk_starts == [step * 2, step * 2]

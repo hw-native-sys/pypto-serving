@@ -534,6 +534,7 @@ class HostEngram:
         if vocab_size != expected_vocab:
             raise ValueError(f"Engram compressed vocabulary has {vocab_size} entries, expected {expected_vocab}")
         pad_token_id = config.get("engram_pad_id", config.get("engram_pad_token_id", 2))
+        self.pad_token_id = pad_token_id
         self.pad_id = token_map[pad_token_id]
         model_vocab_size = int(config.get("vocab_size", len(token_map)))
         if len(token_map) > model_vocab_size:

@@ -29,6 +29,13 @@ from .reservation import GroupCacheReservation, GroupedCacheReservations
 NONE_HASH = hashlib.sha256(b"pypto-serving-prefix-root/v1").digest()
 
 
+def _prefix_root(cache_salt: bytes) -> bytes:
+    """Namespace all pages of an image prompt, including its text-only prefix."""
+    if not cache_salt:
+        return NONE_HASH
+    return hashlib.sha256(b"pypto-serving-image-prefix/v1" + cache_salt).digest()
+
+
 def aligned_prefix_cache_boundary(token_count: int, alignment: int, *, replay_tokens: int = 0) -> int:
     """Return the common page boundary before the required local replay."""
     return max(0, token_count - max(1, replay_tokens)) // alignment * alignment
@@ -535,9 +542,8 @@ class KvCacheManager:
             self.free_queue.append(block)
 
     @staticmethod
-    def _iter_token_block_hashes(token_ids: Sequence[int], block_size: int, *, packed=None, eagle=False):
+    def _iter_token_block_hashes(token_ids: Sequence[int], block_size: int, *, parent_hash=NONE_HASH, packed=None, eagle=False):
         """EAGLE/MTP pages also depend on the token following each full page."""
-        parent_hash = NONE_HASH
         width = block_size + int(eagle)
         num_full_blocks = (len(token_ids) - int(eagle)) // block_size
         for i in range(num_full_blocks):
@@ -548,15 +554,16 @@ class KvCacheManager:
                 parent_hash = _hash_payload(parent_hash, width, packed[start:start + width])
             yield i, parent_hash
 
-    def _iter_block_hashes(self, token_ids: list[int]):
+    def _iter_block_hashes(self, token_ids: list[int], cache_salt: bytes = b""):
         """Yield hashes at the generic cache pool's block granularity."""
-        yield from self._iter_token_block_hashes(token_ids, self.block_size)
+        yield from self._iter_token_block_hashes(token_ids, self.block_size, parent_hash=_prefix_root(cache_salt))
 
     def get_computed_blocks(
         self,
         token_ids: list[int],
         *,
         max_cache_hit_tokens: int | None = None,
+        cache_salt: bytes = b"",
     ) -> list[KVCacheBlock]:
         """Find the longest full-block cached prefix for the token sequence."""
         if not self.enable_prefix_cache:
@@ -567,7 +574,7 @@ class KvCacheManager:
             max_cache_hit_tokens = max(0, len(token_ids) - 1)
         max_hit_blocks = max(0, int(max_cache_hit_tokens)) // self.block_size
         hit_blocks: list[KVCacheBlock] = []
-        for _, block_hash in self._iter_block_hashes(token_ids):
+        for _, block_hash in self._iter_block_hashes(token_ids, cache_salt):
             if len(hit_blocks) >= max_hit_blocks:
                 break
             block = self.get_cached_block(block_hash)
@@ -576,9 +583,9 @@ class KvCacheManager:
             hit_blocks.append(block)
         return hit_blocks
 
-    def compute_block_hashes(self, token_ids: list[int]) -> list[bytes]:
+    def compute_block_hashes(self, token_ids: list[int], *, cache_salt: bytes = b"") -> list[bytes]:
         """Compute chained hashes for all full blocks in the token sequence."""
-        return [block_hash for _, block_hash in self._iter_block_hashes(token_ids)]
+        return [block_hash for _, block_hash in self._iter_block_hashes(token_ids, cache_salt)]
 
     def ensure_one_more_slot(self, alloc: KvAllocation) -> int:
         """Ensure a request has capacity for one more token and return its slot."""
@@ -903,6 +910,7 @@ class KvCacheManager:
         token_ids: Sequence[int],
         *,
         group_names: tuple[str, ...] | None = None,
+        cache_salt: bytes = b"",
     ) -> dict[str, list[bytes]]:
         """Compute full-page prefix hashes independently for every cache group."""
         selected = (tuple(name for name, pool in self._group_pools.items() if pool.spec.prefix_cacheable)
@@ -923,7 +931,8 @@ class KvCacheManager:
             group_hashes = [
                 block_hash
                 for _, block_hash in self._iter_token_block_hashes(
-                    token_ids, pool.spec.spec.token_capacity, packed=packed, eagle=pool.spec.is_eagle_group,
+                    token_ids, pool.spec.spec.token_capacity, packed=packed, parent_hash=_prefix_root(cache_salt),
+                    eagle=pool.spec.is_eagle_group,
                 )
             ]
             computed_by_kind[kind] = group_hashes

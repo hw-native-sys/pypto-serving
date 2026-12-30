@@ -191,7 +191,9 @@ def _validate_unsupported_common_fields(request: Any) -> None:
         raise ValueError("stream_options is only allowed when stream=True")
 
 
-def _normalize_message_content(content: str | list[dict[str, Any]] | None, *, allow_none: bool) -> str | None:
+def _normalize_message_content(
+    content: str | list[dict[str, Any]] | None, *, allow_none: bool, allow_images: bool = False,
+) -> str | list[dict[str, Any]] | None:
     if content is None:
         if allow_none:
             return None
@@ -207,6 +209,8 @@ def _normalize_message_content(content: str | list[dict[str, Any]] | None, *, al
         if not isinstance(block, dict):
             raise ValueError("message content blocks must be objects")
         block_type = block.get("type")
+        if block_type == "image_url" and allow_images:
+            continue
         if block_type != "text":
             raise ValueError(
                 f"unsupported content block type {block_type!r}; only pure-text content blocks are supported"
@@ -215,7 +219,7 @@ def _normalize_message_content(content: str | list[dict[str, Any]] | None, *, al
         if not isinstance(text, str):
             raise ValueError("text content blocks require a string 'text' field")
         parts.append(text)
-    return "\n\n".join(parts)
+    return content if len(parts) != len(content) else "\n\n".join(parts)
 
 
 # --- Request/Response Models ---
@@ -756,6 +760,9 @@ class ServingServer:
             if isinstance(content, str):
                 total += len(content)
             elif content:
+                # Even small compressed images need decoding off the event loop.
+                if any(block.get("type") == "image_url" for block in content):
+                    return limit
                 total += cls._estimate_payload_chars(content, limit - total)
             if total >= limit:
                 return total
@@ -1100,12 +1107,16 @@ class ServingServer:
         control thinking mode per request.
         """
         hf_messages: list[dict[str, Any]] = []
+        executor = getattr(getattr(self.engine, "config", None), "executor_cls", None)
         for original in messages:
             message = original.model_dump(exclude_none=True)
             for ignored in ("refusal", "audio", "function_call", "annotations"):
                 message.pop(ignored, None)
             allow_none = original.role == "assistant" and bool(original.tool_calls)
-            message["content"] = _normalize_message_content(original.content, allow_none=allow_none)
+            message["content"] = _normalize_message_content(
+                original.content, allow_none=allow_none,
+                allow_images=original.role == "user" and executor == "PyptoDeepSeekV41Executor",
+            )
             reasoning_text = (
                 original.reasoning_content
                 if original.reasoning_content is not None
@@ -1273,6 +1284,7 @@ class ServingServer:
             _normalize_message_content(
                 message.content,
                 allow_none=(message.role == "assistant" and bool(calls)),
+                allow_images=message.role == "user",
             )
             if message.role == "tool" and not message.tool_call_id:
                 raise ValueError("tool messages require tool_call_id")

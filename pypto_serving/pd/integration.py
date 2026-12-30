@@ -26,6 +26,7 @@ from fastapi import Request as HTTPRequest
 from fastapi.responses import JSONResponse, StreamingResponse
 import msgspec
 
+from pypto_serving.model.tokenizer import MultimodalPrompt
 from pypto_serving.serving.engine.async_engine import (
     _TOKENIZE_POOL_MAX_WORKERS,
     AsyncLLMEngine,
@@ -118,7 +119,12 @@ class Server(ServingServer):
                                                    thread_name_prefix="pd-input")
                                 if service.role == "prefill" else None)
 
+        self._vision_pool = None
+
     async def close_inputs(self):
+        if self._vision_pool is not None:
+            await asyncio.to_thread(self._vision_pool.shutdown, cancel_futures=True)
+            self._vision_pool = None
         if self._tokenizer_pool is not None:
             await asyncio.to_thread(self._tokenizer_pool.shutdown, cancel_futures=True)
 
@@ -141,9 +147,24 @@ class Server(ServingServer):
         remaining = max_seq_len - len(tokens)
         if not explicit_limit and remaining > 0 and config.max_new_tokens > remaining:
             config = replace(config, max_new_tokens=remaining)
-        continuation = Continuation(tokens, asdict(config), asdict(parser) if parser else None,
-                                    constraint.to_wire() if constraint else None)
-        await self.service.prefill(entry, continuation, peer)
+        images = prompt.images if isinstance(prompt, MultimodalPrompt) else ()
+        continuation = Continuation(
+            tokens, asdict(config), asdict(parser) if parser else None,
+            constraint.to_wire() if constraint else None,
+            cache_salt=prompt.cache_salt if images else b"",
+            image_end=images[-1]["start"] + images[-1]["length"] if images else 0,
+        )
+        if images:
+            if os.environ.get("PYPTO_V41_VISION") != "1":
+                raise ValueError("image requests require PYPTO_V41_VISION=1 on the PD prefill worker")
+            # Wait before scheduler admission so no text step holds an unfinished image.
+            from pypto_serving.model.deepseek_v41.vision import encode_images, vision_pool
+
+            if self._vision_pool is None:
+                engine = self.real_engine.config
+                self._vision_pool = vision_pool(engine.model_dir, engine.device_id)
+            images = await asyncio.get_running_loop().run_in_executor(self._vision_pool, encode_images, images)
+        await self.service.prefill(entry, continuation, peer, multimodal_inputs=images)
 
     def _register_exception_handlers(self):
         super()._register_exception_handlers()

@@ -303,9 +303,14 @@ class V41Extension:
                     value["hit"],
                 )
                 if runner.resources.engram_host is not None:
-                    runner.resources.engram_host.host.seed_continuation(
-                        request, tokens, prompt_length=prompt_len,
-                    )
+                    host = runner.resources.engram_host.host
+                    # History cannot cross the last visual span. Keep absolute
+                    # offsets intact even when only the prompt tail is sent.
+                    tail_start = (prompt_len or len(tokens)) - len(tokens)
+                    masked = value.get("image_end", 0) - tail_start
+                    if masked > 0:
+                        tokens = (host.pad_token_id,) * masked + tuple(tokens[masked:])
+                    host.seed_continuation(request, tokens, prompt_length=prompt_len)
                 if self.use_dspark:
                     runner.finalize_prefill((request,), (value["first_token"],))
                 return None

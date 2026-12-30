@@ -32,6 +32,7 @@ import msgspec
 
 from pypto_serving.config.parallel import ParallelConfig
 from pypto_serving.config.types import GenerateConfig, GenerateResult, RuntimeConfig
+from pypto_serving.model.tokenizer import MultimodalPrompt
 from pypto_serving.observability import InMemoryStatLogger, IterationStats, SchedulerStats
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.engine.detokenizer import (
@@ -1016,6 +1017,8 @@ class ReplicaEngineCore:
         on_queued: Callable[[], None] | None = None,
         prompt_token_ids: Sequence[int] | None = None,
         group_block_hashes: dict[str, list[bytes]] | None = None,
+        multimodal_inputs: list[dict] | None = None,
+        cache_salt: bytes = b"",
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
@@ -1046,6 +1049,8 @@ class ReplicaEngineCore:
                 seed=config.seed,
                 constraint_spec=constraint_spec,
                 group_block_hashes=group_block_hashes if group_block_hashes is not None else {},
+                multimodal_inputs=multimodal_inputs or [],
+                cache_salt=cache_salt,
             )
 
             if request_id in self._request_contexts:
@@ -1647,6 +1652,7 @@ class ReplicaEngineCore:
                 new_requests.append(NewRequestData(
                     request_id=req_id,
                     prompt_token_ids=prefix_tokens,
+                    multimodal_inputs=getattr(req, "multimodal_inputs", []),
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -2690,6 +2696,8 @@ class AsyncLLMEngine:
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
         group_block_hashes: dict[str, list[bytes]] | None = None
+        if isinstance(prompt, MultimodalPrompt):
+            raise ValueError("V4.1 image requests require PD serving")
         if len(prompt) >= 4096:
             pending = getattr(self, "_pending_tokenization", None)
             aborted_set = getattr(self, "_aborted_during_tokenization", None)
@@ -2814,7 +2822,9 @@ class AsyncLLMEngine:
             raise AttributeError("scheduler and kv_cache_manager are only exposed for single-replica engines")
         return self._cores[0]
 
-    def _tokenize_prompt(self, prompt: str) -> Sequence[int] | None:
+    def _tokenize_prompt(self, prompt: str | MultimodalPrompt) -> Sequence[int] | None:
+        if isinstance(prompt, MultimodalPrompt):
+            return list(prompt.token_ids)
         plan = getattr(self, "_parallel_encode_plan", None)
         prompt_token_ids = _encode_prompt_with_plan(self.tokenizer, prompt, plan)
         if not prompt_token_ids and self.tokenizer.bos_token_id is not None:

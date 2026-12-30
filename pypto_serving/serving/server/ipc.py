@@ -71,6 +71,7 @@ class NewRequestData(msgspec.Struct):
     # prompt_token_ids can stay empty (or carry only a prefix-cache slice) so
     # registration stays O(1) over IPC when prefix tokens are not needed.
     num_prompt_tokens: int | None = None
+    multimodal_inputs: list[dict[str, Any]] = msgspec.field(default_factory=list)
 
     @property
     def prompt_length(self) -> int:

@@ -60,6 +60,7 @@ def digest(value):
         # byte-for-byte identical to the canonical sorted JSON representation.
         meta = json.dumps(
             msgspec.to_builtins({
+                **({"cache_salt": value.cache_salt, "image_end": value.image_end} if value.cache_salt else {}),
                 "config": value.config,
                 "constraint": value.constraint,
                 "parser": value.parser,
@@ -149,12 +150,13 @@ class Node(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 and self.provider == other.provider and self.contract == other.contract)
 
 
-class Binding(msgspec.Struct, frozen=True):
+class Binding(msgspec.Struct, frozen=True, omit_defaults=True):
     request: str
     prefill: tuple[str, str, str]
     decode: tuple[str, str, str]
     input_digest: str
     retry_prefill: bool = False
+    decode_input_digest: str = ""
 
     @classmethod
     def create(cls, p, d, payload):
@@ -173,11 +175,18 @@ class Prefix(msgspec.Struct, frozen=True):
     hashes: dict[str, list[bytes]]
 
 
-class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
     tokens: tuple[int, ...]
     config: dict
     parser: dict | None
     constraint: dict | None
+    cache_salt: bytes = b""
+    image_end: int = 0
+
+    def __post_init__(self):
+        if self.cache_salt or self.image_end:
+            if len(self.cache_salt) != 32 or not 0 < self.image_end <= len(self.tokens):
+                raise ValueError("invalid image identity or prompt boundary")
 
 
 class Placement(msgspec.Struct, frozen=True):

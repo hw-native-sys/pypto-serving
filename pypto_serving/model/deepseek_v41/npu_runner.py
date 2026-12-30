@@ -95,6 +95,7 @@ class BuildOptions:
     pypto_build_dir: str | None = None
     exportable_cache_fields: frozenset[str] = frozenset()
     chip_service_factories: dict | None = None
+    pd_decode_role: bool = False
 
 
 @dataclass(frozen=True)
@@ -691,8 +692,11 @@ class V41ModelRunner:
         if self.resources is not None:
             return self.num_pages
         try:
+            options = self.build_options
+            if self._pd_decode_role and os.environ.get("PYPTO_V41_VISION") == "1":
+                options = replace(options, pd_decode_role=True)
             resources, pages = self.bindings.allocate(
-                self.plan, self.device_ids, self.runtime, self.build_options)
+                self.plan, self.device_ids, self.runtime, options)
             self.resources = resources
             if resources is None or type(pages) is not int or pages <= 0:
                 raise ValueError("composite allocator must return resources and a positive page capacity")
@@ -951,10 +955,17 @@ class V41ModelRunner:
                     requests, prefix_cache_hits=dict(zip(batch.request_ids, hits)),
                     sampling_params=batch.sampling_params,
                 )
-                return self._run_transaction(step, batch.input_embeddings, initialize_requests=new_requests)
+                return self._run_transaction(
+                    step, batch.input_embeddings, initialize_requests=new_requests,
+                    images=getattr(batch, "multimodal_inputs", None),
+                )
 
     def prepare_prefill(self, model, batch, *, buffer_slot: int = 0) -> V41PreparedPrefill | None:
         """Stage full-graph prefill metadata into a ping-pong Host slot off the device lane."""
+        # Image spans share one compact table. Drain outstanding work and
+        # stage synchronously in run_prefill before touching that storage.
+        if getattr(batch, "multimodal_inputs", None):
+            return None
         with profile_span("v41.V41ModelRunner.prepare_prefill", cat="v41.host", level="verbose"):
             if self.resources is None or getattr(self.resources, "_prefill_fwd", None) is None:
                 raise MissingCompositeInterface("V4.1 full prefill resources are not initialized")
@@ -1518,10 +1529,18 @@ class V41ModelRunner:
                     if cond is not None:
                         cond.notify_all()
 
-    def _run_transaction(self, step, embeddings, *, initialize_requests=()):
+    def _run_transaction(self, step, embeddings, *, initialize_requests=(), images=None):
         try:
             for key in initialize_requests:
                 self._reset_request(key, self.ledger.owners[key])
+            if images:
+                vision = getattr(self.resources, "vision_host", None)
+                if vision is None:
+                    raise ValueError("image prefill requires PYPTO_V41_VISION=1 on the prefill worker")
+                for request in step.requests:
+                    records = images.get(request.request_id)
+                    if records:
+                        vision.register(request.request_id, records, request.prompt_length)
             result = self._execute_step(step, embeddings)
             self.ledger.commit(step)
             return result
@@ -2268,7 +2287,7 @@ _MOE_TOKENS_DEPENDENT_MODULES = (
 )
 
 
-def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
+def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False, vision=False):
     """Compile the lib's complete CED prefill at the serving row capacity."""
     max_requests = topology.decode_batch
     decode_topology = SegmentTopology.for_decode(
@@ -2280,7 +2299,7 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
     previous_moe_tokens = config.MOE_TOKENS
     package = "models.deepseek_v4_1_flash"
     saved_modules: dict[str, object] = {}
-    if prefill_moe_tokens != previous_moe_tokens:
+    if prefill_moe_tokens != previous_moe_tokens or vision:
         for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
             for mod_name in (short_name, f"{package}.{short_name}"):
                 if mod_name in sys.modules:
@@ -2292,7 +2311,11 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
                     "--ep", str(topology.world),
                     "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
                     "--max-requests", str(max_requests)]
+        if vision:
+            sys.argv.append("--vision-routing")
         module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
+        if vision and not getattr(module, "VISION_PREFILL_ROUTING", False):
+            raise MissingCompositeInterface("V4.1 vision requires Lib prefill_fwd --vision-routing support")
         if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
             raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
         if getattr(module, "PREFILL_REQUEST_CAPACITY", max_requests) != max_requests:
@@ -2303,11 +2326,13 @@ def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
             )
         entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
         name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
+        if vision:
+            name += "_vision"
         with _engram_projection_codegen():
             return compiler.compile(name, entry), tuple(entry.param_names)
     finally:
         sys.argv = previous_argv
-        if prefill_moe_tokens != previous_moe_tokens:
+        if prefill_moe_tokens != previous_moe_tokens or vision:
             config.set_moe_tokens(previous_moe_tokens)
             for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
                 for mod_name in (short_name, f"{package}.{short_name}"):
@@ -2630,6 +2655,20 @@ def make_production_bindings(
         prefill, prefill_names = compile_prefill_fwd(
             compiler, root, prefill_topology, dspark=use_dspark,
         )
+        vision_host = vision_program = None
+        if os.environ.get("PYPTO_V41_VISION") == "1" and not options.pd_decode_role:
+            from .vision import V41VisionResources
+
+            vision_program, vision_names = compile_prefill_fwd(
+                compiler, root, prefill_topology, dspark=use_dspark, vision=True,
+            )
+            if vision_names != prefill_names or not {"embedding_weight", "embedding_ids",
+                                                     "correction_bias"}.issubset(vision_names):
+                raise MissingCompositeInterface("V4.1 vision requires the device embedding prefill ABI")
+            vision_host = V41VisionResources(
+                raw, prefill_topology, plan.weights,
+                vision_program, lookup_token_embeddings,
+            )
         if use_dspark:
             decode_head = None
             decode_head_param_names = ()
@@ -2743,7 +2782,7 @@ def make_production_bindings(
                 ).unsqueeze(0),
             )
         programs_by_id = {}
-        for program in (prefill, decode, decode_head, *dspark_programs.values()):
+        for program in (prefill, vision_program, decode, decode_head, *dspark_programs.values()):
             if program is not None:
                 programs_by_id.setdefault(id(program.compiled), program)
         programs = tuple(programs_by_id.values())
@@ -2759,7 +2798,7 @@ def make_production_bindings(
             prefill_host=prefill_host, prefill_hosts=prefill_hosts, model_dir=model_dir,
             decode_host=decode_host,
             final_host=final_host,
-            engram_host=engram_host,
+            engram_host=engram_host, vision_host=vision_host,
             topology=topology, prefill_program=prefill, prefill_param_names=prefill_names,
             dspark_programs=dspark_programs, dspark_param_names=dspark_param_names,
             max_seq_len=max_seq_len,

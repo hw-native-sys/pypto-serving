@@ -438,6 +438,18 @@ def test_v41_import_reservation_and_reset(decoder):
     assert decoder.handle("reserve_state", dict(request, request="next")) == {"capacity_exhausted": True}
 
 
+def test_v41_import_masks_image_in_engram_tail(decoder):
+    host = decoder.runner.resources.engram_host.host
+    host.pad_token_id = 2
+    decoder.handle("reserve_state", dict(request="r", partition=3, prompt_len=1025))
+    pages = {"window": (1, 2, 3), "c2a": tuple(range(9)), "c1a": tuple(range(9))}
+    payload = dict(request="r", tokens=tuple(range(1009, 1025)), prompt_len=1025,
+                   pages=pages, hit=0, first_token=104, image_end=1024)
+    decoder.handle("commit_state", payload)
+    assert host.raw_history["r"] == [2, 2, 1024]
+    assert host.history_offsets["r"] == 1022
+
+
 @pytest.mark.parametrize("hit", (0, 1024))
 def test_v41_import_continues_from_the_received_slot(decoder, hit):
     runner = decoder.runner

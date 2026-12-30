@@ -212,6 +212,8 @@ class Request:
     cache_reservation_id: str = ""
     requires_initial_step: bool = False
     num_replay_tokens: int = 0
+    multimodal_inputs: list[dict] = field(default_factory=list, repr=False)
+    cache_salt: bytes = b""
     single_prefill_prefix_retried: bool = field(default=False, init=False, repr=False, compare=False)
     prefix_cache_wait_steps: int = field(default=0, init=False, repr=False, compare=False)
     prefix_cache_wait_partition: int | None = field(default=None, init=False, repr=False, compare=False)
@@ -400,19 +402,21 @@ class Scheduler:
             rejection = self._single_prefill_rejection(request)
             if rejection is not None:
                 raise ValueError(rejection)
+        if request.multimodal_inputs and not request.cache_salt:
+            raise ValueError("image requests require a prefix cache salt")
         if self.config.enable_prefix_cache:
             if self.kv_cache_manager.has_groups:
                 request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
                     request.num_prompt_tokens,
                     replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
                 )
-                if not request.group_block_hashes:
+                if request.cache_salt or not request.group_block_hashes:
                     request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
-                        request.prompt_token_ids
+                        request.prompt_token_ids, cache_salt=request.cache_salt,
                     )
-            elif not request.block_hashes:
+            elif request.cache_salt or not request.block_hashes:
                 request.block_hashes = self.kv_cache_manager.compute_block_hashes(
-                    request.prompt_token_ids
+                    request.prompt_token_ids, cache_salt=request.cache_salt,
                 )
         request.status = RequestStatus.WAITING
         self.waiting.append(request)
@@ -777,7 +781,9 @@ class Scheduler:
                     remaining_waiting.append(request)
                     continue
             elif self.config.enable_prefix_cache:
-                cached_blocks = self.kv_cache_manager.get_computed_blocks(request.prompt_token_ids)
+                cached_blocks = self.kv_cache_manager.get_computed_blocks(
+                    request.prompt_token_ids, cache_salt=request.cache_salt,
+                )
                 if cached_blocks:
                     request.cached_block_ids = [b.block_id for b in cached_blocks]
                     request.num_computed_tokens = len(cached_blocks) * self.kv_cache_manager.block_size
