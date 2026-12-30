@@ -60,7 +60,7 @@ def check_acl(status, operation, *, uncertain=False):
         raise TransferError(f"{operation} returned {status}", uncertain=uncertain)
 
 
-class Region(msgspec.Struct, frozen=True):
+class Region(msgspec.Struct, frozen=True, gc=False):
     boot: str
     rank: int
     name: str

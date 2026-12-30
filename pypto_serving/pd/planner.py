@@ -15,7 +15,7 @@ import msgspec
 from .protocol import Copy, Plan
 
 
-class Geometry(msgspec.Struct, frozen=True):
+class Geometry(msgspec.Struct, frozen=True, gc=False):
     name: str
     layers: tuple[int, ...]
     blocks: int
