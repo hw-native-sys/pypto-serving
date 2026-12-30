@@ -292,10 +292,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overlap engine scheduling with execution (default: enabled for supported executors).",
     )
     parser.add_argument(
-        "--isolate-frontend", action=argparse.BooleanOptionalAction, default=None,
-        help="Run the HTTP/SSE API server in a dedicated frontend process isolated from EngineCore.",
-    )
-    parser.add_argument(
         "--enable-chunked-prefill",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -468,7 +464,6 @@ def run_serve(
     host: str = "0.0.0.0",
     port: int = 8000,
     chat_default_max_new_tokens: int | None = None,
-    isolate_frontend: bool | None = None,
 ) -> None:
     import logging
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -479,13 +474,8 @@ def run_serve(
         raise ImportError("Serving mode requires uvicorn. Install with: pip install uvicorn") from e
 
     from pypto_serving.model.tokenizer import load_tokenizer
-    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine
     from pypto_serving.serving.server.frontend_engine import FrontendEngineClient
     from pypto_serving.serving.server.server import create_serving_app
-
-    if isolate_frontend is None:
-        raw_isolate = os.environ.get("PYPTO_SERVING_ISOLATE_FRONTEND", "0").strip().lower()
-        isolate_frontend = raw_isolate in ("1", "true", "yes", "on")
 
     model_id = config.model_id
     configure_profiler(
@@ -494,13 +484,7 @@ def run_serve(
         initially_active=False,
     )
     tokenizer = load_tokenizer(config.model_dir)
-    if isolate_frontend:
-        async_engine = FrontendEngineClient(config=config, tokenizer=tokenizer)
-    else:
-        async_engine = AsyncLLMEngine(
-            config=config,
-            tokenizer=tokenizer
-        )
+    async_engine = FrontendEngineClient(config=config, tokenizer=tokenizer)
 
     app = create_serving_app(
         async_engine,
@@ -740,7 +724,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             chat_default_max_new_tokens=chat_default_max_new_tokens,
-            isolate_frontend=args.isolate_frontend,
         )
     return 0
 

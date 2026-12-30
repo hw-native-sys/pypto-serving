@@ -509,6 +509,7 @@ def _default_pd_decode_app_factory(
         tokenizer,
         generate,
         chat_default_max_new_tokens=chat_default_max_new_tokens,
+        create_http_server=False,
     )
 
 
