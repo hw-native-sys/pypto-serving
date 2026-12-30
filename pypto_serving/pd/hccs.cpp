@@ -165,7 +165,7 @@ struct Command : Range { bool first; };
 struct Batch {
     std::vector<Command> commands;
 
-    Batch(py::sequence copies, py::function resolve) {
+    Batch(py::sequence copies, py::function resolve, bool aligned_length) {
         Size src = 0, dst = 0, src_size = 0, dst_size = 0;
         commands.reserve(copies.size());
         walk(copies, [&](Size sr, Size dr, py::handle field) {
@@ -175,12 +175,31 @@ struct Batch {
             if (!src || !dst || !fits(src, src_size, SIZE_MAX) || !fits(dst, dst_size, SIZE_MAX))
                 throw py::value_error("invalid Fabric mapping");
         }, [&](py::handle, Range r, bool changed) {
-            if (!fits(r.src, r.length, src_size) || !fits(r.dst, r.length, dst_size) || (r.src | r.dst) % 32)
+            if (!fits(r.src, r.length, src_size) || !fits(r.dst, r.length, dst_size) ||
+                (r.src | r.dst) % 32 || (aligned_length && r.length % 32))
                 throw py::value_error("Fabric copy outside aligned registered range");
             r.src += src;
             r.dst += dst;
             commands.push_back({r, changed});
         });
+    }
+
+    // On A5, keep the verified 512 KiB synchronous D2D slices in the P data process.
+    int submit_sync(Size copy) const {
+        if (!copy) throw py::value_error("missing ACL operation");
+        using Memcpy = int (*)(void *, Size, const void *, Size, int);
+        constexpr int acl_memcpy_default = 4;
+        constexpr Size max_bytes = 512u << 10;
+        py::gil_scoped_release release;
+        for (const auto &r : commands) {
+            for (Size offset = 0; offset < r.length; offset += max_bytes) {
+                const Size n = std::min(max_bytes, r.length - offset);
+                int rc = reinterpret_cast<Memcpy>(copy)(reinterpret_cast<void *>(r.dst + offset), n,
+                    reinterpret_cast<const void *>(r.src + offset), n, acl_memcpy_default);
+                if (rc) return rc;
+            }
+        }
+        return 0;
     }
 
     int submit(Size stream, Size copy, Size copy2d, Size sync) const {
@@ -222,6 +241,8 @@ PYBIND11_MODULE(_pd_hccs, m) {
         .def("emit", &Runs::emit);
     m.def("inspect", &inspect);
     py::class_<Batch>(m, "Batch")
-        .def(py::init<py::sequence, py::function>())
+        .def(py::init<py::sequence, py::function, bool>(), py::arg("copies"), py::arg("resolve"),
+             py::arg("aligned_length") = false)
+        .def("submit_sync", &Batch::submit_sync)
         .def("submit", &Batch::submit);
 }

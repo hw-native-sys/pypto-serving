@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Build the Host-only HCCS helper once before spawning the per-rank data processes."""
+"""Build the Host-only Fabric batch helper once before spawning the per-rank data processes."""
 
 from functools import cache
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
@@ -35,7 +35,7 @@ def load():
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode:
-            raise RuntimeError(f"cannot build HCCS helper: {result.stderr.strip()}")
+            raise RuntimeError(f"cannot build Fabric batch helper: {result.stderr.strip()}")
     spec = spec_from_file_location("_pd_hccs", path)
     if spec is None or spec.loader is None or not Path(path).is_file():
         raise ImportError(f"invalid PYPTO_PD_HCCS_LIBRARY path: {path}")

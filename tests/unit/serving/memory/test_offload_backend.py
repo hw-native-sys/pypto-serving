@@ -185,57 +185,65 @@ def test_v41_packed_history_and_owner_layout(ranks):
         backend.close()
 
 
-def test_v41_ddr_holds_fabric_lease_until_copy_owner_retires():
+@pytest.mark.parametrize("ddr_first", [True, False])
+def test_v41_pd_and_ddr_hold_independent_exports(ddr_first):
+    from dataclasses import dataclass
     from pypto_serving.model.deepseek_v41.cache_offload import V41CacheOffload
+    from pypto_serving.pd.a5_owner import A5Owner
 
-    endpoint, owner = Mock(), Mock()
-    offload = V41CacheOffload(None, (endpoint,), None, None, fabric_owners=(owner,))
-    worker = offload.worker = Mock()
-    worker._w.retain_service_buffer.return_value = ("ddr", None)
-    offload._register_shard("kv", 0, endpoint, Mock(nbytes=64))
-    endpoint.call.assert_called_once_with("register", ("kv", owner.describe.return_value, 64))
+    @dataclass
+    class Export:
+        token: int
+        device_id: int = 0
+        handle_type: str = "fabric"
+        shareable_handle: int = 0
+        superpod_id: int = 0
+        fabric_handle: bytes = bytes(128)
+        logical_bytes: int = 64
+        mapping_bytes: int = 4096
+
+    endpoint, worker = Mock(), Mock()
+    tensor = SimpleNamespace(buffer=object(), byte_offset=0, nbytes=64)
+    pd = A5Owner(SimpleNamespace(boot="d", role="decode"), 0)
+    pd.start(0)
+    ddr = V41CacheOffload(None, (endpoint,), None, None)
+    ddr.worker = worker
+    ddr.processes.append(Mock(exitcode=0))
+    worker.export_buffer.side_effect = [Export(1), Export(2)]
+    pd.register(worker, tensor, "kv")
+    ddr._register_shard("kv", 0, endpoint, tensor)
+    assert endpoint.call.call_args.args[1][1]["token"] == 2
     endpoint.stopped.value = False
-    offload.processes.append(Mock(exitcode=0))
     with pytest.raises(RuntimeError, match="did not retire"):
-        offload.close()
-    worker._w.release_service_buffer.assert_not_called()
+        ddr.close()
+    worker.release_export.assert_not_called()
     endpoint.stopped.value = True
-    offload.close()
-    worker._w.release_service_buffer.assert_called_once_with("ddr")
+    first, second = (ddr.close, pd.release) if ddr_first else (pd.release, ddr.close)
+    first()
+    worker.release_export.assert_called_once_with(Export(2 if ddr_first else 1))
+    second()
+    assert worker.release_export.call_args_list[-1] == call(Export(1 if ddr_first else 2))
+    pd.close()
 
 
-@pytest.fixture
-def fabric_copy(monkeypatch):
+def test_partial_native_import_held_until_clean_unmap(monkeypatch):
+    from simpler import buffer_export
     from pypto_serving.serving.memory.tiering.simpler import NativeCopy
 
     monkeypatch.setattr(ctypes, "CDLL", Mock())
     monkeypatch.setattr(NativeCopy, "_call", Mock())
-    copy = NativeCopy(0)
-    copy.fabric = Mock()
-    return copy
-
-
-@pytest.mark.parametrize("extent", [64, 65])
-def test_ddr_fabric_mapping(fabric_copy, extent):
-    fabric_copy.fabric.import_region.return_value = (4096, 96, "mapping")
-    descriptor = dict(fabric=b"handle", offset=32)
-    if extent == 64:
-        fabric_copy.register("kv", descriptor, extent)
-        assert fabric_copy.regions["kv"][1:3] == (4128, 64)
-    else:
-        with pytest.raises(ValueError, match="exceeds"):
-            fabric_copy.register("kv", descriptor, extent)
-    fabric_copy.close()
-    fabric_copy.fabric.close_mapping.assert_called_once_with("mapping")
-
-
-def test_uncertain_fabric_import_poisons_copy(fabric_copy):
-    from pypto_serving.pd.transfer import TransferError
-
-    fabric_copy.fabric.import_region.side_effect = TransferError("rollback failed", uncertain=True)
-    with pytest.raises(TransferError):
-        fabric_copy.register("kv", dict(fabric=b"handle", offset=0), 64)
-    assert fabric_copy.poisoned
+    monkeypatch.setattr(buffer_export, "BufferExport", SimpleNamespace)
+    mapping = Mock()
+    mapping.close.side_effect = [RuntimeError("unmap failed"), None]
+    monkeypatch.setattr(buffer_export, "BufferMapping", Mock(side_effect=buffer_export.BufferImportError(mapping)))
+    owner = NativeCopy(0)
+    with pytest.raises(buffer_export.BufferImportError):
+        owner.register("kv", {"device_id": 0})
+    with pytest.raises(RuntimeError, match="unmap failed"):
+        owner.close()
+    assert "kv" in owner.regions
+    owner.close()
+    assert not owner.regions
 
 
 @pytest.mark.parametrize("platform,windows,batch_copy",

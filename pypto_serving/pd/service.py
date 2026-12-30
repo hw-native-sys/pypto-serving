@@ -510,11 +510,8 @@ class Service:
                 return
             if link_only and self.config.provider != "mooncake":
                 raise ValueError("transfer provider does not support link verification")
-            if getattr(provider_class(self.node.provider), "authorize_receiver", False):
-                if self.fabric:
-                    await self.worker("install", hello["registry"])
-                else:
-                    await self._install_peer_registry(peer, hello["registry"])
+            if getattr(provider_class(self.node.provider), "verify_sender_registry", False):
+                await self._install_peer_registry(peer, hello["registry"])
             if self.fabric:
                 if not await self.fabric.lend(peer, reader, writer, hello):
                     return

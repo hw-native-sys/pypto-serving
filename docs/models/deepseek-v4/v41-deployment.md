@@ -143,34 +143,42 @@ stochastic (`temperature`, `top_p`) sampling are supported on device
 (default `temperature: 1.0`, `top_p: 1.0`; `top_k` is rejected). Use the
 same speculative configuration on both nodes.
 
-Compute ranks own the exportable Fabric V2 pools. A data process on each
-Prefill device imports both windows into its ACL context and issues
-synchronous device-to-device copies in slices of up to 512 KiB.
-Prefill can schedule further chunks while the data process copies.
-Decode starts after native completion of the final chunk and state commit.
+Use the same Serving revision on both hosts. Use matching CANN, PTOAS and
+PyPTO builds with the V4.1 [Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582),
+[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611) and
+[native Simpler Fabric V2 exports](https://github.com/hw-native-sys/simpler/pull/3626).
+The `v41-a5-smoke` job in `.github/workflows/ci.yml` pins a compatible PyPTO
+revision and its Simpler submodule. Remove any old SDK overlay from
+`PYTHONPATH` and restart both model nodes together when upgrading. The
+registry now carries native buffer descriptors.
 
-Build the Fabric mapping and copy helper on each host before allocating devices.
-Use matching A5 CANN, PyPTO, Simpler and PTOAS builds with the V4.1
-[Engram ABI](https://github.com/hw-native-sys/pypto/pull/3582) and
-[Indexer support](https://github.com/hw-native-sys/pypto/pull/3611).
-PD also needs the per-rank service hooks proposed in [PyPTO #3545](https://github.com/hw-native-sys/pypto/pull/3545)
-and [Simpler #3231](https://github.com/hw-native-sys/simpler/pull/3231).
-The compute rank must also allocate and release its own exportable Fabric V2
-cache. [Simpler #3104](https://github.com/hw-native-sys/simpler/issues/3104)
-tracks the A5 VMM allocation lifecycle.
+Keep the control network private and restrict it to trusted peers. The native
+Fabric handles grant access to the underlying allocations. Simpler does not
+check importer PIDs. PD rejects IPC-only buffers and cross-SuperPoD transfers.
 
-The stock A5 CI pins lack these hooks and are not directly compatible with
-`examples/a5_pd/prepare_sdk_overlay.py`. The overlay expects Simpler's chip
-service code from [Simpler #3231](https://github.com/hw-native-sys/simpler/pull/3231)
-paired with a compatible PyPTO revision whose `distributed_runner.py` matches
-its patch points; it patches a private SDK copy and stops immediately if the
-source layout differs.
+Compute ranks own the cache pools. Each Prefill data process maps its local
+buffers and imports Decode targets on first use. It issues synchronous
+device-to-device copies in slices of up to 512 KiB while Prefill schedules
+further chunks. Decode starts after the final transfer and state commit.
+Local DDR offload holds an independent lease on each shared history buffer.
+SSD reads and writes use the DDR pool.
+
+Each model node builds the packaged Host copy helper at startup. Provide a
+C++17 compiler (`CXX`, default `g++`), Python development headers, PyTorch
+with pybind11 headers and an executable `TMPDIR`. To prebuild it on a CPU
+host with the same architecture, Python ABI and Serving revision, run the
+following in the installed environment. Set `PYPTO_PD_HCCS_LIBRARY` on
+each model node to the resulting trusted file.
 
 ```bash
-export PYPTO_A5_PD_FABRIC_BUILD="$PWD/build/a5-fabric"
-python examples/a5_pd/prepare_fabric.py "$PYPTO_A5_PD_FABRIC_BUILD"
-python examples/a5_pd/prepare_sdk_overlay.py "$PWD/build/a5-fabric-sdk"
-export PYTHONPATH="$PWD/build/a5-fabric-sdk${PYTHONPATH:+:$PYTHONPATH}"
+mkdir -p build
+python -c 'from pypto_serving.pd.hccs_native import load; import shutil; shutil.copyfile(load().__file__, "build/_pd_hccs.so")'
+export PYPTO_PD_HCCS_LIBRARY="$PWD/build/_pd_hccs.so"
+```
+
+On both model nodes, allow HCCL to select free ports.
+
+```bash
 export HCCL_HOST_SOCKET_PORT_RANGE=auto
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 ```

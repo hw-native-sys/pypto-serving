@@ -115,6 +115,9 @@ class WorkerRuntime:
         if self.settings.provider == "hccs":
             from .hccs_native import load
             self.native = load()
+        if not self.owners and self.settings.provider == "fabric_v2":
+            from .a5_owner import A5Owner
+            self.owners = tuple(A5Owner(self.settings, i) for i in range(self.model.ranks))
         if not self.owners and self.settings.provider == "hccs" and self.settings.role == "decode":
             from .hccs import FabricReceiver
             self.owners = tuple(FabricReceiver(self.settings.boot, i) for i in range(self.model.ranks))
@@ -418,11 +421,7 @@ class WorkerRuntime:
     def close(self):
         with self.lock:
             self.accepting = False
-            if (self.uncertain or self.jobs or self.gate.permits
-                    or any(
-                        o.retained or (isinstance(getattr(o, "exports", None), dict) and o.exports)
-                        for o in self.owners
-                    )):
+            if self.uncertain or self.jobs or self.gate.permits or any(o.retained for o in self.owners):
                 raise RuntimeError("transfer must be safely drained before model shutdown")
         self.pool.shutdown(wait=True)
         if self.progress is not None:

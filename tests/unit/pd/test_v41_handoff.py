@@ -9,8 +9,9 @@
 import asyncio
 from concurrent.futures import Future
 import ctypes as ct
+import sys
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -28,8 +29,8 @@ from pypto_serving.model.deepseek_v41.pd import V41Adapter, V41Extension, cache_
 from pypto_serving.model.deepseek_v41.resident_resources import ResidentDSparkCache, V41ResidentResources
 from pypto_serving.model.deepseek_v41.task_args import ForwardStep, RequestLedger, RequestSlice, build_cache_groups
 from pypto_serving.pd import a5_fabric
-from pypto_serving.pd.a5_fabric import FabricChannel, FabricOwner, FabricStore, NativeFabric
-from pypto_serving.pd.a5_owner import source_data_pids
+from pypto_serving.pd.a5_fabric import FabricChannel, FabricStore
+from pypto_serving.pd.a5_owner import A5Owner, validate_sender_pids
 from pypto_serving.pd.integration import Chunk
 from pypto_serving.pd.planner import plan_chunk
 from pypto_serving.pd.protocol import (
@@ -80,7 +81,6 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
     ext = V41Extension(settings=settings, runner=runner)
     with pytest.raises(RuntimeError, match="offload is not configured"):
         ext.model_ready()
-    ext.chip_service_factories = Mock(return_value={})
     ext.transfer.worker_ready = Mock()
     ext.transfer.owners = (Mock(retained={}),)
     bindings = Mock(cache_groups=geometry(1)[0])
@@ -94,7 +94,7 @@ def test_prefill_publishes_terminal_state_and_drains_ddr_before_fabric(monkeypat
     monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
     monkeypatch.setenv("PYPTO_V41_DSPARK_K", "3")
     executor.register_model("m", SimpleNamespace(runtime=runtime, runtime_model=model))
-    offload.assert_called_once_with(runner=runner, fabric_owners=ext.transfer.owners)
+    offload.assert_called_once_with(runner=runner)
     initialize_loaded(executor)
     offload.return_value.model_ready.assert_called_once_with()
     executor.finalize_prefill(model, ("r",), (7,))
@@ -518,9 +518,9 @@ def test_v41_dspark_buffers_defer_copy_on_reserve_and_commit():
 def test_fabric_sender_pids_are_consistent_per_rank():
     regions = (Region("p", 0, "kv", 512, {"data_pid": 100}),
                Region("p", 1, "kv", 512, {"data_pid": 200}))
-    assert source_data_pids(regions) == (100, 200)
+    validate_sender_pids(regions)
     with pytest.raises(ValueError, match="inconsistent"):
-        source_data_pids((*regions, Region("p", 1, "state", 512, {"data_pid": 300})))
+        validate_sender_pids((*regions, Region("p", 1, "state", 512, {"data_pid": 300})))
 
 
 def test_fabric_channel_gates_after_an_unknown_reply():
@@ -533,30 +533,6 @@ def test_fabric_channel_gates_after_an_unknown_reply():
     with pytest.raises(TransferError, match="gated"):
         channel.call("stop")
     connection.send.assert_called_once_with(("write", {}))
-
-
-@pytest.mark.parametrize("allocate", [False, True], ids=["import", "allocate"])
-@pytest.mark.parametrize("incomplete", [False, True], ids=["retired", "incomplete"])
-def test_fabric_initialization_failure_retains_unconfirmed_mapping(monkeypatch, allocate, incomplete):
-    def fail(*args):
-        if incomplete:
-            ct.cast(args[-1], ct.POINTER(ct.c_void_p))[0] = 123
-        return 17
-
-    native = NativeFabric.__new__(NativeFabric)
-    native.descriptor_size, native.failed_mapping = 8, None
-    operation = Mock(side_effect=fail)
-    setattr(native, "allocate" if allocate else "map", operation)
-    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: native)
-    attempt, value = (FabricOwner().allocate, 64) if allocate else (native.import_region, bytes(8))
-    with pytest.raises(TransferError, match="returned 17") as error:
-        attempt(value)
-    assert error.value.uncertain == incomplete
-    if incomplete:
-        assert native.failed_mapping.value == 123
-        with pytest.raises(TransferError, match="rollback is unconfirmed"):
-            attempt(value)
-    operation.assert_called_once()
 
 
 @pytest.mark.parametrize("stop_error", [None, "finalize failed"])
@@ -577,16 +553,30 @@ def test_fabric_data_retirement_retries_only_the_join(stop_error):
     process.close.assert_called_once()
 
 
+@dataclass(frozen=True)
+class _Export:
+    device_id: int = 5
+    superpod_id: int = 7
+    logical_bytes: int = (1 << 20) + 128
+    mapping_bytes: int = 2 << 20
+    shareable_handle: int = 0
+    fabric_handle: bytes = b"h" * 128
+    handle_type: str = "fabric"
+
+
 @pytest.fixture
 def acl(monkeypatch):
+    sdk = SimpleNamespace(BufferExport=_Export, BufferExportError=RuntimeError,
+                          BufferImportError=type("ImportFailure", (RuntimeError,), {}),
+                          BufferMapping=Mock())
+    monkeypatch.setitem(sys.modules, "simpler.buffer_export", sdk)
     runtime = Mock()
     runtime.aclInit.return_value = runtime.aclFinalize.return_value = 0
-    runtime.aclrtSetDevice.return_value = runtime.aclrtDeviceGetBareTgid.return_value = 0
-    runtime.fabric.unmap.return_value = 0
-    runtime.fabric.close_mapping.side_effect = lambda mapping: NativeFabric.close_mapping(runtime.fabric, mapping)
-    runtime.fabric.close.side_effect = lambda maps: NativeFabric.close(runtime.fabric, maps)
+    runtime.aclrtSetDevice.return_value = 0
+    runtime.aclrtMemcpy = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_int)(
+        runtime.copy)
+    runtime.sdk = sdk
     monkeypatch.setattr(a5_fabric.ct, "CDLL", lambda _: runtime)
-    monkeypatch.setattr(a5_fabric, "NativeFabric", lambda: runtime.fabric)
     return runtime
 
 
@@ -596,140 +586,101 @@ def test_fabric_acl_startup_failure_reports_cleanup(acl):
         FabricStore(0, 5)
 
 
+def test_a5_owner_native_fabric_export_lifecycle(acl, monkeypatch):
+    data = Mock(pid=4321, stop_acknowledged=False)
+    monkeypatch.setattr("pypto_serving.pd.a5_owner.FabricDataProcess", lambda *args: data)
+    runner = Mock()
+    runner.export_buffer.return_value = _Export()
+    owner = A5Owner(WorkerSettings("p", "host", "fabric_v2", 8, 2, role="prefill"), 2)
+    owner.start(5)
+    tensor = SimpleNamespace(buffer=object(), byte_offset=32, nbytes=64)
+    assert owner.register(runner, tensor, "kv").handle == {"data_pid": 4321}
+    tensor.byte_offset = 96
+    owner.register(runner, tensor, "index")
+    runner.export_buffer.assert_called_once_with(tensor, worker_id=2)
+    assert [r.handle["offset"] for r in owner.local_regions] == [32, 96]
+    assert len({r.handle["fabric"] for r in owner.local_regions}) == 1
+    owner.call("prepare")
+    data.channel.call.assert_called_once_with("prepare", regions=tuple(owner.local_regions))
+    data.channel.call.side_effect = TransferError("unknown", uncertain=True)
+    with pytest.raises(TransferError):
+        owner.release()
+    runner.release_export.assert_not_called()
+    with pytest.raises(RuntimeError, match="live Fabric"):
+        owner.close()
+    data.channel.call.side_effect = None
+    owner.release()
+    runner.release_export.assert_called_once_with(_Export())
+    owner.close()
+
+
+def _region(boot, rank, offset, **kwargs):
+    import msgspec
+
+    handle = msgspec.msgpack.encode(_Export(**kwargs))
+    return Region(boot, rank, "kv", 1 << 20, {"fabric": handle, "offset": offset})
+
+
 @pytest.mark.parametrize("status", [0, 17])
-def test_fabric_store_targets_selected_rank_and_keeps_unknown_mapping(acl, status):
+def test_fabric_store_slices_and_holds_uncertain_copies(acl, status):
     store = FabricStore(0, 5)
-    acl.fabric.import_region.side_effect = [(4096, 512, "source"), (8192, 512, "destination")]
-    acl.fabric.copy.return_value = status
-    store.prepare((Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32}),))
-    store.install((Region("d", 0, "kv", 256, {"fabric": b"d0", "offset": 0}),
-                   Region("d", 1, "kv", 256, {"fabric": b"d1", "offset": 64})))
-    for invalid in (Copy("kv", 1, 1, 0, 0, 64), Copy("kv", 0, 1, 0, 224, 64)):
+    src, dst = Mock(base=4096), Mock(base=8192)
+    acl.sdk.BufferMapping.side_effect = [src, dst]
+    acl.copy.side_effect = [0, status, 0]
+    store.prepare((_region("p", 0, 32),))
+    for invalid in [dict(handle_type="ipc"), dict(superpod_id=9), dict(logical_bytes=4096)]:
         with pytest.raises(ValueError):
-            store.write("d", (invalid,))
-    acl.fabric.copy.assert_not_called()
-    copies = (Copy("kv", 0, 1, 32, 0, 64),) * 2
+            store.install((_region("d", 1, 64, **invalid),))
+    store.install((_region("d", 1, 64, device_id=3),))
+    size = 512 << 10
+    copies = (Copy("kv", 0, 1, 32, 0, size + 32),)
+    with pytest.raises(ValueError):
+        store.write("d", (*copies, Copy("kv", 0, 1, 0, 0, 31)))
+    acl.copy.assert_not_called()
+    dst.close.assert_called_once()
+    dst = acl.sdk.BufferMapping.return_value = Mock(base=8192)
+    acl.sdk.BufferMapping.side_effect = None
     if status:
         with pytest.raises(TransferError, match="returned 17") as error:
             store.write("d", copies)
-        assert error.value.uncertain and store.target_maps[b"d1"][2] == "destination"
-        with pytest.raises(TransferError, match="still holds target mappings"):
+        assert error.value.uncertain
+        with pytest.raises(TransferError, match="unknown"):
             store.stop()
-        acl.fabric.unmap.assert_not_called()
+        dst.close.assert_not_called()
+        src.close.assert_not_called()
         acl.aclFinalize.assert_not_called()
     else:
         assert store.write("d", copies)["executor_device"] == 5
+        store.write("d", (Copy("kv", 0, 1, 0, 0, 32),))
+        assert acl.sdk.BufferMapping.call_count == 3
+        store.detach("d")
+        dst.close.assert_called_once()
+        src.close.assert_not_called()
         store.stop()
-        assert acl.fabric.unmap.call_args_list == [call("destination"), call("source")]
-        assert acl.mock_calls[-1] == call.aclFinalize()
-    assert acl.fabric.import_region.call_args_list == [call(b"p0"), call(b"d1")]
-    ranges, count = acl.fabric.copy.call_args.args
-    assert count == 2
-    assert [(r.source, r.destination, r.length) for r in ranges] == [(4160, 8256, 64)] * 2
+        src.close.assert_called_once()
+        acl.aclFinalize.assert_called_once()
+    assert acl.copy.call_args_list[:2] == [
+        call(8256, size, 4160, size, 4), call(8256 + size, 32, 4160 + size, 32, 4)]
 
 
-def test_a5_owner_native_fabric_export_lifecycle(monkeypatch):
-    from pypto_serving.pd.a5_fabric import FABRIC_DESCRIPTOR, pack_native_fabric_descriptor
-    from pypto_serving.pd.a5_owner import A5Owner
-
-    handle_bytes = bytes(range(128))
-    exported = SimpleNamespace(
-        handle_type="fabric",
-        fabric_handle=handle_bytes,
-        mapping_bytes=2 * 1024 * 1024,
-        superpod_id=7,
-    )
-    expected_desc = FABRIC_DESCRIPTOR.pack(handle_bytes, 2 * 1024 * 1024, 7)
-    assert pack_native_fabric_descriptor(exported) == expected_desc
-
-    bad = SimpleNamespace(handle_type="ipc", fabric_handle=b"", mapping_bytes=4096, superpod_id=-1)
-    with pytest.raises(RuntimeError, match="Fabric V2"):
-        pack_native_fabric_descriptor(bad)
-
-    runtime = Mock()
-    runtime.export_buffer.return_value = exported
-
-    # Decode role: exports once per base allocation, returns packed 144B Descriptor, no PID auth needed.
-    d_settings = WorkerSettings("d-boot", "host", "fabric_v2", 8, 2, role="decode")
-    d_owner = A5Owner(d_settings, 2, 2, native_export=True)
-    assert d_owner.factory is None
-    d_owner.start(2)
-    t1 = SimpleNamespace(data_ptr=0x1000, byte_offset=0, nbytes=1024)
-    t2 = SimpleNamespace(data_ptr=0x1200, byte_offset=512, nbytes=512)
-    r1 = d_owner.register(runtime, t1, "c2a_kv")
-    r2 = d_owner.register(runtime, t2, "c1a_kv")
-    runtime.export_buffer.assert_called_once_with(t1, worker_id=2)
-    assert r1.handle == {"fabric": expected_desc, "offset": 0}
-    assert r2.handle == {"fabric": expected_desc, "offset": 512}
-    d_owner.call("install", regions=(Region("p-boot", 2, "c2a_kv", 1024, {"data_pid": 4321}),))
-    with pytest.raises(TransferError, match="still holds cache references"):
-        d_owner.close()
-    d_owner.release()
-    runtime.release_export.assert_called_once_with(exported)
-    d_owner.close()
-
-    # Prefill role: spawns data process, keeps descriptors local, publishes data_pid to peer.
-    fake_data = Mock()
-    fake_data.pid = 4321
-    fake_data.process = SimpleNamespace(pid=4321)
-    fake_data.stop_acknowledged = False
-    monkeypatch.setattr("pypto_serving.pd.a5_owner.FabricDataProcess", lambda rank, dev, timeout: fake_data)
-    p_settings = WorkerSettings("p-boot", "host", "fabric_v2", 8, 2, role="prefill")
-    p_owner = A5Owner(p_settings, 2, 2, native_export=True)
-    p_owner.start(2)
-    runtime.reset_mock()
-    runtime.export_buffer.return_value = exported
-    p_region = p_owner.register(runtime, t1, "c2a_kv")
-    assert p_region.handle == {"data_pid": 4321}
-    p_owner.call("prepare")
-    fake_data.channel.call.assert_called_once_with(
-        "prepare",
-        regions=(Region("p-boot", 2, "c2a_kv", 1024, {"fabric": expected_desc, "offset": 0}),),
-    )
-    p_owner.release()
-    runtime.release_export.assert_called_once_with(exported)
-    p_owner.close()
-    fake_data.close.assert_called_once_with(startup_failed=False)
-
-
-def test_fabric_store_persists_target_mappings_across_writes_and_evicts_peer(acl):
+@pytest.mark.parametrize("failed_close", [False, True])
+def test_fabric_partial_import_retains_incomplete_mapping(acl, failed_close):
     store = FabricStore(0, 5)
-    acl.fabric.import_region.side_effect = [
-        (4096, 512, "source"),
-        (8192, 512, "dest_d1"),
-        (16384, 512, "dest_d2"),
-    ]
-    acl.fabric.copy.return_value = 0
-    store.prepare((Region("p", 0, "kv", 256, {"fabric": b"p0", "offset": 32}),))
-    store.install((
-        Region("d1", 0, "kv", 256, {"fabric": b"d1_0", "offset": 0}),
-        Region("d2", 0, "kv", 256, {"fabric": b"d2_0", "offset": 0}),
-    ))
-
-    copies = (Copy("kv", 0, 0, 32, 0, 64),)
-    first = store.write("d1", copies)
-    second = store.write("d1", copies)
-    assert first["unmap_ms"] == 0.0 and second["unmap_ms"] == 0.0
-    # Destination d1_0 must be imported only once across repeated writes.
-    assert acl.fabric.import_region.call_args_list == [call(b"p0"), call(b"d1_0")]
-    acl.fabric.unmap.assert_not_called()
-
-    # Invalid copy on a second peer must not disturb existing cached mappings.
-    with pytest.raises(ValueError):
-        store.write("d2", (Copy("kv", 0, 0, 0, 224, 64),))
-    assert b"d1_0" in store.target_maps and b"d2_0" not in store.target_maps
-    acl.fabric.unmap.assert_not_called()
-
-    # Valid write to d2 caches d2_0; evict("d1") unmaps only d1_0.
-    store.write("d2", copies)
-    store.evict("d1")
-    assert b"d1_0" not in store.target_maps and b"d2_0" in store.target_maps
-    assert acl.fabric.unmap.call_args_list == [call("dest_d1")]
-
-    # Clean stop closes remaining cached target mapping (d2_0) and local source mapping.
-    store.stop()
-    assert acl.fabric.unmap.call_args_list == [call("dest_d1"), call("dest_d2"), call("source")]
-    assert acl.mock_calls[-1] == call.aclFinalize()
+    error = acl.sdk.BufferImportError()
+    error.mapping = Mock()
+    if failed_close:
+        error.mapping.close.side_effect = RuntimeError("unmap failed")
+    acl.sdk.BufferMapping.side_effect = error
+    with pytest.raises(TransferError) as raised:
+        store.prepare((_region("p", 0, 32),))
+    assert raised.value.uncertain == failed_close
+    assert bool(store.sources) == failed_close
+    error.mapping.close.assert_called_once()
+    if failed_close:
+        with pytest.raises(TransferError, match="unknown"):
+            store.release()
+    else:
+        store.stop()
 
 
 def test_v41_state_operations_use_independent_progress_channel():
