@@ -10,14 +10,28 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
+import os
 from pathlib import Path
-import struct
+import threading
+import time
 
 import torch
+
+from pypto_serving.model.common.weights.direct_io import (
+    DirectSafetensorsPool,
+    advise_nohugepage,
+    pread_into_array,
+    read_safetensors_header,
+    single_torch_thread,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -145,12 +159,26 @@ def pack_projection_int8_nz(weight: torch.Tensor) -> torch.Tensor:
     return weight.reshape(rows // 16, 16, columns // 32, 32).permute(2, 0, 1, 3).contiguous()
 
 
+def pack_projection_int8_nz_from_output_major(
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reorder an output-major [columns, rows] INT8 matrix directly into Cube NZ layout."""
+    columns, rows = weight.shape
+    packed = weight.reshape(columns // 32, 32, rows // 16, 16).permute(0, 2, 3, 1)
+    if out is not None:
+        out.copy_(packed)
+        return out
+    return packed.contiguous()
+
+
 def pack_shared_gate_up(gate: torch.Tensor, up: torch.Tensor, dims: V41A3ModelDims = V41_A3_DEFAULTS):
     """Interleave output-major gate and up panels in resident NZ layout."""
     gate_panels = gate.reshape(-1, dims.shared_nz_panel, dims.hidden_size)
     up_panels = up.reshape_as(gate_panels)
-    paired = torch.stack((gate_panels, up_panels), dim=1).reshape(-1, dims.hidden_size).t()
-    return pack_projection_int8_nz(paired)
+    paired = torch.stack((gate_panels, up_panels), dim=1).reshape(-1, dims.hidden_size)
+    return pack_projection_int8_nz_from_output_major(paired)
 
 
 class Checkpoint:
@@ -197,16 +225,53 @@ class Checkpoint:
         if rotation != "optional/quarot.safetensors":
             raise ValueError("unsupported global rotation payload location")
         self.weight_map["global_rotation"] = rotation
-        self._headers: dict[str, dict] = {}
         self._row_tables: dict[str, tuple[torch.Tensor, str, int]] = {}
-        for layer in range(dims.num_hidden_layers):
-            for name in ("wq_a", "wkv"):
-                stem = f"layers.{layer}.attn.{name}"
-                if self.descriptor(stem + ".weight")["dtype"] != self.attention_format.input_dtype:
-                    raise ValueError(f"checkpoint description disagrees with tensor dtype: {stem}")
-                for suffix in (".weight_scale", ".weight_offset"):
-                    if ((stem + suffix) in self.weight_map) != (self.attention_format.input_dtype == "I8"):
-                        raise ValueError(f"invalid quantization metadata for {stem}{suffix}")
+        self._read_pool: DirectSafetensorsPool | None = None
+        self._read_pool_depth = 0
+        self._read_pool_lock = threading.Lock()
+        with self.read_session():
+            for layer in range(dims.num_hidden_layers):
+                for name in ("wq_a", "wkv"):
+                    stem = f"layers.{layer}.attn.{name}"
+                    if self.descriptor(stem + ".weight")["dtype"] != self.attention_format.input_dtype:
+                        raise ValueError(f"checkpoint description disagrees with tensor dtype: {stem}")
+                    for suffix in (".weight_scale", ".weight_offset"):
+                        if ((stem + suffix) in self.weight_map) != (self.attention_format.input_dtype == "I8"):
+                            raise ValueError(f"invalid quantization metadata for {stem}{suffix}")
+
+    @contextmanager
+    def read_session(self):
+        """Reuse open read-only shard file descriptors across nested reads."""
+        with self._read_pool_lock:
+            if self._read_pool is None:
+                self._read_pool = DirectSafetensorsPool()
+            self._read_pool_depth += 1
+        try:
+            yield self._read_pool
+        finally:
+            to_close: DirectSafetensorsPool | None = None
+            with self._read_pool_lock:
+                self._read_pool_depth -= 1
+                if self._read_pool_depth == 0:
+                    to_close = self._read_pool
+                    self._read_pool = None
+            if to_close is not None:
+                to_close.close()
+
+    @contextmanager
+    def _shard_handle(self, path: Path):
+        pool = self._read_pool
+        if pool is not None:
+            yield pool.open_shard(path, max_header_bytes=64 * 1024 * 1024)
+            return
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            header, data_start, size = read_safetensors_header(
+                path, fd, max_header_bytes=64 * 1024 * 1024,
+            )
+            yield fd, header, data_start, size
+        finally:
+            os.close(fd)
 
     def _path(self, name: str) -> Path:
         path = (self.root / name).resolve()
@@ -216,37 +281,44 @@ class Checkpoint:
 
     def descriptor(self, name: str) -> dict:
         """Read tensor metadata without loading its payload."""
-        shard = self.weight_map[name]
-        if shard not in self._headers:
-            with self._path(shard).open("rb") as file:
-                size = struct.unpack("<Q", file.read(8))[0]
-                if size > 64 * 1024**2:
-                    raise ValueError("safetensors header exceeds 64 MiB")
-                self._headers[shard] = json.loads(file.read(size))
-        return self._headers[shard][name]
+        path = self._path(self.weight_map[name])
+        with self._shard_handle(path) as (_, header, _, _):
+            return header[name]
 
-    def tensor(self, name: str) -> torch.Tensor:
+    def tensor(self, name: str, *, out: torch.Tensor | None = None) -> torch.Tensor:
         """Read one tensor from its safetensors shard."""
-        shard = self.weight_map[name]
-        path = self._path(shard)
-        with path.open("rb") as file:
-            header_size = struct.unpack("<Q", file.read(8))[0]
-            if header_size > 64 * 1024 * 1024:
-                raise ValueError(f"safetensors header is too large: {shard}")
-            if shard not in self._headers:
-                self._headers[shard] = json.loads(file.read(header_size))
-            entry = self._headers[shard][name]
-            dtype = _DTYPES[entry["dtype"]]
-            shape = entry["shape"]
+        path = self._path(self.weight_map[name])
+        with self._shard_handle(path) as (fd, header, data_start, file_size):
+            entry = header[name]
+            storage_dtype = entry["dtype"]
+            dtype = _DTYPES[storage_dtype]
+            shape = tuple(int(dim) for dim in entry["shape"])
             start, end = entry["data_offsets"]
             expected_bytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
-            if start < 0 or end - start != expected_bytes or 8 + header_size + end > path.stat().st_size:
+            if start < 0 or end - start != expected_bytes or data_start + end > file_size:
                 raise ValueError(f"invalid safetensors range for {name}")
-            file.seek(8 + header_size + start)
-            payload = bytearray(file.read(expected_bytes))
-        if len(payload) != expected_bytes:
-            raise ValueError(f"truncated safetensors payload for {name}")
-        return _decode_storage(torch.frombuffer(payload, dtype=dtype).reshape(shape), entry["dtype"])
+            if out is not None and storage_dtype != "F8_E8M0":
+                if out.dtype != dtype or tuple(out.shape) != shape or not out.is_contiguous():
+                    raise ValueError(
+                        f"out buffer mismatch for {name}: got {out.dtype}{tuple(out.shape)}, "
+                        f"expected {dtype}{shape}"
+                    )
+                result = out
+            else:
+                result = torch.empty(shape, dtype=dtype)
+                advise_nohugepage(result)
+            if expected_bytes > 0:
+                try:
+                    pread_into_array(
+                        fd,
+                        result.view(torch.uint8).reshape(-1).numpy(),
+                        data_start + start,
+                        expected_bytes,
+                        name,
+                    )
+                except EOFError as exc:
+                    raise ValueError(f"truncated safetensors payload for {name}") from exc
+        return _decode_storage(result, storage_dtype)
 
     def tensor_span(self, name: str) -> tuple[Path, int, tuple[int, ...], torch.dtype]:
         """Return a validated payload span without mapping or copying its bytes.
@@ -256,24 +328,16 @@ class Checkpoint:
         absolute payload offset, while ``tensor()`` would eagerly allocate the
         full 384M-row table.
         """
-        shard = self.weight_map[name]
-        path = self._path(shard)
-        descriptor = self.descriptor(name)
-        dtype = _DTYPES[descriptor["dtype"]]
-        shape = tuple(int(value) for value in descriptor["shape"])
-        start, end = descriptor["data_offsets"]
-        item_bytes = torch.empty((), dtype=dtype).element_size()
-        expected_bytes = math.prod(shape) * item_bytes
-        with path.open("rb") as file:
-            header_size = struct.unpack("<Q", file.read(8))[0]
-        file_size = path.stat().st_size
-        if (
-            start < 0
-            or end - start != expected_bytes
-            or 8 + header_size + end > file_size
-        ):
-            raise ValueError(f"invalid safetensors range for {name}")
-        return path, 8 + header_size + start, shape, dtype
+        path = self._path(self.weight_map[name])
+        with self._shard_handle(path) as (_, header, data_start, file_size):
+            descriptor = header[name]
+            dtype = _DTYPES[descriptor["dtype"]]
+            shape = tuple(int(value) for value in descriptor["shape"])
+            start, end = descriptor["data_offsets"]
+            expected_bytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+            if start < 0 or end - start != expected_bytes or data_start + end > file_size:
+                raise ValueError(f"invalid safetensors range for {name}")
+            return path, data_start + start, shape, dtype
 
     def stream_upload_table(
         self,
@@ -284,7 +348,7 @@ class Checkpoint:
         chunk_rows: int = 2048,
         expected_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        """Stream a 2D embedding table from safetensors to all ranks in bounded-RSS chunks."""
+        """Stream a 2D embedding table from safetensors to all ranks with double-buffered H2D."""
         from concurrent.futures import ThreadPoolExecutor
 
         path, base_offset, shape, dtype = self.tensor_span(name)
@@ -298,35 +362,73 @@ class Checkpoint:
                 raise ValueError(
                     f"embedding shard {name}[{rank}] byte mismatch: dev={shard.nbytes} file={total_bytes}"
                 )
-        chunk_bytes = chunk_rows * row_bytes
-        buf = bytearray(min(chunk_bytes, total_bytes))
+        if total_bytes == 0:
+            return
+        buf_bytes = min(chunk_rows * row_bytes, total_bytes)
+        bufs = [bytearray(buf_bytes), bytearray(buf_bytes)]
+        pending_futs: list = []
+        pending_tensor: torch.Tensor | None = None
+        slot = 0
+
+        def _drain_pending() -> None:
+            nonlocal pending_futs, pending_tensor
+            futs = pending_futs
+            pending_futs = []
+            try:
+                for fut in futs:
+                    fut.result()
+            finally:
+                pending_tensor = None
+
         with path.open("rb") as file, ThreadPoolExecutor(
             max_workers=min(len(shards), 16), thread_name_prefix="a3-embed-upload"
         ) as pool:
             file.seek(base_offset)
             written = 0
-            while written < total_bytes:
-                to_read = min(len(buf), total_bytes - written)
-                view = memoryview(buf)[:to_read]
-                got = file.readinto(view)
-                if not got:
-                    raise ValueError(f"truncated safetensors payload for {name}")
-                chunk_tensor = torch.frombuffer(buf, dtype=torch.uint8, count=got)
-                dst_offset = written
-                futs = [
-                    pool.submit(
-                        runtime.copy_to,
-                        shard.data_ptr,
-                        chunk_tensor.data_ptr(),
-                        got,
-                        worker_id=rank,
-                        dst_offset=dst_offset,
-                    )
-                    for rank, shard in enumerate(shards)
-                ]
-                for fut in futs:
-                    fut.result()
-                written += got
+            try:
+                while written < total_bytes:
+                    to_read = min(buf_bytes, total_bytes - written)
+                    buf = bufs[slot]
+                    view = memoryview(buf)[:to_read]
+                    got = 0
+                    while got < to_read:
+                        n = file.readinto(view[got:])
+                        if not n:
+                            raise ValueError(f"truncated safetensors payload for {name}")
+                        got += n
+                    # Wait for the previous upload on the *other* buffer before reusing its slot
+                    # only after we have filled this buffer in parallel with that H2D transfer.
+                    if pending_futs:
+                        _drain_pending()
+                    chunk_tensor = torch.frombuffer(buf, dtype=torch.uint8, count=got)
+                    dst_offset = written
+                    pending_tensor = chunk_tensor
+                    pending_futs = [
+                        pool.submit(
+                            runtime.copy_to,
+                            shard.data_ptr,
+                            chunk_tensor.data_ptr(),
+                            got,
+                            worker_id=rank,
+                            dst_offset=dst_offset,
+                        )
+                        for rank, shard in enumerate(shards)
+                    ]
+                    written += got
+                    slot ^= 1
+                if pending_futs:
+                    _drain_pending()
+            finally:
+                if pending_futs:
+                    for fut in pending_futs:
+                        fut.cancel()
+                    for fut in pending_futs:
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+                    pending_futs = []
+                    pending_tensor = None
 
     def tensor_rows(self, name: str, rows: torch.Tensor) -> torch.Tensor:
         """Read selected table rows via mmap without loading the full table."""
@@ -334,26 +436,19 @@ class Checkpoint:
             raise ValueError("table row ids must have an integer dtype")
         ids = rows.to(dtype=torch.int64, device="cpu").flatten()
         if name not in self._row_tables:
-            shard = self.weight_map[name]
-            path = self._path(shard)
-            with path.open("rb") as file:
-                header_size = struct.unpack("<Q", file.read(8))[0]
-                if header_size > 64 * 1024 * 1024:
-                    raise ValueError(f"safetensors header is too large: {shard}")
-                if shard not in self._headers:
-                    self._headers[shard] = json.loads(file.read(header_size))
-            entry = self._headers[shard][name]
-            dtype, shape = _DTYPES[entry["dtype"]], entry["shape"]
-            if len(shape) != 2:
-                raise ValueError(f"invalid table rows for {name}")
-            row_bytes = shape[1] * torch.empty((), dtype=dtype).element_size()
-            start, end = entry["data_offsets"]
-            file_bytes = path.stat().st_size
-            if start < 0 or end - start != shape[0] * row_bytes or 8 + header_size + end > file_bytes:
-                raise ValueError(f"invalid safetensors range for {name}")
-            data = torch.from_file(str(path), shared=False, size=file_bytes, dtype=torch.uint8)
-            table = data.narrow(0, 8 + header_size + start, end - start).reshape(shape[0], row_bytes)
-            self._row_tables[name] = (table, entry["dtype"], shape[1])
+            path = self._path(self.weight_map[name])
+            with self._shard_handle(path) as (_, header, data_start, file_bytes):
+                entry = header[name]
+                dtype, shape = _DTYPES[entry["dtype"]], entry["shape"]
+                if len(shape) != 2:
+                    raise ValueError(f"invalid table rows for {name}")
+                row_bytes = shape[1] * torch.empty((), dtype=dtype).element_size()
+                start, end = entry["data_offsets"]
+                if start < 0 or end - start != shape[0] * row_bytes or data_start + end > file_bytes:
+                    raise ValueError(f"invalid safetensors range for {name}")
+                data = torch.from_file(str(path), shared=False, size=file_bytes, dtype=torch.uint8)
+                table = data.narrow(0, data_start + start, end - start).reshape(shape[0], row_bytes)
+                self._row_tables[name] = (table, entry["dtype"], shape[1])
         table, storage_dtype, width = self._row_tables[name]
         if bool(((ids < 0) | (ids >= table.shape[0])).any()):
             raise ValueError(f"invalid table rows for {name}")
@@ -487,6 +582,8 @@ def forward_weight_layouts(
 class ResidentWeights:
     """Stream each checkpoint projection into persistent rank-local allocations."""
 
+    _ROUTED_UPLOAD_CHUNK_EXPERTS = 6
+
     layer_projections = (
         ("hc_attn_fn", "hc_attn_fn"),
         ("hc_attn_scale", "hc_attn_scale"),
@@ -540,9 +637,13 @@ class ResidentWeights:
         output_slice: slice | None = None,
         input_slice: slice | None = None,
         output_major: bool = False,
+        weight_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Read a projection in checkpoint dtype; BF16 attention inputs have no scales."""
-        weight = self.checkpoint.tensor(stem + ".weight")
+        if weight_buf is not None and isinstance(self.checkpoint, Checkpoint):
+            weight = self.checkpoint.tensor(stem + ".weight", out=weight_buf)
+        else:
+            weight = self.checkpoint.tensor(stem + ".weight")
         if self.checkpoint.attention_format.input_dtype == "BF16" and stem.endswith(
             (".attn.wq_a", ".attn.wkv")
         ):
@@ -552,7 +653,9 @@ class ResidentWeights:
                 weight = weight[output_slice]
             if input_slice is not None:
                 weight = weight[:, input_slice]
-            return (weight if output_major else weight.t()).contiguous(), None
+            if output_major:
+                return weight if weight.is_contiguous() else weight.contiguous(), None
+            return weight.t().contiguous(), None
         scale = self.checkpoint.tensor(stem + ".weight_scale")
         offset = self.checkpoint.tensor(stem + ".weight_offset")
         if weight.dtype != torch.int8 or weight.ndim != 2:
@@ -567,7 +670,10 @@ class ResidentWeights:
             weight, scale = weight[output_slice], scale[output_slice]
         if input_slice is not None:
             weight = weight[:, input_slice]
-        weight = weight.contiguous() if output_major else weight.t().contiguous()
+        if output_major:
+            weight = weight if weight.is_contiguous() else weight.contiguous()
+        else:
+            weight = weight.t().contiguous()
         return weight, scale.reshape(1, -1).contiguous()
 
     def upload(self, runtime, rank: int, handles: dict, *, layers=None) -> None:
@@ -737,9 +843,15 @@ class ResidentWeights:
             for lane in range(self.tp_size)
         }
 
-        with ThreadPoolExecutor(
-            max_workers=min(self.ranks, 16), thread_name_prefix="a3-weight-bcast"
-        ) as copy_pool:
+        t_all0 = time.perf_counter()
+        use_read_session = isinstance(checkpoint, Checkpoint)
+        with (
+            single_torch_thread(),
+            checkpoint.read_session() if use_read_session else nullcontext(),
+            ThreadPoolExecutor(
+                max_workers=min(self.ranks, 16), thread_name_prefix="a3-weight-bcast"
+            ) as copy_pool,
+        ):
 
             def broadcast(
                 target: str,
@@ -757,7 +869,7 @@ class ResidentWeights:
                     raise ValueError(
                         f"checkpoint dtype mismatch for {target}: {data.dtype}, expected {dtype}"
                     )
-                contiguous = data.contiguous()
+                contiguous = data if data.is_contiguous() else data.contiguous()
                 if contiguous.numel() != elements:
                     raise ValueError(
                         f"checkpoint shape mismatch for {target}: {contiguous.shape}, expected {elements} elements"
@@ -789,29 +901,34 @@ class ResidentWeights:
                 for fut in futures:
                     fut.result()
 
-            def copy_one(rank: int, target: str, data: torch.Tensor, slot: int = 0, slots: int = 1) -> None:
+            def copy_batch(
+                rank: int, target: str, data: torch.Tensor, slot: int, slots: int, count: int
+            ) -> None:
                 if target not in per_rank_handles[rank]:
                     return
                 shape, dtype = self.tensor_layouts[target]
-                elements = math.prod(shape) // slots
+                elements_per_slot = math.prod(shape) // slots
                 if data.dtype != dtype:
                     raise ValueError(
                         f"checkpoint dtype mismatch for {target}: {data.dtype}, expected {dtype}"
                     )
-                contiguous = data.contiguous()
-                if contiguous.numel() != elements:
+                contiguous = data if data.is_contiguous() else data.contiguous()
+                expected_elems = count * elements_per_slot
+                if contiguous.numel() != expected_elems:
                     raise ValueError(
-                        f"checkpoint shape mismatch for {target}: {contiguous.shape}, expected {elements} elements"
+                        f"checkpoint shape mismatch for {target}: {contiguous.shape}, "
+                        f"expected {expected_elems} elements"
                     )
                 runtime.copy_to(
                     per_rank_handles[rank][target].data_ptr,
                     contiguous.data_ptr(),
                     contiguous.numel() * contiguous.element_size(),
-                    dst_offset=slot * elements * contiguous.element_size(),
+                    dst_offset=slot * elements_per_slot * contiguous.element_size(),
                     worker_id=rank,
                 )
 
             # 1. Replicated global and per-TP-lane weights (read & pack once per lane).
+            t_shared0 = time.perf_counter()
             broadcast("engram_rotation", checkpoint.rotation_blocks(), all_ranks)
 
             def _upload_shared_layer(layer: int) -> None:
@@ -820,19 +937,35 @@ class ResidentWeights:
                         for lane, ranks in lane_ranks.items():
                             output_slice = slice(lane * heads * dims.head_dim, (lane + 1) * heads * dims.head_dim)
                             weight, scale = self.projection(
-                                f"layers.{layer}.{suffix}", output_slice=output_slice
+                                f"layers.{layer}.{suffix}",
+                                output_slice=output_slice,
+                                output_major=True,
                             )
                             if scale is None:
-                                broadcast(target, pack_bf16_nz(weight), ranks, layer, total_layers)
+                                broadcast(target, pack_bf16_nz(weight.t().contiguous()), ranks, layer, total_layers)
                             else:
-                                broadcast(target, pack_projection_int8_nz(weight), ranks, layer, total_layers)
+                                broadcast(
+                                    target,
+                                    pack_projection_int8_nz_from_output_major(weight),
+                                    ranks,
+                                    layer,
+                                    total_layers,
+                                )
                                 broadcast(target + "_scale", scale, ranks, layer, total_layers)
                     else:
-                        weight, scale = self.projection(f"layers.{layer}.{suffix}")
+                        weight, scale = self.projection(f"layers.{layer}.{suffix}", output_major=True)
                         if scale is None:
-                            broadcast(target, pack_bf16_nz(weight), all_ranks, layer, total_layers)
+                            broadcast(
+                                target, pack_bf16_nz(weight.t().contiguous()), all_ranks, layer, total_layers
+                            )
                         else:
-                            broadcast(target, pack_projection_int8_nz(weight), all_ranks, layer, total_layers)
+                            broadcast(
+                                target,
+                                pack_projection_int8_nz_from_output_major(weight),
+                                all_ranks,
+                                layer,
+                                total_layers,
+                            )
                             broadcast(target + "_scale", scale, all_ranks, layer, total_layers)
                 shared = f"layers.{layer}.ffn.shared_experts"
                 gate, gate_scale = self.projection(shared + ".w1", output_major=True)
@@ -869,11 +1002,13 @@ class ResidentWeights:
                         broadcast("swa_wo_b", wo_b, ranks, layer, dims.swa_layer_count)
 
             with ThreadPoolExecutor(
-                max_workers=min(4, max(1, len(selected_layers))), thread_name_prefix="a3-shared-layer"
+                max_workers=min(8, max(1, len(selected_layers))), thread_name_prefix="a3-shared-layer"
             ) as layer_pool:
                 for fut in [layer_pool.submit(_upload_shared_layer, layer) for layer in selected_layers]:
                     fut.result()
+            t_shared = time.perf_counter() - t_shared0
 
+            t_aux0 = time.perf_counter()
             for slot, layer in enumerate(dims.kv_source_layer_ids):
                 broadcast(
                     "compressor_norm_weight",
@@ -931,40 +1066,87 @@ class ResidentWeights:
             for lane, ranks in lane_ranks.items():
                 rows = torch.arange(lane * vocab, (lane + 1) * vocab)
                 broadcast("lm_head_weight", checkpoint.tensor_rows("head.weight", rows), ranks)
+            t_aux = time.perf_counter() - t_aux0
 
-            # 2. EP-sharded routed experts (distinct per rank, uploaded concurrently).
+            # 2. EP-sharded routed experts: coalesce bounded expert chunks per layer
+            # into reusable MADV_NOHUGEPAGE staging buffers to limit host RSS and avoid
+            # THP compaction stalls while reducing H2D copy_to calls.
+            t_routed0 = time.perf_counter()
+            total_slots = total_layers * self.local_experts
+            chunk_size = min(self._ROUTED_UPLOAD_CHUNK_EXPERTS, self.local_experts)
+
             def _upload_routed_rank(rank: int) -> None:
-                for layer in selected_layers:
-                    for local in range(self.local_experts):
-                        expert = rank * self.local_experts + local
-                        slot = layer * self.local_experts + local
-                        for projection in ("w1", "w2", "w3"):
-                            weight, scale = self.projection(
-                                f"layers.{layer}.ffn.experts.{expert}.{projection}",
-                                output_major=not self.packed_routed_weights,
-                            )
-                            if self.packed_routed_weights:
-                                weight = pack_projection_int8_nz(weight)
-                            copy_one(
-                                rank,
-                                "routed_" + projection,
-                                weight,
-                                slot,
-                                total_layers * self.local_experts,
-                            )
-                            copy_one(
-                                rank,
-                                "routed_" + projection + "_scale",
-                                scale,
-                                slot,
-                                total_layers * self.local_experts,
-                            )
+                handles = per_rank_handles[rank]
+                for projection in ("w1", "w2", "w3"):
+                    w_target = "routed_" + projection
+                    s_target = w_target + "_scale"
+                    has_w = w_target in handles
+                    has_s = s_target in handles
+                    if not (has_w or has_s) or not selected_layers:
+                        continue
+                    w_shape, w_dtype = self.tensor_layouts[w_target]
+                    s_shape, s_dtype = self.tensor_layouts[s_target]
+                    w_stage = torch.empty((chunk_size, *w_shape[1:]), dtype=w_dtype) if has_w else None
+                    if w_stage is not None:
+                        advise_nohugepage(w_stage)
+                    s_stage = torch.empty((chunk_size, *s_shape[1:]), dtype=s_dtype) if has_s else None
+                    raw_buf = (
+                        torch.empty((w_shape[1] * 32, w_shape[2] * 16), dtype=w_dtype)
+                        if (has_w and self.packed_routed_weights and use_read_session)
+                        else None
+                    )
+                    if raw_buf is not None:
+                        advise_nohugepage(raw_buf)
+                    for layer in selected_layers:
+                        for chunk_start in range(0, self.local_experts, chunk_size):
+                            count = min(chunk_size, self.local_experts - chunk_start)
+                            for idx in range(count):
+                                local = chunk_start + idx
+                                expert = rank * self.local_experts + local
+                                if raw_buf is not None:
+                                    w_buf = raw_buf
+                                elif (
+                                    w_stage is not None
+                                    and not self.packed_routed_weights
+                                    and use_read_session
+                                ):
+                                    w_buf = w_stage[idx]
+                                else:
+                                    w_buf = None
+                                weight, scale = self.projection(
+                                    f"layers.{layer}.ffn.experts.{expert}.{projection}",
+                                    output_major=True,
+                                    weight_buf=w_buf,
+                                )
+                                if w_stage is not None:
+                                    if self.packed_routed_weights:
+                                        pack_projection_int8_nz_from_output_major(weight, out=w_stage[idx])
+                                    elif weight is not w_stage[idx]:
+                                        w_stage[idx].copy_(weight)
+                                if s_stage is not None:
+                                    s_stage[idx].copy_(scale.reshape(s_shape[1:]))
+                            chunk_slot = layer * self.local_experts + chunk_start
+                            if w_stage is not None:
+                                copy_batch(rank, w_target, w_stage[:count], chunk_slot, total_slots, count)
+                            if s_stage is not None:
+                                copy_batch(rank, s_target, s_stage[:count], chunk_slot, total_slots, count)
 
             with ThreadPoolExecutor(
                 max_workers=min(max_workers, self.ranks), thread_name_prefix="a3-routed-upload"
             ) as routed_pool:
                 for fut in [routed_pool.submit(_upload_routed_rank, rank) for rank in all_ranks]:
                     fut.result()
+            t_routed = time.perf_counter() - t_routed0
+
+        logger.info(
+            "[a3-startup] upload_all breakdown: shared=%.2fs aux=%.2fs routed=%.2fs total=%.2fs "
+            "(packed_routed=%s)",
+            t_shared,
+            t_aux,
+            t_routed,
+            time.perf_counter() - t_all0,
+            self.packed_routed_weights,
+        )
 
     def upload_embedding(
         self,

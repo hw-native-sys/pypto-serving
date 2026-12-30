@@ -10,8 +10,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import fcntl
 import hashlib
 import json
@@ -29,6 +27,12 @@ from threading import Condition, Lock
 import numpy as np
 import torch
 
+from pypto_serving.model.common.weights.direct_io import (
+    SAFETENSORS_HEADER_CACHE,
+    SAFETENSORS_HEADER_LOCK,
+    pread_into_array,
+    read_safetensors_header,
+)
 from pypto_serving.model.common.weights.store import LazySafetensorsStore
 from pypto_serving.model.common.weights.nz import pack_nz
 from pypto_serving.model.common.weights.sidecar import (
@@ -69,52 +73,9 @@ _CHECKPOINT_METADATA_CACHE: dict[
     tuple[str, int, int, int, int], tuple[V41TextConfig, dict, dict, dict]
 ] = {}
 _CHECKPOINT_METADATA_LOCK = Lock()
-_SAFETENSORS_HEADER_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict, int]] = {}
-_SAFETENSORS_HEADER_LOCK = Lock()
-
-
-def _load_libc_pread():
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        pread = libc.pread
-        pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
-        pread.restype = ctypes.c_ssize_t
-        return pread
-    except (OSError, AttributeError):
-        return None
-
-
-_LIBC_PREAD = _load_libc_pread()
-
-
-def _pread_into_array(fd: int, buf: np.ndarray, offset: int, nbytes: int, name: str) -> None:
-    """Read *nbytes* from *fd* at *offset* directly into *buf* without allocating."""
-    if nbytes < 0:
-        raise ValueError(f"negative safetensors read size: {name}")
-    if not (buf.flags.c_contiguous and buf.flags.writeable and nbytes <= buf.nbytes):
-        raise ValueError(f"invalid pread destination buffer: {name}")
-    if _LIBC_PREAD is not None:
-        base_ptr = buf.ctypes.data
-        done = 0
-        while done < nbytes:
-            got = _LIBC_PREAD(fd, base_ptr + done, nbytes - done, offset + done)
-            if got < 0:
-                err = ctypes.get_errno()
-                if err == errno.EINTR:
-                    continue
-                raise OSError(err, os.strerror(err))
-            if got == 0:
-                raise EOFError(f"short safetensors tensor read: {name}")
-            done += got
-        return
-    view = memoryview(buf).cast("B")
-    done = 0
-    while done < nbytes:
-        chunk = os.pread(fd, nbytes - done, offset + done)
-        if not chunk:
-            raise EOFError(f"short safetensors tensor read: {name}")
-        view[done:done + len(chunk)] = chunk
-        done += len(chunk)
+_SAFETENSORS_HEADER_CACHE = SAFETENSORS_HEADER_CACHE
+_SAFETENSORS_HEADER_LOCK = SAFETENSORS_HEADER_LOCK
+_pread_into_array = pread_into_array
 
 
 def _unique(pairs):
@@ -193,25 +154,13 @@ class _DirectSliceSession(ExitStack):
     def tensor_span(self, name, path, *, shape=None, dtype=None):
         if path not in self.files:
             handle = self.enter_context(path.open("rb", buffering=0))
-            st = os.fstat(handle.fileno())
-            size = st.st_size
-            path_key = str(path)
-            stat_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, size)
-            with _SAFETENSORS_HEADER_LOCK:
-                cached = _SAFETENSORS_HEADER_CACHE.get(path_key)
-            if cached is not None and cached[0] == stat_sig:
-                _, header, data_start = cached
-            else:
-                prefix = handle.read(8)
-                if len(prefix) != 8:
-                    raise ValueError(f"short safetensors header prefix: {path}")
-                length = int.from_bytes(prefix, "little")
-                if not 0 < length <= min(100_000_000, size - 8):
-                    raise ValueError(f"invalid safetensors header size: {path}")
-                header = json.loads(handle.read(length), object_pairs_hook=_unique)
-                data_start = 8 + length
-                with _SAFETENSORS_HEADER_LOCK:
-                    _SAFETENSORS_HEADER_CACHE[path_key] = (stat_sig, header, data_start)
+            header, data_start, size = read_safetensors_header(
+                path,
+                handle.fileno(),
+                max_header_bytes=100_000_000,
+                cache=_SAFETENSORS_HEADER_CACHE,
+                lock=_SAFETENSORS_HEADER_LOCK,
+            )
             self.files[path] = handle, header, data_start, size
         handle, header, data_start, size = self.files[path]
         entry = header[name]

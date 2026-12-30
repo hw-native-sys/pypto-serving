@@ -628,6 +628,7 @@ class A3ModelRunner:
             else 1
         )
 
+        t_init0 = time.perf_counter()
         self.attention_format = AttentionFormat.read(self.model_path)
         self._modules = load_w8a8_modules(
             attention_format=self.attention_format,
@@ -645,6 +646,7 @@ class A3ModelRunner:
             lib_root=lib_root,
         )
         w8a8_cfg = self._modules["config"]
+        fused_moe = bool(w8a8_cfg.FUSED_MOE)
         self.packed_routed_weights = bool(w8a8_cfg.PACKED_ROUTED_WEIGHTS)
         self.run_config = build_a3_run_config(
             device_ids=self.device_ids,
@@ -654,6 +656,7 @@ class A3ModelRunner:
             ring_task_window=ring_task_window,
             include_prefill="prefill" in self.phases,
         )
+        t_compile0 = time.perf_counter()
         self.programs = compile_a3_programs(
             self._modules,
             run_config=self.run_config,
@@ -664,11 +667,20 @@ class A3ModelRunner:
             include_fused_dspark=self.fused_dspark,
             canonicalize_devices=True,
         )
+        logger.info(
+            "[a3-startup] compile programs in %.2fs (phases=%s, dspark=%s, fused_dspark=%s, fused_moe=%s)",
+            time.perf_counter() - t_compile0,
+            self.phases,
+            self.speculative,
+            self.fused_dspark,
+            fused_moe,
+        )
         self._decode_device_embed = bool(
             self.device_embedding and "decode" in self.phases and "input_pack" in self.programs
         )
 
         # Load checkpoint metadata, weights helper, and host Engram.
+        t_meta0 = time.perf_counter()
         from tokenizers import Tokenizer
 
         self.checkpoint = Checkpoint(self.model_path)
@@ -695,6 +707,7 @@ class A3ModelRunner:
             )
         else:
             self.engram_window_sources = None
+        logger.info("[a3-startup] checkpoint metadata ready in %.2fs", time.perf_counter() - t_meta0)
 
         # Cache layout & block table widths.
         # Private terminal pages are scheduler-owned. Intermediate pages are only
@@ -761,14 +774,17 @@ class A3ModelRunner:
         self._engram_scales = None
         worker = None
         try:
+            t_worker0 = time.perf_counter()
             worker = DistributedWorker(
                 compiled_list,
                 config=self.run_config,
                 persistent=True,
                 inherited_host_tensors=inherited,
             )
+            logger.info("[a3-startup] distributed worker started in %.2fs", time.perf_counter() - t_worker0)
             self.worker = worker
             if self.engram_window_sources is not None:
+                t_engram0 = time.perf_counter()
                 with self.engram_window_sources.open() as sources:
                     self._engram_domain = self.worker.create_comm_domain(
                         members=tuple(range(self.engram_window_sources.ranks)),
@@ -779,6 +795,7 @@ class A3ModelRunner:
                     )
                 self._engram_scales = self._engram_domain.tensor("engram_scales")
                 self._engram_payload = self._engram_domain.tensor("engram_payload")
+                logger.info("[a3-startup] engram host domain ready in %.2fs", time.perf_counter() - t_engram0)
 
             # Allocate and upload resident weights + RoPE tables + static/scratch device tensors.
             self._resident_args: dict[str, object] = {}
@@ -891,6 +908,19 @@ class A3ModelRunner:
         self._timing = A3StepTimingTracker(role=execution_role)
         self.extension = None
         self.cache_offload = None
+        logger.info(
+            "[a3-startup] runner ready in %.2fs "
+            "(role=%s tp=%d dp=%d ep=%d dspark=%s engram=%s fused_moe=%s packed_routed_weights=%s)",
+            time.perf_counter() - t_init0,
+            self.execution_role,
+            self.tp_size,
+            self.dp_size,
+            self.ep_size,
+            self.speculative,
+            self.engram_storage,
+            fused_moe,
+            self.packed_routed_weights,
+        )
 
     def _alloc_prefill_host_slot(self) -> dict[str, torch.Tensor]:
         ranks = self.ep_size
@@ -1050,6 +1080,7 @@ class A3ModelRunner:
             needed_weights.update(self.programs[phase].param_names)
 
         # Allocate and upload resident model weights in parallel across ranks.
+        t_alloc0 = time.perf_counter()
         per_rank_weights: list[dict[str, object]] = [{} for _ in range(self.ep_size)]
         for name, (shape, dtype) in self.weights.tensor_layouts.items():
             if name not in needed_weights:
@@ -1061,12 +1092,18 @@ class A3ModelRunner:
             for rank, shard in enumerate(shards):
                 per_rank_weights[rank][name] = shard
             self._resident_args[name] = stack_shards(shards)
+        t_alloc = time.perf_counter() - t_alloc0
 
         t_weights0 = time.perf_counter()
         self.weights.upload_all(self.worker, per_rank_weights)
-        logger.info("[a3-startup] resident weights uploaded in %.2fs", time.perf_counter() - t_weights0)
+        logger.info(
+            "[a3-startup] resident weights uploaded in %.2fs (alloc=%.2fs)",
+            time.perf_counter() - t_weights0,
+            t_alloc,
+        )
 
         # RoPE tables (static resident on device).
+        t_embed0 = time.perf_counter()
         rope_cos, rope_sin = self._modules["utils"].prepare_forward_rope_tables(self.context_capacity)
         for name, table in (("freqs_cos", rope_cos), ("freqs_sin", rope_sin)):
             shards = [
@@ -1088,6 +1125,11 @@ class A3ModelRunner:
                 self._target_embedding_shards, (self.ep_size, vocab, d), worker_ids
             )
             self._resident_args["embedding"] = self._target_embedding_arg
+        logger.info(
+            "[a3-startup] rope and embedding ready in %.2fs (device_embedding=%s)",
+            time.perf_counter() - t_embed0,
+            self.device_embedding,
+        )
 
         if "decode" in self.phases:
             cap = self.decode_capacity
@@ -1231,7 +1273,9 @@ class A3ModelRunner:
                 self.cache_layout.allocation_bytes(), self.cache_group_sizes(),
                 self.cache_layout.c1a_usable_blocks * BLOCK_SIZE,
             )
+        t_pools0 = time.perf_counter()
         self.cache_pools = A3CachePools(self.worker, self.cache_layout, ranks=self.ep_size, exportable=True)
+        logger.info("[a3-startup] cache pools allocated in %.2fs", time.perf_counter() - t_pools0)
         if self.dspark is not None:
             self.dspark.cache_pools = self.cache_pools
         if self.fused_dspark:

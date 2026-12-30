@@ -11,9 +11,12 @@
 from __future__ import annotations
 
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import io
 import math
+import mmap
+import os
 
 import numpy as np
 import torch
@@ -26,11 +29,29 @@ from .weights import ENGRAM_SHARD_ROWS, V41_A3_DEFAULTS
 class _EngramShardStream(io.RawIOBase):
     """Expose rank-local INT8/FP32 Engram rows as one persistent byte stream."""
 
-    def __init__(self, spans, *, rank: int, shard_rows: int, row_bytes: int):
+    _MT_MIN_BYTES = 8 << 20
+    _COPY_WORKERS = 8
+    _ADVISE_STEP_BYTES = 512 << 20
+
+    def __init__(
+        self,
+        spans,
+        *,
+        rank: int,
+        shard_rows: int,
+        row_bytes: int,
+        copy_pool: ThreadPoolExecutor | None = None,
+    ):
         super().__init__()
         self._files = ExitStack()
         self._position = 0
         self._layer_bytes = shard_rows * row_bytes
+        self._active_layer: int | None = None
+        self._active_mm: mmap.mmap | None = None
+        self._active_arr: np.ndarray | None = None
+        self._active_advised_offset = 0
+        self._pool: ThreadPoolExecutor | None = copy_pool
+        self._owns_pool = copy_pool is None
         first_row = rank * shard_rows
         try:
             self._layers = []
@@ -70,28 +91,151 @@ class _EngramShardStream(io.RawIOBase):
         self._position = offset
         return offset
 
+    def _shutdown_pool(self) -> None:
+        pool = getattr(self, "_pool", None)
+        if pool is not None and getattr(self, "_owns_pool", False):
+            self._pool = None
+            pool.shutdown(wait=True)
+
+    def _release_active_layer(self) -> None:
+        self._active_arr = None
+        mm = self._active_mm
+        self._active_mm = None
+        self._active_layer = None
+        self._active_advised_offset = 0
+        if mm is not None:
+            mm.close()
+
+    def _activate_layer(self, layer: int) -> None:
+        if self._active_layer == layer:
+            return
+        self._release_active_layer()
+        file, start, data_bytes = self._layers[layer]
+        if not data_bytes:
+            self._active_layer = layer
+            return
+        file_size = os.fstat(file.fileno()).st_size
+        if start + data_bytes > file_size:
+            raise EOFError("truncated Engram checkpoint shard")
+        mm = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+        arr: np.ndarray | None = None
+        try:
+            arr = np.frombuffer(mm, dtype=np.uint8, offset=start, count=data_bytes)
+        except BaseException:
+            arr = None
+            mm.close()
+            raise
+        self._active_mm = mm
+        self._active_arr = arr
+        arr = None
+        self._active_layer = layer
+        self._active_advised_offset = 0
+
+    def _advise_consumed(self, layer: int, consumed_offset: int, *, force: bool = False) -> None:
+        if consumed_offset <= self._active_advised_offset:
+            return
+        if not force and consumed_offset - self._active_advised_offset < self._ADVISE_STEP_BYTES:
+            return
+        if not hasattr(mmap, "MADV_DONTNEED") or self._active_mm is None:
+            return
+        _, start, _ = self._layers[layer]
+        page = mmap.PAGESIZE
+        adv_start = ((start + self._active_advised_offset + page - 1) // page) * page
+        adv_end = ((start + consumed_offset) // page) * page
+        if adv_end > adv_start:
+            try:
+                self._active_mm.madvise(mmap.MADV_DONTNEED, adv_start, adv_end - adv_start)
+            except (OSError, ValueError):
+                pass
+        self._active_advised_offset = consumed_offset
+
+    @staticmethod
+    def _copy_chunk(state_box: list, i0: int, i1: int) -> None:
+        # Unpack views inside the worker frame so executor _WorkItem args never
+        # retain mmap or caller buffer exports after future completion.
+        dst = src = None
+        try:
+            dst, src, base_offset = state_box[0]
+            dst[i0:i1] = src[base_offset + i0:base_offset + i1]
+        finally:
+            dst = src = None
+
+    def _copy_bytes(self, offset: int, count: int, target_slice) -> None:
+        src = dst = None
+        try:
+            src = self._active_arr
+            dst = np.frombuffer(target_slice, dtype=np.uint8, count=count)
+            if count < self._MT_MIN_BYTES:
+                dst[:] = src[offset:offset + count]
+                return
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._COPY_WORKERS,
+                    thread_name_prefix="a3-engram-copy",
+                )
+            step = (count + self._COPY_WORKERS - 1) // self._COPY_WORKERS
+            state_box = [(dst, src, offset)]
+            futures = []
+            try:
+                for i0 in range(0, count, step):
+                    futures.append(
+                        self._pool.submit(self._copy_chunk, state_box, i0, min(i0 + step, count))
+                    )
+                for future in futures:
+                    future.result()
+            finally:
+                for future in futures:
+                    future.cancel()
+                for future in futures:
+                    try:
+                        future.result()
+                    except BaseException:
+                        pass
+                state_box.clear()
+        finally:
+            src = dst = None
+
     def readinto(self, buffer):
         position = self.tell()
         if position >= self._size or not len(buffer):
             return 0
         layer, offset = divmod(position, self._layer_bytes)
-        file, start, data_bytes = self._layers[layer]
+        _, _, data_bytes = self._layers[layer]
         with memoryview(buffer).cast("B") as target:
             if offset < data_bytes:
-                file.seek(start + offset)
-                with target[:data_bytes - offset] as chunk:
-                    count = file.readinto(chunk)
-                if not count:
-                    raise EOFError("truncated Engram checkpoint shard")
+                self._activate_layer(layer)
+                count = min(len(target), data_bytes - offset)
+                with target[:count] as inner:
+                    self._copy_bytes(offset, count, inner)
+                if offset + count == data_bytes:
+                    self._advise_consumed(layer, data_bytes, force=True)
+                    self._release_active_layer()
+                else:
+                    self._advise_consumed(layer, offset + count)
             else:
                 count = min(len(target), self._layer_bytes - offset)
-                target[:count] = bytes(count)
+                pad_arr = None
+                with target[:count] as pad_view:
+                    try:
+                        pad_arr = np.frombuffer(pad_view, dtype=np.uint8)
+                        pad_arr.fill(0)
+                    finally:
+                        pad_arr = None
         self._position += count
+        if self._position >= self._size:
+            self._release_active_layer()
+            self._shutdown_pool()
         return count
 
     def close(self):
-        self._files.close()
-        super().close()
+        try:
+            self._release_active_layer()
+        finally:
+            try:
+                self._shutdown_pool()
+            finally:
+                self._files.close()
+                super().close()
 
 
 class EngramWindowSources:
@@ -142,10 +286,20 @@ class EngramWindowSources:
     @contextmanager
     def open(self):
         with ExitStack() as files:
+            copy_pool = files.enter_context(
+                ThreadPoolExecutor(
+                    max_workers=_EngramShardStream._COPY_WORKERS,
+                    thread_name_prefix="a3-engram-copy",
+                )
+            )
             yield {
                 key: tuple(
                     files.enter_context(_EngramShardStream(
-                        spans, rank=rank, shard_rows=self.shard_rows, row_bytes=row_bytes,
+                        spans,
+                        rank=rank,
+                        shard_rows=self.shard_rows,
+                        row_bytes=row_bytes,
+                        copy_pool=copy_pool,
                     ))
                     for rank in range(self.ranks)
                 )

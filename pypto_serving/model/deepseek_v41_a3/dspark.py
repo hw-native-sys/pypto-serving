@@ -9,12 +9,14 @@
 """Native DSpark K=5 speculative engine, weights, and rejection sampling for DeepSeek V4.1 A3."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 
+from pypto_serving.model.common.weights.direct_io import single_torch_thread
 from pypto_serving.serving.sampling.stop_rules import blocked_token_ids
 
 from .device_views import bind_program_args, slice_device_tensor, stack_shards
@@ -25,7 +27,7 @@ from .weights import (
     V41A3ModelDims,
     bf16_nz_shape,
     pack_bf16_nz,
-    pack_projection_int8_nz,
+    pack_projection_int8_nz_from_output_major,
     pack_shared_gate_up,
     projection_int8_nz_shape,
 )
@@ -297,7 +299,7 @@ class DSparkA3Weights:
                     else:
                         w_i8, sc_vec = _quantize_symmetric_int8_rows(raw)
                         sc = sc_vec.reshape(1, width)
-                    out_list.append(pack_projection_int8_nz(w_i8.t().contiguous()))
+                    out_list.append(pack_projection_int8_nz_from_output_major(w_i8))
                     scale_list.append(sc.contiguous())
 
             # wq_b is always INT8 NZ TP-sharded across heads.
@@ -309,7 +311,7 @@ class DSparkA3Weights:
                 wq_b_s = cp.tensor(f"{p}.attn.wq_b.weight_scale").float().reshape(-1)[h_begin:h_end]
             else:
                 wq_b_slice, wq_b_s = _quantize_symmetric_int8_rows(wq_b_slice)
-            wq_b_list.append(pack_projection_int8_nz(wq_b_slice.t().contiguous()))
+            wq_b_list.append(pack_projection_int8_nz_from_output_major(wq_b_slice))
             wq_b_scale_list.append(wq_b_s.reshape(1, local_h * dims.head_dim).contiguous())
 
             # wo_a and wo_b are BF16 NZ TP-sharded across o_groups.
@@ -349,7 +351,7 @@ class DSparkA3Weights:
                 shared_w13_list.append(pack_shared_gate_up(w1, w3, dims))
                 shared_w1_s.append(cp.tensor(f"{sh_prefix}.w1.weight_scale").float().reshape(1, -1))
                 shared_w3_s.append(cp.tensor(f"{sh_prefix}.w3.weight_scale").float().reshape(1, -1))
-                shared_w2_list.append(pack_projection_int8_nz(w2.t().contiguous()))
+                shared_w2_list.append(pack_projection_int8_nz_from_output_major(w2))
                 shared_w2_s.append(cp.tensor(f"{sh_prefix}.w2.weight_scale").float().reshape(1, -1))
             else:
                 shared_w13_list.append(
@@ -836,10 +838,15 @@ class A3DSparkEngine:
         worker_ids = list(range(self.ep_size))
 
         # Upload context weights (replicated across all 16 ranks in parallel).
-        ctx_tensors = self.weights.build_context_tensors()
-        with ThreadPoolExecutor(
-            max_workers=min(self.ep_size, 16), thread_name_prefix="a3-dspark-bcast"
-        ) as bcast_pool:
+        use_read_session = isinstance(self.checkpoint, Checkpoint)
+        with (
+            single_torch_thread(),
+            self.checkpoint.read_session() if use_read_session else nullcontext(),
+            ThreadPoolExecutor(
+                max_workers=min(self.ep_size, 16), thread_name_prefix="a3-dspark-bcast"
+            ) as bcast_pool,
+        ):
+            ctx_tensors = self.weights.build_context_tensors()
             for name, host_tensor in ctx_tensors.items():
                 shards = [worker.alloc_tensor(host_tensor.shape, host_tensor.dtype, worker_id=rank) for rank in range(self.ep_size)]
                 futs = [
@@ -864,9 +871,18 @@ class A3DSparkEngine:
                     per_rank_shards[rank][name] = shard
                 self._drafter_resident[name] = stack_shards(shards)
 
-            for lane in range(self.tp_size):
+            if self.tp_size > 1:
+                with ThreadPoolExecutor(
+                    max_workers=self.tp_size, thread_name_prefix="a3-dspark-lane"
+                ) as lane_pool:
+                    lane_bundles = list(
+                        lane_pool.map(self.weights.build_drafter_lane_tensors, range(self.tp_size))
+                    )
+            else:
+                lane_bundles = [self.weights.build_drafter_lane_tensors(0)]
+
+            for lane, lane_tensors in enumerate(lane_bundles):
                 lane_ranks = [r for r in range(self.ep_size) if r % self.tp_size == lane]
-                lane_tensors = self.weights.build_drafter_lane_tensors(lane)
                 for name, host_t in lane_tensors.items():
                     for rank in lane_ranks:
                         dst = per_rank_shards[rank][name]
@@ -886,6 +902,7 @@ class A3DSparkEngine:
                     ]
                     for fut in futs:
                         fut.result()
+            lane_bundles.clear()
 
             def _upload_drafter_routed(rank: int) -> None:
                 tensors = self.weights.build_drafter_routed_tensors(rank)
@@ -897,7 +914,9 @@ class A3DSparkEngine:
                         )
                     worker.copy_to(dst.data_ptr, host_t.data_ptr(), host_t.nbytes, worker_id=rank)
 
-            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3-dspark-routed") as pool:
+            with ThreadPoolExecutor(
+                max_workers=min(16, self.ep_size), thread_name_prefix="a3-dspark-routed"
+            ) as pool:
                 for fut in [pool.submit(_upload_drafter_routed, r) for r in range(self.ep_size)]:
                     fut.result()
 

@@ -4428,3 +4428,353 @@ def test_a3_tp2_dp8_c128_overflow_fallback_and_peer_reseed_recovery():
     assert isinstance(prep_steady, PreparedFusedDSparkSlot)
     assert prep_steady.requires_host_token is False
 
+
+def _write_test_safetensors(path, tensors: dict[str, torch.Tensor]) -> None:
+    import json
+    import struct
+
+    dtype_names = {
+        torch.int8: "I8",
+        torch.uint8: "U8",
+        torch.bfloat16: "BF16",
+        torch.float32: "F32",
+    }
+    header = {}
+    chunks = []
+    offset = 0
+    for name, tensor in tensors.items():
+        raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        header[name] = {
+            "dtype": dtype_names[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+    encoded = json.dumps(header).encode("utf-8")
+    with path.open("wb") as file:
+        file.write(struct.pack("<Q", len(encoded)))
+        file.write(encoded)
+        for chunk in chunks:
+            file.write(chunk)
+
+
+@pytest.mark.parametrize("shape", [(2304, 5120), (5120, 2304), (1280, 5120)])
+def test_pack_projection_int8_nz_from_output_major_bit_exact(shape):
+    from pypto_serving.model.deepseek_v41_a3.weights import (
+        pack_projection_int8_nz,
+        pack_projection_int8_nz_from_output_major,
+    )
+
+    weight = torch.randint(-128, 128, shape, dtype=torch.int8)
+    expected = pack_projection_int8_nz(weight.t().contiguous())
+    actual = pack_projection_int8_nz_from_output_major(weight)
+    assert torch.equal(actual, expected)
+
+    out_buf = torch.empty_like(expected)
+    ret = pack_projection_int8_nz_from_output_major(weight, out=out_buf)
+    assert ret is out_buf
+    assert torch.equal(out_buf, expected)
+
+
+@pytest.mark.parametrize("packed_routed_weights", [False, True])
+def test_resident_weights_coalesced_upload_all_matches_upload(tmp_path, packed_routed_weights):
+    """upload_all coalesced per-layer routed upload must match upload() byte-for-byte."""
+    import json
+    import math
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.weights import (
+        Checkpoint,
+        ResidentWeights,
+        V41A3ModelDims,
+    )
+
+    dims = V41A3ModelDims(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        head_dim=32,
+        qk_rope_head_dim=16,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=4,
+        sliding_window=16,
+        n_routed_experts=384,
+        moe_intermediate_size=64,
+        hc_mult=2,
+        hc_dim=128,
+        mix_hc=6,
+        vocab_size=64,
+        kv_source_layer_ids=(0, 1),
+        index_source_layer_ids=(0, 1),
+        compress_ratios=(2, 1),
+        index_n_heads=2,
+        index_head_dim=16,
+        engram_layer_ids=(0, 1),
+        engram_num_embeddings=(16, 16),
+        engram_max_ngram_size=2,
+        engram_n_heads=2,
+        engram_head_dim=16,
+        engram_compressed_vocab_size=16,
+        engram_vocab_size=16,
+        engram_pad_token_id=0,
+        swa_layer_count=1,
+        shared_nz_panel=32,
+    )
+
+    tensors: dict[str, torch.Tensor] = {}
+    weight_map: dict[str, str] = {}
+    shard_name = "quant_model_weights-00001-of-00001.safetensors"
+    rot_name = "optional/quarot.safetensors"
+    (tmp_path / "optional").mkdir()
+
+    # Global orthogonal block-diagonal rotation (2 blocks of 32x32 identity).
+    _write_test_safetensors(tmp_path / rot_name, {"global_rotation": torch.eye(dims.hidden_size)})
+
+    def _add_int8(stem: str, out_dim: int, in_dim: int) -> None:
+        w = torch.randint(-100, 100, (out_dim, in_dim), dtype=torch.int8)
+        s = torch.rand((out_dim, 1), dtype=torch.float32) + 0.1
+        o = torch.zeros((out_dim, 1), dtype=torch.float32)
+        for suffix, value in ((".weight", w), (".weight_scale", s), (".weight_offset", o)):
+            tensors[stem + suffix] = value
+            weight_map[stem + suffix] = shard_name
+
+    for layer in range(dims.num_hidden_layers):
+        _add_int8(f"layers.{layer}.attn.wq_a", dims.q_lora_rank, dims.hidden_size)
+        _add_int8(f"layers.{layer}.attn.wq_b", dims.num_attention_heads * dims.head_dim, dims.q_lora_rank)
+        _add_int8(f"layers.{layer}.attn.wkv", dims.head_dim, dims.hidden_size)
+        _add_int8(f"layers.{layer}.ffn.shared_experts.w1", dims.moe_intermediate_size, dims.hidden_size)
+        _add_int8(f"layers.{layer}.ffn.shared_experts.w2", dims.hidden_size, dims.moe_intermediate_size)
+        _add_int8(f"layers.{layer}.ffn.shared_experts.w3", dims.moe_intermediate_size, dims.hidden_size)
+        for expert in range(dims.n_routed_experts):
+            _add_int8(f"layers.{layer}.ffn.experts.{expert}.w1", dims.moe_intermediate_size, dims.hidden_size)
+            _add_int8(f"layers.{layer}.ffn.experts.{expert}.w2", dims.hidden_size, dims.moe_intermediate_size)
+            _add_int8(f"layers.{layer}.ffn.experts.{expert}.w3", dims.moe_intermediate_size, dims.hidden_size)
+        tensors[f"layers.{layer}.hc_attn_fn"] = torch.randn((dims.mix_hc, dims.hc_dim), dtype=torch.float32)
+        tensors[f"layers.{layer}.hc_attn_scale"] = torch.randn((3,), dtype=torch.float32)
+        tensors[f"layers.{layer}.hc_attn_base"] = torch.randn((dims.mix_hc,), dtype=torch.float32)
+        tensors[f"layers.{layer}.attn_norm.weight"] = torch.randn((dims.hidden_size,), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.attn.q_norm.weight"] = torch.randn((dims.q_lora_rank,), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.attn.kv_norm.weight"] = torch.randn((dims.head_dim,), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.attn.attn_sink"] = torch.randn((dims.num_attention_heads,), dtype=torch.float32)
+        tensors[f"layers.{layer}.attn.wo_a.weight"] = torch.randn(
+            (dims.o_groups * dims.o_lora_rank, dims.num_attention_heads * dims.head_dim // dims.o_groups),
+            dtype=torch.bfloat16,
+        )
+        tensors[f"layers.{layer}.attn.wo_b.weight"] = torch.randn(
+            (dims.hidden_size, dims.o_groups * dims.o_lora_rank),
+            dtype=torch.bfloat16,
+        )
+        tensors[f"layers.{layer}.hc_ffn_fn"] = torch.randn((dims.mix_hc, dims.hc_dim), dtype=torch.float32)
+        tensors[f"layers.{layer}.hc_ffn_scale"] = torch.randn((3,), dtype=torch.float32)
+        tensors[f"layers.{layer}.hc_ffn_base"] = torch.randn((dims.mix_hc,), dtype=torch.float32)
+        tensors[f"layers.{layer}.ffn_norm.weight"] = torch.randn((dims.hidden_size,), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.ffn.gate.weight"] = torch.randn(
+            (dims.n_routed_experts, dims.hidden_size), dtype=torch.float32
+        )
+        tensors[f"layers.{layer}.ffn.gate.bias"] = torch.randn((dims.n_routed_experts,), dtype=torch.float32)
+        tensors[f"layers.{layer}.attn.compressor.norm.weight"] = torch.randn((dims.head_dim,), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.attn.compressor.wkv.weight"] = torch.randn(
+            (dims.head_dim, dims.hidden_size), dtype=torch.bfloat16
+        )
+        if dims.compress_ratios[layer] == 2:
+            tensors[f"layers.{layer}.attn.compressor.wgate.weight"] = torch.randn(
+                (dims.head_dim, dims.hidden_size), dtype=torch.bfloat16
+            )
+        _add_int8(f"layers.{layer}.attn.indexer.wq_b", dims.index_n_heads * dims.index_head_dim, dims.q_lora_rank)
+        tensors[f"layers.{layer}.attn.indexer.wk.weight"] = torch.randn(
+            (dims.index_head_dim, dims.head_dim), dtype=torch.bfloat16
+        )
+        tensors[f"layers.{layer}.attn.indexer.k_norm.weight"] = torch.randn(
+            (dims.index_head_dim,), dtype=torch.bfloat16
+        )
+        tensors[f"layers.{layer}.attn.indexer.weights_proj.weight"] = torch.randn(
+            (dims.index_n_heads, dims.hidden_size), dtype=torch.bfloat16
+        )
+        engram_k = (dims.engram_max_ngram_size - 1) * dims.engram_n_heads * dims.engram_head_dim
+        kv_out = (dims.hc_mult + 1) * dims.hidden_size
+        tensors[f"layers.{layer}.engram.wkv.weight"] = torch.randn((kv_out, engram_k), dtype=torch.bfloat16)
+        tensors[f"layers.{layer}.engram.q_weight"] = torch.randn((dims.hc_mult, dims.hidden_size), dtype=torch.float32)
+        tensors[f"layers.{layer}.engram.k_weight"] = torch.randn((dims.hc_mult, dims.hidden_size), dtype=torch.float32)
+
+    tensors["norm.weight"] = torch.randn((dims.hidden_size,), dtype=torch.bfloat16)
+    tensors["head.weight"] = torch.randn((dims.vocab_size, dims.hidden_size), dtype=torch.bfloat16)
+    for k in tensors:
+        weight_map[k] = shard_name
+    _write_test_safetensors(tmp_path / shard_name, tensors)
+
+    config = {
+        "quantization_config": {"quant_method": "ascend", "model_quant_type": "W8A8_DYNAMIC"},
+        "engram_rotation_config": {
+            "value_projection_rotated": True,
+            "value_basis": "quarot_global",
+            "key_and_gate_basis": "original",
+            "runtime_delta_rotation": False,
+        },
+        "text_config": {
+            "hidden_size": dims.hidden_size,
+            "num_hidden_layers": dims.num_hidden_layers,
+            "num_attention_heads": dims.num_attention_heads,
+            "head_dim": dims.head_dim,
+            "sliding_window": dims.sliding_window,
+            "kv_source_layer_ids": list(dims.kv_source_layer_ids),
+            "index_source_layer_ids": list(dims.index_source_layer_ids),
+            "engram_layer_ids": list(dims.engram_layer_ids),
+            "engram_num_embeddings": list(dims.engram_num_embeddings),
+            "engram_max_ngram_size": dims.engram_max_ngram_size,
+            "engram_n_heads": dims.engram_n_heads,
+            "engram_head_dim": dims.engram_head_dim,
+            "engram_compressed_vocab_size": dims.engram_compressed_vocab_size,
+            "engram_vocab_size": dims.engram_vocab_size,
+            "engram_pad_token_id": dims.engram_pad_token_id,
+        },
+    }
+    description = {
+        "model_quant_type": "W8A8_DYNAMIC",
+        "optional": {"quarot": {"rotation_map": {"global_rotation": rot_name}}},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description), encoding="utf-8")
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+
+    class _BufRuntime:
+        def __init__(self, layouts, *, ranks=16):
+            import ctypes
+
+            self._ctypes = ctypes
+            self.store: dict[int, bytearray] = {}
+            self.ptr_to_name: dict[int, str] = {}
+            self.copy_counts: dict[str, int] = {}
+            self.per_rank_handles: list[dict[str, SimpleNamespace]] = [{} for _ in range(ranks)]
+            next_ptr = 1
+            for name, (shape, dtype) in layouts.items():
+                if name == "engram_wkv":
+                    continue  # test uses scaled-down engram_k != module ENGRAM_K constant
+                nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+                for rank in range(ranks):
+                    self.store[next_ptr] = bytearray(nbytes)
+                    self.ptr_to_name[next_ptr] = name
+                    self.per_rank_handles[rank][name] = SimpleNamespace(data_ptr=next_ptr)
+                    next_ptr += 1
+
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            buf = self._ctypes.string_at(src_ptr, nbytes)
+            target = self.store[dst_ptr]
+            target[dst_offset : dst_offset + nbytes] = buf
+            name = self.ptr_to_name[dst_ptr]
+            self.copy_counts[name] = self.copy_counts.get(name, 0) + 1
+
+    checkpoint = Checkpoint(tmp_path, dims=dims)
+    weights = ResidentWeights(checkpoint, tp_size=4, ep_size=16, packed_routed_weights=packed_routed_weights)
+    rt_ref = _BufRuntime(weights.tensor_layouts)
+    rt_all = _BufRuntime(weights.tensor_layouts)
+
+    for rank in range(16):
+        weights.upload(rt_ref, rank, rt_ref.per_rank_handles[rank])
+    weights.upload_all(rt_all, rt_all.per_rank_handles)
+
+    # All read descriptors must be closed after upload_all exits read_session().
+    assert checkpoint._read_pool is None
+    assert checkpoint._read_pool_depth == 0
+
+    for rank in range(16):
+        for name, handle in rt_ref.per_rank_handles[rank].items():
+            ref_bytes = rt_ref.store[handle.data_ptr]
+            all_bytes = rt_all.store[rt_all.per_rank_handles[rank][name].data_ptr]
+            assert all_bytes == ref_bytes, f"mismatch for rank={rank} target={name}"
+
+    # Routed uploads must be coalesced into bounded chunks of _ROUTED_UPLOAD_CHUNK_EXPERTS.
+    expected_chunks = math.ceil(24 / ResidentWeights._ROUTED_UPLOAD_CHUNK_EXPERTS)
+    for proj in ("w1", "w2", "w3"):
+        assert rt_all.copy_counts[f"routed_{proj}"] == 16 * dims.num_hidden_layers * expected_chunks
+        assert rt_all.copy_counts[f"routed_{proj}_scale"] == 16 * dims.num_hidden_layers * expected_chunks
+        assert rt_ref.copy_counts[f"routed_{proj}"] == 16 * dims.num_hidden_layers * 24
+
+
+def test_checkpoint_stream_upload_table_double_buffer_parity(tmp_path):
+    """Double-buffered stream_upload_table must copy exact bytes across non-aligned chunks."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3.weights import Checkpoint
+
+    shard = tmp_path / "embed.safetensors"
+    table = torch.arange(11 * 16, dtype=torch.int16).view(torch.bfloat16).reshape(11, 16)
+    _write_test_safetensors(shard, {"embed.weight": table})
+
+    cp = object.__new__(Checkpoint)
+    cp.root = tmp_path.resolve()
+    cp.weight_map = {"embed.weight": shard.name}
+    cp._read_pool = None
+    cp._read_pool_depth = 0
+    cp._read_pool_lock = __import__("threading").Lock()
+
+    total_bytes = table.numel() * table.element_size()
+    backings = [bytearray(total_bytes) for _ in range(4)]
+    shards = [SimpleNamespace(data_ptr=r, nbytes=total_bytes) for r in range(4)]
+
+    class _Rt:
+        def copy_to(self, dst_ptr, src_ptr, nbytes, *, worker_id, dst_offset=0):
+            backings[dst_ptr][dst_offset : dst_offset + nbytes] = ctypes.string_at(src_ptr, nbytes)
+
+    cp.stream_upload_table(_Rt(), "embed.weight", shards, chunk_rows=3)
+    expected = table.view(torch.uint8).numpy().tobytes()
+    for rank, backing in enumerate(backings):
+        assert bytes(backing) == expected, f"embed mismatch on rank {rank}"
+
+
+def test_device_engram_stream_mmap_mt_seek_eof_and_truncation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "engram_mt.bin"
+    payload = bytes((i * 37) % 251 for i in range(4096))
+    path.write_bytes(payload)
+
+    # Lower threshold to exercise the multi-threaded copy path in unit tests.
+    monkeypatch.setattr(_EngramShardStream, "_MT_MIN_BYTES", 64)
+    monkeypatch.setattr(_EngramShardStream, "_ADVISE_STEP_BYTES", 128)
+
+    expected = payload[0:500] + bytes(100) + payload[1000:1500] + bytes(100)
+    with ThreadPoolExecutor(max_workers=4) as shared_pool:
+        stream = _EngramShardStream(
+            ((path, 0, (10, 50), torch.int8), (path, 1000, (10, 50), torch.int8)),
+            rank=0,
+            shard_rows=12,
+            row_bytes=50,
+            copy_pool=shared_pool,
+        )
+        try:
+            # Read in uneven chunks crossing data/padding/layer boundaries.
+            out = bytearray()
+            while True:
+                buf = bytearray(137)
+                n = stream.readinto(buf)
+                if not n:
+                    break
+                out.extend(buf[:n])
+            assert bytes(out) == expected
+            assert stream._active_mm is None
+            # Reactivation via seek(0) must succeed cleanly.
+            stream.seek(0)
+            assert stream.read() == expected
+        finally:
+            stream.close()
+
+    # Truncated shard must raise EOFError cleanly without leaking mmap.
+    trunc_path = tmp_path / "engram_trunc.bin"
+    trunc_path.write_bytes(b"short")
+    trunc_stream = _EngramShardStream(
+        ((trunc_path, 0, (10, 50), torch.int8),),
+        rank=0,
+        shard_rows=10,
+        row_bytes=50,
+    )
+    try:
+        with pytest.raises(EOFError, match="truncated Engram checkpoint shard"):
+            trunc_stream.read(64)
+    finally:
+        trunc_stream.close()
+
