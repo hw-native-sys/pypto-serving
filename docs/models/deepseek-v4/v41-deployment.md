@@ -172,7 +172,12 @@ each model node to the resulting trusted file.
 
 ```bash
 mkdir -p build
-python -c 'from pypto_serving.pd.hccs_native import load; import shutil; shutil.copyfile(load().__file__, "build/_pd_hccs.so")'
+env -u PYPTO_PD_HCCS_LIBRARY python - <<'PY'
+import shutil
+from pypto_serving.pd.hccs_native import load
+
+shutil.copyfile(load().__file__, "build/_pd_hccs.so")
+PY
 export PYPTO_PD_HCCS_LIBRARY="$PWD/build/_pd_hccs.so"
 ```
 
