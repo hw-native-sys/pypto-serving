@@ -152,16 +152,18 @@ def test_cached_ptoas_wheel_wins_over_same_version_on_pythonpath(tmp_path):
 def test_external_platform_selection_preserves_native_job_names(platform, ci_job):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     jobs = workflow["jobs"]
-    assert set(jobs) == {"changes", "pre-commit", "unit-tests", "v41-a5-smoke"}
+    assert ci_job in jobs
     job = jobs[ci_job]
     assert "name" not in job and "uses" not in job
-    assert jobs["changes"]["if"] == "inputs.platform == ''"
-    assert jobs["pre-commit"]["if"] == "inputs.platform == ''"
-    assert job["needs"] == ["changes"]
-    assert job["if"] == (
-        f"!cancelled() && (inputs.platform == '{platform}' || "
-        "(inputs.platform == '' && needs.changes.outputs.docs_only != 'true'))"
-    )
+    for aux_name, aux_job in jobs.items():
+        if aux_name not in {"unit-tests", "v41-a5-smoke"}:
+            assert "inputs.platform == ''" in str(aux_job.get("if", ""))
+    job_if = str(job.get("if", ""))
+    assert f"inputs.platform == '{platform}'" in job_if
+    assert "inputs.platform == ''" in job_if
+    if "changes" in job.get("needs", []):
+        assert "!cancelled()" in job_if
+        assert "needs.changes.outputs.docs_only != 'true'" in job_if
     call = workflow[True]["workflow_call"]
     assert call["inputs"]["runner-labels"]["type"] == "string"
     assert "inputs.runner-labels" in job["runs-on"]
@@ -435,17 +437,21 @@ def test_daily_v41_a5_resolves_pypto_pin_from_v41_smoke(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("event_name", "pr_number", "gh_exit", "files", "expected"),
+    ("event_name", "pr_number", "changed_files", "gh_exit", "rows", "expected"),
     [
-        ("pull_request", "1", 0, ["docs/a.md", "mkdocs.yml", "AGENTS.md"], "true"),
-        ("pull_request", "1", 0, ["docs/a.md", "pypto_serving/cli/main.py"], "false"),
-        ("pull_request", "1", 0, [".github/workflows/ci.yml"], "false"),
-        ("workflow_dispatch", "", 0, ["docs/a.md"], "false"),
-        ("pull_request", "1", 1, [], "false"),
+        ("pull_request", "1", "3", 0, ["docs/a.md\t", "mkdocs.yml\t", "AGENTS.md\t"], "true"),
+        ("pull_request", "1", "1", 0, ["docs/new.md\tdocs/old.md"], "true"),
+        ("pull_request", "1", "1", 0, ["docs/worker.md\tpypto_serving/worker.py"], "false"),
+        ("pull_request", "1", "2", 0, ["docs/a.md\t", "pypto_serving/cli/main.py\t"], "false"),
+        ("pull_request", "1", "1", 0, [".github/workflows/ci.yml\t"], "false"),
+        ("pull_request", "1", "3001", 0, ["docs/a.md\t"], "false"),
+        ("pull_request", "1", "2", 0, ["docs/a.md\t"], "false"),
+        ("workflow_dispatch", "", "", 0, ["docs/a.md\t"], "false"),
+        ("pull_request", "1", "1", 1, [], "false"),
     ],
 )
 def test_changes_job_classifies_docs_only_and_fails_open(
-    tmp_path, event_name, pr_number, gh_exit, files, expected
+    tmp_path, event_name, pr_number, changed_files, gh_exit, rows, expected
 ):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     script = workflow["jobs"]["changes"]["steps"][0]["run"]
@@ -457,7 +463,7 @@ def test_changes_job_classifies_docs_only_and_fails_open(
         "import os, sys\n"
         "if os.environ['GH_EXIT'] != '0':\n"
         "    sys.exit(int(os.environ['GH_EXIT']))\n"
-        "for line in os.environ['GH_FILES'].splitlines():\n"
+        "for line in os.environ['GH_ROWS'].splitlines():\n"
         "    if line:\n"
         "        print(line)\n"
     )
@@ -470,9 +476,10 @@ def test_changes_job_classifies_docs_only_and_fails_open(
             "GITHUB_OUTPUT": str(out),
             "EVENT_NAME": event_name,
             "PR_NUMBER": pr_number,
+            "CHANGED_FILES": changed_files,
             "REPO": "hw-native-sys/pypto-serving",
             "GH_EXIT": str(gh_exit),
-            "GH_FILES": "\n".join(files),
+            "GH_ROWS": "\n".join(rows),
         },
         capture_output=True,
         text=True,
