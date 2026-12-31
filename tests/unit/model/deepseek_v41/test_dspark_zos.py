@@ -699,6 +699,43 @@ def test_dspark_resource_layout_rejects_mismatched_engram_history():
         DSparkResourceLayout(dp_size=4, max_seq_len=512, vocab_size=64, engram_history=4)
 
 
+def test_rebase_reuses_only_covered_prepared_page_tables(monkeypatch):
+    from dataclasses import replace
+    from pypto_serving.model.deepseek_v41 import npu_runner
+
+    runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
+    pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
+    first = _make_decode_batch("a", seq_len=5, pages=pages)
+    second = _make_decode_batch("a", seq_len=9, pages=pages)
+    worker.next_outputs.append((0, 0, 4, [31, 32], 32))
+    pending = runner.dispatch_prepared_decode(model, first, runner.prepare_decode(model, first))
+    prepared = runner.prepare_decode(model, second, buffer_slot=1)
+    worker.events[0].set()
+    runner.reclaim_prepared_decode(pending)
+    check = prepared._page_check
+    assert not check.covers(prepared.requests, check.groups, [check.ends[0] + 1])
+    assert not check.covers(prepared.requests, (), check.ends)
+    calls = []
+    original = npu_runner.validate_page_tables
+
+    def validate(*args, **kwargs):
+        calls.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(npu_runner, "validate_page_tables", validate)
+    resolve = runner._resolve_prepared_decode_plan
+    requests, _ = resolve(runner.ledger, prepared, optimistic=False)
+    assert requests[0][2] == 6
+    assert not calls
+    resolve(runner.ledger, replace(prepared, _page_check=None), optimistic=False)
+    assert len(calls) == 1
+    key, partition, start, token, tables = prepared.requests[0]
+    bad = ((key, partition, start, token, dict(tables, window=(-1,))),)
+    with pytest.raises(ValueError, match="nonnegative"):
+        resolve(runner.ledger, replace(prepared, requests=bad), optimistic=False)
+    assert len(calls) == 2
+
+
 def test_v41_zos_successor_rebased_when_predecessor_reclaims_before_dispatch_and_sync_fallback():
     runner, model, worker = _make_zos_runner(max_seq_len=512, prompt_len=4)
     pages = [{"window": [0], "c2a": [0], "c1a": [0]}]
