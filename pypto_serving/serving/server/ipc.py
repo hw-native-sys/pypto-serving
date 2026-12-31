@@ -42,7 +42,7 @@ MAX_CONTROL_PAYLOAD_BYTES: int = 16 << 20
 # Request-scoped structs (engine → worker)
 # ---------------------------------------------------------------------------
 
-class NewRequestData(msgspec.Struct):
+class NewRequestData(msgspec.Struct, gc=False):
     """Full request data sent when a request is scheduled or restarted.
 
     The worker caches this and references it by ``request_id`` for the lifetime
@@ -79,7 +79,7 @@ class NewRequestData(msgspec.Struct):
         return len(self.prompt_token_ids)
 
 
-class PrefillRequest(msgspec.Struct):
+class PrefillRequest(msgspec.Struct, gc=False):
     """Per-request payload for a prefill (or chunked-prefill) step."""
 
     request_id: str
@@ -102,7 +102,7 @@ class PrefillRequest(msgspec.Struct):
     prefix_cache_hit_tokens: int = 0
 
 
-class DecodeRequest(msgspec.Struct):
+class DecodeRequest(msgspec.Struct, gc=False):
     """Per-request payload for a decode step — delta only, no prompt tokens.
 
     Under async scheduling ``last_token`` may be ``PLACEHOLDER_TOKEN`` (-1): the
@@ -130,7 +130,7 @@ class DecodeRequest(msgspec.Struct):
 # Step-level commands (engine → worker)
 # ---------------------------------------------------------------------------
 
-class StepCommand(msgspec.Struct, tag="step"):
+class StepCommand(msgspec.Struct, tag="step", gc=False):
     """One scheduling step: admits new requests and runs prefill + decode.
 
     ``new_requests`` is non-empty only when freshly admitted requests enter the
@@ -148,18 +148,18 @@ class StepCommand(msgspec.Struct, tag="step"):
     step_id: int = 0
 
 
-class ShutdownCommand(msgspec.Struct, tag="shutdown"):
+class ShutdownCommand(msgspec.Struct, tag="shutdown", gc=False):
     """Signals the worker to exit its busy-loop cleanly."""
 
 
-class ProfileCommand(msgspec.Struct, tag="profile"):
+class ProfileCommand(msgspec.Struct, tag="profile", gc=False):
     """Starts or stops the process-local SA profiler."""
 
     active: bool
     command_id: int = 0
 
 
-class ControlCommand(msgspec.Struct, tag="control"):
+class ControlCommand(msgspec.Struct, tag="control", gc=False):
     """Address-free control request to the worker that owns cache/device state."""
 
     command_id: int
@@ -175,7 +175,7 @@ Command = Union[StepCommand, ShutdownCommand, ProfileCommand, ControlCommand]
 # Step result (worker → engine)
 # ---------------------------------------------------------------------------
 
-class StepResult(msgspec.Struct, tag="step"):
+class StepResult(msgspec.Struct, tag="step", gc=False):
     """Sampled tokens returned after executing one step.
 
     Values are always ``list[int]``:
@@ -194,14 +194,14 @@ class StepResult(msgspec.Struct, tag="step"):
     executor_fatal: bool = False
 
 
-class ReleaseResult(msgspec.Struct, tag="release"):
+class ReleaseResult(msgspec.Struct, tag="release", gc=False):
     """Confirmed request releases, independent of this command's forward result."""
 
     request_ids: list[str]
     step_id: int
 
 
-class ProfileResult(msgspec.Struct, tag="profile"):
+class ProfileResult(msgspec.Struct, tag="profile", gc=False):
     """Acknowledges a profile command after the worker has applied it."""
 
     active: bool
@@ -209,7 +209,7 @@ class ProfileResult(msgspec.Struct, tag="profile"):
     command_id: int = 0
 
 
-class ControlResult(msgspec.Struct, tag="control"):
+class ControlResult(msgspec.Struct, tag="control", gc=False):
     """Ordered result for one :class:`ControlCommand`."""
 
     command_id: int

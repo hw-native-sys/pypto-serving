@@ -30,6 +30,7 @@ This page lists the environment variables used by `pypto-serving`, `pypto-servin
 | `PYPTO_SERVING_GROUPED_DECODE_BURST` | Scheduler default | Positive integer overriding the grouped-cache consecutive decode burst limit. |
 | `PYPTO_SERVING_GROUPED_PREFILL_BURST` | Scheduler default | Positive integer overriding the grouped-cache consecutive prefill burst limit. |
 | `PYPTO_SERVING_PREFIX_AFFINITY_MAX_WAIT` | Scheduler default | Non-negative integer overriding maximum steps a request waits for prefix-cache partition affinity. |
+| `PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN` | `1` | Defer a non-terminal streaming prefilled request's first token on busy pipelines until the preceding in-flight decode step finishes (aligning TTST and coalescing detokenizer IPC); set to `0`, `false`, `no`, or `off` for immediate emission. |
 
 ## Prefill/Decode Disaggregation and Transport
 
@@ -84,6 +85,8 @@ See [Prefill/decode disaggregation](../user-guide/pd-disaggregation.md) for prov
 | `PYPTO_V41_DECODE_CALENDAR_PGO_MODE` | `disabled` | V4.1 A5 decode Calendar PGO mode (supersedes legacy `PYPTO_V41_ENABLE_DECODE_PGO=1`). |
 | `PYPTO_V41_PREFILL_SHAPE_BUCKETING` | Enabled unless prefill PGO is `off` | Set to `1` or `0` to control prefill shape bucketing on V4.1 A5. |
 | `PYPTO_V41_DECODE_BUCKETING` | `0` | Decode bucketing mode on V4.1 A5. |
+| `PYPTO_V41_DECODE_BATCH` | Unset (equals per-DP `--max-num-seqs`) | Per-DP active decode step batch cap on V4.1 A5 (`1 <= value <= --max-num-seqs`). When smaller than `--max-num-seqs`, extra resident state slots stage incoming PD transfers and fill tail-held bubbles while each decode step stays bounded under FIFO scheduling. |
+| `PYPTO_V41_ALLOW_SMALL_DECODE_BATCH` | `0` | Set to `1` to allow V4.1 A5 decode/precompile topologies smaller than the default 16-request floor. |
 | `PYPTO_V41_DSPARK_K` | Propagated from `--speculative-config` | V4.1 A5 DSpark draft width (`1` to `7`). Propagated automatically to spawned workers; setting a conflicting value manually raises `ValueError` at startup (target-only `K=0` resolves to ABI width `3`), so leave unset on CLI launches. |
 | `PYPTO_V41_DECODE_SEQ` | `PYPTO_V41_DSPARK_K + 1` | V4.1 A5 decode sequence width (`2` to `8`); must equal `PYPTO_V41_DSPARK_K + 1` when set. Leave unset on CLI launches. |
 | `PYPTO_DSV41_DP_SIZE` | `8` | Fallback DP size (`4` or `8`) for V4.1 A5 composite binding metadata or direct `ModelExecutor` callers that omit `kv_cache_groups`; CLI `--dp` takes precedence. |

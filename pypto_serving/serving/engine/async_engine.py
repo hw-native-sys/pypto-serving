@@ -26,7 +26,7 @@ from collections.abc import AsyncGenerator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import msgspec
 
@@ -517,6 +517,7 @@ class ReplicaEngineCore:
             max_num_scheduled_tokens=max_num_scheduled_tokens,
             max_num_scheduled_tokens_per_partition=runtime.max_num_batched_tokens_per_partition,
             max_decode_requests_per_partition=runtime.max_decode_requests_per_partition,
+            decode_scheduling_policy=runtime.decode_scheduling_policy,
             long_prefill_token_threshold=self.config.long_prefill_token_threshold,
             max_prefill_tokens_per_request=runtime.max_prefill_tokens_per_request,
             prefill_chunk_alignment=runtime.prefill_chunk_alignment,
@@ -591,6 +592,10 @@ class ReplicaEngineCore:
         # and queue delivery for step N run right after step N+2 is dispatched
         # to the worker, hiding host text processing behind NPU execution.
         self._deferred_publish: tuple[list, set[str], IterationStats | None] | None = None
+        # Deferred prefilled first-token outputs aligned with the immediately
+        # preceding in-flight decode step for TTST / detok IPC coalescing.
+        self._pending_prefilled_first_outputs: dict[str, Any] = {}
+        self._aligned_first_outputs_by_step: dict[int, list[Any]] = {}
         # Optional dedicated detokenizer child process for async scheduling:
         # moves detokenization and reasoning/tool-call parsing off the main
         # asyncio process GIL so mp.Queue's feeder thread flushes commands
@@ -1144,6 +1149,7 @@ class ReplicaEngineCore:
             # membership check and freeing the same request on the worker twice.
             if not finished_normally and request_id in self._request_contexts:
                 self._request_contexts.pop(request_id, None)
+                self._discard_pending_prefilled_first(request_id)
                 if not ctx.terminal_output_queued:
                     self._schedule_detok_release(request_id)
                     self.scheduler.abort_request(request_id)
@@ -1184,8 +1190,49 @@ class ReplicaEngineCore:
         await ctx.queue.put(
             TokenOutput(finished=True, finish_reason="FINISHED_ABORTED")
         )
+        self._discard_pending_prefilled_first(request_id)
         # See note in add_request's finally block: schedule worker-side cleanup.
         self._schedule_worker_free(request_id)
+
+    def _discard_pending_prefilled_first(self, request_id: str) -> None:
+        pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+        if pending_first is not None:
+            pending_first.pop(request_id, None)
+
+    @staticmethod
+    def _align_prefilled_first_token_enabled() -> bool:
+        raw = os.environ.get("PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    def _emit_prefilled_first_outputs(
+        self,
+        first_outputs: Sequence[Any],
+        *,
+        release_worker: bool = False,
+    ) -> None:
+        if not first_outputs:
+            return
+        detok = self._detok_external_ready()
+        if detok is not None:
+            pre_freed = {
+                out.request_id for out in first_outputs if getattr(out, "finished", False)
+            }
+            pending_releases = getattr(self, "_detok_pending_releases", None)
+            released = tuple(pending_releases) if pending_releases else ()
+            if pending_releases:
+                pending_releases.clear()
+            build_kwargs: dict[str, Any] = {
+                "registered": self._detok_registered_req_ids,
+                "pre_freed_ids": pre_freed,
+            }
+            if released:
+                build_kwargs["released_ids"] = released
+            batch, _ = self._build_detok_batch(first_outputs, **build_kwargs)
+            if batch.items or batch.released_ids:
+                detok.submit_batch(batch)
+                self._detok_pending_batches += 1
+        else:
+            self._publish_outputs(first_outputs, release_worker=release_worker)
 
     async def add_prefilled_request(
         self,
@@ -1240,20 +1287,25 @@ class ReplicaEngineCore:
             worker_release_ack=worker_release_ack,
         )
         self._request_contexts[request_id] = ctx
-        if use_external:
-            batch, _ = self._build_detok_batch(
-                [first_output],
-                registered=self._detok_registered_req_ids,
-                pre_freed_ids={request_id} if first_output.finished else set(),
-            )
-            if getattr(self, "_detok_pending_releases", None):
-                batch.released_ids.extend(self._detok_pending_releases)
-                self._detok_pending_releases.clear()
-            if batch.items or batch.released_ids:
-                detok.submit_batch(batch)
-                self._detok_pending_batches += 1
+        # When Decode already has in-flight pipelined steps, deferring a
+        # non-terminal streaming first_token until the immediately preceding
+        # step finishes (just as this request's first Decode step begins on
+        # device) aligns TTST to ~1 Decode step and coalesces detok IPC.
+        should_align = (
+            self._align_prefilled_first_token_enabled()
+            and stream
+            and not first_output.finished
+            and not stop_strings
+            and bool(getattr(self, "_batch_queue", None))
+        )
+        if should_align:
+            pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+            if pending_first is None:
+                pending_first = {}
+                self._pending_prefilled_first_outputs = pending_first
+            pending_first[request_id] = first_output
         else:
-            self._publish_outputs([first_output], release_worker=False)
+            self._emit_prefilled_first_outputs([first_output], release_worker=False)
         if first_output.finished or ctx.terminal_output_queued:
             # Publication can also finish the first token through a stop
             # string. No Decode execution was scheduled; externally reserved
@@ -1440,6 +1492,27 @@ class ReplicaEngineCore:
         # sync mode.
         self.scheduler.advance_after_schedule(scheduler_output)
 
+        # Bind any deferred prefilled first-token outputs for requests scheduled
+        # in this step to the immediately preceding in-flight step (or emit
+        # immediately if this step starts executing right away).
+        pending_first = getattr(self, "_pending_prefilled_first_outputs", None)
+        if pending_first:
+            newly_scheduled_first = []
+            for scheduled in scheduler_output.scheduled_requests:
+                first_out = pending_first.pop(scheduled.request.request_id, None)
+                if first_out is not None:
+                    newly_scheduled_first.append(first_out)
+            if newly_scheduled_first:
+                if self._batch_queue:
+                    prev_step_id = self._batch_queue[-1][0]
+                    by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+                    if by_step is None:
+                        by_step = {}
+                        self._aligned_first_outputs_by_step = by_step
+                    by_step.setdefault(prev_step_id, []).extend(newly_scheduled_first)
+                else:
+                    self._emit_prefilled_first_outputs(newly_scheduled_first, release_worker=True)
+
         self._batch_queue.append((self._step_counter, scheduler_output))
         if requires_initial_step:
             if not hasattr(self, "_initialization_steps"):
@@ -1492,6 +1565,11 @@ class ReplicaEngineCore:
             req_id: (tokens[0] if len(tokens) == 1 else tokens)
             for req_id, tokens in step_result.new_tokens.items()
         }
+        aligned_by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+        aligned_first = aligned_by_step.pop(step_id, None) if aligned_by_step else None
+        process_kwargs: dict[str, Any] = {"defer_publish": defer_publish}
+        if aligned_first:
+            process_kwargs["prepended_outputs"] = aligned_first
         with profile_span(
             "scheduler.process_step_output",
             cat="scheduler",
@@ -1501,7 +1579,7 @@ class ReplicaEngineCore:
                 scheduler_output,
                 new_tokens,
                 step_result.num_draft_tokens,
-                defer_publish=defer_publish,
+                **process_kwargs,
             )
         return True
 
@@ -1516,6 +1594,33 @@ class ReplicaEngineCore:
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
 
+    async def _recv_output_raw(self, timeout: float):
+        """Read one raw result frame, preferring direct epoll over to_thread."""
+        output_q = self._output_queue
+        recv_fd_fn = getattr(output_q, "recv_fd", None)
+        if recv_fd_fn is None:
+            return await asyncio.to_thread(output_q.get, timeout=max(0.0, timeout))
+        try:
+            return output_q.get_nowait()
+        except queue.Empty:
+            pass
+        loop = asyncio.get_running_loop()
+        fd = recv_fd_fn()
+        ready = loop.create_future()
+
+        def _on_readable() -> None:
+            if not ready.done():
+                ready.set_result(None)
+
+        loop.add_reader(fd, _on_readable)
+        try:
+            await asyncio.wait_for(ready, timeout=max(0.0, timeout))
+        except asyncio.TimeoutError as exc:
+            raise queue.Empty from exc
+        finally:
+            loop.remove_reader(fd)
+        return output_q.get(timeout=0.0)
+
     async def _get_live_raw_and_result(self):
         """Return the next non-discarded ``(raw, decoded)`` StepResult pair, draining stale ones.
 
@@ -1525,7 +1630,7 @@ class ReplicaEngineCore:
         """
         deadline = time.monotonic() + self._step_timeout
         while True:
-            raw = await asyncio.to_thread(self._output_queue.get, timeout=max(0, deadline - time.monotonic()))
+            raw = await self._recv_output_raw(max(0.0, deadline - time.monotonic()))
             result = decode_result(raw)
             if isinstance(result, ReleaseResult):
                 self._acknowledge_worker_frees(result.request_ids, result.step_id)
@@ -1822,9 +1927,14 @@ class ReplicaEngineCore:
             self._discard_result_step_ids.add(failed_step_id)
         # Any remaining in-flight batches depend on the failed step; drop them.
         # Their results are still in transit and must be drained.
+        aligned_by_step = getattr(self, "_aligned_first_outputs_by_step", None)
+        if aligned_by_step is not None:
+            aligned_by_step.pop(failed_step_id, None)
         while self._batch_queue:
             sid, batch = self._batch_queue.popleft()
             getattr(self, "_initialization_steps", set()).discard(sid)
+            if aligned_by_step is not None:
+                aligned_by_step.pop(sid, None)
             for request_id in getattr(self, "_worker_free_ids_by_step", {}).pop(sid, ()):
                 self._schedule_worker_free(request_id)
             self._discard_result_step_ids.add(sid)
@@ -2247,6 +2357,7 @@ class ReplicaEngineCore:
         num_draft_tokens: dict[str, int] | None = None,
         *,
         defer_publish: bool = False,
+        prepended_outputs: Sequence[Any] | None = None,
     ) -> None:
         """Process worker results: update scheduler state, push tokens to request queues."""
         stat_logger = getattr(self, "_stat_logger", None)
@@ -2281,6 +2392,8 @@ class ReplicaEngineCore:
             iteration.num_iteration_tokens = scheduler_output.num_prefill_tokens + sum(
                 output.new_token_id is not None for output in request_outputs
             )
+        if prepended_outputs:
+            request_outputs = [*prepended_outputs, *request_outputs]
 
         if defer_publish:
             if getattr(self, "_deferred_publish", None) is not None:
@@ -2341,13 +2454,22 @@ class ReplicaEngineCore:
         alive, that is reported rather than passed off as a clean stop.
         """
         input_q = self._input_queue
+        output_q = self._output_queue
         process = self._worker_process
         self._worker_process = None
         self._input_queue = None
         self._output_queue = None
         self._profile_output_queue = None
 
+        def _close_pipes() -> None:
+            for q in (input_q, output_q):
+                close_fn = getattr(q, "close", None)
+                if close_fn is not None:
+                    with contextlib.suppress(Exception):
+                        close_fn()
+
         if process is None:
+            _close_pipes()
             # Not necessarily "nothing to do": a worker that survived an earlier
             # stop left its handle cleared behind it. start() shuts the worker
             # down when initialization fails and the caller then calls stop(),
@@ -2360,6 +2482,7 @@ class ReplicaEngineCore:
                 # Cooperative first: the worker closes its own device context.
                 input_q.put(encode_command(ShutdownCommand()))
             if self._reap(process, timeout):
+                _close_pipes()
                 return True
 
         logger.warning(
@@ -2369,6 +2492,7 @@ class ReplicaEngineCore:
         with contextlib.suppress(Exception):
             process.terminate()
         if self._reap(process, WORKER_TERM_GRACE_SECONDS):
+            _close_pipes()
             return True
 
         logger.warning(
@@ -2378,7 +2502,9 @@ class ReplicaEngineCore:
         with contextlib.suppress(Exception):
             process.kill()
         if self._reap(process, WORKER_KILL_GRACE_SECONDS):
+            _close_pipes()
             return True
+        _close_pipes()
 
         self._worker_stranded = True
         logger.error(

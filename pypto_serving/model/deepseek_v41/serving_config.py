@@ -11,6 +11,7 @@
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 
 from pypto_serving.config.types import KVCacheGroupSpec
@@ -77,6 +78,22 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         )
     request_slots = runtime.max_batch_size
     global_max_seqs = request_slots * dp
+    raw_decode_batch = os.environ.get("PYPTO_V41_DECODE_BATCH", "").strip()
+    explicit_decode_batch: int | None = None
+    if raw_decode_batch:
+        try:
+            explicit_decode_batch = int(raw_decode_batch)
+        except ValueError as exc:
+            raise ValueError(
+                f"PYPTO_V41_DECODE_BATCH must be a positive integer, got {raw_decode_batch!r}"
+            ) from exc
+        if not 1 <= explicit_decode_batch <= request_slots:
+            raise ValueError(
+                f"PYPTO_V41_DECODE_BATCH ({explicit_decode_batch}) must be in [1, {request_slots}] "
+                f"(per-DP --max-num-seqs={request_slots})"
+            )
+    allow_small_batch = os.environ.get("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "0").strip() == "1"
+    prefill_max_requests = request_slots if allow_small_batch else max(_MAX_REQUESTS_PER_DP, request_slots)
     with draft_profile(runtime.num_speculative_tokens):
         if v41_mock_sim_enabled():
             from .task_args import build_cache_groups
@@ -94,17 +111,19 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             prefill = SegmentTopology.for_prefill(
                 dp=dp, max_tokens=runtime.max_num_batched_tokens,
                 lm_head_tp=lm_head_tp,
-                max_requests=max(_MAX_REQUESTS_PER_DP, request_slots),
+                max_requests=prefill_max_requests,
             )
         else:
+            binding_kwargs = dict(dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots)
+            if explicit_decode_batch is not None:
+                binding_kwargs["decode_batch"] = explicit_decode_batch
             bindings = load_composite_bindings(
-                options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp,
-                request_slots=request_slots,
+                options.model_dir, runtime.max_seq_len, **binding_kwargs,
             )
             prefill = SegmentTopology.for_prefill(
                 dp=dp, max_tokens=runtime.max_num_batched_tokens,
                 lm_head_tp=lm_head_tp,
-                max_requests=max(_MAX_REQUESTS_PER_DP, request_slots),
+                max_requests=prefill_max_requests,
             )
             bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
             if bindings.segment_topology is None:
@@ -137,6 +156,16 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             max_batch_size=global_max_seqs,
             max_num_batched_tokens=step_tokens,
             max_num_batched_tokens_per_partition=per_dp_tokens,
+            max_decode_requests_per_partition=(
+                explicit_decode_batch
+                if explicit_decode_batch is not None and explicit_decode_batch < request_slots
+                else None
+            ),
+            decode_scheduling_policy=(
+                "fifo"
+                if explicit_decode_batch is not None and explicit_decode_batch < request_slots
+                else "round_robin"
+            ),
             max_prefill_tokens_per_request=per_dp_tokens,
             requires_homogeneous_prefill_decode=True,
             bounded_decoder_replay=runtime.bounded_decoder_replay,

@@ -380,6 +380,11 @@ class RuntimeConfig:
     chip_runtime: Literal["tensormap_and_ringbuffer", "host_build_graph"] = "tensormap_and_ringbuffer"
     # Per-step Decode width, independent of resident KV slots and the token budget.
     max_decode_requests_per_partition: int | None = None
+    # Policy when resident decode requests exceed max_decode_requests_per_partition:
+    # "round_robin" rotates dispatched requests to share step width across all resident
+    # requests; "fifo" keeps the oldest active requests pinned every step for low TPOT
+    # while extra resident slots stage incoming PD transfers and fill tail-held bubbles.
+    decode_scheduling_policy: Literal["round_robin", "fifo"] = "round_robin"
 
     def __post_init__(self) -> None:
         if type(self.bounded_decoder_replay) is not bool:
@@ -389,6 +394,16 @@ class RuntimeConfig:
             or self.max_num_batched_tokens_per_partition <= 0
         ):
             raise ValueError("max_num_batched_tokens_per_partition must be a positive integer")
+        if self.max_decode_requests_per_partition is not None and (
+            type(self.max_decode_requests_per_partition) is not int
+            or self.max_decode_requests_per_partition <= 0
+        ):
+            raise ValueError("max_decode_requests_per_partition must be a positive integer")
+        if self.decode_scheduling_policy not in ("round_robin", "fifo"):
+            raise ValueError(
+                "decode_scheduling_policy must be 'round_robin' or 'fifo', "
+                f"got {self.decode_scheduling_policy!r}"
+            )
         if self.chip_runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
             raise ValueError(f"Unsupported chip runtime: {self.chip_runtime}")
         if type(self.prefix_cache_retention_interval) is not int or self.prefix_cache_retention_interval < 0:

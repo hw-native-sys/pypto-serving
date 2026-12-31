@@ -137,6 +137,7 @@ def load_composite_bindings(
     lm_head_tp=None,
     dspark_lowering_provider=None,
     request_slots=1,
+    decode_batch=None,
 ) -> CompositeBindings:
     """Resolve the model-specific contract without opening a device."""
     if model_dir is None or max_seq_len is None:
@@ -149,6 +150,7 @@ def load_composite_bindings(
         lm_head_tp=lm_head_tp,
         dspark_lowering_provider=dspark_lowering_provider,
         request_slots=request_slots,
+        decode_batch=decode_batch,
     )
 
 
@@ -255,7 +257,10 @@ def _validate_dp_capacity(
         )
 
 
-def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=False, previous_pages=None):
+def validate_page_tables(
+    rows, partitions, ends, groups, *, defer_ownership=False, previous_pages=None,
+    trust_int_pages: bool = False,
+):
     """Copy private full-history page tables and reject active request aliases.
 
     Physical IDs are local to each DP partition. Without an explicit num_blocks
@@ -273,6 +278,16 @@ def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=Fals
         raise ValueError("page tables, partitions and request extents must have matching rows")
     required = {group.name for group in groups}
     group_count = len(groups)
+    group_meta = tuple(
+        (
+            group.name,
+            group.spec.token_capacity,
+            group.sliding_window is not None,
+            group.max_blocks_per_seq,
+            group.num_blocks,
+        )
+        for group in groups
+    )
     owners = None if defer_ownership else set()
     result = []
     for row_idx, (pages, partition, end) in enumerate(zip(rows, partitions, ends)):
@@ -280,36 +295,45 @@ def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=Fals
             raise ValueError(f"requests require an explicit DP cache partition in [0, {dp_size})")
         if type(end) is not int or end <= 0:
             raise ValueError("cache request extent must be a positive integer")
+        prev_row = previous_pages[row_idx] if previous_pages is not None else None
+        if (
+            prev_row is not None
+            and pages is prev_row
+            and owners is None
+            and isinstance(prev_row, MappingProxyType)
+        ):
+            for gname, token_cap, is_sliding, max_blocks, _ in group_meta:
+                ids_len = len(prev_row[gname])
+                required_pages = (end + token_cap - 1) // token_cap
+                if is_sliding and required_pages > max_blocks:
+                    required_pages = max_blocks
+                if not required_pages <= ids_len <= max_blocks:
+                    raise ValueError("cache page table does not cover the request extent within its capacity")
+            result.append(prev_row)
+            continue
         if not isinstance(pages, Mapping) or len(pages) != group_count or pages.keys() != required:
             raise ValueError("request page tables must match the declared cache groups")
-        prev_row = previous_pages[row_idx] if previous_pages is not None else None
         all_unchanged = prev_row is not None and len(prev_row) == group_count
         copied = None if all_unchanged else {}
-        for group in groups:
-            gname = group.name
+        for gname, token_cap, is_sliding, max_blocks, num_blocks in group_meta:
             ids = pages[gname]
             prev_ids = prev_row.get(gname) if prev_row is not None else None
             if prev_ids is not None and ids is prev_ids:
                 ids_len = len(ids)
-                token_cap = group.spec.token_capacity
                 required_pages = (end + token_cap - 1) // token_cap
-                if group.sliding_window is not None and required_pages > group.max_blocks_per_seq:
-                    required_pages = group.max_blocks_per_seq
-                if not required_pages <= ids_len <= group.max_blocks_per_seq:
+                if is_sliding and required_pages > max_blocks:
+                    required_pages = max_blocks
+                if not required_pages <= ids_len <= max_blocks:
                     raise ValueError("cache page table does not cover the request extent within its capacity")
                 ids_tuple = prev_ids
             else:
-                if copied is None:
-                    copied = {g.name: prev_row[g.name] for g in groups if g.name in prev_row}
-                    all_unchanged = False
                 if not isinstance(ids, Sequence) or isinstance(ids, (str, bytes)):
                     raise ValueError("a cache page table must be a sequence of physical IDs")
                 ids_len = len(ids)
-                token_cap = group.spec.token_capacity
                 required_pages = (end + token_cap - 1) // token_cap
-                if group.sliding_window is not None and required_pages > group.max_blocks_per_seq:
-                    required_pages = group.max_blocks_per_seq
-                if not required_pages <= ids_len <= group.max_blocks_per_seq:
+                if is_sliding and required_pages > max_blocks:
+                    required_pages = max_blocks
+                if not required_pages <= ids_len <= max_blocks:
                     raise ValueError("cache page table does not cover the request extent within its capacity")
                 prev_len = len(prev_ids) if prev_ids is not None else 0
                 # Fast continuation path: if ids starts with an already-validated
@@ -318,25 +342,53 @@ def validate_page_tables(rows, partitions, ends, groups, *, defer_ownership=Fals
                 if (
                     prev_len > 0
                     and ids_len >= prev_len
-                    and ids_tuple[:prev_len] == prev_ids
-                    and all(type(page) is int for page in ids_tuple[:prev_len])
+                    and (ids_tuple == prev_ids if ids_len == prev_len else ids_tuple[:prev_len] == prev_ids)
+                    and (trust_int_pages or all(type(page) is int for page in ids_tuple[:prev_len]))
                 ):
                     if ids_len == prev_len:
                         ids_tuple = prev_ids
                     else:
-                        num_blocks = group.num_blocks
-                        prev_set = set(prev_ids)
-                        for idx in range(prev_len, ids_len):
-                            page = ids_tuple[idx]
-                            if type(page) is not int or page < 0:
-                                raise ValueError("physical page IDs must be nonnegative integers")
-                            if num_blocks is not None and page >= num_blocks:
-                                raise ValueError("physical page ID exceeds the configured cache pool")
-                            if page in prev_set:
-                                raise ValueError("a full-history request must not alias its own cache pages")
-                            prev_set.add(page)
+                        if copied is None:
+                            copied = {
+                                name: prev_row[name]
+                                for name, _, _, _, _ in group_meta
+                                if name in prev_row
+                            }
+                            all_unchanged = False
+                        tail_len = ids_len - prev_len
+                        if tail_len <= 4:
+                            for idx in range(prev_len, ids_len):
+                                page = ids_tuple[idx]
+                                if type(page) is not int or page < 0:
+                                    raise ValueError("physical page IDs must be nonnegative integers")
+                                if num_blocks is not None and page >= num_blocks:
+                                    raise ValueError("physical page ID exceeds the configured cache pool")
+                                if page in prev_ids:
+                                    raise ValueError(
+                                        "a full-history request must not alias its own cache pages"
+                                    )
+                                for prior in range(prev_len, idx):
+                                    if ids_tuple[prior] == page:
+                                        raise ValueError(
+                                            "a full-history request must not alias its own cache pages"
+                                        )
+                        else:
+                            prev_set = set(prev_ids)
+                            for idx in range(prev_len, ids_len):
+                                page = ids_tuple[idx]
+                                if type(page) is not int or page < 0:
+                                    raise ValueError("physical page IDs must be nonnegative integers")
+                                if num_blocks is not None and page >= num_blocks:
+                                    raise ValueError("physical page ID exceeds the configured cache pool")
+                                if page in prev_set:
+                                    raise ValueError(
+                                        "a full-history request must not alias its own cache pages"
+                                    )
+                                prev_set.add(page)
                 else:
-                    num_blocks = group.num_blocks
+                    if copied is None:
+                        copied = {name: prev_row[name] for name, _, _, _, _ in group_meta if name in prev_row}
+                        all_unchanged = False
                     for page in ids_tuple:
                         if type(page) is not int or page < 0:
                             raise ValueError("physical page IDs must be nonnegative integers")
@@ -1737,6 +1789,7 @@ class V41ModelRunner:
                 if bounds is not None:
                     for rid in live_targets:
                         bounds.pop(rid, None)
+                self._decode_cond.notify_all()
                 return
             if self._in_flight_decodes > 0:
                 # Unrelated decode steps are still in flight: detach KV page ownership and
@@ -1772,6 +1825,7 @@ class V41ModelRunner:
             if bounds is not None:
                 for rid in live_targets:
                     bounds.pop(rid, None)
+            self._decode_cond.notify_all()
 
     def finalize_prefill(
         self, request_ids, sampled_token_ids, sampling_params=None, *, defer_device_copy: bool = True,
@@ -1862,13 +1916,17 @@ class V41ModelRunner:
             ends.append(min(ledger.max_seq_len, effective_start + 1 + count))
         if not changed:
             return prepared.requests, prepared.planned_drafts
+        # Pages were already validated in prepare_decode; only recheck extent
+        # coverage against the rebased ends using the exact validated tables.
+        rebased_pages = [pages for _, _, _, _, pages in rebased_requests]
         validate_page_tables(
-            [pages for _, _, _, _, pages in rebased_requests],
+            rebased_pages,
             [partition for _, partition, _, _, _ in rebased_requests],
             ends,
             self.bindings.cache_groups,
             defer_ownership=True,
-            previous_pages=[ledger.owners[k].pages for k, _, _, _, _ in rebased_requests],
+            previous_pages=rebased_pages,
+            trust_int_pages=True,
         )
         return tuple(rebased_requests), MappingProxyType(rebased_drafts)
 
@@ -1956,9 +2014,13 @@ class V41ModelRunner:
                 previous_pages = []
                 owner_states = {}
                 max_seq_len = ledger.max_seq_len
+                in_flight_latest = {}
+                for step in ledger._in_flight:
+                    for req in step.requests:
+                        in_flight_latest[req.request_id] = req.pages
                 for key, _, start, _, _ in raw_requests:
                     owner = self._dspark_decode_owner(ledger, key)
-                    previous_pages.append(owner.pages)
+                    previous_pages.append(in_flight_latest.get(key, owner.pages))
                     owner_states[key] = (
                         owner.slot,
                         owner.generation,
@@ -1977,13 +2039,15 @@ class V41ModelRunner:
                              if min_anchor + self.runtime.num_speculative_tokens < max_seq_len else 0)
                     planned_drafts[key] = (0,) * count
                     ends.append(min(max_seq_len, start + 1 + count))
-            validated_pages = validate_page_tables(
-                batch.block_ids_by_group, batch.cache_partitions,
-                ends,
-                self.bindings.cache_groups,
-                defer_ownership=True,
-                previous_pages=previous_pages,
-            )
+            with profile_span("v41.validate_page_tables", cat="v41.host", level="verbose"):
+                validated_pages = validate_page_tables(
+                    batch.block_ids_by_group, batch.cache_partitions,
+                    ends,
+                    self.bindings.cache_groups,
+                    defer_ownership=True,
+                    previous_pages=previous_pages,
+                    trust_int_pages=True,
+                )
             requests = tuple(
                 (key, partition, start, token, pages)
                 for (key, partition, start, token, _), pages in zip(raw_requests, validated_pages)
@@ -2050,19 +2114,20 @@ class V41ModelRunner:
                         if getattr(self, "_deferred_resets", None):
                             self._flush_deferred_resets_locked()
                         in_flight_slots = set()
-                requests, planned_drafts = self._resolve_prepared_decode_plan(
-                    ledger, prepared, optimistic=prepared.optimistic,
-                )
-                max_in_flight = len(self.resources.dspark_host_resources.decode_slots)
-                step = ledger.begin_decode(
-                    requests,
-                    drafts=planned_drafts,
-                    max_in_flight=max_in_flight,
-                    optimistic=prepared.optimistic,
-                )
-                if dspark_buffers is not None:
-                    slot_buffers = self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
-                    dspark_buffers.stage_dirty_slots_into(slot_buffers, exclude=in_flight_slots)
+                with profile_span("v41.ledger.begin_decode", cat="v41.host", level="verbose"):
+                    requests, planned_drafts = self._resolve_prepared_decode_plan(
+                        ledger, prepared, optimistic=prepared.optimistic,
+                    )
+                    max_in_flight = len(self.resources.dspark_host_resources.decode_slots)
+                    step = ledger.begin_decode(
+                        requests,
+                        drafts=planned_drafts,
+                        max_in_flight=max_in_flight,
+                        optimistic=prepared.optimistic,
+                    )
+                    if dspark_buffers is not None:
+                        slot_buffers = self.resources.dspark_host_resources.decode_slot(prepared.buffer_slot)
+                        dspark_buffers.stage_dirty_slots_into(slot_buffers, exclude=in_flight_slots)
                 self._in_flight_decode_slots.add(prepared.buffer_slot)
                 self._in_flight_decodes += 1
             try:
@@ -2328,7 +2393,9 @@ def _lib_root():
     return root
 
 
-def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None, request_slots=None):
+def selected_decode_topology(
+    lib_root=None, *, dp_size=None, lm_head_tp=None, request_slots=None, decode_batch=None,
+):
     """Reject a lib whose import-time decode extent differs from this adapter."""
     root = _lib_root() if lib_root is None else Path(lib_root).resolve()
     config = root / "models/deepseek_v4_1_flash/config.py"
@@ -2395,13 +2462,31 @@ def selected_decode_topology(lib_root=None, *, dp_size=None, lm_head_tp=None, re
             f"V4.1 serving requested {int(request_slots)} decode slots per DP, "
             f"which exceeds the selected pypto-lib DECODE_BATCH={max_lib_decode_batch}"
         )
-    decode_batch = (
-        max(lib_decode_batch, int(request_slots))
-        if has_runtime_decode_batch and request_slots is not None
-        else lib_decode_batch
-    )
+    allow_small_batch = os.environ.get("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "0").strip() == "1"
+    if decode_batch is not None:
+        if int(decode_batch) <= 0 or int(decode_batch) > max_lib_decode_batch:
+            raise MissingCompositeInterface(
+                f"V4.1 serving requested decode_batch={int(decode_batch)} per DP, "
+                f"which exceeds the selected pypto-lib DECODE_BATCH={max_lib_decode_batch}"
+            )
+        if request_slots is not None and int(decode_batch) > int(request_slots):
+            raise ValueError(
+                f"V4.1 decode_batch ({int(decode_batch)}) cannot exceed request_slots ({int(request_slots)})"
+            )
+        resolved_decode_batch = (
+            int(decode_batch) if has_runtime_decode_batch else lib_decode_batch
+        )
+    else:
+        if has_runtime_decode_batch and request_slots is not None:
+            resolved_decode_batch = (
+                int(request_slots)
+                if allow_small_batch and int(request_slots) > 0
+                else max(lib_decode_batch, int(request_slots))
+            )
+        else:
+            resolved_decode_batch = lib_decode_batch
     return SegmentTopology.for_decode(
-        tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp, max_requests=decode_batch,
+        tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp, max_requests=resolved_decode_batch,
     )
 
 
@@ -2536,6 +2621,7 @@ def make_production_bindings(
     lm_head_tp=None,
     dspark_lowering_provider=None,
     request_slots=1,
+    decode_batch=None,
 ):
     model_dir = Path(model_dir).resolve()
     raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -2548,7 +2634,8 @@ def make_production_bindings(
     root = _lib_root()
     revision = _revision(root)
     topology = selected_decode_topology(
-        root, dp_size=dp_size, lm_head_tp=lm_head_tp, request_slots=request_slots,
+        root, dp_size=dp_size, lm_head_tp=lm_head_tp,
+        request_slots=request_slots, decode_batch=decode_batch,
     )
 
     def allocate(plan, device_ids, runtime, options):
@@ -2733,6 +2820,7 @@ def make_production_bindings(
                 engram_history=engram_history,
                 draft_tokens=runtime.num_speculative_tokens,
                 max_batch_per_dp=topology.decode_batch,
+                max_state_slots=cache_plan.request_slots,
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
             # uses the same contiguous [cos | sin] table as the target.

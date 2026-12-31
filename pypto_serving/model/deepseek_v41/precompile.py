@@ -124,7 +124,8 @@ def precompile_v41_programs(
 def _precompile(*, platform, dp, max_num_batched_tokens, max_num_seqs, num_speculative_tokens, chip_runtime,
                 lm_head_tp, lib_root, skip_if_uncacheable):
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
-    decode_batch = max(16, int(max_num_seqs))
+    allow_small_batch = os.environ.get("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "0").strip() == "1"
+    decode_batch = int(max_num_seqs) if allow_small_batch else max(16, int(max_num_seqs))
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
     decode_topology = selected_decode_topology(
         root, dp_size=dp, lm_head_tp=resolved_lm_head_tp, request_slots=decode_batch,

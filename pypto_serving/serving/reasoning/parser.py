@@ -31,6 +31,10 @@ def supports_tool_calls(parser_id: str | None) -> bool:
 class DeepSeekV4ReasoningParser(TokenReasoningParser):
     """Incrementally split DeepSeek V4 reasoning from answer content."""
 
+    # Pure reasoning parsing never raises mid-stream in feed(), so consecutive
+    # MTP tokens within one step can be detokenized and fed as one chunk.
+    coalesce_safe: bool = True
+
     def _consume(self, segments: Sequence[Segment]) -> ParsedDelta:
         reasoning_parts: list[str] = []
         content_parts: list[str] = []

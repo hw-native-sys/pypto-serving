@@ -356,7 +356,16 @@ def _prefill_options(adapter, engine_config, config):
 
 class Application:
     def __init__(
-        self, engine_config, config, role, endpoint, tokenizer, generate, *, chat_default_max_new_tokens=None
+        self,
+        engine_config,
+        config,
+        role,
+        endpoint,
+        tokenizer,
+        generate,
+        *,
+        chat_default_max_new_tokens=None,
+        create_http_server=True,
     ):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
@@ -392,14 +401,18 @@ class Application:
         if role == "prefill":
             self.core.service = self.service
             self.core.publish = self.wrap_results()
-        self.server = Server(
-            self.service,
-            self.engine,
-            generate,
-            chat_default_max_new_tokens=chat_default_max_new_tokens,
-        )
-        self.app = self.server.app
-        self.app.router.lifespan_context = self.lifespan
+        if create_http_server:
+            self.server = Server(
+                self.service,
+                self.engine,
+                generate,
+                chat_default_max_new_tokens=chat_default_max_new_tokens,
+            )
+            self.app = self.server.app
+            self.app.router.lifespan_context = self.lifespan
+        else:
+            self.server = None
+            self.app = None
 
     @asynccontextmanager
     async def lifespan(self, app):
@@ -480,7 +493,8 @@ class Application:
                 cleanup.callback(self.channel.close)
             if self.progress is not None:
                 cleanup.push_async_callback(self.progress.close)
-            cleanup.push_async_callback(self.server.close_inputs)
+            if self.server is not None:
+                cleanup.push_async_callback(self.server.close_inputs)
             if not self.engine_started:
                 return
             try:
@@ -527,14 +541,26 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(
-        engine_config,
-        config,
-        args.pd_role,
-        endpoint,
-        load_tokenizer(engine_config.model_dir),
-        generate,
-        chat_default_max_new_tokens=chat_default_max_new_tokens,
-    )
+    if args.pd_role == "decode":
+        from .frontend_isolation import IsolatedDecodeApplication
+
+        application = IsolatedDecodeApplication(
+            engine_config,
+            config,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
+    else:
+        application = Application(
+            engine_config,
+            config,
+            args.pd_role,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
     access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
     serve(application, args.host, args.port, access_log=access_log)

@@ -78,7 +78,7 @@ def digest(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-class Component(msgspec.Struct, frozen=True):
+class Component(msgspec.Struct, frozen=True, gc=False):
     name: str
     group: str
     atomic: str
@@ -86,7 +86,7 @@ class Component(msgspec.Struct, frozen=True):
     replicated: bool = True
 
 
-class Contract(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class Contract(msgspec.Struct, frozen=True, forbid_unknown_fields=True, gc=False):
     adapter: str
     model: str
     layout: str
@@ -98,7 +98,7 @@ class Contract(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError("PD requires unique replicated-page components")
 
 
-class Topology(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class Topology(msgspec.Struct, frozen=True, forbid_unknown_fields=True, gc=False):
     """Local allocation owners, grouped by replicated cache partition."""
 
     ranks: int
@@ -127,7 +127,7 @@ class Topology(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         raise ValueError("rank outside local topology")
 
 
-class Node(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class Node(msgspec.Struct, frozen=True, forbid_unknown_fields=True, gc=False):
     node_id: str
     role: str
     boot: str
@@ -149,7 +149,7 @@ class Node(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 and self.provider == other.provider and self.contract == other.contract)
 
 
-class Binding(msgspec.Struct, frozen=True):
+class Binding(msgspec.Struct, frozen=True, gc=False):
     request: str
     prefill: tuple[str, str, str]
     decode: tuple[str, str, str]
@@ -167,20 +167,20 @@ class Binding(msgspec.Struct, frozen=True):
             raise ValueError("request refers to a stale or different node")
 
 
-class Prefix(msgspec.Struct, frozen=True):
+class Prefix(msgspec.Struct, frozen=True, gc=False):
     tokens: int
     alignment: int
     hashes: dict[str, list[bytes]]
 
 
-class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class Continuation(msgspec.Struct, frozen=True, forbid_unknown_fields=True, gc=False):
     tokens: tuple[int, ...]
     config: dict
     parser: dict | None
     constraint: dict | None
 
 
-class Placement(msgspec.Struct, frozen=True):
+class Placement(msgspec.Struct, frozen=True, gc=False):
     request: str
     hit: int
     partition: int
@@ -188,7 +188,7 @@ class Placement(msgspec.Struct, frozen=True):
     state_slots: dict[str, int] = msgspec.field(default_factory=dict)
 
 
-class Copy(msgspec.Struct, frozen=True):
+class Copy(msgspec.Struct, frozen=True, gc=False):
     component: str
     source_rank: int
     destination_rank: int
@@ -197,7 +197,7 @@ class Copy(msgspec.Struct, frozen=True):
     length: int
 
 
-class Plan(msgspec.Struct, frozen=True):
+class Plan(msgspec.Struct, frozen=True, gc=False):
     binding: Binding
     continuation_digest: str
     chunk: int
@@ -211,7 +211,7 @@ class Plan(msgspec.Struct, frozen=True):
     valid_from: dict[str, int] = msgspec.field(default_factory=dict)
 
 
-class Completion(msgspec.Struct, frozen=True):
+class Completion(msgspec.Struct, frozen=True, gc=False):
     plan_digest: str
     completed: tuple[tuple[int, str], ...]
 

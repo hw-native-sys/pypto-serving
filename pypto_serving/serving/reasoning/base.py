@@ -204,6 +204,11 @@ class TokenTerminalScanner:
 class TokenReasoningParser:
     """Base class for parsers driven by token-level reasoning terminals."""
 
+    # Conservative default: subclasses that can raise mid-stream (e.g. tool
+    # parsers) must receive per-token feeds so valid prefixes before an error
+    # are preserved. Pure reasoning parsers opt in explicitly.
+    coalesce_safe: bool = False
+
     def __init__(
         self, tokenizer, spec: OutputParserSpec, *, vocabulary: TerminalVocabulary | None = None,
     ) -> None:

@@ -66,6 +66,10 @@ class _Call:
 class DeepSeekV4ToolParser(DeepSeekV4ReasoningParser):
     """Split reasoning, content and DSML calls without rescanning past arguments."""
 
+    # Tool parsing can reject malformed DSML mid-step; keep per-token feed so
+    # any valid prefix emitted before an error is preserved.
+    coalesce_safe: bool = False
+
     _tool_start: str = TOOL_START
     _tool_end: str = TOOL_END
     _param_end: str = _PARAM_END

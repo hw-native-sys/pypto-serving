@@ -1640,7 +1640,7 @@ class V41ResidentResources:
                 self.dspark_cache = self._own(
                     ResidentDSparkCache(
                         self.worker, topology.world,
-                        max_batch_per_dp=self.dspark_host_resources.layout.max_batch_per_dp,
+                        max_batch_per_dp=cache.plan.request_slots,
                         exportable=export_draft,
                     )
                 )
@@ -1764,9 +1764,12 @@ class V41ResidentResources:
             value.fill_(-1)
         pages_per_slot = draft_t.shape[-1]
         max_batch = win_t.shape[1]
+        cache_obj = getattr(self, "cache", None)
+        cache_plan = getattr(cache_obj, "plan", None)
+        draft_slot_cap = max(max_batch, int(getattr(cache_plan, "request_slots", max_batch)))
         draft_rows = tuple(
             np.arange(slot * pages_per_slot, (slot + 1) * pages_per_slot, dtype=np.int32)
-            for slot in range(max_batch)
+            for slot in range(draft_slot_cap)
         )
         entry = {
             "ptrs": ptrs,
@@ -1890,7 +1893,7 @@ class V41ResidentResources:
                     slot = owner_slots[batch.request_ids[index]]
                 else:
                     slot, _generation = self._resolve_dspark_state(batch.request_ids[index])
-                if not 0 <= slot < max_batch:
+                if not 0 <= slot < len(draft_rows):
                     raise ValueError("DSpark draft cache slot exceeds its capacity")
                 if draft_state[rank][row] != slot:
                     np_draft[rank, :, row] = draft_rows[slot]
@@ -2705,6 +2708,40 @@ class V41ResidentResources:
         self._dspark_decode_hash_idx_cache = (param_names, idx_map)
         return idx_map
 
+    def _get_or_build_dspark_decode_binding(
+        self, program, bound_args: tuple[object, ...],
+    ) -> tuple[object, tuple[object, ...]] | None:
+        bind_fn = getattr(self.worker, "bind_tensors", None)
+        if bind_fn is None:
+            return None
+        cache_key = self._dspark_decode_cache_key()
+        cache = getattr(self, "_dspark_decode_binding_cache", None)
+        if cache is None or getattr(self, "_dspark_decode_binding_cache_key", None) != cache_key:
+            cache = {}
+            self._dspark_decode_binding_cache = cache
+            self._dspark_decode_binding_cache_key = cache_key
+        key = id(bound_args)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is bound_args:
+            return cached[1], cached[2]
+        get_meta = getattr(program.compiled, "_get_metadata", None)
+        if get_meta is None:
+            return None
+        infos = get_meta()[0]
+        if len(infos) != len(bound_args):
+            return None
+        tensors = []
+        scalars = []
+        for info, arg in zip(infos, bound_args, strict=True):
+            if info.shape is None:
+                scalars.append(arg)
+            else:
+                tensors.append(arg)
+        binding = bind_fn(program.compiled, *tensors)
+        scalar_tuple = tuple(scalars)
+        cache[key] = (bound_args, binding, scalar_tuple)
+        return binding, scalar_tuple
+
     def submit_dspark_decode(self, bound_args: tuple[object, ...]):
         """Submit one pre-bound DSpark decode L3 run asynchronously."""
         with profile_span("v41.worker.submit", cat="v41.host", level="verbose"):
@@ -2720,9 +2757,16 @@ class V41ResidentResources:
                     dispatch_cfg,
                     _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
                 )
-            handle = self.worker.submit(
-                program.compiled, *bound_args, config=dispatch_cfg,
-            )
+            bound_entry = self._get_or_build_dspark_decode_binding(program, bound_args)
+            if bound_entry is not None:
+                binding, scalars = bound_entry
+                handle = self.worker.submit(
+                    program.compiled, binding, *scalars, config=dispatch_cfg,
+                )
+            else:
+                handle = self.worker.submit(
+                    program.compiled, *bound_args, config=dispatch_cfg,
+                )
             try:
                 self._record_first_dispatch("DSpark decode")
             except Exception:
@@ -2744,9 +2788,16 @@ class V41ResidentResources:
                     dispatch_cfg,
                     _compute_dspark_decode_outer_calendar_hash(bound_args, self._dspark_decode_hash_indices()),
                 )
-            self.worker.run(
-                program.compiled, *bound_args, config=dispatch_cfg,
-            )
+            bound_entry = self._get_or_build_dspark_decode_binding(program, bound_args)
+            if bound_entry is not None:
+                binding, scalars = bound_entry
+                self.worker.run(
+                    program.compiled, binding, *scalars, config=dispatch_cfg,
+                )
+            else:
+                self.worker.run(
+                    program.compiled, *bound_args, config=dispatch_cfg,
+                )
             self._record_first_dispatch("DSpark decode")
 
     def consume_dspark_decode_outputs(

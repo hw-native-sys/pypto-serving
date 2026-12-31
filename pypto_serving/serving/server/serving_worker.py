@@ -9,15 +9,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import queue
 import sys
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -376,7 +379,8 @@ class WorkerProcess:
     def _resolve_step_page_tables(self, cmd: StepCommand) -> None:
         """Reconstruct full grouped page tables from FIFO IPC deltas.
 
-        Unchanged groups reuse the exact cached immutable tuple so downstream
+        Unchanged groups reuse the exact cached immutable tuple and unchanged
+        requests reuse the exact cached MappingProxyType so downstream
         validators and staging tables hit O(1) identity fast paths.
         """
         tables = getattr(self, "_req_page_tables", None)
@@ -392,13 +396,31 @@ class WorkerProcess:
             delta_groups = item.block_ids_delta_by_group
             if not full_groups and not delta_groups:
                 continue
-            req_tables = tables.setdefault(item.request_id, {})
+            slot = tables.get(item.request_id)
+            if slot is None:
+                req_tables: dict[str, tuple[list[int], tuple[int, ...]]] = {}
+                slot = [req_tables, None]
+                tables[item.request_id] = slot
+            else:
+                req_tables = slot[0]
+            if not full_groups and slot[1] is not None and len(delta_groups) == len(req_tables):
+                all_empty = True
+                for delta in delta_groups.values():
+                    if delta:
+                        all_empty = False
+                        break
+                if all_empty:
+                    item.block_ids_by_group = slot[1]
+                    item.block_ids_delta_by_group = {}
+                    continue
+            changed = slot[1] is None
             resolved = {}
             for name, full_ids in full_groups.items():
                 lst = list(full_ids)
                 tup = tuple(lst)
                 req_tables[name] = (lst, tup)
                 resolved[name] = tup
+                changed = True
             for name, delta in delta_groups.items():
                 entry = req_tables.get(name)
                 if entry is None:
@@ -410,8 +432,15 @@ class WorkerProcess:
                     lst.extend(delta)
                     tup = tuple(lst)
                     req_tables[name] = (lst, tup)
+                    changed = True
                 resolved[name] = tup
-            item.block_ids_by_group = resolved
+            if changed or len(resolved) != len(req_tables):
+                proxy = MappingProxyType(resolved)
+                if len(resolved) == len(req_tables):
+                    slot[1] = proxy
+                item.block_ids_by_group = proxy
+            else:
+                item.block_ids_by_group = slot[1]
             item.block_ids_delta_by_group = {}
 
     def _serial_busy_loop(self) -> None:
@@ -2257,6 +2286,96 @@ def _worker_entry(
         get_profiler(initially_active=False).stop()
 
 
+_F_SETPIPE_SZ = 1031
+_PIPE_BUFFER_BYTES = 1 << 20
+
+
+class _DirectPipeQueue:
+    """Drop-in unidirectional queue over ``multiprocessing.Pipe``.
+
+    Writes bytes directly to the kernel pipe on ``put()`` without a background
+    feeder thread (avoiding multi-millisecond GIL starvation in the asyncio API
+    process), and exposes ``recv_fd()`` so asyncio can wait via ``add_reader``.
+    """
+
+    def __init__(self, recv_conn, send_conn) -> None:
+        self._recv = recv_conn
+        self._send = send_conn
+        self._send_lock = threading.Lock()
+        self._recv_lock = threading.Lock()
+
+    def __getstate__(self):
+        return (self._recv, self._send)
+
+    def __setstate__(self, state):
+        self._recv, self._send = state
+        self._send_lock = threading.Lock()
+        self._recv_lock = threading.Lock()
+
+    def put(self, item) -> None:
+        if self._send is None:
+            raise RuntimeError("DirectPipeQueue endpoint is read-only")
+        if type(item) is bytes:
+            payload = b"B" + item
+        else:
+            payload = b"P" + pickle.dumps(item, protocol=pickle.HIGHEST_PROTOCOL)
+        with self._send_lock:
+            self._send.send_bytes(payload)
+
+    @staticmethod
+    def _decode(payload: bytes):
+        tag = payload[:1]
+        if tag == b"B":
+            return payload[1:]
+        if tag == b"P":
+            return pickle.loads(payload[1:])
+        raise ValueError("corrupted direct pipe frame")
+
+    def get(self, block: bool = True, timeout: float | None = None):
+        if self._recv is None:
+            raise RuntimeError("DirectPipeQueue endpoint is write-only")
+        with self._recv_lock:
+            if not block:
+                if not self._recv.poll(0):
+                    raise queue.Empty
+            elif timeout is not None:
+                if not self._recv.poll(max(0.0, timeout)):
+                    raise queue.Empty
+            return self._decode(self._recv.recv_bytes())
+
+    def get_nowait(self):
+        return self.get(block=False)
+
+    def recv_fd(self) -> int:
+        if self._recv is None:
+            raise RuntimeError("DirectPipeQueue endpoint is write-only")
+        return self._recv.fileno()
+
+    def empty(self) -> bool:
+        return self._recv is None or not self._recv.poll(0)
+
+    def close(self) -> None:
+        for conn in (self._recv, self._send):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _make_direct_pipe_pair(ctx) -> tuple[_DirectPipeQueue, _DirectPipeQueue, bool]:
+    pipe_fn = getattr(ctx, "Pipe", None)
+    if pipe_fn is None:
+        q = ctx.Queue()
+        return q, q, False
+    recv_conn, send_conn = pipe_fn(duplex=False)
+    try:
+        fcntl.fcntl(send_conn.fileno(), _F_SETPIPE_SZ, _PIPE_BUFFER_BYTES)
+    except OSError:
+        pass
+    return _DirectPipeQueue(recv_conn, None), _DirectPipeQueue(None, send_conn), True
+
+
 def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=None):
     """Spawn a worker process and return its process, queues, and ready state.
 
@@ -2268,8 +2387,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     the output queue carries the startup error.
     """
     ctx = mp.get_context("spawn")
-    input_queue = ctx.Queue()
-    output_queue = ctx.Queue()
+    input_reader, input_writer, input_is_pipe = _make_direct_pipe_pair(ctx)
+    output_reader, output_writer, output_is_pipe = _make_direct_pipe_pair(ctx)
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
     cache_capacity = ctx.Array("q", 3 + len(config.resolve_runtime_config().kv_cache_groups))
@@ -2278,8 +2397,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
         target=_worker_entry,
         args=(
             config,
-            input_queue,
-            output_queue,
+            input_reader,
+            output_writer,
             ready_event,
             cache_capacity,
             profile_output_queue,
@@ -2291,11 +2410,18 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     # Once start() is attempted, failure remains on the acknowledgement path.
     if on_starting is not None:
         on_starting()
-    process.start()
+    try:
+        process.start()
+    finally:
+        # Parent closes child-owned pipe ends so broken-pipe / EOF propagate on crash.
+        if input_is_pipe:
+            input_reader.close()
+        if output_is_pipe:
+            output_writer.close()
     return (
         process,
-        input_queue,
-        output_queue,
+        input_writer,
+        output_reader,
         profile_output_queue,
         ready_event,
         cache_capacity,

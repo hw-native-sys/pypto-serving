@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from typing import Literal
 
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.serving.constraints import ConstraintSpec
@@ -80,11 +81,17 @@ class SchedulerConfig:
     # Prefill-only execution retains cache until explicitly finished.
     stop_after_prefill: bool = False
     max_decode_requests_per_partition: int | None = None
+    decode_scheduling_policy: Literal["round_robin", "fifo"] = "round_robin"
 
     def __post_init__(self) -> None:
         limit = self.max_decode_requests_per_partition
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("max_decode_requests_per_partition must be a positive integer")
+        if self.decode_scheduling_policy not in ("round_robin", "fifo"):
+            raise ValueError(
+                "decode_scheduling_policy must be 'round_robin' or 'fifo', "
+                f"got {self.decode_scheduling_policy!r}"
+            )
         interval = self.prefix_cache_retention_interval
         if type(interval) is not int or interval < 0:
             raise ValueError("prefix_cache_retention_interval must be a nonnegative integer")
@@ -189,6 +196,7 @@ class Request:
     group_block_hashes: dict[str, list[bytes]] = field(default_factory=dict)
     num_blocks_cached: int = 0  # Track how many blocks have been published to prefix cache
     num_group_blocks_cached: dict[str, int] = field(default_factory=dict)
+    prompt_group_blocks_all_cached: bool = field(default=False, init=False, repr=False, compare=False)
     # Fixed from the complete prompt, not the latest confirmed/in-flight chunk.
     # Externally populated requests keep their allocator-owned checkpoint policy.
     group_checkpoint_boundary: int | None = None
@@ -586,6 +594,7 @@ class Scheduler:
         grouped_phase = self._grouped_cache_phase()
         width = self.config.max_decode_requests_per_partition
         remaining = [width] * self.kv_cache_manager.group_partition_count if width is not None else None
+        rotate_decode = remaining is not None and self.config.decode_scheduling_policy == "round_robin"
 
         # Phase 1: schedule RUNNING requests (decode or resumed prefill)
         scheduled_req_ids: set[str] = set()
@@ -618,9 +627,11 @@ class Scheduler:
                 running_to_keep.append(request)
                 continue
 
-            if remaining is not None and not request.is_prefill and not remaining[request.cache_partition]:
-                running_to_keep.append(request)
-                continue
+            if remaining is not None and not request.is_prefill:
+                decode_part = request.cache_partition if request.cache_partition is not None else 0
+                if not remaining[decode_part]:
+                    running_to_keep.append(request)
+                    continue
             effective_budget = token_budget
             if partition_token_budgets is not None and request.cache_partition is not None:
                 effective_budget = min(
@@ -656,7 +667,8 @@ class Scheduler:
                 if partition_token_budgets is not None and returned_partition in partition_token_budgets:
                     partition_token_budgets[returned_partition] += returned_tokens
                 if remaining is not None and preempted["returned_decode_slot"]:
-                    remaining[returned_partition] += 1
+                    returned_decode_part = returned_partition if returned_partition is not None else 0
+                    remaining[returned_decode_part] += 1
                 output.preempted_requests.append(preempted["request"])
                 if not self._try_allocate_request_blocks(request, scheduled_tokens, scheduled=scheduled):
                     running_to_keep.append(request)
@@ -682,12 +694,16 @@ class Scheduler:
             if partition_token_budgets is not None and request.cache_partition is not None:
                 partition_token_budgets[request.cache_partition] -= scheduled_tokens
             if remaining is not None and not is_prefill:
-                remaining[request.cache_partition] -= 1
+                decode_part = request.cache_partition if request.cache_partition is not None else 0
+                remaining[decode_part] -= 1
+                if not rotate_decode:
+                    running_to_keep.append(request)
             else:
                 running_to_keep.append(request)
 
-        # Rotate only dispatched requests. Skipped requests retain their places and PD leases.
-        if remaining is not None:
+        # Rotate only dispatched requests in round_robin mode; fifo mode keeps
+        # the oldest active requests pinned every step for low TPOT.
+        if rotate_decode:
             running_to_keep.extend(s.request for s in output.scheduled_requests if not s.is_prefill)
         # Victims that appeared earlier in the iteration may already be in
         # running_to_keep. They now live in the waiting queue and must not be
@@ -1713,7 +1729,11 @@ class Scheduler:
             if self.kv_cache_manager.has_groups:
                 if scheduled.cache_partition is None:
                     raise RuntimeError("Grouped async step has no cache partition")
-                if self.config.enable_prefix_cache and request.group_block_hashes:
+                if (
+                    self.config.enable_prefix_cache
+                    and request.group_block_hashes
+                    and not (request.num_group_blocks_cached and request.prompt_group_blocks_all_cached)
+                ):
                     request.num_group_blocks_cached = (
                         self.kv_cache_manager.cache_group_blocks_from_snapshot(
                             request.group_block_hashes,
@@ -1729,6 +1749,11 @@ class Scheduler:
                             ),
                         )
                     )
+                    if not scheduled.is_prefill and all(
+                        request.num_group_blocks_cached.get(name, 0) >= len(hashes)
+                        for name, hashes in request.group_block_hashes.items()
+                    ):
+                        request.prompt_group_blocks_all_cached = True
                 if scheduled.checkpoint_plan is not None:
                     self.kv_cache_manager.checkpoint_writer.complete(
                         request.request_id, request.group_block_hashes, confirmed_tokens, scheduled.checkpoint_plan,
