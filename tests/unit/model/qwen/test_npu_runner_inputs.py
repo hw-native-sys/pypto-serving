@@ -159,6 +159,27 @@ def _compiled_kernels(
     )
 
 
+@pytest.mark.parametrize("window", [None, 262144, [65536, 131072, 262144, 262144]])
+def test_shared_worker_uses_dispatch_ring_capacities(monkeypatch, window):
+    import pypto.runtime
+
+    model = _model(max_batch_size=1)
+    runner = ModelRunner(compiled=_compiled_kernels(model))
+    runner._configure_l3_rings(SimpleNamespace(ring_task_window=window, ring_heap=None, ring_dep_pool=None))
+    initialized = []
+
+    def create_worker(programs, config=None):
+        initialized.append(config)
+        return object()
+
+    monkeypatch.setattr(pypto.runtime, "DistributedWorker", create_worker)
+    worker = runner._shared_l3_worker()
+    assert runner._shared_l3_worker() is worker
+    assert initialized == [runner._l3_run_config]
+    if window is not None:
+        assert initialized[0].ring_task_window == window
+
+
 def test_kv_cache_capacity_uses_actual_runtime_batch_size():
     model = _model(max_batch_size=1, max_seq_len=128, page_size=64)
     manager = KvCacheManager()
