@@ -57,6 +57,29 @@ def test_request_capacity_defaults_reach_scheduler_and_cache(tmp_path, role, spe
     assert config.runtime_config.max_batch_size == expected
 
 
+@pytest.mark.parametrize(("role", "dp", "specified", "total"), [
+    (None, 4, None, 16), (None, 8, None, 16), (None, 16, None, 16),
+    ("prefill", 4, None, 16), ("prefill", 8, None, 16), ("prefill", 16, None, 16),
+    ("decode", 4, None, 48), ("decode", 8, None, 128), ("decode", 16, None, 256),
+    (None, 4, 3, 12), ("prefill", 4, 16, 64), ("decode", 8, 64, 512), ("decode", 16, 32, 512),
+])
+def test_v41_a3_request_slots_per_partition(tmp_path, role, dp, specified, total):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41", "num_hidden_layers": 2,
+        "kv_source_layer_ids": [0, 1], "compress_ratios": [2, 1],
+    }))
+    argv = ["--model", str(tmp_path), "--platform", "a2a3", "--devices", ",".join(map(str, range(16))),
+            "--dp", str(dp), "--tp", str(16 // dp), "--ep", "16", "--engram-storage", "device",
+            "--speculative-config", '{"method":"dspark","num_speculative_tokens":5}']
+    if role:
+        argv += ["--pd-role", role]
+    if specified is not None:
+        argv += ["--max-num-seqs", str(specified)]
+    config = cli.build_serving_engine_config(_parse_cli_args(argv))
+    assert config.max_num_running_reqs == config.runtime_config.max_batch_size == total
+    assert {g.max_requests_per_partition for g in config.runtime_config.kv_cache_groups} == {total // dp}
+
+
 def test_cli_keeps_generic_model_chunk_sizes_unrestricted(tmp_path):
     args = _parse_cli_args(["--model", str(tmp_path), "--long-prefill-token-threshold", "128"])
     assert cli.build_serving_engine_config(args).long_prefill_token_threshold == 128

@@ -73,7 +73,7 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 | `--max-model-len` | `1024` | Maximum prompt plus generated token length. |
 | `--block-size` | `128` | KV cache block size. |
 | `--npu-memory-utilization` | `0.90` | Fraction of NPU memory available to the server. |
-| `--max-num-seqs` | `16`; V4.1: `16`; V4: `4`; PD decode: `72` | Maximum concurrent requests per DP partition (global capacity scales by DP size). PD prefill defaults to `16`; explicit values override the default. |
+| `--max-num-seqs` | Model and role dependent | Maximum concurrent requests per DP partition. The general default is `16`, V4 defaults to `4`, and PD Decode starts from `72` before model-specific adjustments. [V4.1 A3](../models/deepseek-v41/deployment.md#deepseek-v41-flash-on-a3) retains 16 requests per node for mixed serving and Prefill when omitted. Decode defaults to 16 per partition (12 with TP4). |
 | `--max-num-batched-tokens` | `4096` | Maximum scheduled tokens per DP partition per iteration (global step budget scales by DP size). |
 | `--long-prefill-token-threshold` | `2048`; V4.1: per-DP `--max-num-batched-tokens` | Chunked-prefill threshold in serving mode. When unset, DeepSeek V4.1 follows its per-DP `--max-num-batched-tokens` (`4096` by default). |
 | `--prefix-cache-retention-interval` | `8192` | DSpark sparse checkpoint cadence in source tokens, independent of chunk size. Must align to the common cache-page boundary (128 tokens); `0` retains only replay/shared boundaries. |
