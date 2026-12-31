@@ -118,6 +118,7 @@ class ParsedToolCallWire(msgspec.Struct, gc=False):
     id: str
     name: str
     arguments: str
+    complete: bool = True
 
 
 class TokenDeltaMsg(msgspec.Struct, tag="token", gc=False):

@@ -1540,6 +1540,16 @@ class ReplicaEngineCore:
             self._handle_step_error(step_id, scheduler_output, result_pending=True,
                                     finished_ids=pending.pop(step_id, ()))
             return False
+        except (EOFError, BrokenPipeError, OSError) as exc:
+            logger.error("Worker output pipe disconnected: %s", exc)
+            self._handle_step_error(
+                step_id,
+                scheduler_output,
+                result_pending=False,
+                finished_ids=pending.pop(step_id, ()),
+            )
+            self._handle_executor_fatal(f"Worker process disconnected: {exc}")
+            return False
 
         finished_ids = pending.pop(step_id, ())
         if step_result.step_id != step_id:
@@ -2478,9 +2488,16 @@ class ReplicaEngineCore:
             return not self._worker_stranded
 
         if input_q is not None:
+            shutdown_bytes = encode_command(ShutdownCommand())
+            send_timeout = min(max(timeout, 0.1), 2.0)
             with contextlib.suppress(Exception):
                 # Cooperative first: the worker closes its own device context.
-                input_q.put(encode_command(ShutdownCommand()))
+                # Bound the send so a stalled worker with a full pipe never
+                # delays SIGTERM/SIGKILL escalation past the shutdown deadline.
+                try:
+                    input_q.put(shutdown_bytes, timeout=send_timeout)
+                except TypeError:
+                    input_q.put(shutdown_bytes)
             if self._reap(process, timeout):
                 _close_pipes()
                 return True

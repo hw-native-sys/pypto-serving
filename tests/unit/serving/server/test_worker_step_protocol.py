@@ -1496,3 +1496,114 @@ def test_recv_output_raw_epoll_fast_path_and_wakeup():
     finally:
         reader.close()
         writer.close()
+
+
+def test_direct_pipe_queue_nonblocking_overflow_and_bounded_timeout():
+    import multiprocessing as mp
+    import queue as std_queue
+    import time
+
+    ctx = mp.get_context("spawn")
+    reader, writer, _ = serving_worker._make_direct_pipe_pair(ctx)
+    payload = b"x" * 65536
+    try:
+        # Fill past the 1 MiB kernel pipe buffer without blocking the caller.
+        t0 = time.monotonic()
+        for i in range(24):
+            writer.put(f"{i:04d}:".encode() + payload)
+        assert time.monotonic() - t0 < 1.0
+
+        # A bounded put while the pipe is full must time out quickly with queue.Full.
+        t1 = time.monotonic()
+        with pytest.raises(std_queue.Full):
+            writer.put(b"shutdown", timeout=0.05)
+        assert time.monotonic() - t1 < 0.5
+
+        # Draining the reader recovers every overflowing frame in exact FIFO order.
+        for i in range(24):
+            got = reader.get(timeout=2.0)
+            assert got == f"{i:04d}:".encode() + payload
+
+        # Once drained, bounded put succeeds immediately.
+        writer.put(b"shutdown", timeout=0.5)
+        assert reader.get(timeout=1.0) == b"shutdown"
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_await_and_apply_oldest_handles_pipe_disconnect_cleanly():
+    import asyncio
+    from collections import deque
+
+    class _EOFQueue:
+        def get(self, timeout=None):
+            raise EOFError("worker closed pipe")
+
+    async def run():
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._output_queue = _EOFQueue()
+        core._step_timeout = 1.0
+        core._discard_result_step_ids = set()
+        core._initialization_steps = set()
+        core._worker_free_ids_by_step = {1: ()}
+        core._pending_free_ids = []
+        core._executor_fatal_error = None
+        req = SimpleNamespace(request_id="r-eof")
+        sched_out = SimpleNamespace(scheduled_requests=[SimpleNamespace(request=req)])
+        core._batch_queue = deque([(1, sched_out)])
+        ctx = SimpleNamespace(queue=asyncio.Queue(), terminal_output_queued=False)
+        core._request_contexts = {"r-eof": ctx}
+        aborted = []
+        core.scheduler = SimpleNamespace(
+            requests={"r-eof": req},
+            discard_scheduled_request=lambda _sr: None,
+            abort_request=lambda rid: aborted.append(rid),
+        )
+        ok = await core._await_and_apply_oldest()
+        assert ok is False
+        assert core._executor_fatal_error is not None
+        assert "r-eof" in aborted
+        out = await asyncio.wait_for(ctx.queue.get(), timeout=1.0)
+        assert out.finished is True and out.finish_reason == "error"
+
+    asyncio.run(run())
+
+
+def test_scheduler_resets_prompt_group_blocks_all_cached_on_preemption():
+    from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+    from pypto_serving.serving.memory.kv_cache import KvCacheManager
+    from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+
+    groups = (
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=4, page_size_bytes=64),
+            num_blocks=8,
+            max_blocks_per_seq=4,
+            num_partitions=1,
+            max_requests_per_partition=2,
+        ),
+    )
+    kv = KvCacheManager(block_size=4, num_blocks=8, enable_prefix_cache=True)
+    kv.init_groups(groups, max_batch_size=2)
+    sched = Scheduler(SchedulerConfig(max_num_running_reqs=2, max_seq_len=16), kv)
+    req = Request("r-preempt", [1, 2, 3, 4], max_new_tokens=4)
+    req.status = RequestStatus.RUNNING
+    req.cache_partition = 0
+    req.allocated_group_block_ids = {
+        k: list(v) for k, v in kv.ensure_group_blocks("r-preempt", 4, partition=0).items()
+    }
+    req.num_group_blocks_cached = {"c2a": 1}
+    req.prompt_group_blocks_all_cached = True
+    sched._free_request_blocks(req)
+    assert req.num_group_blocks_cached == {}
+    assert req.prompt_group_blocks_all_cached is False
+
+
+def test_worker_entry_restores_sigterm_default_handler():
+    import inspect
+
+    src = inspect.getsource(serving_worker._worker_entry)
+    assert "signal.signal(signal.SIGTERM, signal.SIG_DFL)" in src

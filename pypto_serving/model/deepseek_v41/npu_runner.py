@@ -2393,6 +2393,26 @@ def _lib_root():
     return root
 
 
+def _lib_supports_dynamic_state_slots(root: Path) -> bool:
+    """Return True if the selected pypto-lib exposes STATE_SLOTS_DYN (pypto-lib#2431)."""
+    model_dir = root / "models/deepseek_v4_1_flash"
+    for filename in ("decode_fwd_dspark.py", "decode_metadata.py"):
+        path = model_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "STATE_SLOTS_DYN":
+                return True
+            if isinstance(node, ast.ImportFrom):
+                if any(alias.name == "STATE_SLOTS_DYN" for alias in node.names):
+                    return True
+    return False
+
+
 def selected_decode_topology(
     lib_root=None, *, dp_size=None, lm_head_tp=None, request_slots=None, decode_batch=None,
 ):
@@ -2485,6 +2505,13 @@ def selected_decode_topology(
             )
         else:
             resolved_decode_batch = lib_decode_batch
+    if request_slots is not None and int(request_slots) > resolved_decode_batch:
+        if not _lib_supports_dynamic_state_slots(root):
+            raise MissingCompositeInterface(
+                f"V4.1 decoupled state slots (request_slots={int(request_slots)} > "
+                f"decode_batch={resolved_decode_batch}) require a pypto-lib revision "
+                "declaring STATE_SLOTS_DYN (pypto-lib#2431)"
+            )
     return SegmentTopology.for_decode(
         tp=1, dp=dp_size, lm_head_tp=resolved_lm_head_tp, max_requests=resolved_decode_batch,
     )

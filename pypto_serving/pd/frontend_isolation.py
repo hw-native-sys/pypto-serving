@@ -38,6 +38,7 @@ from pypto_serving.config.types import GenerateConfig
 from pypto_serving.serving.engine.async_engine import TokenOutput
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.server.frontend_engine import (
+    _CORE_SHUTDOWN_TIMEOUT_SECONDS,
     _token_output_to_wire,
     _wire_to_token_output,
     set_local_and_engine_profile,
@@ -76,7 +77,7 @@ from .protocol import (
     decode,
     digest,
 )
-from .service import ExecutionError, PrefillReplay
+from .service import ExecutionError, PrefillReplay, QUARANTINE_RECLAIM_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +394,16 @@ class PDDecodeCoreServer:
                         uncertain=exc.uncertain,
                     ),
                 )
+        except ValueError as exc:
+            with contextlib.suppress(Exception):
+                await self._send(
+                    writer,
+                    RequestErrorMsg(
+                        request_id=request_id,
+                        error=str(exc),
+                        error_type="ValueError",
+                    ),
+                )
         except Exception as exc:
             logger.exception("PD Decode core stream %s failed", request_id)
             with contextlib.suppress(Exception):
@@ -673,12 +684,19 @@ class PDDecodeFrontendClient:
         self._pending_rpcs: dict[int, asyncio.Future[bytes]] = {}
         self._request_queues: dict[str, asyncio.Queue[TokenOutput | Exception | None]] = {}
 
-    async def _send_cmd(self, cmd: PdFrontendCommand) -> None:
+    async def _send_cmd(self, cmd: PdFrontendCommand, *, timeout: float | None = None) -> None:
         if self._writer is None:
             raise RuntimeError("PDDecodeFrontendClient is not connected")
         payload = encode_pd_frontend_command(cmd)
-        async with self._write_lock:
-            await write_frame(self._writer, payload)
+
+        async def _write() -> None:
+            async with self._write_lock:
+                await write_frame(self._writer, payload)
+
+        if timeout is None:
+            await _write()
+        else:
+            await asyncio.wait_for(_write(), timeout=max(0.0, timeout))
 
     def notify_closing_nowait(self) -> None:
         if self._writer is None:
@@ -694,11 +712,12 @@ class PDDecodeFrontendClient:
         rpc_id = self._rpc_seq
         cmd = msgspec.structs.replace(cmd_template, rpc_id=rpc_id)
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
         fut: asyncio.Future[bytes] = loop.create_future()
         self._pending_rpcs[rpc_id] = fut
         try:
-            await self._send_cmd(cmd)
-            return await asyncio.wait_for(fut, timeout=timeout)
+            await self._send_cmd(cmd, timeout=max(0.0, deadline - loop.time()))
+            return await asyncio.wait_for(fut, timeout=max(0.0, deadline - loop.time()))
         finally:
             self._pending_rpcs.pop(rpc_id, None)
 
@@ -802,11 +821,17 @@ class PDDecodeFrontendClient:
             async with self._write_lock:
                 await write_frame(writer, payload)
 
+        pd_shutdown_timeout = (
+            QUARANTINE_RECLAIM_SECONDS
+            + float(getattr(self.config, "handoff_timeout", 0.0) or 0.0)
+            + _CORE_SHUTDOWN_TIMEOUT_SECONDS
+        )
         return await stop_core_process(
             proc,
             send_shutdown=_send_shutdown if writer is not None else None,
             reader_task=reader_task,
             writer=writer,
+            timeout=pd_shutdown_timeout,
         )
 
     def is_connected(self) -> bool:

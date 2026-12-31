@@ -210,7 +210,9 @@ def _token_output_to_wire(request_id: str, output: TokenOutput) -> TokenDeltaMsg
             for d in output.tool_call_deltas
         ),
         tool_calls=tuple(
-            ParsedToolCallWire(id=c.id, name=c.name, arguments=c.arguments)
+            ParsedToolCallWire(
+                id=c.id, name=c.name, arguments=c.arguments, complete=c.complete
+            )
             for c in output.tool_calls
         ),
     )
@@ -235,7 +237,9 @@ def _wire_to_token_output(msg: TokenDeltaMsg) -> TokenOutput:
             for d in msg.tool_call_deltas
         ),
         tool_calls=tuple(
-            ParsedToolCall(id=c.id, name=c.name, arguments=c.arguments)
+            ParsedToolCall(
+                id=c.id, name=c.name, arguments=c.arguments, complete=c.complete
+            )
             for c in msg.tool_calls
         ),
     )
@@ -462,23 +466,31 @@ class FrontendEngineClient:
         self._pending_rpcs: dict[int, asyncio.Future[bytes]] = {}
         self._request_queues: dict[str, asyncio.Queue[TokenOutput | Exception | None]] = {}
 
-    async def _send_cmd(self, cmd: FrontendCommand) -> None:
+    async def _send_cmd(self, cmd: FrontendCommand, *, timeout: float | None = None) -> None:
         if self._writer is None:
             raise RuntimeError("FrontendEngineClient is not connected")
         payload = encode_frontend_command(cmd)
-        async with self._write_lock:
-            await write_frame(self._writer, payload)
+
+        async def _write() -> None:
+            async with self._write_lock:
+                await write_frame(self._writer, payload)
+
+        if timeout is None:
+            await _write()
+        else:
+            await asyncio.wait_for(_write(), timeout=max(0.0, timeout))
 
     async def _rpc(self, cmd_template: FrontendCommand, *, timeout: float = 30.0) -> bytes:
         self._rpc_seq += 1
         rpc_id = self._rpc_seq
         cmd = msgspec.structs.replace(cmd_template, rpc_id=rpc_id)
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
         fut: asyncio.Future[bytes] = loop.create_future()
         self._pending_rpcs[rpc_id] = fut
         try:
-            await self._send_cmd(cmd)
-            return await asyncio.wait_for(fut, timeout=timeout)
+            await self._send_cmd(cmd, timeout=max(0.0, deadline - loop.time()))
+            return await asyncio.wait_for(fut, timeout=max(0.0, deadline - loop.time()))
         finally:
             self._pending_rpcs.pop(rpc_id, None)
 

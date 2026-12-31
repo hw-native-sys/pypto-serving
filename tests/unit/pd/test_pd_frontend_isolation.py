@@ -189,6 +189,8 @@ class _MockPDDecodeService:
     async def outputs(self, request_id: str, *args, **kwargs):
         _ = self.requests[request_id]
         try:
+            if request_id == "req-stream-val-err":
+                raise ValueError("malformed tool call output")
             if request_id == "req-stream-exec-err":
                 raise RuntimeError("decode boom")
             if request_id == "req-slow-abort":
@@ -448,6 +450,27 @@ def test_isolated_pd_decode_application_end_to_end():
         assert exec_resp.json()["code"] == "pd_execution_error"
         assert exec_resp.json()["request_id"] == "req-exec-error"
 
+        # Stream ValueError preserves HTTP 400 (non-streaming) and SSE 400 (streaming).
+        val_err_sync = client.post(
+            "/v1/chat/completions",
+            json=chat_non_stream,
+            headers=_make_pd_headers("req-stream-val-err", chat_non_stream),
+        )
+        assert val_err_sync.status_code == 400
+
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json=chat_body,
+            headers=_make_pd_headers("req-stream-val-err", chat_body),
+        ) as val_err_stream:
+            assert val_err_stream.status_code == 200
+            err_lines = [line for line in val_err_stream.iter_lines() if line.startswith("data: ")]
+        assert err_lines[-1] == "data: [DONE]"
+        err_payload = json.loads(err_lines[0][len("data: "):])
+        assert err_payload["error"]["type"] == "invalid_model_output"
+        assert err_payload["error"]["code"] == 400
+
         # Stream execution error reconstructs ExecutionError(request_id) without TypeError.
         stream_err_resp = client.post(
             "/v1/chat/completions",
@@ -478,3 +501,83 @@ def test_isolated_pd_decode_application_end_to_end():
 
     assert app.engine_started is False
     assert app.client._process is None
+
+
+def test_pd_client_stop_uses_pd_retirement_budget_and_rpc_bounds_blocked_write(monkeypatch):
+    import pytest
+    from pypto_serving.pd import frontend_isolation as fi
+    from pypto_serving.pd.service import QUARANTINE_RECLAIM_SECONDS
+    from pypto_serving.serving.server.frontend_engine import _CORE_SHUTDOWN_TIMEOUT_SECONDS
+
+    pd_cfg, decode_ep = _make_pd_config()
+    engine_cfg = EngineConfig(model_id="mock-v41", model_dir="/tmp/unused")
+    client = fi.PDDecodeFrontendClient(
+        engine_cfg, pd_cfg, decode_ep, GenerateConfig(max_new_tokens=8),
+    )
+    recorded = {}
+
+    async def fake_stop_core_process(proc, **kwargs):
+        recorded.update(kwargs)
+        return True
+
+    monkeypatch.setattr(fi, "stop_core_process", fake_stop_core_process)
+
+    async def run():
+        assert await client.stop() is True
+        expected_min = QUARANTINE_RECLAIM_SECONDS + pd_cfg.handoff_timeout + _CORE_SHUTDOWN_TIMEOUT_SECONDS
+        assert recorded["timeout"] >= expected_min
+
+        # Blocked write lock must respect rpc timeout.
+        client._writer = SimpleNamespace(write=lambda _b: None, drain=lambda: asyncio.sleep(10.0))
+        await client._write_lock.acquire()
+        try:
+            with pytest.raises(asyncio.TimeoutError):
+                await client.rpc(PdHealthCmd(rpc_id=0), timeout=0.05)
+            assert not client._pending_rpcs
+        finally:
+            client._write_lock.release()
+
+    asyncio.run(run())
+
+
+def test_pd_application_without_http_server_still_wires_service_preflight(monkeypatch):
+    from pypto_serving.config.types import RuntimeConfig
+    from pypto_serving.pd import integration
+    from pypto_serving.serving.server.server import ConstraintPreflight
+
+    pd_cfg, decode_ep = _make_pd_config()
+    engine_cfg = EngineConfig(
+        model_id="mock-v41", model_dir="/tmp/unused", runtime_config=RuntimeConfig(),
+    )
+
+    class _StubAdapter:
+        def deployment(self, *_a, **_kw):
+            return 0, {}
+
+        def worker_factory(self, **_kw):
+            return None
+
+    class _StubEngine:
+        def __init__(self, cfg, tokenizer, **_kw):
+            self.config = cfg
+            self.tokenizer = tokenizer
+            self.metrics = _MockMetrics()
+
+        def single_core(self):
+            return SimpleNamespace(kv_cache_manager=SimpleNamespace(dplb_partition_load=None))
+
+    monkeypatch.setattr(integration, "select_adapter", lambda _cls: _StubAdapter())
+    monkeypatch.setattr(integration, "AsyncLLMEngine", _StubEngine)
+    monkeypatch.setattr(integration, "Progress", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+
+    app = integration.Application(
+        engine_cfg,
+        pd_cfg,
+        "decode",
+        decode_ep,
+        _DummyTokenizer(),
+        GenerateConfig(max_new_tokens=8),
+        create_http_server=False,
+    )
+    assert app.server is None
+    assert isinstance(app.service.preflight, ConstraintPreflight)

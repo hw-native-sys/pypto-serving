@@ -268,6 +268,168 @@ def test_runtime_config_and_layout_validation():
         DSparkResourceLayout(
             dp_size=8, max_seq_len=1024, vocab_size=256, max_batch_per_dp=8, max_state_slots=4,
         )
+
+
+def _write_fake_v41_lib(tmp_path, *, dynamic_decode_batch: bool = True, dynamic_state_slots: bool = False):
+    model_dir = tmp_path / "models" / "deepseek_v4_1_flash"
+    model_dir.mkdir(parents=True)
+    cfg_lines = [
+        "BLOCK_SIZE = 128",
+        "C2A_STORAGE_ROWS = 64",
+        "C1A_STORAGE_ROWS = 128",
+        "COMPRESSED_POOL_UNIT_ROWS = 64",
+        "MAX_SLIDING_WINDOW_PAGES = 18",
+        "C2A_WINDOW = 2048",
+        "C2A_COMPRESS_RATIO = 8",
+        "C1A_COMPRESS_RATIO = 64",
+        "DECODE_BATCH = 16",
+        "DECODE_SEQ = 4",
+        "DSPARK_SPEC_TOKENS = DECODE_SEQ - 1",
+        "DSPARK_SUPPORTED_K = (3, 5)",
+    ]
+    if dynamic_decode_batch:
+        cfg_lines.append("def _apply_runtime_decode_batch():\n    pass\n")
+    (model_dir / "config.py").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+    if dynamic_state_slots:
+        (model_dir / "decode_fwd_dspark.py").write_text(
+            "from .decode_metadata import STATE_SLOTS_DYN\n", encoding="utf-8",
+        )
+    else:
+        (model_dir / "decode_fwd_dspark.py").write_text("X = 1\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_selected_decode_topology_guards_dynamic_state_slots(tmp_path):
+    from pypto_serving.model.deepseek_v41.npu_runner import (
+        MissingCompositeInterface,
+        selected_decode_topology,
+    )
+
+    old_lib = _write_fake_v41_lib(tmp_path / "old", dynamic_decode_batch=True, dynamic_state_slots=False)
+    # request_slots <= decode_batch remains allowed on older pypto-lib without STATE_SLOTS_DYN.
+    topo_eq = selected_decode_topology(old_lib, dp_size=8, lm_head_tp=1, request_slots=5, decode_batch=5)
+    assert topo_eq.decode_batch == 5
+    topo_small = selected_decode_topology(old_lib, dp_size=8, lm_head_tp=1, request_slots=4)
+    assert topo_small.decode_batch == 16
+
+    # request_slots > decode_batch must fail fast before weight loading when STATE_SLOTS_DYN is absent.
+    with pytest.raises(MissingCompositeInterface, match="STATE_SLOTS_DYN"):
+        selected_decode_topology(old_lib, dp_size=8, lm_head_tp=1, request_slots=16, decode_batch=5)
+
+    # With STATE_SLOTS_DYN present (pypto-lib#2431), decoupled request_slots > decode_batch succeeds.
+    new_lib = _write_fake_v41_lib(tmp_path / "new", dynamic_decode_batch=True, dynamic_state_slots=True)
+    topo_decoupled = selected_decode_topology(
+        new_lib, dp_size=8, lm_head_tp=1, request_slots=16, decode_batch=5,
+    )
+    assert topo_decoupled.decode_batch == 5
+
+
+def test_serving_config_preserves_explicit_equal_decode_batch(monkeypatch, tmp_path):
+    import json
+    from pypto_serving.model.deepseek_v41 import npu_runner, serving_config
+    from pypto_serving.model.deepseek_v41.topology import SegmentTopology
+    from pypto_serving.model.serving_config import ServingOptions
+
+    model = tmp_path / "ckpt"
+    model.mkdir()
+    ckpt_raw = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "model_type": "deepseek_v41_text", "vocab_size": 32, "hidden_size": 8,
+            "num_hidden_layers": 1, "num_attention_heads": 1, "head_dim": 8,
+            "max_position_embeddings": 2048, "hc_mult": 1, "rms_norm_eps": 1e-6,
+            "compress_ratios": [0], "kv_source_layer_ids": [], "index_source_layer_ids": [],
+        },
+    }
+    (model / "config.json").write_text(json.dumps(ckpt_raw), encoding="utf-8")
+    group = KVCacheGroupSpec("window", (0,), KVCacheSpec(128, 16), 8, num_partitions=8)
+    calls = []
+
+    def fake_load(*args, **kwargs):
+        calls.append(kwargs)
+        db = kwargs.get("decode_batch") or kwargs["request_slots"]
+        return SimpleNamespace(
+            cache_groups=(group,),
+            segment_topology=SegmentTopology.for_decode(dp=8, lm_head_tp=1, max_requests=db),
+            require=lambda _placement: None,
+        )
+
+    monkeypatch.setattr(npu_runner, "load_composite_bindings", fake_load)
+    monkeypatch.setenv("PYPTO_V41_DECODE_BATCH", "5")
+    monkeypatch.setenv("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "1")
+    common_opts = dict(
+        model_dir=str(model),
+        checkpoint=ckpt_raw,
+        platform="a5",
+        devices=tuple(range(8)),
+        dp_size=8,
+        tp_size=1,
+        ep_size=8,
+        data_parallel_routing="least_pending_tokens",
+        lm_head_tp=1,
+        pd_role="decode",
+        enable_chunked_prefill=True,
+        long_prefill_token_threshold=4096,
+        enable_prefix_caching=True,
+        eplb=None,
+    )
+    opts = ServingOptions(
+        runtime=RuntimeConfig(
+            page_size=128, max_batch_size=5, max_seq_len=1024, max_num_batched_tokens=4096,
+        ),
+        **common_opts,
+    )
+    cfg = serving_config.configure(opts)
+    assert calls[-1]["decode_batch"] == 5
+    assert cfg.runtime.max_decode_requests_per_partition == 5
+    assert cfg.runtime.decode_scheduling_policy == "round_robin"
+
+    opts_decoupled = ServingOptions(
+        runtime=RuntimeConfig(
+            page_size=128, max_batch_size=16, max_seq_len=1024, max_num_batched_tokens=4096,
+        ),
+        **common_opts,
+    )
+    cfg_decoupled = serving_config.configure(opts_decoupled)
+    assert cfg_decoupled.runtime.max_decode_requests_per_partition == 5
+    assert cfg_decoupled.runtime.decode_scheduling_policy == "fifo"
+
+
+def test_precompile_uses_resolved_decode_topology_for_prefill_width(monkeypatch, tmp_path):
+    from pypto_serving.model.deepseek_v41 import precompile
+
+    fixed_lib = _write_fake_v41_lib(tmp_path / "fixed", dynamic_decode_batch=False, dynamic_state_slots=False)
+    monkeypatch.setenv("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "1")
+    captured = {}
+
+    def fake_load_segments(_root, decode_topology):
+        captured["decode_batch"] = decode_topology.decode_batch
+        raise RuntimeError("stop-after-topology")
+
+    orig_for_prefill = precompile.SegmentTopology.for_prefill
+
+    def spy_for_prefill(*args, **kwargs):
+        captured["prefill_max_requests"] = kwargs.get("max_requests")
+        return orig_for_prefill(*args, **kwargs)
+
+    monkeypatch.setattr(precompile, "load_segment_modules", fake_load_segments)
+    monkeypatch.setattr(precompile.SegmentTopology, "for_prefill", staticmethod(spy_for_prefill))
+    monkeypatch.setattr(precompile, "KernelCompiler", lambda **_kw: SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="stop-after-topology"):
+        precompile._precompile(
+            platform="a5",
+            dp=8,
+            max_num_batched_tokens=4096,
+            max_num_seqs=2,
+            num_speculative_tokens=3,
+            chip_runtime="host_build_graph",
+            lm_head_tp=1,
+            lib_root=fixed_lib,
+            skip_if_uncacheable=False,
+        )
+    assert captured["decode_batch"] == 16
+    assert captured["prefill_max_requests"] == 16
     floored = DSparkResourceLayout(
         dp_size=4, max_seq_len=1024, vocab_size=256, max_batch_per_dp=16, max_state_slots=max(2, 16),
     )

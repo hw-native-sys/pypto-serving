@@ -33,7 +33,12 @@ from pypto_serving.serving.engine.async_engine import (
 )
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
-from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
+from pypto_serving.serving.server.server import (
+    ChatCompletionRequest,
+    CompletionRequest,
+    ConstraintPreflight,
+    ServingServer,
+)
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
@@ -411,6 +416,7 @@ class Application:
             self.app = self.server.app
             self.app.router.lifespan_context = self.lifespan
         else:
+            self.service.preflight = ConstraintPreflight(self.engine)
             self.server = None
             self.app = None
 

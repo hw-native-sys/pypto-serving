@@ -1240,6 +1240,7 @@ class Scheduler:
             else 0
         )
         request.num_group_blocks_cached = cache.published_group_block_counts(hit) if hit else {}
+        request.prompt_group_blocks_all_cached = False
         request.num_computed_tokens = self._prefill_start(request, hit)
         if hit:
             request.prefix_cache_hit_tokens = hit
@@ -1260,6 +1261,7 @@ class Scheduler:
         request.num_computed_tokens = 0
         request.num_blocks_cached = 0
         request.num_group_blocks_cached = {}
+        request.prompt_group_blocks_all_cached = False
         request.prefix_cache_hit_tokens = 0
 
     def _prefill_chunk_limit(self) -> int | None:
@@ -1967,6 +1969,7 @@ class Scheduler:
         victim.cache_partition = None
         victim.num_blocks_cached = 0
         victim.num_group_blocks_cached = {}
+        victim.prompt_group_blocks_all_cached = False
         victim.prefix_cache_hit_tokens = 0
         # Async: drop any optimistic placeholder so the re-queued request restarts
         # from a clean prefill state (its in-flight step's result, if any, is
@@ -1998,6 +2001,7 @@ class Scheduler:
             request.allocated_group_block_ids = {}
         request.cache_partition = None
         request.num_group_blocks_cached = {}
+        request.prompt_group_blocks_all_cached = False
         request.group_cache_valid_from = {}
         request.prefix_cache_hit_tokens = 0
 

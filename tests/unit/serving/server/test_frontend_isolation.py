@@ -180,13 +180,36 @@ def test_tool_call_delta_wire_roundtrip_uses_arguments_field():
         text_delta="",
         finished=False,
         tool_call_deltas=(ToolCallDelta(index=0, id="call_1", name="search", arguments='{"q":"hi"}'),),
-        tool_calls=(ParsedToolCall(id="call_1", name="search", arguments='{"q":"hi"}'),),
+        tool_calls=(
+            ParsedToolCall(id="call_1", name="search", arguments='{"q":"hi"}', complete=True),
+            ParsedToolCall(id="call_2", name="partial", arguments='{"q":', complete=False),
+        ),
     )
     wire = _token_output_to_wire("req-tc", out)
     assert wire.tool_call_deltas[0].arguments_delta == '{"q":"hi"}'
+    assert wire.tool_calls[0].complete is True
+    assert wire.tool_calls[1].complete is False
     restored = _wire_to_token_output(wire)
     assert restored.tool_call_deltas == out.tool_call_deltas
     assert restored.tool_calls == out.tool_calls
+    assert restored.tool_calls[0].complete is True
+    assert restored.tool_calls[1].complete is False
+
+
+def test_frontend_rpc_bounds_blocked_write_within_timeout():
+    async def run():
+        cfg = SimpleNamespace(model_id="dummy-model", model_dir="", profile_config=None)
+        client = FrontendEngineClient(cfg, _DummyTokenizer())
+        client._writer = SimpleNamespace(write=lambda _b: None, drain=lambda: asyncio.sleep(10.0))
+        await client._write_lock.acquire()
+        try:
+            with pytest.raises(asyncio.TimeoutError):
+                await client._rpc(HealthCheckCmd(rpc_id=0), timeout=0.05)
+            assert not client._pending_rpcs
+        finally:
+            client._write_lock.release()
+
+    asyncio.run(run())
 
 
 def test_isolated_frontend_process_serves_http_sse_and_rpcs():

@@ -9,12 +9,15 @@
 
 from __future__ import annotations
 
+from collections import deque
 import fcntl
 import logging
 import multiprocessing as mp
 import os
 import pickle
 import queue
+import select
+import struct
 import sys
 import threading
 from dataclasses import dataclass, replace
@@ -2225,6 +2228,10 @@ def _worker_entry(
     """Entry point for the worker subprocess."""
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # Restore default SIGTERM handling so spawned workers do not inherit SIG_IGN
+    # from an isolated EngineCore / PD Decode core parent and still respond to
+    # escalated process.terminate().
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     # Spawned workers do not inherit the parent's logging config; configure a
     # stderr handler so per-stage progress logs (weight load, preflight) are
@@ -2288,39 +2295,159 @@ def _worker_entry(
 
 _F_SETPIPE_SZ = 1031
 _PIPE_BUFFER_BYTES = 1 << 20
+_PIPE_FRAME_HEADER = struct.Struct("!I")
 
 
 class _DirectPipeQueue:
     """Drop-in unidirectional queue over ``multiprocessing.Pipe``.
 
-    Writes bytes directly to the kernel pipe on ``put()`` without a background
-    feeder thread (avoiding multi-millisecond GIL starvation in the asyncio API
-    process), and exposes ``recv_fd()`` so asyncio can wait via ``add_reader``.
+    Uses a non-blocking direct ``os.write`` fast path (zero feeder-thread GIL
+    overhead in the normal case), falls back to a lazy daemon drainer thread if
+    the kernel pipe buffer ever fills so the asyncio event loop never blocks,
+    supports bounded ``put(..., timeout=...)`` for cooperative shutdown, and
+    exposes ``recv_fd()`` so asyncio can wait via ``add_reader``.
     """
 
     def __init__(self, recv_conn, send_conn) -> None:
         self._recv = recv_conn
         self._send = send_conn
+        self._init_runtime_state()
+
+    def _init_runtime_state(self) -> None:
         self._send_lock = threading.Lock()
+        self._send_cond = threading.Condition(self._send_lock)
         self._recv_lock = threading.Lock()
+        self._pending: deque[memoryview] = deque()
+        self._drain_thread: threading.Thread | None = None
+        self._nonblock_set = False
+        self._closed = False
+        self._send_error: BaseException | None = None
 
     def __getstate__(self):
         return (self._recv, self._send)
 
     def __setstate__(self, state):
         self._recv, self._send = state
-        self._send_lock = threading.Lock()
-        self._recv_lock = threading.Lock()
+        self._init_runtime_state()
 
-    def put(self, item) -> None:
+    def _ensure_nonblocking_send(self) -> int:
+        fd = self._send.fileno()
+        if not self._nonblock_set:
+            os.set_blocking(fd, False)
+            self._nonblock_set = True
+        return fd
+
+    def _ensure_drainer_locked(self) -> None:
+        if self._drain_thread is not None and self._drain_thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._drain_loop,
+            name="direct-pipe-drain",
+            daemon=True,
+        )
+        self._drain_thread = thread
+        thread.start()
+
+    def _drain_loop(self) -> None:
+        while True:
+            with self._send_cond:
+                while not self._pending and not self._closed:
+                    self._send_cond.wait(timeout=0.5)
+                if self._closed or not self._pending or self._send is None:
+                    return
+                try:
+                    fd = self._send.fileno()
+                except (OSError, ValueError):
+                    return
+            try:
+                _, writable, _ = select.select([], [fd], [], 0.05)
+            except (OSError, ValueError):
+                return
+            if not writable:
+                continue
+            with self._send_cond:
+                if self._closed or not self._pending or self._send is None:
+                    return
+                chunk = self._pending[0]
+                try:
+                    written = os.write(fd, chunk)
+                except BlockingIOError:
+                    continue
+                except (BrokenPipeError, OSError) as exc:
+                    self._send_error = exc
+                    self._pending.clear()
+                    self._send_cond.notify_all()
+                    return
+                if written >= len(chunk):
+                    self._pending.popleft()
+                    if not self._pending:
+                        self._send_cond.notify_all()
+                elif written > 0:
+                    self._pending[0] = chunk[written:]
+
+    def put(self, item, block: bool = True, timeout: float | None = None) -> None:
         if self._send is None:
             raise RuntimeError("DirectPipeQueue endpoint is read-only")
         if type(item) is bytes:
             payload = b"B" + item
         else:
             payload = b"P" + pickle.dumps(item, protocol=pickle.HIGHEST_PROTOCOL)
-        with self._send_lock:
-            self._send.send_bytes(payload)
+        frame = _PIPE_FRAME_HEADER.pack(len(payload)) + payload
+
+        with self._send_cond:
+            if self._closed:
+                raise BrokenPipeError("DirectPipeQueue is closed")
+            if self._send_error is not None:
+                raise self._send_error
+            fd = self._ensure_nonblocking_send()
+
+            if timeout is not None or not block:
+                deadline = monotonic() + (0.0 if not block else max(0.0, timeout or 0.0))
+                while self._pending:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0.0:
+                        raise queue.Full
+                    self._send_cond.wait(timeout=remaining)
+                    if self._closed:
+                        raise BrokenPipeError("DirectPipeQueue is closed")
+                    if self._send_error is not None:
+                        raise self._send_error
+                view = memoryview(frame)
+                written = 0
+                total = len(view)
+                while written < total:
+                    try:
+                        n = os.write(fd, view[written:])
+                        written += n
+                        continue
+                    except BlockingIOError:
+                        pass
+                    remaining = deadline - monotonic()
+                    if remaining <= 0.0:
+                        if written > 0:
+                            self._pending.append(view[written:])
+                            self._ensure_drainer_locked()
+                        raise queue.Full
+                    _, writable, _ = select.select([], [fd], [], remaining)
+                    if not writable:
+                        if written > 0:
+                            self._pending.append(view[written:])
+                            self._ensure_drainer_locked()
+                        raise queue.Full
+                return
+
+            if not self._pending:
+                try:
+                    written = os.write(fd, frame)
+                except BlockingIOError:
+                    written = 0
+                if written == len(frame):
+                    return
+                self._pending.append(memoryview(frame)[written:])
+            else:
+                self._pending.append(memoryview(frame))
+            self._ensure_drainer_locked()
+            self._send_cond.notify_all()
 
     @staticmethod
     def _decode(payload: bytes):
@@ -2331,17 +2458,36 @@ class _DirectPipeQueue:
             return pickle.loads(payload[1:])
         raise ValueError("corrupted direct pipe frame")
 
+    @staticmethod
+    def _read_exact(fd: int, size: int) -> bytes:
+        buf = bytearray(size)
+        view = memoryview(buf)
+        received = 0
+        while received < size:
+            chunk = os.read(fd, size - received)
+            if not chunk:
+                raise EOFError("DirectPipeQueue writer closed")
+            end = received + len(chunk)
+            view[received:end] = chunk
+            received = end
+        return bytes(buf)
+
     def get(self, block: bool = True, timeout: float | None = None):
         if self._recv is None:
             raise RuntimeError("DirectPipeQueue endpoint is write-only")
         with self._recv_lock:
+            fd = self._recv.fileno()
             if not block:
-                if not self._recv.poll(0):
+                readable, _, _ = select.select([fd], [], [], 0.0)
+                if not readable:
                     raise queue.Empty
             elif timeout is not None:
-                if not self._recv.poll(max(0.0, timeout)):
+                readable, _, _ = select.select([fd], [], [], max(0.0, timeout))
+                if not readable:
                     raise queue.Empty
-            return self._decode(self._recv.recv_bytes())
+            header = self._read_exact(fd, _PIPE_FRAME_HEADER.size)
+            (size,) = _PIPE_FRAME_HEADER.unpack(header)
+            return self._decode(self._read_exact(fd, size))
 
     def get_nowait(self):
         return self.get(block=False)
@@ -2352,9 +2498,19 @@ class _DirectPipeQueue:
         return self._recv.fileno()
 
     def empty(self) -> bool:
-        return self._recv is None or not self._recv.poll(0)
+        if self._recv is None:
+            return True
+        try:
+            readable, _, _ = select.select([self._recv.fileno()], [], [], 0.0)
+            return not readable
+        except (OSError, ValueError):
+            return True
 
     def close(self) -> None:
+        with self._send_cond:
+            self._closed = True
+            self._pending.clear()
+            self._send_cond.notify_all()
         for conn in (self._recv, self._send):
             if conn is not None:
                 try:

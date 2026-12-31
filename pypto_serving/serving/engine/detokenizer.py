@@ -554,6 +554,9 @@ def _detokenizer_process_entry(
     status_queue: mp.Queue,
 ) -> None:
     """Entry point for the dedicated detokenizer child process."""
+    import signal
+
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
         from pypto_serving.model.tokenizer import load_tokenizer
 

@@ -156,11 +156,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             max_batch_size=global_max_seqs,
             max_num_batched_tokens=step_tokens,
             max_num_batched_tokens_per_partition=per_dp_tokens,
-            max_decode_requests_per_partition=(
-                explicit_decode_batch
-                if explicit_decode_batch is not None and explicit_decode_batch < request_slots
-                else None
-            ),
+            max_decode_requests_per_partition=explicit_decode_batch,
             decode_scheduling_policy=(
                 "fifo"
                 if explicit_decode_batch is not None and explicit_decode_batch < request_slots

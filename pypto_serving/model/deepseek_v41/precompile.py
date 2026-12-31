@@ -134,7 +134,7 @@ def _precompile(*, platform, dp, max_num_batched_tokens, max_num_seqs, num_specu
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
         lm_head_tp=resolved_lm_head_tp,
-        max_requests=decode_batch,
+        max_requests=decode_topology.decode_batch,
     )
     device_ids = list(range(dp))
     run_config = replace(

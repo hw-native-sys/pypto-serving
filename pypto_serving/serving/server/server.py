@@ -1423,6 +1423,43 @@ class ServingServer:
         return mapping.get(reason, "stop")
 
 
+def _build_xgrammar_provider(engine: Any) -> XGrammarProvider:
+    raw_config = read_model_config(engine.config.model_dir)
+    vocab = raw_config.get("vocab_size")
+    if vocab is None and isinstance(raw_config.get("text_config"), dict):
+        vocab = raw_config["text_config"].get("vocab_size")
+    if vocab is None:
+        raise ValueError("model config does not define vocab_size")
+    return XGrammarProvider(engine.tokenizer, int(vocab))
+
+
+class ConstraintPreflight:
+    """Standalone async constraint preflight usable without FastAPI ServingServer."""
+
+    def __init__(self, engine: Any) -> None:
+        self._engine = engine
+        self._lock = asyncio.Lock()
+        self._provider: XGrammarProvider | None = None
+
+    def compile(self, spec: ConstraintSpec, initial_tokens=()) -> None:
+        if self._provider is None:
+            self._provider = _build_xgrammar_provider(self._engine)
+        with profile_span("ServingServer.constraint_preflight", cat="constraints"):
+            state = self._provider.compile(spec)
+        try:
+            state.accept(initial_tokens)
+        finally:
+            state.close()
+
+    async def __call__(self, spec: ConstraintSpec, initial_tokens=()) -> None:
+        async with self._lock:
+            try:
+                await asyncio.to_thread(self.compile, spec, initial_tokens)
+            except (RuntimeError, ValueError, TypeError) as exc:
+                label = "response_format" if spec.response_format is not None else "tool"
+                raise ValueError(f"invalid {label} constraint: {exc}") from exc
+
+
 def create_serving_app(
     async_engine: AsyncLLMEngine,
     model_id: str,
