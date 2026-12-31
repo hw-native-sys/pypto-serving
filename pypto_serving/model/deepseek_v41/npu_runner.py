@@ -2820,7 +2820,7 @@ def make_production_bindings(
                 engram_history=engram_history,
                 draft_tokens=runtime.num_speculative_tokens,
                 max_batch_per_dp=topology.decode_batch,
-                max_state_slots=cache_plan.request_slots,
+                max_state_slots=max(cache_plan.request_slots, topology.decode_batch),
             ))
             # Reuse the already validated target RoPE table.  The draft ABI
             # uses the same contiguous [cos | sin] table as the target.

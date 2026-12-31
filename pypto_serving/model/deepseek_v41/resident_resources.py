@@ -1640,7 +1640,7 @@ class V41ResidentResources:
                 self.dspark_cache = self._own(
                     ResidentDSparkCache(
                         self.worker, topology.world,
-                        max_batch_per_dp=cache.plan.request_slots,
+                        max_batch_per_dp=self.dspark_host_resources.layout.state_slots,
                         exportable=export_draft,
                     )
                 )

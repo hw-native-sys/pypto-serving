@@ -268,3 +268,8 @@ def test_runtime_config_and_layout_validation():
         DSparkResourceLayout(
             dp_size=8, max_seq_len=1024, vocab_size=256, max_batch_per_dp=8, max_state_slots=4,
         )
+    floored = DSparkResourceLayout(
+        dp_size=4, max_seq_len=1024, vocab_size=256, max_batch_per_dp=16, max_state_slots=max(2, 16),
+    )
+    assert floored.state_slots == 16
+    assert floored.max_batch_per_dp == 16
