@@ -119,11 +119,13 @@ On **each** model host, start one process with its appropriate role and port. Se
 
 P and D rings may differ in length. Handoff selects the model's required logical tail and checkpoint state, then maps each page through the two local tables; D receives directly into its reservation without copying or shrinking a ring at takeover. Full-history compressed KV and index suffixes retain their normal coverage, and final request-local state/bootstrap still transfers on a full KV hit. A model-contract fingerprint checks byte layouts and the matching/state policy. Revision-specific Host and device qualification is recorded in the [DDR offload PR validation](https://github.com/hw-native-sys/pypto-serving/pull/319).
 
-When omitted, `--max-num-seqs` defaults to **16 on P** and **72 on D**.
-The value configures both the local request limit and cache-pool planning;
-an explicit `--max-num-seqs N` overrides the role default. It does not reserve
-every request's maximum output length or guarantee that all in-flight requests
-fit in HBM. Ordinary Serving keeps its default of 16.
+Set `--max-num-seqs N` in requests per DP partition on each node. The
+scheduler uses `N × DP` as the node limit. If omitted, the shared defaults
+of 16 on P and 72 on D are subject to model-specific adjustments. See the
+[V4.1 A3 deployment guide](../models/deepseek-v41/deployment.md#deepseek-v41-flash-on-a3)
+for its defaults and how to migrate node-wide values. The limit guides
+cache-pool planning. It does not reserve every request's maximum output
+length or guarantee that all in-flight requests fit in HBM.
 Use separate compilation output directories for different deployments and
 topologies when setting `PYPTO_PROG_BUILD_DIR`.
 

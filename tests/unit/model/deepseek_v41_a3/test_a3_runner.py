@@ -55,7 +55,7 @@ def _options(
     max_seq_len: int = 4096,
     max_num_batched_tokens: int = 4096,
     long_prefill_token_threshold: int = 4096,
-    max_batch_size: int = 16,
+    max_batch_size: int = 4,
     enable_prefix_caching: bool = False,
 ) -> ServingOptions:
     return ServingOptions(
@@ -90,9 +90,11 @@ def test_pd_prefill_options_require_aligned_k5(caplog, capacity):
     from pypto_serving.pd.adapter import select_adapter
     from pypto_serving.serving.engine.async_engine import EngineConfig
 
-    options = _options(pd_role="prefill", max_batch_size=capacity, max_num_batched_tokens=8192,
+    options = _options(pd_role="prefill", max_batch_size=capacity // 4, max_num_batched_tokens=8192,
                        long_prefill_token_threshold=8192, enable_prefix_caching=True)
-    cfg = configure(replace(options, runtime=replace(options.runtime, num_speculative_tokens=5)))
+    options = replace(options, runtime=replace(options.runtime, num_speculative_tokens=5))
+    cfg = configure(options)
+    assert cfg.runtime.max_batch_size == capacity
     engine = EngineConfig(runtime_config=cfg.runtime, executor_kwargs=cfg.executor_kwargs,
                           max_num_running_reqs=capacity)
     settings = select_adapter(cfg.executor_cls).prefill_options
@@ -115,7 +117,7 @@ def test_pd_prefill_options_require_aligned_k5(caplog, capacity):
         layout.fit_history(0, floor)
     assert not settings(replace(engine, max_num_running_reqs=8))[0]
     assert not settings(replace(engine, runtime_config=replace(cfg.runtime, max_prefill_tokens_per_request=4096)))[0]
-    ddr = configure(replace(options, runtime=replace(cfg.runtime, kv_offload_bytes=1 << 30)))
+    ddr = configure(replace(options, runtime=replace(options.runtime, kv_offload_bytes=1 << 30)))
     assert ddr.runtime.kv_cache_groups == cfg.runtime.kv_cache_groups
     enabled = replace(engine, runtime_config=ddr.runtime)
     policy, worker = settings(enabled)
@@ -135,15 +137,16 @@ def test_pd_decode_residency_and_rotation(tp, slots, width):
     from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
     from pypto_serving.pd.adapter import select_adapter
 
-    opt = _options(pd_role="decode", tp=tp, dp=16 // tp, max_batch_size=512, max_num_batched_tokens=256 * tp,
+    opt = _options(pd_role="decode", tp=tp, dp=16 // tp, max_batch_size=slots, max_num_batched_tokens=256 * tp,
                    max_seq_len=16384, enable_prefix_caching=True)
     opt = replace(opt, engram_storage="device", runtime=replace(opt.runtime, num_speculative_tokens=5))
     cfg = configure(opt)
+    assert cfg.runtime.max_batch_size == 512
     assert cfg.runtime.max_num_batched_tokens == 4096
     assert configure(replace(opt, max_requests_explicit=False)).runtime.max_batch_size == 256 // tp
     for invalid in (replace(opt, engram_storage="host"), replace(opt, pd_role=None),
-                    replace(opt, runtime=replace(opt.runtime, max_batch_size=513))):
-        with pytest.raises(ValueError):
+                    replace(opt, runtime=replace(opt.runtime, max_batch_size=slots + 1))):
+        with pytest.raises(ValueError, match="--max-num-seqs.*per DP partition"):
             configure(invalid)
     engine = EngineConfig(runtime_config=cfg.runtime, executor_cls=cfg.executor_cls, executor_kwargs=cfg.executor_kwargs,
                           max_num_running_reqs=512, max_num_scheduled_tokens=4096, async_scheduling=True)
@@ -195,7 +198,7 @@ def test_tp2_decode_window_is_independent_of_batch_budget(length, pages):
     from dataclasses import replace
 
     for budget in (512, 4096, 8192):
-        opt = _options(pd_role="decode", tp=2, dp=8, max_batch_size=512, max_seq_len=length,
+        opt = _options(pd_role="decode", tp=2, dp=8, max_batch_size=64, max_seq_len=length,
                        max_num_batched_tokens=budget, long_prefill_token_threshold=budget)
         runtime = replace(opt.runtime, num_speculative_tokens=5)
         cfg = configure(replace(opt, engram_storage="device", runtime=runtime))
@@ -210,6 +213,17 @@ def test_select_model_a3_raises_default_token_budget():
     selected = select_model("deepseek_v41", None, None, platform="a2a3")
     assert selected.default_token_budget == 4096
     assert selected.default_max_requests == 16
+
+
+@pytest.mark.parametrize("pd_role", [None, "prefill"])
+@pytest.mark.parametrize(("dp", "placeholder"), [(4, 4), (8, 4), (16, 1)])
+def test_default_request_slots_ignore_runtime_placeholder(pd_role, dp, placeholder):
+    from dataclasses import replace
+
+    opts = _options(pd_role=pd_role, tp=16 // dp, dp=dp, max_batch_size=placeholder)
+    runtime = configure(replace(opts, max_requests_explicit=False)).runtime
+    assert runtime.max_batch_size == 16
+    assert {g.max_requests_per_partition for g in runtime.kv_cache_groups} == {16 // dp}
 
 
 @pytest.mark.parametrize("pd_role", [None, "prefill", "decode"])
@@ -249,7 +263,8 @@ def test_serving_config_enables_async_and_8192_prefill_and_256_c2a(pd_role):
 
 @pytest.mark.parametrize(("tp", "dp"), [(1, 16), (2, 8), (4, 4)])
 def test_serving_config_and_weights_support_all_w8a8_topologies(tp, dp):
-    cfg = configure(_options(tp=tp, dp=dp, max_batch_size=dp))
+    cfg = configure(_options(tp=tp, dp=dp, max_batch_size=1))
+    assert cfg.runtime.max_batch_size == dp
     assert cfg.executor_kwargs["tp_size"] == tp
     assert cfg.executor_kwargs["dp_size"] == dp
 
@@ -716,7 +731,7 @@ def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
         bad_opts = ServingOptions(
             **{
                 **bad_opts.__dict__,
-                "runtime": RuntimeConfig(page_size=128, max_batch_size=16, max_seq_len=4096, num_speculative_tokens=3),
+                "runtime": RuntimeConfig(page_size=128, max_batch_size=4, max_seq_len=4096, num_speculative_tokens=3),
             }
         )
         configure(bad_opts)
@@ -746,7 +761,7 @@ def test_select_model_and_configure_support_a3_dspark_k5_and_prefix_cache():
                 **opts.__dict__,
                 "runtime": RuntimeConfig(
                     page_size=128,
-                    max_batch_size=16,
+                    max_batch_size=16 // opts.dp_size,
                     max_seq_len=16384,
                     max_num_batched_tokens=8192,
                     num_speculative_tokens=5,
@@ -1699,7 +1714,7 @@ def test_prefill_dispatch_copies_state_block_table_and_tracks_shared_device_engr
 def test_serving_config_async_gating_for_dspark_host_vs_device():
     from dataclasses import replace
 
-    base_dev = _options(pd_role="decode", tp=1, dp=16, max_batch_size=32)
+    base_dev = _options(pd_role="decode", tp=1, dp=16, max_batch_size=2)
     opts_dev = replace(
         base_dev,
         runtime=replace(base_dev.runtime, num_speculative_tokens=5),
@@ -1714,7 +1729,7 @@ def test_serving_config_async_gating_for_dspark_host_vs_device():
     cfg_host = configure(opts_host)
     assert cfg_host.supports_async_scheduling is False
 
-    base_tp4 = _options(pd_role="decode", tp=4, dp=4, max_batch_size=16)
+    base_tp4 = _options(pd_role="decode", tp=4, dp=4, max_batch_size=4)
     opts_tp4 = replace(
         base_tp4,
         runtime=replace(base_tp4.runtime, num_speculative_tokens=5),
@@ -3890,7 +3905,7 @@ def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypa
         tp=2,
         dp=8,
         max_seq_len=1048576,
-        max_batch_size=64,
+        max_batch_size=8,
         enable_prefix_caching=True,
     )
     opts_tp2 = replace(
@@ -3914,7 +3929,7 @@ def test_a3_decode_tp2_dp8_configure_executor_and_fused_dspark_capacity(monkeypa
         tp=4,
         dp=4,
         max_seq_len=1048576,
-        max_batch_size=32,
+        max_batch_size=8,
         enable_prefix_caching=True,
     )
     res_tp4_decode = configure(opts_tp4_decode)

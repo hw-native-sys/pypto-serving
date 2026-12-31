@@ -58,16 +58,18 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         engram_storage=options.engram_storage,
     )
     dedicated_decode = options.pd_role == "decode" and fused_dspark_async
-    max_requests_limit = options.dp_size * 16
-    if options.dp_size == 4 and options.pd_role != "prefill":
-        max_requests_limit = 48
-    max_batch_size = runtime.max_batch_size
-    if not options.max_requests_explicit and options.pd_role == "decode":
-        max_batch_size = max_requests_limit
-    if dedicated_decode:
-        max_requests_limit = 512
-    if not 1 <= max_batch_size <= max_requests_limit:
-        raise ValueError(f"DeepSeek V4.1 A3 serving supports 1 to {max_requests_limit} requests")
+    dp_size = options.dp_size
+    base_slots = 12 if options.tp_size == 4 and options.pd_role != "prefill" else 16
+    slots = runtime.max_batch_size
+    if not options.max_requests_explicit:
+        # Keep the existing node-wide defaults for mixed serving and Prefill.
+        slots = base_slots if options.pd_role == "decode" else 16 // dp_size
+    slot_limit = 512 // dp_size if dedicated_decode else base_slots
+    if not 1 <= slots <= slot_limit:
+        raise ValueError(
+            f"DeepSeek V4.1 A3 --max-num-seqs must be 1 to {slot_limit} per DP partition "
+            f"with --dp {dp_size}, got {slots}"
+        )
     if runtime.num_speculative_tokens not in (0, DSPARK_SPEC_TOKENS):
         raise ValueError(
             f"DeepSeek V4.1 A3 supports num_speculative_tokens in (0, {DSPARK_SPEC_TOKENS}), "
@@ -81,13 +83,11 @@ def configure(options: ServingOptions) -> ModelServingConfig:
     c2a = tuple(layer for layer in sources if ratios[layer] == 2)
     c1a = tuple(layer for layer in sources if ratios[layer] == 1)
 
-    dp_size = options.dp_size
     per_dp_batched_tokens = min(runtime.max_num_batched_tokens, A3_MAX_PREFILL_TOKENS)
     prefill_threshold = options.long_prefill_token_threshold or per_dp_batched_tokens
     max_prefill_per_req = min(per_dp_batched_tokens, prefill_threshold, A3_MAX_PREFILL_TOKENS)
     max_batched_tokens = per_dp_batched_tokens * dp_size
 
-    slots = (max_batch_size + dp_size - 1) // dp_size
     step_width = None
     if dedicated_decode:
         capacity = select_fused_dspark_capacity(slots, tp_size=options.tp_size)
@@ -152,7 +152,7 @@ def configure(options: ServingOptions) -> ModelServingConfig:
         parallel=parallel,
         runtime=replace(
             runtime,
-            max_batch_size=max_batch_size,
+            max_batch_size=slots * dp_size,
             max_num_batched_tokens=max_batched_tokens,
             max_num_batched_tokens_per_partition=per_dp_batched_tokens,
             max_decode_requests_per_partition=step_width,

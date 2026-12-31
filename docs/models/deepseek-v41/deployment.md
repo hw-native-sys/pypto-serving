@@ -25,7 +25,7 @@ port.
 task-submit --device auto --device-num 16 --run \
   'pypto-serving --model "$MODEL_DIR" --platform a2a3 --devices "$TASK_DEVICE" \
      --tp 4 --dp 4 --ep 16 --pd-config "$PD_CONFIG" --pd-role "$PD_ROLE" \
-     --host 0.0.0.0 --port "$PD_PORT" --max-model-len 8192 --max-num-seqs 16 \
+     --host 0.0.0.0 --port "$PD_PORT" --max-model-len 8192 --max-num-seqs 4 \
      --max-num-batched-tokens 4096 --async-scheduling'
 ```
 
@@ -41,14 +41,22 @@ finish reason and any requested usage, and to detect late errors.
 
 For a larger D-first reservation window with A3 W8A8, K5 and Prefix Cache,
 set `--max-model-len 1048576 --engram-storage device` on both nodes.
-Choose one Decode topology below. `--max-num-seqs` counts requests across
-the node. The token budget is per DP partition.
+Choose one Decode topology below. Both limits apply per DP partition.
+Multiply `--max-num-seqs` by `--dp` to get the node's request limit.
 
-| Node | Parallelism | `--max-num-seqs` | `--max-num-batched-tokens` | Slots per DP |
+| Node | Parallelism | `--max-num-seqs` | `--max-num-batched-tokens` | Node request limit |
 | --- | --- | ---: | ---: | ---: |
-| P | `--dp 4 --tp 4 --ep 16` | 64 | 8192 | 16 |
-| D | `--dp 16 --tp 1 --ep 16` | 512 | 256 | 32 |
-| D | `--dp 8 --tp 2 --ep 16` | 512 | 512 | 64 |
+| P | `--dp 4 --tp 4 --ep 16` | 16 | 8192 | 64 |
+| D | `--dp 16 --tp 1 --ep 16` | 32 | 256 | 512 |
+| D | `--dp 8 --tp 2 --ep 16` | 64 | 512 | 512 |
+
+**Migrating A3 launch commands.** Divide the previous node-wide
+`--max-num-seqs` by `--dp`. If the old total was uneven, choose an integer
+slot count per partition and check the resulting node limit. An old value
+that still fits can silently increase capacity. For example, with DP4,
+`--max-num-seqs 16` now allows 64 requests on the node. Omitting the flag
+keeps the previous defaults of 16 requests per node for mixed serving and
+Prefill, and 16 per partition for Decode (12 with TP4).
 
 Set `--long-prefill-token-threshold 8192` on P. Set `capacity` to 512,
 `prefill_inflight_limit` to 64 and `decode_prefix_balance` to true in the
@@ -63,11 +71,11 @@ Reusing `--max-model-len 8192` from the small example limits a TP2 partition
 to 32,768 history tokens across all 64 slots. The private Decode SWA ring
 uses at most three pages per slot regardless of the batch token budget.
 
-For CPU precompilation, run the matching command on each host with the
-same checkpoint and Lib revision as the service (`--checkpoint` automatically
-detects `W8A8_DYNAMIC` vs `W4A8_DYNAMIC`; when precompiling without
-`--checkpoint`, pass `--routed-dtype I4` for W4A8 checkpoints). The explicit
-phase avoids compiling the other node's graphs. The D examples assume
+For CPU precompilation, set `--request-slots` to the service's per-partition
+request limit. Use the same checkpoint and Lib revision as the service.
+`--checkpoint` automatically detects `W8A8_DYNAMIC` and `W4A8_DYNAMIC`.
+Without `--checkpoint`, pass `--routed-dtype I4` for W4A8 checkpoints.
+The explicit phase avoids compiling the other node's graphs. The D examples assume
 `PYPTO_V41_A3_FUSED_MOE=1` at service startup. Omit `--fused-moe` for the default.
 
 ```bash
