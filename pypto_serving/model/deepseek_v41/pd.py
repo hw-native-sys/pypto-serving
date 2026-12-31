@@ -80,7 +80,25 @@ class V41Adapter(ModelAdapter):
 
     def prefill_options(self, engine_config):
         if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
-            return dict(prefer_hbm=True), {}
+            scheduling = dict(prefer_hbm=True)
+            groups = engine_config.runtime_config.kv_cache_groups
+            if groups:
+                slots = min(
+                    (
+                        g.max_requests_per_partition
+                        for g in groups
+                        if g.max_requests_per_partition is not None
+                    ),
+                    default=0,
+                )
+                dp = groups[0].num_partitions
+                if dp > 1 and slots >= dp:
+                    # Keep total bound requests <= per-partition slots so no rank
+                    # reaches slots_full and spills warm prefixes cold under bursts.
+                    scheduling["binding_limit"] = min(engine_config.max_num_running_reqs, slots, dp * 2)
+                    if engine_config.enable_chunk_prefill:
+                        scheduling["short_turns"] = True
+            return scheduling, {}
         return {}, {}
 
     @staticmethod
