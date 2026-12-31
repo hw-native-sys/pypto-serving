@@ -4,7 +4,9 @@ This page documents Prefill/Decode disaggregated deployment for DeepSeek V4.1 Fl
 
 ## DeepSeek V4.1 Flash on A3
 
-Use an Ascend `W8A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or BF16 Q-A/KV) with
+Use an Ascend `W8A8_DYNAMIC` or `W4A8_DYNAMIC` DeepSeek V4.1 checkpoint (I8 or
+BF16 Q-A/KV; `W4A8_DYNAMIC` packs target routed experts in native L0B INT4 Zn
+format while keeping shared experts and DSpark drafter experts in INT8) with
 Serving's `pypto-lib` submodule (`models/deepseek_v4_1_flash_w8a8`). Each
 16-device PD node uses EP16 — symmetrically with TP4/DP4 on both nodes (shown
 below), or asymmetrically with TP4/DP4 Prefill and `--tp 1 --dp 16` or
@@ -62,8 +64,10 @@ to 32,768 history tokens across all 64 slots. The private Decode SWA ring
 uses at most three pages per slot regardless of the batch token budget.
 
 For CPU precompilation, run the matching command on each host with the
-same checkpoint and Lib revision as the service. The explicit phase avoids
-compiling the other node's graphs. The D examples assume
+same checkpoint and Lib revision as the service (`--checkpoint` automatically
+detects `W8A8_DYNAMIC` vs `W4A8_DYNAMIC`; when precompiling without
+`--checkpoint`, pass `--routed-dtype I4` for W4A8 checkpoints). The explicit
+phase avoids compiling the other node's graphs. The D examples assume
 `PYPTO_V41_A3_FUSED_MOE=1` at service startup. Omit `--fused-moe` for the default.
 
 ```bash
@@ -122,17 +126,17 @@ verifying byte-identical C1A and C2A payloads, indices and scales across TP
 peers on the target deployment, set `PYPTO_V41_A3_TP2_REPLICATED_HISTORY=1`
 on D to store one copy. Both peers must finish restoring it before Decode.
 
-To use the V4.1 A3 W8A8 fused target MoE, pass `--fused-moe` with
+To use the V4.1 A3 W8A8/W4A8 fused target MoE, pass `--fused-moe` with
 `--phase decode` to `pypto_serving.model.deepseek_v41_a3.precompile` (or set
 `PYPTO_V41_A3_FUSED_MOE=1`) and set `PYPTO_V41_A3_FUSED_MOE=1` on the dedicated
 Decode service. The default is `0`. Passing `--fused-moe` without
-`--phase decode` raises `ValueError`. The enabled graph uses NZ routed weights
-and supports at most 64 owned rows per rank (covering fused DSpark `cap=80` /
-12 requests per DP group under TP2/DP8, where each rank owns at most 36 target
-rows). The DSpark drafter retains its own ND expert weights. Prefill and mixed
-workers ignore the `PYPTO_V41_A3_FUSED_MOE=1` environment variable. Check the
-Decode startup log for `fused_moe=True packed_routed_weights=True` before
-benchmarking.
+`--phase decode` raises `ValueError`. The enabled graph uses packed routed
+weights (INT8 NZ for W8A8, INT4 Zn + bias for W4A8) and supports at most 64
+owned rows per rank (covering fused DSpark `cap=80` / 12 requests per DP group
+under TP2/DP8, where each rank owns at most 36 target rows). The DSpark drafter
+retains its own INT8 ND expert weights. Prefill and mixed workers ignore the
+`PYPTO_V41_A3_FUSED_MOE=1` environment variable. Check the Decode startup log
+for `fused_moe=True packed_routed_weights=True` before benchmarking.
 
 ## DeepSeek V4.1 Flash on Ascend A5
 

@@ -33,6 +33,7 @@ from pypto_serving.model.tokenizer import load_tokenizer
 from .dspark import DSPARK_SPEC_TOKENS
 from .lib_loader import supports_fused_dspark
 from .npu_runner import A3ModelRunner, PREFILL_CAPACITY, PreparedFusedDSparkSlot
+from .weights import AttentionFormat
 
 
 class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
@@ -40,17 +41,21 @@ class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
 
     format_names = ("deepseek_v41_a3", "deepseek-v41-a3", "dsv41-a3")
 
-    def _recognises(self, model_path: Path) -> bool:
-        config = read_model_config(model_path)
-        if not is_deepseek_v41_config(config):
-            return False
+    @staticmethod
+    def _detect_quant_type(model_path: Path, config: dict) -> str | None:
         quant = config.get("quantization_config", {})
         kind = quant.get("model_quant_type")
         if kind is None and quant.get("quant_method") == "ascend":
             description = model_path / "quant_model_description.json"
             if description.is_file():
                 kind = json.loads(description.read_text(encoding="utf-8")).get("model_quant_type")
-        return kind == "W8A8_DYNAMIC"
+        return kind
+
+    def _recognises(self, model_path: Path) -> bool:
+        config = read_model_config(model_path)
+        if not is_deepseek_v41_config(config):
+            return False
+        return self._detect_quant_type(model_path, config) in ("W8A8_DYNAMIC", "W4A8_DYNAMIC")
 
     def load(self, request) -> LoadedModel:
         model_path = Path(request.model_dir).resolve()
@@ -83,6 +88,16 @@ class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
             raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128")
         if runtime.max_seq_len > config.max_position_embeddings:
             raise ValueError("A3 max_seq_len exceeds the checkpoint position capacity")
+        desc_path = model_path / "quant_model_description.json"
+        if desc_path.is_file():
+            attn_fmt = AttentionFormat.from_metadata(
+                raw,
+                json.loads(desc_path.read_text(encoding="utf-8")),
+            )
+            is_w4a8 = attn_fmt.routed_weight_dtype == "I4"
+        else:
+            is_w4a8 = self._detect_quant_type(model_path, raw) == "W4A8_DYNAMIC"
+        checkpoint_format = "a3-w4a8-dynamic" if is_w4a8 else "a3-w8a8-dynamic"
         model = RuntimeModel(
             config=config,
             runtime=runtime,
@@ -92,7 +107,7 @@ class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
             extra={
                 "family": "deepseek_v41",
                 "backend": "a3",
-                "checkpoint_format": "a3-w8a8-dynamic",
+                "checkpoint_format": checkpoint_format,
                 "config_data": raw,
                 "model_dir": str(model_path),
             },

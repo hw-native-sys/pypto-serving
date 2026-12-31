@@ -4428,3 +4428,509 @@ def test_a3_tp2_dp8_c128_overflow_fallback_and_peer_reseed_recovery():
     assert isinstance(prep_steady, PreparedFusedDSparkSlot)
     assert prep_steady.requires_host_token is False
 
+
+def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
+    """W4A8 checkpoints are recognized, signed INT4 row pairs unpack exactly, and invalid scales fail."""
+    import json
+
+    from pypto_serving.model.deepseek_v41_a3.npu_executor import DeepSeekV41A3DirectoryLoader
+    from pypto_serving.model.deepseek_v41_a3.weights import (
+        AttentionFormat,
+        ResidentWeights,
+        V41_A3_DEFAULTS,
+        forward_weight_layouts,
+        pack_projection_int4_zn,
+        projection_int4_zn_shape,
+        unpack_int4_rows,
+    )
+
+    # 1. Loader recognizes both top-level W4A8_DYNAMIC and mixed W8A8_DYNAMIC description,
+    #    deriving checkpoint_format="a3-w4a8-dynamic" from resolved routed_weight_dtype="I4".
+    for top_type in ("W8A8_DYNAMIC", "W4A8_DYNAMIC"):
+        ckpt_dir = tmp_path / top_type
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps({
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "model_type": "deepseek_v41",
+                "quantization_config": {"quant_method": "ascend"},
+                "text_config": {
+                    "vocab_size": 129280,
+                    "hidden_size": 5120,
+                    "moe_intermediate_size": 2304,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 64,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "max_position_embeddings": 1048576,
+                    "rms_norm_eps": 1e-20,
+                    "rope_theta": 10000.0,
+                    "n_routed_experts": 1,
+                },
+            }),
+            encoding="utf-8",
+        )
+        (ckpt_dir / "quant_model_description.json").write_text(
+            json.dumps({
+                "model_quant_type": top_type,
+                "layers.0.attn.wq_a.weight": "FLOAT",
+                "layers.0.attn.wkv.weight": "FLOAT",
+                "layers.1.attn.wq_a.weight": "FLOAT",
+                "layers.1.attn.wkv.weight": "FLOAT",
+                "layers.0.ffn.experts.0.w1.weight": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w2.weight": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w3.weight": "W4A8_DYNAMIC",
+                "layers.1.ffn.experts.0.w1.weight": "W4A8_DYNAMIC",
+                "layers.1.ffn.experts.0.w2.weight": "W4A8_DYNAMIC",
+                "layers.1.ffn.experts.0.w3.weight": "W4A8_DYNAMIC",
+            }),
+            encoding="utf-8",
+        )
+        loader = DeepSeekV41A3DirectoryLoader()
+        assert loader.can_load(ckpt_dir)
+        assert AttentionFormat.read(ckpt_dir) == AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4")
+        monkeypatch_tok = pytest.MonkeyPatch()
+        monkeypatch_tok.setattr(
+            "pypto_serving.model.deepseek_v41_a3.npu_executor.load_tokenizer",
+            lambda *_a, **_kw: object(),
+        )
+        try:
+            from types import SimpleNamespace
+
+            loaded_model = loader.load(
+                SimpleNamespace(
+                    model_dir=str(ckpt_dir),
+                    model_id="test",
+                    loader_options={},
+                    runtime_config=None,
+                )
+            )
+        finally:
+            monkeypatch_tok.undo()
+        assert loaded_model.runtime_model.extra["checkpoint_format"] == "a3-w4a8-dynamic"
+
+    # Top-level W4A8_DYNAMIC without per-expert entries, with all-W8A8 experts, or missing layers must raise.
+    with pytest.raises(ValueError, match="requires per-expert quantization entries"):
+        AttentionFormat.from_metadata(
+            {
+                "quantization_config": {"quant_method": "ascend", "model_quant_type": "W4A8_DYNAMIC"},
+                "text_config": {"num_hidden_layers": 2, "rms_norm_eps": 1e-6},
+            },
+            {"model_quant_type": "W4A8_DYNAMIC"},
+        )
+    with pytest.raises(ValueError, match="cannot declare all routed experts as W8A8_DYNAMIC"):
+        AttentionFormat.from_metadata(
+            {
+                "quantization_config": {"quant_method": "ascend", "model_quant_type": "W4A8_DYNAMIC"},
+                "text_config": {"num_hidden_layers": 1, "rms_norm_eps": 1e-6, "n_routed_experts": 1},
+            },
+            {
+                "model_quant_type": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w1.weight": "W8A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w2.weight": "W8A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w3.weight": "W8A8_DYNAMIC",
+            },
+        )
+    with pytest.raises(ValueError, match="incomplete per-layer routed expert"):
+        AttentionFormat.from_metadata(
+            {
+                "quantization_config": {"quant_method": "ascend", "model_quant_type": "W4A8_DYNAMIC"},
+                "text_config": {"num_hidden_layers": 2, "rms_norm_eps": 1e-6, "n_routed_experts": 1},
+            },
+            {
+                "model_quant_type": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w1.weight": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w2.weight": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w3.weight": "W4A8_DYNAMIC",
+            },
+        )
+
+    # Verify native I4 resident layouts require packed_routed_weights=True and use Zn + bias shape.
+    i4_fmt = AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4")
+    with pytest.raises(ValueError, match="requires packed_routed_weights=True"):
+        forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=False)
+    i4_zn = forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=True)
+    assert i4_zn["routed_w1"] == (projection_int4_zn_shape(40 * 24, 5120, 2304), torch.int8)
+    assert i4_zn["routed_w2"] == (projection_int4_zn_shape(40 * 24, 2304, 5120), torch.int8)
+
+    # Verify pack_projection_int4_zn on non-square multi-tile shape (128 x 192: 8 N-blocks x 3 K-blocks)
+    # and guard non-aligned shapes / out-of-range values.
+    w_nk = torch.randint(-8, 8, (128, 192), dtype=torch.int8)
+    p_zn = pack_projection_int4_zn(w_nk)
+    fractal_rows = (128 // 16) * (192 // 64) * 2
+    bias_rows = 128 // 64
+    assert p_zn.shape == (fractal_rows + bias_rows, 256)
+    body = p_zn[:fractal_rows]
+    v_zn = body.to(torch.float16).to(torch.int16)
+    unpacked_zn = (((v_zn << 12) >> 12) & 255 | ((v_zn >> 4) << 8)).view(torch.int8)
+    assert torch.equal(
+        unpacked_zn.reshape(128 // 16, 192 // 64, 16, 64).permute(0, 2, 1, 3).reshape(128, 192),
+        w_nk,
+    )
+    bias_f32 = p_zn[fractal_rows:].contiguous().view(torch.float32).reshape(128)
+    assert torch.equal(bias_f32, (w_nk.sum(dim=1, dtype=torch.int32) * 8).to(torch.float32))
+    with pytest.raises(ValueError, match="multiples of 64"):
+        pack_projection_int4_zn(torch.zeros((64, 32), dtype=torch.int8))
+    with pytest.raises(ValueError, match="out of signed INT4 range"):
+        pack_projection_int4_zn(torch.full((64, 64), 8, dtype=torch.int8))
+
+    # Mismatched declarations between config.json and quant_model_description.json must raise.
+    with pytest.raises(ValueError, match="W8A8_DYNAMIC or W4A8_DYNAMIC"):
+        AttentionFormat.from_metadata(
+            {
+                "quantization_config": {"quant_method": "ascend", "model_quant_type": "W8A8_DYNAMIC"},
+                "text_config": {"num_hidden_layers": 1, "rms_norm_eps": 1e-6},
+            },
+            {"model_quant_type": "W4A8_DYNAMIC"},
+        )
+
+    # 2. Exhaustive 256-byte round-trip check for unpack_int4_rows (low=even row, high=odd row).
+    all_bytes = torch.arange(-128, 128, dtype=torch.int8).reshape(16, 16)
+    unpacked = unpack_int4_rows(all_bytes)
+    assert unpacked.shape == (32, 16) and unpacked.dtype == torch.int8
+    u = all_bytes.view(torch.uint8).to(torch.int16)
+    lo = torch.where((u & 0xF) >= 8, (u & 0xF) - 16, u & 0xF).to(torch.int8)
+    hi = torch.where(((u >> 4) & 0xF) >= 8, ((u >> 4) & 0xF) - 16, (u >> 4) & 0xF).to(torch.int8)
+    expected = torch.stack((lo, hi), dim=1).reshape(32, 16)
+    assert torch.equal(unpacked, expected)
+
+    # 3. ResidentWeights.projection unpacks packed W4A8 routed weights and validates scales/offsets.
+    evens = torch.tensor([[1, -8, 7, 0], [-1, 3, -4, 2]], dtype=torch.int8)
+    odds = torch.tensor([[-7, 5, -2, 6], [4, -5, 0, -8]], dtype=torch.int8)
+    packed = ((evens.view(torch.uint8) & 0xF) | ((odds.view(torch.uint8) & 0xF) << 4)).view(torch.int8)
+    expected_rows = torch.stack((evens, odds), dim=1).reshape(4, 4)
+
+    class FakeW4A8Checkpoint:
+        dims = V41_A3_DEFAULTS
+        attention_format = AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4")
+        quant_description = {
+            "layers.0.ffn.experts.0.w1.weight": "W4A8_DYNAMIC",
+            "layers.0.ffn.experts.0.w2.weight": "W4A8_DYNAMIC",
+            "layers.0.ffn.experts.0.w3.weight": "W4A8_DYNAMIC",
+        }
+        tensors = {
+            "layers.0.ffn.experts.0.w1.weight": packed,
+            "layers.0.ffn.experts.0.w1.weight_scale": torch.tensor([[0.1], [0.2], [0.3], [0.4]]),
+            "layers.0.ffn.experts.0.w1.weight_offset": torch.zeros((4, 1), dtype=torch.float32),
+            "layers.0.ffn.experts.0.w2.weight": torch.full((4, 4), 9, dtype=torch.int8),
+            "layers.0.ffn.experts.0.w2.weight_scale": torch.ones((4, 1), dtype=torch.float32),
+            "layers.0.ffn.experts.0.w2.weight_offset": torch.zeros((4, 1), dtype=torch.float32),
+            "layers.0.ffn.experts.0.w3.weight": packed,
+            "layers.0.ffn.experts.0.w3.weight_scale": torch.ones((4, 2), dtype=torch.float32),
+            "layers.0.ffn.experts.0.w3.weight_offset": torch.zeros((4, 2), dtype=torch.float32),
+        }
+
+        def tensor(self, name: str):
+            return self.tensors[name]
+
+    with pytest.raises(ValueError, match="requires packed_routed_weights=True"):
+        ResidentWeights(FakeW4A8Checkpoint(), tp_size=2, ep_size=16, packed_routed_weights=False)
+    rw = ResidentWeights(FakeW4A8Checkpoint(), tp_size=2, ep_size=16, packed_routed_weights=True)
+    w_out, sc_out = rw.projection("layers.0.ffn.experts.0.w1", output_major=True)
+    assert torch.equal(w_out, expected_rows)
+    assert torch.allclose(sc_out, torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
+
+    w_trans, _ = rw.projection("layers.0.ffn.experts.0.w1", output_slice=slice(1, 3), output_major=False)
+    assert torch.equal(w_trans, expected_rows[1:3].t())
+
+    with pytest.raises(ValueError, match="out of \\[-8, 7\\]"):
+        rw.projection("layers.0.ffn.experts.0.w2", output_major=True)
+    with pytest.raises(ValueError, match="per-output-channel FP32 scales"):
+        rw.projection("layers.0.ffn.experts.0.w3", output_major=True)
+
+    # Single-source geometry contract vs pypto-lib config in a fresh interpreter (when I4 is supported).
+    import subprocess
+    import sys
+
+    probe = (
+        "import inspect, sys\n"
+        "from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir\n"
+        "from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat, forward_weight_layouts\n"
+        "w8a8_dir = resolve_w8a8_dir()\n"
+        "sys.path[:0] = [str(w8a8_dir.parents[1]), str(w8a8_dir)]\n"
+        "import config as w8a8_cfg\n"
+        "if 'routed_weight_dtype' in inspect.signature(w8a8_cfg.configure).parameters:\n"
+        "    w8a8_cfg.configure(input_dtype='BF16', rms_norm_eps=1e-20, routed_weight_dtype='I4')\n"
+        "    i4 = forward_weight_layouts(\n"
+        "        tp_size=2,\n"
+        "        attention_format=AttentionFormat('BF16', 1e-20, routed_weight_dtype='I4'),\n"
+        "        packed_routed_weights=True,\n"
+        "    )\n"
+        "    assert i4['routed_w1'][0] == (40 * 24, int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N))\n"
+        "    assert i4['routed_w2'][0] == (40 * 24, int(w8a8_cfg.ROUTED_DOWN_K), int(w8a8_cfg.ROUTED_DOWN_N))\n"
+        "    assert i4['routed_w3'][0] == (40 * 24, int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N))\n"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_dspark_weights_load_bf16_and_packed_w4a8_mtp_projections():
+    """DSparkA3Weights validates scales/offsets/ranges and unpacks packed W4A8 MTP attn and FFN weights."""
+    from pypto_serving.model.deepseek_v41_a3.dspark import (
+        DSPARK_DRAFT_LAYERS,
+        DSPARK_TAP_WIDTH,
+        DSparkA3Weights,
+        _load_drafter_int8_projection,
+    )
+    from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat, V41_A3_DEFAULTS, pack_bf16_nz
+
+    evens = torch.tensor([[3, -4, 7, -8]], dtype=torch.int8)
+    odds = torch.tensor([[-2, 5, -1, 6]], dtype=torch.int8)
+    packed = ((evens.view(torch.uint8) & 0xF) | ((odds.view(torch.uint8) & 0xF) << 4)).view(torch.int8)
+
+    class FakeMtpCheckpoint:
+        quant_description = {
+            "mtp.0.ffn.experts.1.w1.weight": "W4A8_DYNAMIC",
+            "mtp.0.ffn.experts.2.w1.weight": "W4A8_DYNAMIC",
+            "mtp.0.ffn.experts.3.w1.weight": "W4A8_DYNAMIC",
+            "mtp.0.ffn.experts.4.w1.weight": "W4A8_DYNAMIC",
+        }
+        tensors = {
+            "mtp.0.ffn.experts.0.w1.weight": torch.tensor([[1.27, -0.635], [0.0, 2.54]], dtype=torch.bfloat16),
+            "mtp.0.ffn.experts.1.w1.weight": packed,
+            "mtp.0.ffn.experts.1.w1.weight_scale": torch.tensor([[0.25], [0.5]], dtype=torch.float32),
+            "mtp.0.ffn.experts.1.w1.weight_offset": torch.zeros((2, 1), dtype=torch.float32),
+            "mtp.0.ffn.experts.2.w1.weight": torch.full((2, 4), 9, dtype=torch.int8),
+            "mtp.0.ffn.experts.2.w1.weight_scale": torch.ones((2, 1), dtype=torch.float32),
+            "mtp.0.ffn.experts.3.w1.weight": packed,
+            "mtp.0.ffn.experts.3.w1.weight_scale": torch.tensor([[0.25], [0.5]], dtype=torch.float32),
+            "mtp.0.ffn.experts.3.w1.weight_offset": torch.tensor([[1.0], [0.0]], dtype=torch.float32),
+            "mtp.0.ffn.experts.4.w1.weight": packed,
+            "mtp.0.ffn.experts.4.w1.weight_scale": torch.tensor([[0.0], [0.5]], dtype=torch.float32),
+        }
+
+        def tensor(self, name: str):
+            return self.tensors[name]
+
+    cp = FakeMtpCheckpoint()
+    bf16_q, bf16_s = _load_drafter_int8_projection(cp, "mtp.0.ffn.experts.0.w1")
+    assert bf16_q.dtype == torch.int8 and bf16_q.shape == (2, 2)
+    assert bf16_s.dtype == torch.float32 and bf16_s.shape == (2,)
+    assert torch.allclose(
+        bf16_q.float() * bf16_s[:, None],
+        cp.tensors["mtp.0.ffn.experts.0.w1.weight"].float(),
+        atol=2e-2,
+    )
+
+    w4_q, w4_s = _load_drafter_int8_projection(cp, "mtp.0.ffn.experts.1.w1")
+    assert torch.equal(w4_q, torch.stack((evens, odds), dim=1).reshape(2, 4))
+    assert torch.allclose(w4_s, torch.tensor([0.25, 0.5]))
+
+    with pytest.raises(ValueError, match="out of \\[-8, 7\\]"):
+        _load_drafter_int8_projection(cp, "mtp.0.ffn.experts.2.w1")
+    with pytest.raises(ValueError, match="zero-offset"):
+        _load_drafter_int8_projection(cp, "mtp.0.ffn.experts.3.w1")
+    with pytest.raises(ValueError, match="invalid quantization scales"):
+        _load_drafter_int8_projection(cp, "mtp.0.ffn.experts.4.w1")
+
+    # Verify build_context_tensors and build_drafter_lane_tensors unpack packed W4A8 mtp.{l}.attn.{wq_a,wkv,wq_b}.
+    from dataclasses import replace
+
+    small_dims = replace(
+        V41_A3_DEFAULTS,
+        hidden_size=32,
+        q_lora_rank=32,
+        head_dim=32,
+        num_attention_heads=4,
+        o_groups=2,
+        o_lora_rank=16,
+        moe_intermediate_size=32,
+        shared_nz_panel=16,
+        vocab_size=64,
+    )
+
+    def _pack_w4(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        full = torch.randint(-8, 8, (rows, cols), dtype=torch.int8)
+        pair = full.reshape(rows // 2, 2, cols).view(torch.uint8)
+        p = ((pair[:, 0] & 0xF) | ((pair[:, 1] & 0xF) << 4)).view(torch.int8).contiguous()
+        sc = torch.full((rows, 1), 0.125, dtype=torch.float32)
+        return full, p, sc
+
+    full_tensors: dict[str, torch.Tensor] = {
+        "mtp.0.main_proj.weight": torch.ones((small_dims.hidden_size, DSPARK_TAP_WIDTH), dtype=torch.bfloat16),
+        "mtp.0.main_norm.weight": torch.ones((small_dims.hidden_size,), dtype=torch.bfloat16),
+        "mtp.2.norm.weight": torch.ones((small_dims.hidden_size,), dtype=torch.bfloat16),
+        "mtp.2.head.weight": torch.ones((small_dims.vocab_size, small_dims.hidden_size), dtype=torch.bfloat16),
+    }
+    full_qdesc: dict[str, str] = {}
+    expected_wkv_l0 = None
+    for layer in range(DSPARK_DRAFT_LAYERS):
+        p = f"mtp.{layer}"
+        full_tensors[f"{p}.hc_attn_fn"] = torch.zeros((16, small_dims.hidden_size * 4), dtype=torch.float32)
+        full_tensors[f"{p}.hc_attn_scale"] = torch.ones((3,), dtype=torch.float32)
+        full_tensors[f"{p}.hc_attn_base"] = torch.zeros((16,), dtype=torch.float32)
+        full_tensors[f"{p}.attn_norm.weight"] = torch.ones((small_dims.hidden_size,), dtype=torch.bfloat16)
+        full_tensors[f"{p}.attn.q_norm.weight"] = torch.ones((small_dims.q_lora_rank,), dtype=torch.bfloat16)
+        full_tensors[f"{p}.attn.kv_norm.weight"] = torch.ones((small_dims.head_dim,), dtype=torch.bfloat16)
+        full_tensors[f"{p}.attn.attn_sink"] = torch.zeros((small_dims.num_attention_heads,), dtype=torch.float32)
+        for name, out_rows, in_cols in (
+            ("wq_a", small_dims.q_lora_rank, small_dims.hidden_size),
+            ("wkv", small_dims.head_dim, small_dims.hidden_size),
+            ("wq_b", small_dims.num_attention_heads * small_dims.head_dim, small_dims.q_lora_rank),
+        ):
+            full_w, packed_w, sc_w = _pack_w4(out_rows, in_cols)
+            if layer == 0 and name == "wkv":
+                expected_wkv_l0 = (full_w.float() * sc_w).bfloat16().t().contiguous()
+            full_tensors[f"{p}.attn.{name}.weight"] = packed_w
+            full_tensors[f"{p}.attn.{name}.weight_scale"] = sc_w
+            full_qdesc[f"{p}.attn.{name}.weight"] = "W4A8_DYNAMIC"
+        o_in = small_dims.num_attention_heads * small_dims.head_dim // small_dims.o_groups
+        full_tensors[f"{p}.attn.wo_a.weight"] = torch.ones(
+            (small_dims.o_groups * small_dims.o_lora_rank, o_in), dtype=torch.bfloat16
+        )
+        full_tensors[f"{p}.attn.wo_b.weight"] = torch.ones(
+            (small_dims.hidden_size, small_dims.o_groups * small_dims.o_lora_rank), dtype=torch.bfloat16
+        )
+        full_tensors[f"{p}.hc_ffn_fn"] = torch.zeros((16, small_dims.hidden_size * 4), dtype=torch.float32)
+        full_tensors[f"{p}.hc_ffn_scale"] = torch.ones((3,), dtype=torch.float32)
+        full_tensors[f"{p}.hc_ffn_base"] = torch.zeros((16,), dtype=torch.float32)
+        full_tensors[f"{p}.ffn_norm.weight"] = torch.ones((small_dims.hidden_size,), dtype=torch.bfloat16)
+        full_tensors[f"{p}.ffn.gate.weight"] = torch.zeros((128, small_dims.hidden_size), dtype=torch.float32)
+        full_tensors[f"{p}.ffn.gate.bias"] = torch.zeros((128,), dtype=torch.float32)
+
+    for inp_dtype in ("BF16", "I8"):
+        read_counts: dict[str, int] = {}
+
+        class FakeFullMtpCp:
+            dims = small_dims
+            attention_format = AttentionFormat(inp_dtype, 1e-6, routed_weight_dtype="I4")
+            quant_description = full_qdesc
+            tensors = full_tensors
+            weight_map = {k: "mtp.safetensors" for k in full_tensors}
+
+            def tensor(self, name: str):
+                read_counts[name] = read_counts.get(name, 0) + 1
+                return self.tensors[name]
+
+        dw = DSparkA3Weights(FakeFullMtpCp(), tp_size=2, ep_size=16, include_drafter=True)
+        ctx_out = dw.build_context_tensors()
+        assert read_counts["mtp.0.attn.wkv.weight"] == 1
+        assert torch.equal(
+            ctx_out["wkv"][0],
+            pack_bf16_nz(expected_wkv_l0).reshape_as(ctx_out["wkv"][0]),
+        )
+        read_counts.clear()
+        lane_out = dw.build_drafter_lane_tensors(tp_rank=0)
+        assert read_counts["mtp.0.attn.wq_a.weight"] == 1
+        assert read_counts["mtp.0.attn.wkv.weight"] == 1
+        assert read_counts["mtp.0.attn.wq_b.weight"] == 1
+        assert lane_out["wq_a"].shape[0] == DSPARK_DRAFT_LAYERS
+        assert lane_out["wkv"].shape[0] == DSPARK_DRAFT_LAYERS
+        assert lane_out["wq_b"].shape[0] == DSPARK_DRAFT_LAYERS
+
+
+def test_load_w8a8_modules_routed_weight_dtype_compat(monkeypatch, tmp_path):
+    """load_w8a8_modules supports older pypto-lib for I8, forwards I4 when supported, and tags _i4."""
+    import importlib
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from pypto_serving.model.deepseek_v41_a3 import lib_loader
+    from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat
+
+    w8a8_dir = tmp_path / "models" / "deepseek_v4_1_flash_w8a8"
+    w8a8_dir.mkdir(parents=True)
+    (w8a8_dir / "config.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    calls: list[dict[str, object]] = []
+
+    fake_cfg = ModuleType("config")
+
+    def legacy_configure(
+        *,
+        input_dtype="I8",
+        rms_norm_eps=1e-6,
+        tp=4,
+        dp=4,
+        ep=16,
+        request_slots=8,
+        decode_capacity=16,
+        capture_decode_taps=False,
+        engram_storage="host",
+        fused_moe=False,
+    ):
+        calls.append({"input_dtype": input_dtype, "fused_moe": fused_moe})
+
+    fake_cfg.configure = legacy_configure  # type: ignore[attr-defined]
+    fake_modules = {
+        "config": fake_cfg,
+        "engram": ModuleType("engram"),
+        "utils": ModuleType("utils"),
+    }
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_modules[name])
+
+    loaded = lib_loader.load_w8a8_modules(
+        attention_format=AttentionFormat("BF16", 1e-20, routed_weight_dtype="I8"),
+        phases=(),
+        lib_root=tmp_path,
+    )
+    assert loaded["config"] is fake_cfg
+    assert len(calls) == 1
+
+    with pytest.raises(RuntimeError, match="routed_weight_dtype='I4' requires a pypto-lib"):
+        lib_loader.load_w8a8_modules(
+            attention_format=AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4"),
+            phases=(),
+            lib_root=tmp_path,
+        )
+
+    def modern_configure(
+        *,
+        input_dtype="I8",
+        rms_norm_eps=1e-6,
+        routed_weight_dtype="I8",
+        tp=4,
+        dp=4,
+        ep=16,
+        request_slots=8,
+        decode_capacity=16,
+        capture_decode_taps=False,
+        engram_storage="host",
+        fused_moe=False,
+    ):
+        calls.append({
+            "input_dtype": input_dtype,
+            "routed_weight_dtype": routed_weight_dtype,
+            "fused_moe": fused_moe,
+        })
+
+    fake_cfg.configure = modern_configure  # type: ignore[attr-defined]
+    calls.clear()
+    lib_loader.load_w8a8_modules(
+        attention_format=AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4"),
+        phases=(),
+        lib_root=tmp_path,
+    )
+    assert calls == [{"input_dtype": "BF16", "routed_weight_dtype": "I4", "fused_moe": False}]
+
+    compiled_names: list[str] = []
+
+    class _SpyCompiler:
+        def __init__(self, **kwargs):
+            pass
+
+        def compile(self, name: str, fn: object) -> object:
+            compiled_names.append(name)
+            return fn
+
+    monkeypatch.setattr(lib_loader, "KernelCompiler", _SpyCompiler)
+    i4_mods = {
+        "config": SimpleNamespace(ROUTED_WEIGHT_DTYPE="I4", DECODE_CAPACITY=32, ENGRAM_STORAGE="device"),
+        "prefill_fwd": SimpleNamespace(l3_prefill_fwd="p_fn"),
+        "decode_fwd": SimpleNamespace(l3_decode_fwd="d_fn"),
+        "decode_fwd_dspark": SimpleNamespace(l3_decode_fwd_dspark="ds_fn"),
+    }
+    lib_loader.compile_a3_programs(
+        i4_mods,
+        run_config="rc",
+        phases=("prefill", "decode"),
+        tp_size=1,
+        include_fused_dspark=True,
+    )
+    assert compiled_names == [
+        "v41_a3_prefill_fwd_device_engram_i4",
+        "v41_a3_decode_fwd_cap32_i4",
+        "v41_a3_decode_fwd_dspark_cap32_i4",
+    ]
+
+
+
