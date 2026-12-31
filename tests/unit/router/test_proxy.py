@@ -543,3 +543,35 @@ def test_a_completed_stream_releases_exactly_once():
         return router.registry.state("r0").outstanding
 
     assert asyncio.run(scenario()) == 0
+
+def test_response_arriving_after_shutdown_is_closed_once():
+    router = _router()
+    entered = asyncio.Event()
+    closed = []
+
+    async def late_send(request, stream=False):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Simulate a transport that completes after its owner was retired.
+            await asyncio.sleep(0)
+            upstream = _FakeUpstream([b"late"])
+
+            async def close():
+                closed.append(True)
+
+            upstream.aclose = close
+            return upstream
+
+    async def check():
+        router.proxy.client.send = late_send
+        owner = asyncio.create_task(router.proxy.forward(_FakeRequest(b"{}"), "/v1/completions"))
+        await entered.wait()
+        await router.proxy.close()
+        assert owner.result().status_code == 503
+        assert not router.proxy.active
+
+    asyncio.run(check())
+    assert closed == [True]
+    assert [state.outstanding for state in router.registry.states] == [0, 0]
