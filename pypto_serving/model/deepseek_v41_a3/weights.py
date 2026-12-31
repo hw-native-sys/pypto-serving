@@ -311,7 +311,7 @@ class Checkpoint:
                 try:
                     pread_into_array(
                         fd,
-                        result.view(torch.uint8).reshape(-1).numpy(),
+                        result.reshape(-1).view(torch.uint8).numpy(),
                         data_start + start,
                         expected_bytes,
                         name,
@@ -1121,7 +1121,7 @@ class ResidentWeights:
                                 if w_stage is not None:
                                     if self.packed_routed_weights:
                                         pack_projection_int8_nz_from_output_major(weight, out=w_stage[idx])
-                                    elif weight is not w_stage[idx]:
+                                    elif weight is not w_buf:
                                         w_stage[idx].copy_(weight)
                                 if s_stage is not None:
                                     s_stage[idx].copy_(scale.reshape(s_shape[1:]))

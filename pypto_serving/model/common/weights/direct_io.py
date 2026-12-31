@@ -146,6 +146,8 @@ def read_safetensors_header(
         cached = target_cache.get(path_key)
     if cached is not None and cached[0] == stat_sig:
         _, header, data_start = cached
+        if not 0 < data_start - 8 <= min(max_header_bytes, size - 8):
+            raise ValueError(f"invalid safetensors header size: {path}")
         return header, data_start, size
 
     prefix = _pread_exact_bytes(fd, 8, 0)
@@ -180,10 +182,16 @@ class DirectSafetensorsPool:
         """Return cached ``(fd, header, data_start, file_size)`` for *path*."""
         entry = self._entries.get(path)
         if entry is not None:
+            _, _, data_start, size = entry
+            if not 0 < data_start - 8 <= min(max_header_bytes, size - 8):
+                raise ValueError(f"invalid safetensors header size: {path}")
             return entry
         with self._lock:
             entry = self._entries.get(path)
             if entry is not None:
+                _, _, data_start, size = entry
+                if not 0 < data_start - 8 <= min(max_header_bytes, size - 8):
+                    raise ValueError(f"invalid safetensors header size: {path}")
                 return entry
             fd = os.open(path, os.O_RDONLY)
             try:

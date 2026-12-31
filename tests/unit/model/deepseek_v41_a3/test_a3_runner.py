@@ -4443,7 +4443,7 @@ def _write_test_safetensors(path, tensors: dict[str, torch.Tensor]) -> None:
     chunks = []
     offset = 0
     for name, tensor in tensors.items():
-        raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        raw = tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
         header[name] = {
             "dtype": dtype_names[tensor.dtype],
             "shape": list(tensor.shape),
@@ -4674,7 +4674,28 @@ def test_resident_weights_coalesced_upload_all_matches_upload(tmp_path, packed_r
 
     for rank in range(16):
         weights.upload(rt_ref, rank, rt_ref.per_rank_handles[rank])
-    weights.upload_all(rt_all, rt_all.per_rank_handles)
+    orig_copy_ = torch.Tensor.copy_
+    self_copies = 0
+
+    def _spy_copy_(self, src, *args, **kwargs):
+        nonlocal self_copies
+        if (
+            isinstance(src, torch.Tensor)
+            and self.dtype == torch.int8
+            and src.dtype == torch.int8
+            and self.shape == src.shape
+            and self.data_ptr() == src.data_ptr()
+        ):
+            self_copies += 1
+        return orig_copy_(self, src, *args, **kwargs)
+
+    torch.Tensor.copy_ = _spy_copy_
+    try:
+        weights.upload_all(rt_all, rt_all.per_rank_handles)
+    finally:
+        torch.Tensor.copy_ = orig_copy_
+    if not packed_routed_weights:
+        assert self_copies == 0, f"unexpected redundant self-copy count: {self_copies}"
 
     # All read descriptors must be closed after upload_all exits read_session().
     assert checkpoint._read_pool is None
@@ -4724,6 +4745,39 @@ def test_checkpoint_stream_upload_table_double_buffer_parity(tmp_path):
     expected = table.view(torch.uint8).numpy().tobytes()
     for rank, backing in enumerate(backings):
         assert bytes(backing) == expected, f"embed mismatch on rank {rank}"
+
+
+def test_checkpoint_tensor_reads_zero_dim_scalars(tmp_path):
+    """Checkpoint.tensor must read 0-D scalar tensors without raising view errors."""
+    import threading
+
+    from pypto_serving.model.deepseek_v41_a3.weights import Checkpoint
+
+    shard = tmp_path / "scalars.safetensors"
+    scalars = {
+        "scalar_f32": torch.tensor(3.25, dtype=torch.float32),
+        "scalar_bf16": torch.tensor(-1.5, dtype=torch.bfloat16),
+        "scalar_i8": torch.tensor(42, dtype=torch.int8),
+    }
+    _write_test_safetensors(shard, scalars)
+
+    cp = object.__new__(Checkpoint)
+    cp.root = tmp_path.resolve()
+    cp.weight_map = {name: shard.name for name in scalars}
+    cp._read_pool = None
+    cp._read_pool_depth = 0
+    cp._read_pool_lock = threading.Lock()
+
+    for name, expected in scalars.items():
+        actual = cp.tensor(name)
+        assert actual.shape == ()
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)
+
+        out = torch.empty((), dtype=expected.dtype)
+        ret = cp.tensor(name, out=out)
+        assert ret is out
+        assert torch.equal(out, expected)
 
 
 def test_device_engram_stream_mmap_mt_seek_eof_and_truncation(tmp_path, monkeypatch):

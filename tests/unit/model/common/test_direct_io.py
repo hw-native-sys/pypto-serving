@@ -40,7 +40,7 @@ def _write_safetensors(path, tensors: dict[str, torch.Tensor]) -> None:
     chunks = []
     offset = 0
     for name, tensor in tensors.items():
-        raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        raw = tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
         header[name] = {
             "dtype": dtype_map[tensor.dtype],
             "shape": list(tensor.shape),
@@ -104,6 +104,9 @@ def test_read_safetensors_header_cache_invalidation_and_validation(tmp_path):
         assert header2 is header1
         assert data_start2 == data_start1
         assert size2 == size1
+        # Stricter max_header_bytes must still reject on cache hit.
+        with pytest.raises(ValueError, match="invalid safetensors header size"):
+            read_safetensors_header(shard, fd, max_header_bytes=16, cache=cache, lock=lock)
         # Must not mutate file offset.
         assert os.lseek(fd, 0, os.SEEK_CUR) == 0
     finally:
@@ -157,6 +160,8 @@ def test_direct_safetensors_pool_reuses_fd_and_closes_on_exit(tmp_path):
 
     with DirectSafetensorsPool() as pool:
         fd0, _, _, _ = pool.open_shard(shard)
+        with pytest.raises(ValueError, match="invalid safetensors header size"):
+            pool.open_shard(shard, max_header_bytes=16)
 
         def _worker(idx: int):
             buf = np.empty((4, 8), dtype=np.uint8)

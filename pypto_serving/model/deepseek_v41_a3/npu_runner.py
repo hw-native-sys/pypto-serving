@@ -679,19 +679,23 @@ class A3ModelRunner:
             self.device_embedding and "decode" in self.phases and "input_pack" in self.programs
         )
 
-        # Load checkpoint metadata, weights helper, and host Engram.
+        # Load checkpoint metadata and resident weights helper.
         t_meta0 = time.perf_counter()
-        from tokenizers import Tokenizer
-
         self.checkpoint = Checkpoint(self.model_path)
-        native_tokenizer = Tokenizer.from_file(str(self.model_path / "tokenizer.json"))
-        native_tokenizer.no_padding()
         self.weights = ResidentWeights(
             self.checkpoint,
             tp_size=tp_size,
             ep_size=ep_size,
             packed_routed_weights=self.packed_routed_weights,
         )
+        logger.info("[a3-startup] checkpoint metadata ready in %.2fs", time.perf_counter() - t_meta0)
+
+        # Load tokenizer and host Engram metadata.
+        t_engram_init0 = time.perf_counter()
+        from tokenizers import Tokenizer
+
+        native_tokenizer = Tokenizer.from_file(str(self.model_path / "tokenizer.json"))
+        native_tokenizer.no_padding()
         self.engram = HostEngram(
             self.checkpoint,
             native_tokenizer,
@@ -707,7 +711,10 @@ class A3ModelRunner:
             )
         else:
             self.engram_window_sources = None
-        logger.info("[a3-startup] checkpoint metadata ready in %.2fs", time.perf_counter() - t_meta0)
+        logger.info(
+            "[a3-startup] tokenizer and engram setup ready in %.2fs",
+            time.perf_counter() - t_engram_init0,
+        )
 
         # Cache layout & block table widths.
         # Private terminal pages are scheduler-owned. Intermediate pages are only
