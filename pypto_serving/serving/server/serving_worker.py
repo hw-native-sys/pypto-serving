@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 import multiprocessing as mp
 import os
@@ -1432,6 +1433,35 @@ class WorkerProcess:
             pipeline_generation=cmd.pipeline_generation,
             collect_prepared_work=cmd.collect_prepared_work,
         )
+
+    def _call_batch_prefill(self, scheduled, runtime_model, new_tokens, **kwargs) -> None:
+        """Call the prefill hook while keeping older test/integration overrides valid."""
+        invocation = kwargs.get("invocation")
+        if invocation is None:
+            kwargs.pop("invocation", None)
+        else:
+            method = self._batch_prefill
+            method_key = getattr(method, "__func__", method)
+            cached = getattr(self, "_batch_prefill_invocation_support", None)
+            if cached is None or cached[0] is not method_key:
+                try:
+                    parameters = inspect.signature(method).parameters.values()
+                except (TypeError, ValueError):
+                    accepts_invocation = True
+                else:
+                    accepts_invocation = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        or (
+                            parameter.name == "invocation"
+                            and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+                        )
+                        for parameter in parameters
+                    )
+                cached = (method_key, accepts_invocation)
+                self._batch_prefill_invocation_support = cached
+            if not cached[1]:
+                kwargs.pop("invocation", None)
+        self._batch_prefill(scheduled, runtime_model, new_tokens, **kwargs)
 
     def _apply_command_lifecycle(
         self,

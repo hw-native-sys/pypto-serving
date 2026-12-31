@@ -6,11 +6,6 @@ serving process. They observe the grouped DPLB policy merged in
 [PR #347](https://github.com/hw-native-sys/pypto-serving/pull/347).
 Both the policy (`--enable-dplb`) and diagnostics are opt-in.
 
-This PR's observer is opt-in and does not alter Prefill admission. The PD
-zero-budget/deferred-placement correction is maintained in the separate PD
-Scheduler PR, so disabling both DPLB and DFX keeps the existing scheduler
-behavior.
-
 ## Capture a serving window
 
 Add these options to a supported model's normal serving command:
@@ -206,8 +201,9 @@ separate writer serializes events and performs file I/O. No device synchronizati
 diagnostic kernels, or device-to-host copies are introduced.
 
 The Python `DplbDfxConfig` defaults are a 60-second window, 1,024 queued events,
-8 MiB of writer-side in-flight serialized bytes, 256 KiB per event, 64 MiB of
-JSONL per capture across replicas, and 65,536 tracked live requests per replica.
+an 8 MiB conservative reservation for raw events awaiting writer serialization,
+256 KiB per serialized event, 64 MiB of JSONL per capture across replicas, and
+65,536 tracked live requests per replica.
 The coordinator divides the JSONL byte budget between replicas. Manifests
 are separate small files outside that budget. Library users can lower the
 limits through `EngineConfig.dplb_dfx_config`; the CLI exposes level/duration.

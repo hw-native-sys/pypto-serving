@@ -34,7 +34,7 @@ the values straight from ``RuntimeConfig``.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import threading
 from dataclasses import dataclass, field
@@ -50,6 +50,7 @@ __all__ = ["L3DispatchMixin", "PendingL3Dispatch", "current_l3_invocation", "pro
 _INVOCATION_CONTEXT: ContextVar[DispatchInvocation | None] = ContextVar(
     "l3_dispatch_invocation", default=None
 )
+_NO_INVOCATION_CONTEXT = nullcontext()
 
 
 def current_l3_invocation() -> DispatchInvocation | None:
@@ -58,16 +59,20 @@ def current_l3_invocation() -> DispatchInvocation | None:
 
 
 @contextmanager
-def profile_l3_invocation(invocation: DispatchInvocation | None):
+def _profile_l3_invocation(invocation: DispatchInvocation):
     """Scope serving identity to the current thread/task without shared state."""
-    if invocation is None:
-        yield
-        return
     token = _INVOCATION_CONTEXT.set(invocation)
     try:
         yield
     finally:
         _INVOCATION_CONTEXT.reset(token)
+
+
+def profile_l3_invocation(invocation: DispatchInvocation | None):
+    """Return a zero-state context when no serving identity is available."""
+    if invocation is None:
+        return _NO_INVOCATION_CONTEXT
+    return _profile_l3_invocation(invocation)
 
 
 @dataclass

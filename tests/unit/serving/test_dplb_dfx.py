@@ -322,6 +322,27 @@ def test_step_snapshot_records_scheduled_load_and_worker_outcome(capture):
     assert outcome["requests"][0]["speculative_accepted_tokens"] == 1
 
 
+def test_capture_start_joins_step_already_waiting_for_worker(capture):
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+
+    command = StepCommand(
+        new_requests=[], prefill_requests=[], decode_requests=[],
+        finished_request_ids=[], step_id=7,
+    )
+    scheduler_output = SimpleNamespace(_dplb_step_command=command)
+    core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+    core._batch_queue = []
+    core._dfx_waiting_step = (7, scheduler_output)
+    core._dplb_dfx = capture
+    core._emit_dfx_step_plan = Mock()
+
+    core._emit_dfx_pending_step_plans(capture)
+
+    core._emit_dfx_step_plan.assert_called_once_with(
+        scheduler_output, command, dispatch_ordinal=1,
+    )
+
+
 def test_filtered_candidates_explain_capacity_and_request_limit(capture):
     manager = cache(request_limit=1)
     manager.ensure_group_blocks("full", 4096, partition=0)

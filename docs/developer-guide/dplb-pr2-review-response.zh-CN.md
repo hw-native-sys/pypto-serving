@@ -17,8 +17,6 @@ DPLB 工作实际上分成两层：
 
 当前 PR2 的目标不是重新设计负载均衡策略，而是把策略决策、Serving 调度、worker 实际准备工作和 NPU 设备耗时串成一条可解释链路。
 
-Review 中还发现了一处 PD Prefill 的调度行为变化：即使 DPLB 和 DFX 都关闭，也可能提前提交冷启动 placement。这个行为变化不能隐藏在 DFX PR 中，因此已经按 Review 建议作为独立的 PD Scheduler 修复处理；当前分支中的保护逻辑只用于恢复原有无 DPLB 行为。
-
 ## 2. 这份 PR 做了什么
 
 ### 2.1 Host placement 采集：记录“为什么分到这个组”
@@ -169,10 +167,10 @@ Review 发现，`PrefillScheduler._choose_placement()` 的 `can_defer` 条件改
 
 **处理方式：**
 
-- 当 Prefix Cache 开启且 `token_budget <= 0` 时，无 DPLB 模式不再延期提交冷启动计划；
-- `_try_assign()` 恢复 deferred plan 时再次做零预算保护；
-- 增加普通模式和 DFX 开启模式的回归测试；
-- 该调度行为修复按独立 PD Scheduler PR 管理，不把策略变化隐藏在 DFX PR 中。
+- 当前 DFX 工作树恢复原有的 `can_defer` 条件，不在 DFX PR 中改变无 DPLB
+  的 Prefill admission 行为；
+- 零预算/deferred placement 的策略修复应作为独立 PD Scheduler PR 管理，不能
+  通过 DFX 观测改动带入。
 
 ### 3.5 问题五：invocation identity 存在跨线程串线风险
 

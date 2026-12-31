@@ -116,34 +116,39 @@ class _Sink:
 
     def put(self, event: dict) -> bool:
         kind = event["event"]
-        # Producers may reuse nested observation/group structures immediately
-        # after emit() (for example, prefix_lookup is enriched into the later
-        # placement_commit event). Snapshot before handing the object to the
-        # writer thread so events cannot acquire later mutations.
-        try:
-            snapshot = copy.deepcopy(event)
-        except (TypeError, ValueError, OverflowError):
-            with self.lock:
-                self.attempted[kind] += 1
-                self.dropped["serialization"] += 1
-            return False
         with self.lock:
             self.attempted[kind] += 1
             if self.closed or self.error:
                 self.dropped["closed_or_io_error"] += 1
                 return False
             if (
-                self._reserved_queue_bytes
-                and self._reserved_queue_bytes + self._event_reservation > self.config.queue_bytes
+                self._reserved_queue_bytes + self._event_reservation > self.config.queue_bytes
             ):
                 self.dropped["queue_bytes"] += 1
+                return False
+            self._reserved_queue_bytes += self._event_reservation
+        # Producers may reuse nested observation/group structures immediately
+        # after emit() (for example, prefix_lookup is enriched into the later
+        # placement_commit event). Snapshot before handing the object to the
+        # writer thread so events cannot acquire later mutations.
+        try:
+            snapshot = copy.deepcopy(event)
+        except Exception:
+            with self.lock:
+                self._reserved_queue_bytes -= self._event_reservation
+                self.dropped["serialization"] += 1
+            return False
+        with self.lock:
+            if self.closed or self.error:
+                self._reserved_queue_bytes -= self._event_reservation
+                self.dropped["closed_or_io_error"] += 1
                 return False
             try:
                 self.queue.put_nowait((kind, snapshot))
             except queue.Full:
+                self._reserved_queue_bytes -= self._event_reservation
                 self.dropped["queue_full"] += 1
                 return False
-            self._reserved_queue_bytes += self._event_reservation
             return True
 
     def seal(self, reason: str, **fields) -> None:
@@ -306,6 +311,8 @@ class DplbDfxRecorder:
 
     @property
     def capturing(self) -> bool:
+        if not self._active and not self._draining:
+            return False
         with self._lock:
             if (self._active or self._draining) and self.sink is not None:
                 if self._draining:
@@ -325,8 +332,9 @@ class DplbDfxRecorder:
 
     @property
     def accepting_new_events(self) -> bool:
-        with self._lock:
-            return self.capturing and self._active
+        if not self._active and not self._draining:
+            return False
+        return self.capturing and self._active
 
     def captures_request_lifecycle(self, request_id: str) -> bool:
         with self._lock:

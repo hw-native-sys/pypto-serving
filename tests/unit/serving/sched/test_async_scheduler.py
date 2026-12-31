@@ -1686,9 +1686,9 @@ def test_pd_prefill_uses_idle_partition_when_short_prefix_partition_is_busy(busy
         assert not scheduled and cache.group_request_partition("replay") is None
         scheduler.advance_after_schedule(output)
         scheduler.prepare_after_dispatch()
-        assert not scheduled and not scheduler.waiting
+        assert not scheduled and scheduler.waiting
         assert scheduler.num_waiting_reqs == 1
-        assert cache.group_request_partition("replay") == 0
+        assert cache.group_request_partition("replay") is None
     assert output.prefix_cache_hits == (0 if busy else 2)
     assert cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=4, partition=0)[1] == 2
 
