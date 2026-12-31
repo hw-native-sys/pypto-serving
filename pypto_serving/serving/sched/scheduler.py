@@ -880,7 +880,10 @@ class Scheduler:
             if not allocated and grouped_prefix_hit:
                 hit_partition = request.cache_partition
                 if self._should_wait_for_prefix_partition(request, hit_partition, num_new):
-                    request.prefix_cache_wait_steps += 1
+                    if request.prefix_cache_wait_steps == 0 or self._has_fallback_prefix_partition(
+                        request, hit_partition, token_budget, partition_token_budgets,
+                    ):
+                        request.prefix_cache_wait_steps += 1
                     request.prefix_cache_wait_partition = hit_partition
                     request.prefix_cache_wait_hit_tokens = request.prefix_cache_hit_tokens
                     self._release_waiting_prefix_blocks(request)
@@ -1022,7 +1025,12 @@ class Scheduler:
                 )
             ):
                 return True
-        if not any(r.cache_partition == hit_partition for r in self.running):
+        has_partition_activity = any(r.cache_partition == hit_partition for r in self.running)
+        if not has_partition_activity and self.config.stop_after_prefill:
+            # On 1P1D prefill nodes, FINISHED_PREFILL requests leave self.running yet still
+            # retain non-prefix (sliding-window) blocks until KV-transfer retire completes.
+            has_partition_activity = self.kv_cache_manager.partition_has_active_requests(hit_partition)
+        if not has_partition_activity:
             return False
         return self.kv_cache_manager.can_ensure_prefix_cacheable_blocks(
             request.request_id,
@@ -1030,6 +1038,38 @@ class Scheduler:
             partition=hit_partition,
             prefix_blocks=matched,
         )
+
+    def _has_fallback_prefix_partition(
+        self,
+        request: Request,
+        hit_partition: int | None,
+        token_budget: int,
+        partition_token_budgets: dict[int, int] | None,
+    ) -> bool:
+        """Return whether another partition can admit `request` as a cold spill right now."""
+        num_parts = self.kv_cache_manager.group_partition_count
+        if num_parts <= 1:
+            return False
+        for part in range(num_parts):
+            if part == hit_partition:
+                continue
+            if not self._can_admit_waiting_partition(part):
+                continue
+            part_budget = (
+                token_budget
+                if partition_token_budgets is None
+                else min(token_budget, partition_token_budgets.get(part, 0))
+            )
+            num_new = self._limit_scheduled_tokens(request, part_budget, computed=0, partition=part)
+            if num_new <= 0:
+                continue
+            if self.kv_cache_manager.can_ensure_non_prefix_blocks(
+                request.request_id,
+                num_new,
+                partition=part,
+            ):
+                return True
+        return False
 
     def _should_wait_for_prefix_partition(
         self,
@@ -1106,7 +1146,8 @@ class Scheduler:
             prefix_blocks=request.prefix_cache_wait_blocks,
         ):
             return False
-        request.prefix_cache_wait_steps += 1
+        if self._has_fallback_prefix_partition(request, part, token_budget, partition_token_budgets):
+            request.prefix_cache_wait_steps += 1
         return True
 
     def _can_admit_waiting(self) -> bool:

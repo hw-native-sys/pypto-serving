@@ -435,6 +435,104 @@ def test_prefix_affinity_falls_back_when_prefix_cacheable_kv_genuinely_full():
     assert warm_sched[0].num_computed_tokens == 0
 
 
+def test_prefix_affinity_waits_for_stop_after_prefill_handoff_retained_partition():
+    mgr = _make_tight_window_manager(num_partitions=2, window_blocks_per_partition=6)
+    prompt = list(range(100, 100 + 640))
+    hashes = mgr.compute_group_block_hashes(prompt)
+    mgr.ensure_group_blocks("seed", 512, partition=0)
+    mgr.cache_group_blocks("seed", hashes, 512, {})
+    mgr.release_all_group_requests("seed")
+
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=512,
+            max_num_scheduled_tokens_per_partition=256,
+            long_prefill_token_threshold=256,
+            max_prefill_tokens_per_request=256,
+            max_seq_len=2048,
+            enable_prefix_cache=True,
+            stop_after_prefill=True,
+            prefix_cache_affinity_max_wait_steps=8,
+        ),
+        mgr,
+    )
+    # Partition 0 has all 6 window blocks retained by FINISHED_PREFILL handoffs (0 in sched.running),
+    # while partition 1 is completely idle.
+    for idx in range(2):
+        mgr.ensure_group_blocks(f"handoff-{idx}", 300, partition=0)
+    assert mgr._group_pools["window"].num_free_blocks_in(0) == 0
+    assert sched.running == []
+
+    warm_req = Request(request_id="warm-p0", prompt_token_ids=prompt, max_new_tokens=1)
+    sched.add_request(warm_req)
+
+    # Must hold partition 0 instead of spilling cold to partition 1.
+    out0 = sched.schedule()
+    assert out0.scheduled_requests == []
+    assert warm_req in sched.waiting
+    assert warm_req.prefix_cache_wait_steps == 1
+
+    # Retiring one handoff opens 3 window blocks on partition 0 -> full 512-token hit.
+    mgr.release_all_group_requests("handoff-0")
+    out1 = sched.schedule()
+    warm_sched = [s for s in out1.scheduled_requests if s.request.request_id == "warm-p0"]
+    assert len(warm_sched) == 1
+    assert warm_sched[0].cache_partition == 0
+    assert warm_sched[0].num_computed_tokens == 512
+
+
+def test_prefix_affinity_does_not_burn_wait_steps_when_all_partitions_busy():
+    mgr = _make_tight_window_manager(num_partitions=2, window_blocks_per_partition=6)
+    prompt = list(range(100, 100 + 640))
+    hashes = mgr.compute_group_block_hashes(prompt)
+    mgr.ensure_group_blocks("seed", 512, partition=0)
+    mgr.cache_group_blocks("seed", hashes, 512, {})
+    mgr.release_all_group_requests("seed")
+
+    sched = Scheduler(
+        SchedulerConfig(
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=512,
+            max_num_scheduled_tokens_per_partition=256,
+            long_prefill_token_threshold=256,
+            max_prefill_tokens_per_request=256,
+            max_seq_len=2048,
+            enable_prefix_cache=True,
+            stop_after_prefill=True,
+            prefix_cache_affinity_max_wait_steps=8,
+        ),
+        mgr,
+    )
+    # Fill window blocks on BOTH partitions 0 and 1 (no cold fallback exists).
+    for part in (0, 1):
+        for idx in range(2):
+            mgr.ensure_group_blocks(f"hold-p{part}-{idx}", 300, partition=part)
+
+    warm_req = Request(request_id="warm-q", prompt_token_ids=prompt, max_new_tokens=1)
+    sched.add_request(warm_req)
+
+    # Even across 6 steps while all partitions are full, wait_steps stays at 1 (max_wait=2 not burned).
+    for _ in range(6):
+        out = sched.schedule()
+        assert out.scheduled_requests == []
+    assert warm_req.prefix_cache_wait_steps == 1
+
+    # When partition 1 opens first, warm_req still has wait budget (1 < 2) and waits 1 step for partition 0.
+    mgr.release_all_group_requests("hold-p1-0")
+    out_wait = sched.schedule()
+    assert out_wait.scheduled_requests == []
+    assert warm_req.prefix_cache_wait_steps == 2
+
+    # Partition 0 frees next -> warm_req hits full 512-token prefix on partition 0.
+    mgr.release_all_group_requests("hold-p0-0")
+    out_hit = sched.schedule()
+    warm_sched = [s for s in out_hit.scheduled_requests if s.request.request_id == "warm-q"]
+    assert len(warm_sched) == 1
+    assert warm_sched[0].cache_partition == 0
+    assert warm_sched[0].num_computed_tokens == 512
+
+
 def test_finish_request_clears_block_hash_buffers():
     mgr = _make_grouped_manager(num_partitions=1)
     sched = Scheduler(

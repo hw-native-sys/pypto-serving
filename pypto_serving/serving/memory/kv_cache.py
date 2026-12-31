@@ -2303,6 +2303,10 @@ class KvCacheManager:
                 return False
         return has_prefix_group
 
+    def partition_has_active_requests(self, partition: int) -> bool:
+        """Return whether `partition` currently holds live or handoff-retained requests."""
+        return any(owner == partition for owner in self._group_request_partitions.values())
+
     def can_ensure_non_prefix_blocks(
         self,
         request_id: str,
