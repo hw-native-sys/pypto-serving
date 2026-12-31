@@ -840,7 +840,6 @@ class A3DSparkEngine:
         # Upload context weights (replicated across all 16 ranks in parallel).
         use_read_session = isinstance(self.checkpoint, Checkpoint)
         with (
-            single_torch_thread(),
             self.checkpoint.read_session() if use_read_session else nullcontext(),
             ThreadPoolExecutor(
                 max_workers=min(self.ep_size, 16), thread_name_prefix="a3-dspark-bcast"
@@ -872,9 +871,12 @@ class A3DSparkEngine:
                 self._drafter_resident[name] = stack_shards(shards)
 
             if self.tp_size > 1:
-                with ThreadPoolExecutor(
-                    max_workers=self.tp_size, thread_name_prefix="a3-dspark-lane"
-                ) as lane_pool:
+                with (
+                    single_torch_thread(),
+                    ThreadPoolExecutor(
+                        max_workers=self.tp_size, thread_name_prefix="a3-dspark-lane"
+                    ) as lane_pool,
+                ):
                     lane_bundles = list(
                         lane_pool.map(self.weights.build_drafter_lane_tensors, range(self.tp_size))
                     )
@@ -914,9 +916,10 @@ class A3DSparkEngine:
                         )
                     worker.copy_to(dst.data_ptr, host_t.data_ptr(), host_t.nbytes, worker_id=rank)
 
-            with ThreadPoolExecutor(
-                max_workers=min(16, self.ep_size), thread_name_prefix="a3-dspark-routed"
-            ) as pool:
+            with (
+                single_torch_thread(),
+                ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3-dspark-routed") as pool,
+            ):
                 for fut in [pool.submit(_upload_drafter_routed, r) for r in range(self.ep_size)]:
                     fut.result()
 
