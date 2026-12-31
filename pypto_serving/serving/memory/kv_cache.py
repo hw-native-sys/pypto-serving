@@ -234,6 +234,7 @@ class _GroupBlockPool:
     request_partitions: dict[str, int] = field(default_factory=dict)
     request_logical_blocks: dict[str, int] = field(default_factory=dict)
     hash_to_block: dict[tuple[int, bytes], KVCacheBlock] = field(default_factory=dict)
+    partition_hash_to_block: tuple[dict[bytes, KVCacheBlock], ...] = field(init=False)
     token_capacity: int = field(init=False)
     is_sliding: bool = field(init=False)
     max_blocks_per_seq: int = field(init=False)
@@ -243,6 +244,7 @@ class _GroupBlockPool:
     name: str = field(init=False)
 
     def __post_init__(self) -> None:
+        self.partition_hash_to_block = tuple({} for _ in range(len(self.free_queues)))
         self.token_capacity = self.spec.spec.token_capacity
         self.is_sliding = self.spec.sliding_window is not None
         self.max_blocks_per_seq = self.spec.max_blocks_per_seq
@@ -941,9 +943,15 @@ class KvCacheManager:
             candidate = max_tokens
             for pool in history:
                 page = pool.spec.spec.token_capacity
+                part_map = pool.partition_hash_to_block[partition]
+                if not part_map:
+                    candidate = 0
+                    break
+                hashes = block_hashes[pool.spec.name]
+                limit = min(candidate // page, len(hashes))
                 count = 0
-                for value in block_hashes[pool.spec.name][:candidate // page]:
-                    if (partition, value) not in pool.hash_to_block:
+                for idx in range(limit):
+                    if hashes[idx] not in part_map:
                         break
                     count += 1
                 candidate = min(candidate, count * page)
@@ -1055,8 +1063,9 @@ class KvCacheManager:
         if placement_score is not None and score is None:
             raise ValueError("placement scoring requires a prompt capacity check")
         restore_rank = getattr(placement_score, "with_restore", None)
-        if lookup is None:
-            lookup = lambda pool, owner, value: pool.hash_to_block.get((owner, value))
+        default_lookup = lookup is None
+        if default_lookup:
+            lookup = lambda pool, owner, value: pool.partition_hash_to_block[owner].get(value)
         selected_names = (
             tuple(name for name, pool in self._group_pools.items() if pool.spec.prefix_cacheable)
             if shareable_group_names is None
@@ -1155,17 +1164,31 @@ class KvCacheManager:
                     if pool.spec.sliding_window is not None:
                         continue
                     token_capacity = pool.spec.spec.token_capacity
+                    hashes = block_hashes[name]
                     max_blocks = min(
                         candidate // token_capacity,
                         pool.spec.max_blocks_per_seq,
-                        len(block_hashes[name]),
+                        len(hashes),
                     )
                     history = history_blocks[name] = []
-                    for block_hash in block_hashes[name][:max_blocks]:
-                        block = lookup(pool, candidate_partition, block_hash)
-                        if block is None:
-                            break
-                        history.append(block)
+                    if max_blocks > 0:
+                        if default_lookup:
+                            part_map = pool.partition_hash_to_block[candidate_partition]
+                            if part_map:
+                                hget = part_map.get
+                                append = history.append
+                                for idx in range(max_blocks):
+                                    block = hget(hashes[idx])
+                                    if block is None:
+                                        break
+                                    append(block)
+                        else:
+                            append = history.append
+                            for idx in range(max_blocks):
+                                block = lookup(pool, candidate_partition, hashes[idx])
+                                if block is None:
+                                    break
+                                append(block)
                     candidate = min(candidate, len(history) * token_capacity)
 
                 candidate -= candidate % alignment
@@ -1218,13 +1241,22 @@ class KvCacheManager:
                         selected: list[KVCacheBlock | None] = [None] * table_size
                         tail_blocks = min(end_block, pool.spec.sliding_window // token_capacity)
 
-                        for block_index in range(end_block - tail_blocks, end_block):
-                            block_hash = block_hashes[name][block_index]
-                            block = lookup(pool, candidate_partition, block_hash)
-                            if block is None:
-                                valid = False
-                                break
-                            selected[block_index % len(selected)] = block
+                        hashes = block_hashes[name]
+                        if default_lookup:
+                            hget = pool.partition_hash_to_block[candidate_partition].get
+                            for block_index in range(end_block - tail_blocks, end_block):
+                                block = hget(hashes[block_index])
+                                if block is None:
+                                    valid = False
+                                    break
+                                selected[block_index % table_size] = block
+                        else:
+                            for block_index in range(end_block - tail_blocks, end_block):
+                                block = lookup(pool, candidate_partition, hashes[block_index])
+                                if block is None:
+                                    valid = False
+                                    break
+                                selected[block_index % table_size] = block
                         if not valid:
                             break
                         candidate_blocks[name] = selected
@@ -1826,6 +1858,8 @@ class KvCacheManager:
         partition: int,
         block: KVCacheBlock,
         block_hash: bytes,
+        *,
+        capture: bool = True,
     ) -> None:
         """Publish one immutable full page without replacing a live duplicate."""
         key = (partition, block_hash)
@@ -1837,8 +1871,9 @@ class KvCacheManager:
             return
         block.block_hash = block_hash
         pool.hash_to_block[key] = block
+        pool.partition_hash_to_block[partition][block_hash] = block
         self._group_revisions[partition] += 1
-        if self.tiering is not None:
+        if capture and self.tiering is not None:
             self.tiering.capture(pool.spec.name, partition, block)
 
     def pin_cached_group_blocks(self, members, partition, *, token_count=None):
@@ -1850,7 +1885,8 @@ class KvCacheManager:
                 end = self._logical_group_blocks(pool, token_count)
                 blocks = reversed(tuple(self._group_tail(blocks, end)))
             blocks = tuple({block.block_id: block for block in blocks if block is not None}.values())
-            if any(pool.hash_to_block.get((partition, block.block_hash)) is not block for block in blocks):
+            part_map = pool.partition_hash_to_block[partition]
+            if any(part_map.get(block.block_hash) is not block for block in blocks):
                 raise RuntimeError("cached snapshot content changed before pin")
             groups.append((pool, partition, blocks, None))
         for pool, partition, blocks, _ in groups:
@@ -1915,6 +1951,7 @@ class KvCacheManager:
         key = (partition, block.block_hash)
         if pool.hash_to_block.get(key) is block:
             del pool.hash_to_block[key]
+            pool.partition_hash_to_block[partition].pop(block.block_hash, None)
             self._group_revisions[partition] += 1
         block.block_hash = None
 
@@ -2029,12 +2066,25 @@ class KvCacheManager:
 
     def _history_reusable_counts(self, history_blocks, partition, needs_block):
         counts = {}
+        if needs_block is None:
+            for name, blocks in history_blocks.items():
+                total = 0
+                reusable = [0]
+                append = reusable.append
+                for block in blocks:
+                    if block.ref_cnt > 0:
+                        total += 1
+                    append(total)
+                counts[name] = reusable
+            return counts
         for name, blocks in history_blocks.items():
+            total = 0
             reusable = [0]
+            append = reusable.append
             for block in blocks:
-                reusable.append(reusable[-1] + int(not (
-                    self._prefix_page_needs_block(block) if needs_block is None
-                    else needs_block(partition, block))))
+                if not needs_block(partition, block):
+                    total += 1
+                append(total)
             counts[name] = reusable
         return counts
 
@@ -2635,6 +2685,8 @@ class KvCacheManager:
                 for block in pool.hash_to_block.values():
                     block.block_hash = None
                 pool.hash_to_block.clear()
+                for part_map in pool.partition_hash_to_block:
+                    part_map.clear()
             self._group_revisions = [rev + 1 for rev in self._group_revisions]
             if self._group_checkpoints is not None:
                 self._group_checkpoints = GroupPrefixCheckpoints()

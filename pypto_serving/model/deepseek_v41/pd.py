@@ -72,15 +72,31 @@ COMPONENTS = (Component("window", "window", "window"), *(
 DRAFT_COMPONENT = Component(DSPARK_DRAFT_WINDOW, STATE, DSPARK_DRAFT_WINDOW, True)
 
 
+def _a5_tiered_score(backend, dp, work, chunks, hit, needs_load, size):
+    """Keep hot HBM prefixes local without discarding DDR-only hits or trapping on long queues."""
+    del backend, dp
+    copy_rounds = (1 + (size + 149_999_999) // 150_000_000) if needs_load else 0
+    # Resident HBM hits get up to 16 rounds (~1.8s) of queue grace (bounded by chunks saved)
+    # so normal queues never spill cross-DP via DDR, while monster cold prompts (50-125 chunks)
+    # still shed waiting hits to idle DPs and DDR-only hits always beat hit==0 recompute.
+    hbm_grace = min(work, hit // 4096, 16) if (not needs_load and hit > 0) else 0
+    return (work - hbm_grace + chunks + copy_rounds, needs_load, work, -hit, size)
+
+
 class V41Adapter(ModelAdapter):
     commit_received_state = True
     commit_state_tail_tokens = 16
+    overlap_decode_restore = True
     independent_state_operations = ("reserve_state", "commit_state")
     prefix_spec = staticmethod(cache_prefix)
 
     def prefill_options(self, engine_config):
-        if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
-            return dict(prefer_hbm=True), {}
+        if engine_config.enable_prefix_cache:
+            if not engine_config.runtime_config.kv_offload_bytes:
+                return dict(prefer_hbm=True), {}
+            # Cap early pre-binding at 32 (4/DP on DP8) so long cold prompts cannot trap
+            # dozens of pre-bound requests or pin excess HBM across idle partitions.
+            return dict(tiered_score=_a5_tiered_score, binding_limit=32), {}
         return {}, {}
 
     @staticmethod

@@ -23,6 +23,7 @@ from .cache import TieredCache
 from .native import build_copy_library
 from .pool import allocate_pool
 from .trace import OffloadTrace
+from pypto_serving.tools.profile import profile_span
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,8 @@ class Session:
             if self._loop is None:
                 return
         try:
-            self.cache.progress()
+            with profile_span("tiering.progress", cat="tiering", level="verbose"):
+                self.cache.progress()
         except Exception as error:
             # Wake clients and remove readiness without claiming native stop.
             self.core._running = False

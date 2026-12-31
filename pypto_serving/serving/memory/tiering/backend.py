@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Independent owner endpoints and pooled asynchronous cache transfers."""
 
+from array import array
 from collections import Counter, deque
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -45,6 +46,7 @@ class StorageBackend(Protocol):
 
 @dataclass
 class Endpoint:
+    supports_compact = True
     parent: object
     child: object
     sequence: object
@@ -152,7 +154,17 @@ class SimplerBackend:
         self._sizes = {name: sum(layers * size for _, layers, _, size, _ in fields)
                        for name, fields in geometry["groups"].items()}
         self._limits = {name: min(field[2] for field in fields) for name, fields in geometry["groups"].items()}
+        self._group_ids = {name: idx for idx, name in enumerate(geometry["groups"])}
+        self._group_layouts = tuple(
+            (idx, tuple((name, base, page_bytes, layers, blocks * page_bytes)
+                        for name, layers, blocks, page_bytes, base in fields))
+            for idx, fields in enumerate(geometry["groups"].values())
+        )
+        self._compact_registered = [False] * len(owners)
+        self._use_compact = all(getattr(owner, "supports_compact", False) for owner in owners)
         self.batch_bytes = batch_bytes if batch_bytes is not None else dict.fromkeys(("store", "load"), BATCH_BYTES)
+        self._min_batch_bytes = min(self.batch_bytes.values())
+        self._group_span_counts = {name: len(fields) for name, fields in geometry["groups"].items()}
         self.largest_page = max(self.footprint((name, 0, 0)) for name in geometry["groups"])
         if capacity < self.largest_page:
             raise ValueError(f"DDR pool capacity {capacity} is smaller than the largest page footprint "
@@ -244,8 +256,9 @@ class SimplerBackend:
 
     def reserve(self, handle, source):
         self._route(source)
-        size = self._sizes[source[0]]
-        if size > min(self.batch_bytes.values()) or len(self.geometry["groups"][source[0]]) > BATCH_SPANS:
+        group = source[0]
+        size = self._sizes[group]
+        if size > self._min_batch_bytes or self._group_span_counts[group] > BATCH_SPANS:
             raise ValueError("cache page exceeds native batch capacity")
         with self.lock:
             if self.closing:
@@ -253,7 +266,7 @@ class SimplerBackend:
             extents = self.extents.reserve(handle, self.copies, size)
             if extents is None:
                 return False
-            self.records[handle] = Storage(source[0], size, extents)
+            self.records[handle] = Storage(group, size, extents)
             return True
 
     def _submit(self, operation, copies, *, request=None, queued=False):
@@ -286,6 +299,9 @@ class SimplerBackend:
 
     def store(self, handle, source):
         return self._submit("store", ((handle, source),))[0]
+
+    def store_many(self, copies):
+        return self._submit("store", copies)
 
     def load(self, copies, *, request=None):
         return self._submit("load", copies, request=request)
@@ -333,29 +349,38 @@ class SimplerBackend:
         future.set_result(None)
         return future
 
-    def _finish(self, jobs, ranks, calls, dispatched, batch_id):
+    def _finish(self, jobs, ranks, calls, dispatched, batch_id, compact=False):
         try:
             replies = [call.result() for call in calls]
-            for reply in replies:
-                if tuple(row["handle"] for row in reply["pages"]) != tuple(job.handle for job in jobs):
-                    raise RuntimeError("cache batch completion identity mismatch")
-            for index, job in enumerate(jobs):
-                results = [reply["pages"][index] for reply in replies]
-                if any(not row["stopped"] or not row["native_completed"]
-                       or row["bytes"] != job.storage.size for row in results):
-                    raise RuntimeError("cache batch has incomplete native proof")
-            for job in jobs:
-                with self.lock:
+            if compact:
+                expected_bytes = sum(job.storage.size for job in jobs)
+                expected_pages = len(jobs)
+                for reply in replies:
+                    if reply[0] != expected_bytes or reply[7] != expected_pages:
+                        raise RuntimeError("cache compact batch has incomplete native proof")
+            else:
+                for reply in replies:
+                    if tuple(row["handle"] for row in reply["pages"]) != tuple(job.handle for job in jobs):
+                        raise RuntimeError("cache batch completion identity mismatch")
+                for index, job in enumerate(jobs):
+                    results = [reply["pages"][index] for reply in replies]
+                    if any(not row["stopped"] or not row["native_completed"]
+                           or row["bytes"] != job.storage.size for row in results):
+                        raise RuntimeError("cache batch has incomplete native proof")
+            rank_count = len(ranks)
+            with self.lock:
+                for job in jobs:
                     job.storage.active -= 1
                     job.storage.complete = True
-                proof = dict(bytes=len(ranks) * job.storage.size, stopped=True, native_completed=True)
+            for job in jobs:
+                proof = dict(bytes=rank_count * job.storage.size, stopped=True, native_completed=True)
                 if job.future is None:
                     job.proof = proof
                 else:
                     job.future.set_result(proof)
             logger.debug("kv_offload_batch direction=%s pages=%d owners=%d bytes=%d rpc_ms=%.3f",
                          jobs[0].operation, len(jobs), len(replies),
-                         len(ranks) * sum(job.storage.size for job in jobs),
+                         rank_count * sum(job.storage.size for job in jobs),
                          (time.monotonic_ns() - dispatched) / 1e6)
         except BaseException as error:
             # An uncertain batch retains all ranges and the caller's HBM pins.
@@ -399,19 +424,54 @@ class SimplerBackend:
                     queue_max_ns=max(dispatched-job.enqueued for job in jobs),
                     rpc_start_ns=dispatched, rpc_end_ns=ended)
                 for rank, reply in zip(ranks, replies):
-                    self.trace.emit("batch", **common, partition=rank // self.tp, owner=rank,
-                        prepare_start_ns=reply["prepare_start_ns"], prepare_end_ns=reply["prepare_end_ns"],
-                        native_start_ns=reply["started_ns"], submitted_ns=reply["submitted_ns"],
-                        completed_ns=reply["completed_ns"], native_commands=reply["native_commands"])
+                    if compact:
+                        self.trace.emit("batch", **common, partition=rank // self.tp, owner=rank,
+                            prepare_start_ns=reply[4], prepare_end_ns=reply[5],
+                            native_start_ns=reply[1], submitted_ns=reply[2],
+                            completed_ns=reply[3], native_commands=reply[6])
+                    else:
+                        self.trace.emit("batch", **common, partition=rank // self.tp, owner=rank,
+                            prepare_start_ns=reply["prepare_start_ns"], prepare_end_ns=reply["prepare_end_ns"],
+                            native_start_ns=reply["started_ns"], submitted_ns=reply["submitted_ns"],
+                            completed_ns=reply["completed_ns"], native_commands=reply["native_commands"])
             except Exception:
                 self.trace.emit("diagnostic_failed", batch_id=batch_id, reason="batch_metadata")
                 logger.warning("DDR batch diagnostics unavailable; native result is unchanged", exc_info=True)
 
+    def _call_compact(self, rank, direction, raw_pages):
+        owner = self.owners[rank]
+        if not self._compact_registered[rank]:
+            owner.call("register_groups", self._group_layouts)
+            self._compact_registered[rank] = True
+        return owner.call("copy_batch_compact", (direction, raw_pages))
+
     def _dispatch(self, executor, jobs, ranks, direction):
         dispatched = time.monotonic_ns()
+        calls = []
+        if self._use_compact:
+            group_ids = self._group_ids
+            if self.copies == 1:
+                flat = array("Q")
+                for job in jobs:
+                    off, alloc = job.storage.extents[0]
+                    flat.extend((job.handle, off, alloc, group_ids[job.storage.group], job.page))
+                raw_pages = flat.tobytes()
+                for rank in ranks:
+                    call = executor.submit(self._call_compact, rank, direction, raw_pages)
+                    call.add_done_callback(lambda _: self.wake.set())
+                    calls.append(call)
+            else:
+                for lane, rank in enumerate(ranks):
+                    flat = array("Q")
+                    for job in jobs:
+                        off, alloc = job.storage.extents[lane]
+                        flat.extend((job.handle, off, alloc, group_ids[job.storage.group], job.page))
+                    call = executor.submit(self._call_compact, rank, direction, flat.tobytes())
+                    call.add_done_callback(lambda _: self.wake.set())
+                    calls.append(call)
+            return jobs, ranks, calls, dispatched, next(self.batch_ids), True
         # Materialize field descriptors once, off the admission thread.
         spans = [self._spans(job.storage.group, job.page) for job in jobs]
-        calls = []
         for lane, rank in enumerate(ranks):
             index = lane if self.copies > 1 else 0
             payload = tuple((job.handle, *job.storage.extents[index], fields)
@@ -419,7 +479,7 @@ class SimplerBackend:
             call = executor.submit(self.owners[rank].call, "copy_batch", (direction, payload))
             call.add_done_callback(lambda _: self.wake.set())
             calls.append(call)
-        return jobs, ranks, calls, dispatched, next(self.batch_ids)
+        return jobs, ranks, calls, dispatched, next(self.batch_ids), False
 
     def _run(self):
         pending = [dict(store=deque(), load=deque()) for _ in range(len(self.owners) // self.tp)]
@@ -429,7 +489,7 @@ class SimplerBackend:
             while True:
                 self.wake.clear()
                 for partition, batches in tuple(active.items()):
-                    if all(call.done() for _, _, calls, _, _ in batches for call in calls):
+                    if all(call.done() for _, _, calls, _, _, _ in batches for call in calls):
                         for batch in batches:
                             self._finish(*batch)
                         self._last_batch[partition] = (self._last_batch[partition][0], 0, 0)
@@ -441,14 +501,26 @@ class SimplerBackend:
                         break
                     for job in submitted:
                         pending[job.ranks[0] // self.tp][job.operation].append(job)
+                now_ns = time.monotonic_ns()
+                store_coalesce_bytes = min(16 << 20, self.batch_bytes["store"] // 2)
                 for partition, waiting in enumerate(pending):
                     if partition in active or not any(waiting.values()):
                         continue
                     previous = self._last_batch.get(partition, (None, 0, 0))[0]
+                    # Prioritize latency-sensitive LOADs over background STOREs unless
+                    # STORE backlog is deep enough to risk pinning too much HBM.
+                    store_backlog = len(waiting["store"])
                     direction = ("load" if waiting["load"] and
-                                 (previous != "load" or not waiting["store"])
+                                 (previous != "load" or store_backlog < 2048)
                                  else "store")
                     queue = waiting[direction]
+                    if (direction == "store" and self._use_compact and not self.closing
+                            and not waiting["load"] and store_coalesce_bytes > 0):
+                        # Coalesce consecutive small chunk STOREs (~3.4 MB each, ~110 ms/step) into
+                        # larger batches up to 350 ms so owner RPCs drop ~4x while pinning <0.1% HBM.
+                        if (sum(j.storage.size for j in queue) < store_coalesce_bytes
+                                and now_ns - queue[0].enqueued < 350_000_000):
+                            continue
                     jobs, payload_bytes, descriptors = [], 0, 0
                     while queue:
                         job = queue.popleft()

@@ -641,3 +641,37 @@ def test_local_scheduler_retains_original_policy():
     manager = cache()
     Scheduler(SchedulerConfig(), manager)
     assert manager.dplb_partition_load is None
+
+
+def test_a5_tiered_score_keeps_hot_hbm_local_and_beats_cold_miss():
+    from pypto_serving.model.deepseek_v41.pd import _a5_tiered_score
+
+    # Normal queue on resident HBM DP stays local instead of triggering cross-DP DDR restore.
+    local_hbm = _a5_tiered_score(None, 0, work=10, chunks=1, hit=65536, needs_load=False, size=0)
+    remote_ddr = _a5_tiered_score(None, 1, work=0, chunks=1, hit=65536, needs_load=True, size=200_000_000)
+    assert local_hbm < remote_ddr
+
+    # Massive queue on resident HBM DP sheds waiting request to an idle DP via DDR restore.
+    trapped_hbm = _a5_tiered_score(None, 0, work=60, chunks=1, hit=65536, needs_load=False, size=0)
+    assert remote_ddr < trapped_hbm
+
+    # DDR-only hit still beats cold recompute (hit == 0) on an idle DP.
+    cold_recompute = _a5_tiered_score(None, 2, work=0, chunks=17, hit=0, needs_load=False, size=0)
+    assert remote_ddr < cold_recompute
+
+
+def test_decode_soft_skew_score_prefers_resident_hbm_over_ddr_restore():
+    from pypto_serving.pd.load_balancing import _DecodeSoftSkewScore
+
+    # Partition 0 has slightly higher load (within soft skew) and resident HBM; partition 1 requires DDR load.
+    score = _DecodeSoftSkewScore(
+        loads=[[5.0, 20000.0, 5, 20000], [2.0, 8000.0, 2, 8000]],
+        first=0,
+        min_assigned=2,
+        max_skew=4,
+        penalty_tokens_per_excess=8192,
+    )
+    hbm_rank = score.with_restore(0, hit=32768, restore_bytes=0, fresh_bytes=0)
+    ddr_rank = score.with_restore(1, hit=32768, restore_bytes=10_000_000, fresh_bytes=10_000_000)
+    cold_rank = score.with_restore(1, hit=0, restore_bytes=0, fresh_bytes=0)
+    assert hbm_rank < ddr_rank < cold_rank
