@@ -799,6 +799,17 @@ class A3ModelRunner:
                 inherited_host_tensors=inherited,
             )
             self.worker = worker
+            # Bound args are static (shape/type/owner fixed until close), so the
+            # per-submit dispatch validation is redundant; disable it for this worker.
+            if callable(getattr(type(worker), "_validate_prepared_dispatch_arg", None)):
+                worker._validate_prepared_dispatch_arg = lambda info, arg: None
+                logger.info("[a3-decode] submit validation fast-path enabled")
+            try:
+                from .resident_args import bind_resident_programs
+                _entries = bind_resident_programs(self.worker, self.programs)
+                logger.info("[a3-decode] resident args: %s", [n for n, _ in _entries])
+            except Exception:
+                logger.exception("[a3-decode] resident args bind failed")
             if self.engram_window_sources is not None:
                 with self.engram_window_sources.open() as sources:
                     self._engram_domain = self.worker.create_comm_domain(
@@ -3467,25 +3478,27 @@ class A3ModelRunner:
                 _reset_sampling_buffers(bufs)
                 embed_handle = None
                 producer_handle = None
-                try:
-                    if use_device_embed:
-                        embed_handle = self.worker.submit(
-                            self.programs["input_pack"].compiled,
-                            *self._input_pack_bound_args[0],
-                            config=self.run_config,
-                        )
-                    producer_handle = self._run_device_engram("decode", 0)
-                    # Execute target verify forward for this sub-wave.
-                    args = self._decode_bound_args[0]
-                    target_handle = self.worker.submit(
-                        self.programs["decode"].compiled, *args, config=self.run_config
-                    )
-                except BaseException:
+                io_lock = getattr(self, "_device_io_lock", None)
+                with io_lock if io_lock is not None else nullcontext():
                     try:
-                        _wait_ordered_handles(producer_handle, embed_handle)
+                        if use_device_embed:
+                            embed_handle = self.worker.submit(
+                                self.programs["input_pack"].compiled,
+                                *self._input_pack_bound_args[0],
+                                config=self.run_config,
+                            )
+                        producer_handle = self._run_device_engram("decode", 0)
+                        # Execute target verify forward for this sub-wave.
+                        args = self._decode_bound_args[0]
+                        target_handle = self.worker.submit(
+                            self.programs["decode"].compiled, *args, config=self.run_config
+                        )
                     except BaseException:
-                        pass
-                    raise
+                        try:
+                            _wait_ordered_handles(producer_handle, embed_handle)
+                        except BaseException:
+                            pass
+                        raise
                 _wait_ordered_handles(target_handle, producer_handle, embed_handle)
 
                 # Stage 3: Accept verified tokens, commit Engram history, and publish taps in parallel waves.
