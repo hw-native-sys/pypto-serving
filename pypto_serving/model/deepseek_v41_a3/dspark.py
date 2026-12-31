@@ -157,9 +157,15 @@ def _quantize_symmetric_int8_rows(weight_out_in: torch.Tensor) -> tuple[torch.Te
     return quantized, scale.squeeze(-1).contiguous()
 
 
-def _load_drafter_int8_projection(cp: Checkpoint, stem: str) -> tuple[torch.Tensor, torch.Tensor]:
+def _load_drafter_int8_projection(
+    cp: Checkpoint,
+    stem: str,
+    *,
+    raw: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Load an INT8, packed W4A8 INT4, or BF16/FP32 MTP projection as (int8 [N, K], fp32 [N])."""
-    raw = cp.tensor(f"{stem}.weight")
+    if raw is None:
+        raw = cp.tensor(f"{stem}.weight")
     if raw.ndim != 2:
         raise ValueError(f"expected a 2D projection matrix: {stem}")
     if raw.dtype == torch.int8:
@@ -246,7 +252,7 @@ class DSparkA3Weights:
             wkv_stem = f"mtp.{layer}.attn.wkv"
             raw_wkv = cp.tensor(f"{wkv_stem}.weight")
             if raw_wkv.dtype == torch.int8:
-                wkv_i8, wkv_scale = _load_drafter_int8_projection(cp, wkv_stem)
+                wkv_i8, wkv_scale = _load_drafter_int8_projection(cp, wkv_stem, raw=raw_wkv)
                 raw_wkv = (wkv_i8.float() * wkv_scale[:, None]).bfloat16()
             else:
                 raw_wkv = raw_wkv.bfloat16()
@@ -322,7 +328,7 @@ class DSparkA3Weights:
                 raw = cp.tensor(f"{proj_stem}.weight")
                 if bf16_qa:
                     if raw.dtype == torch.int8:
-                        w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem)
+                        w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem, raw=raw)
                         raw = (w_i8.float() * sc_vec[:, None]).bfloat16()
                     else:
                         raw = raw.bfloat16()
@@ -333,7 +339,7 @@ class DSparkA3Weights:
                     )
                     scale_list.append(torch.ones((1, width), dtype=torch.float32))
                 else:
-                    w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem)
+                    w_i8, sc_vec = _load_drafter_int8_projection(cp, proj_stem, raw=raw)
                     out_list.append(pack_projection_int8_nz(w_i8.t().contiguous()))
                     scale_list.append(sc_vec.reshape(1, width).contiguous())
 
@@ -343,7 +349,7 @@ class DSparkA3Weights:
             h_begin = tp_rank * local_h * dims.head_dim
             h_end = (tp_rank + 1) * local_h * dims.head_dim
             if wq_b_raw.dtype == torch.int8:
-                wq_b_full, wq_b_s_full = _load_drafter_int8_projection(cp, wq_b_stem)
+                wq_b_full, wq_b_s_full = _load_drafter_int8_projection(cp, wq_b_stem, raw=wq_b_raw)
                 wq_b_slice = wq_b_full[h_begin:h_end]
                 wq_b_s = wq_b_s_full[h_begin:h_end]
             else:

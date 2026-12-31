@@ -33,6 +33,7 @@ from pypto_serving.model.tokenizer import load_tokenizer
 from .dspark import DSPARK_SPEC_TOKENS
 from .lib_loader import supports_fused_dspark
 from .npu_runner import A3ModelRunner, PREFILL_CAPACITY, PreparedFusedDSparkSlot
+from .weights import AttentionFormat
 
 
 class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
@@ -87,10 +88,16 @@ class DeepSeekV41A3DirectoryLoader(SafetensorsDirectoryLoader):
             raise ValueError("DeepSeek V4.1 A3 serving requires --block-size 128")
         if runtime.max_seq_len > config.max_position_embeddings:
             raise ValueError("A3 max_seq_len exceeds the checkpoint position capacity")
-        quant_type = self._detect_quant_type(model_path, raw)
-        checkpoint_format = (
-            "a3-w4a8-dynamic" if quant_type == "W4A8_DYNAMIC" else "a3-w8a8-dynamic"
-        )
+        desc_path = model_path / "quant_model_description.json"
+        if desc_path.is_file():
+            attn_fmt = AttentionFormat.from_metadata(
+                raw,
+                json.loads(desc_path.read_text(encoding="utf-8")),
+            )
+            is_w4a8 = attn_fmt.routed_weight_dtype == "I4"
+        else:
+            is_w4a8 = self._detect_quant_type(model_path, raw) == "W4A8_DYNAMIC"
+        checkpoint_format = "a3-w4a8-dynamic" if is_w4a8 else "a3-w8a8-dynamic"
         model = RuntimeModel(
             config=config,
             runtime=runtime,

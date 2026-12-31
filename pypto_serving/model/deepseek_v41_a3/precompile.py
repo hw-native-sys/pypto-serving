@@ -84,9 +84,6 @@ def precompile_v41_a3_programs(
         device_ids=list(range(ep_size)),
         pypto_build_dir=pypto_build_dir,
         include_prefill="prefill" in phases,
-        routed_int4=bool(
-            getattr(modules.get("config"), "ROUTED_INT4", attention_format.routed_weight_dtype == "I4")
-        ),
     )
     return compile_a3_programs(
         modules,

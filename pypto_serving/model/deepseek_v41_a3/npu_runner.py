@@ -53,7 +53,14 @@ from .lib_loader import (
     supports_fused_dspark,
 )
 from .timing import A3StepTimingTracker
-from .weights import ENGRAM_K, V41_A3_DEFAULTS, AttentionFormat, Checkpoint, ResidentWeights
+from .weights import (
+    ENGRAM_K,
+    V41_A3_DEFAULTS,
+    AttentionFormat,
+    Checkpoint,
+    ResidentWeights,
+    projection_int8_nz_shape,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -653,7 +660,6 @@ class A3ModelRunner:
             ring_dep_pool=ring_dep_pool,
             ring_task_window=ring_task_window,
             include_prefill="prefill" in self.phases,
-            routed_int4=bool(getattr(w8a8_cfg, "ROUTED_INT4", False)),
         )
         self.programs = compile_a3_programs(
             self._modules,
@@ -681,6 +687,30 @@ class A3ModelRunner:
             ep_size=ep_size,
             packed_routed_weights=self.packed_routed_weights,
         )
+        if all(
+            hasattr(w8a8_cfg, attr)
+            for attr in ("ROUTED_UP_K", "ROUTED_UP_N", "ROUTED_DOWN_K", "ROUTED_DOWN_N")
+        ):
+            routed_slots = self.weights.dims.num_hidden_layers * self.weights.local_experts
+            i8_packed = (
+                self.packed_routed_weights
+                and getattr(w8a8_cfg, "ROUTED_WEIGHT_DTYPE", "I8") == "I8"
+            )
+            for proj_name, exp_k, exp_n in (
+                ("routed_w1", int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N)),
+                ("routed_w3", int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N)),
+                ("routed_w2", int(w8a8_cfg.ROUTED_DOWN_K), int(w8a8_cfg.ROUTED_DOWN_N)),
+            ):
+                expected_shape = (
+                    projection_int8_nz_shape(routed_slots, exp_k, exp_n)
+                    if i8_packed
+                    else (routed_slots, exp_k, exp_n)
+                )
+                actual_shape = self.weights.tensor_layouts[proj_name][0]
+                if actual_shape != expected_shape:
+                    raise ValueError(
+                        f"A3 {proj_name} layout {actual_shape} disagrees with pypto-lib {expected_shape}"
+                    )
         self.engram = HostEngram(
             self.checkpoint,
             native_tokenizer,

@@ -4439,15 +4439,13 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
         ResidentWeights,
         V41_A3_DEFAULTS,
         forward_weight_layouts,
-        pack_projection_int4_nd,
-        pack_projection_int4_nz,
-        projection_int4_nd_shape,
-        projection_int4_nz_shape,
+        pack_projection_int4_zn,
+        projection_int4_zn_shape,
         unpack_int4_rows,
     )
 
     # 1. Loader recognizes both top-level W4A8_DYNAMIC and mixed W8A8_DYNAMIC description,
-    #    and records checkpoint_format accurately ("a3-w4a8-dynamic" vs "a3-w8a8-dynamic").
+    #    deriving checkpoint_format="a3-w4a8-dynamic" from resolved routed_weight_dtype="I4".
     for top_type in ("W8A8_DYNAMIC", "W4A8_DYNAMIC"):
         ckpt_dir = tmp_path / top_type
         ckpt_dir.mkdir()
@@ -4509,10 +4507,9 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
             )
         finally:
             monkeypatch_tok.undo()
-        expected_fmt = "a3-w4a8-dynamic" if top_type == "W4A8_DYNAMIC" else "a3-w8a8-dynamic"
-        assert loaded_model.runtime_model.extra["checkpoint_format"] == expected_fmt
+        assert loaded_model.runtime_model.extra["checkpoint_format"] == "a3-w4a8-dynamic"
 
-    # Top-level W4A8_DYNAMIC without per-expert entries or with missing layers/projections must raise.
+    # Top-level W4A8_DYNAMIC without per-expert entries, with all-W8A8 experts, or missing layers must raise.
     with pytest.raises(ValueError, match="requires per-expert quantization entries"):
         AttentionFormat.from_metadata(
             {
@@ -4520,6 +4517,19 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
                 "text_config": {"num_hidden_layers": 2, "rms_norm_eps": 1e-6},
             },
             {"model_quant_type": "W4A8_DYNAMIC"},
+        )
+    with pytest.raises(ValueError, match="cannot declare all routed experts as W8A8_DYNAMIC"):
+        AttentionFormat.from_metadata(
+            {
+                "quantization_config": {"quant_method": "ascend", "model_quant_type": "W4A8_DYNAMIC"},
+                "text_config": {"num_hidden_layers": 1, "rms_norm_eps": 1e-6, "n_routed_experts": 1},
+            },
+            {
+                "model_quant_type": "W4A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w1.weight": "W8A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w2.weight": "W8A8_DYNAMIC",
+                "layers.0.ffn.experts.0.w3.weight": "W8A8_DYNAMIC",
+            },
         )
     with pytest.raises(ValueError, match="incomplete per-layer routed expert"):
         AttentionFormat.from_metadata(
@@ -4535,31 +4545,34 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
             },
         )
 
-    # Verify native I4 resident layouts halve routed expert HBM storage for both ND and NZ.
+    # Verify native I4 resident layouts require packed_routed_weights=True and use Zn + bias shape.
     i4_fmt = AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4")
-    i4_nd = forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=False)
-    assert i4_nd["routed_w1"] == (projection_int4_nd_shape(40 * 24, 5120, 2304), torch.int8)
-    assert i4_nd["routed_w2"] == (projection_int4_nd_shape(40 * 24, 2304, 5120), torch.int8)
-    i4_nz = forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=True)
-    assert i4_nz["routed_w1"] == (projection_int4_nz_shape(40 * 24, 5120, 2304), torch.int8)
-    assert i4_nz["routed_w2"] == (projection_int4_nz_shape(40 * 24, 2304, 5120), torch.int8)
+    with pytest.raises(ValueError, match="requires packed_routed_weights=True"):
+        forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=False)
+    i4_zn = forward_weight_layouts(tp_size=2, attention_format=i4_fmt, packed_routed_weights=True)
+    assert i4_zn["routed_w1"] == (projection_int4_zn_shape(40 * 24, 5120, 2304), torch.int8)
+    assert i4_zn["routed_w2"] == (projection_int4_zn_shape(40 * 24, 2304, 5120), torch.int8)
 
-    # Verify pack_projection_int4_nd and pack_projection_int4_nz (L0B Zn + trailing 8*sum_k bias).
-    w_nk = torch.randint(-8, 8, (64, 64), dtype=torch.int8)
-    p_nd = pack_projection_int4_nd(w_nk)
-    assert p_nd.shape == (64, 32)
-    v_nd = p_nd.to(torch.float16).to(torch.int16)
-    unpacked_nd = (((v_nd << 12) >> 12) & 255 | ((v_nd >> 4) << 8)).view(torch.int8).reshape(64, 64)
-    assert torch.equal(unpacked_nd, w_nk)
-
-    p_nz = pack_projection_int4_nz(w_nk)
-    assert p_nz.shape == ((64 // 16) * (64 // 64) * 2 + (64 // 64), 256)
-    body = p_nz[:8]
-    v_nz = body.to(torch.float16).to(torch.int16)
-    unpacked_zn = (((v_nz << 12) >> 12) & 255 | ((v_nz >> 4) << 8)).view(torch.int8)
-    assert torch.equal(unpacked_zn.reshape(4, 1, 16, 64).permute(0, 2, 1, 3).reshape(64, 64), w_nk)
-    bias_f32 = p_nz[8:].contiguous().view(torch.float32).reshape(64)
-    assert torch.equal(bias_f32, (w_nk.to(torch.int32).sum(dim=1) * 8).to(torch.float32))
+    # Verify pack_projection_int4_zn on non-square multi-tile shape (128 x 192: 8 N-blocks x 3 K-blocks)
+    # and guard non-aligned shapes / out-of-range values.
+    w_nk = torch.randint(-8, 8, (128, 192), dtype=torch.int8)
+    p_zn = pack_projection_int4_zn(w_nk)
+    fractal_rows = (128 // 16) * (192 // 64) * 2
+    bias_rows = 128 // 64
+    assert p_zn.shape == (fractal_rows + bias_rows, 256)
+    body = p_zn[:fractal_rows]
+    v_zn = body.to(torch.float16).to(torch.int16)
+    unpacked_zn = (((v_zn << 12) >> 12) & 255 | ((v_zn >> 4) << 8)).view(torch.int8)
+    assert torch.equal(
+        unpacked_zn.reshape(128 // 16, 192 // 64, 16, 64).permute(0, 2, 1, 3).reshape(128, 192),
+        w_nk,
+    )
+    bias_f32 = p_zn[fractal_rows:].contiguous().view(torch.float32).reshape(128)
+    assert torch.equal(bias_f32, (w_nk.sum(dim=1, dtype=torch.int32) * 8).to(torch.float32))
+    with pytest.raises(ValueError, match="multiples of 64"):
+        pack_projection_int4_zn(torch.zeros((64, 32), dtype=torch.int8))
+    with pytest.raises(ValueError, match="out of signed INT4 range"):
+        pack_projection_int4_zn(torch.full((64, 64), 8, dtype=torch.int8))
 
     # Mismatched declarations between config.json and quant_model_description.json must raise.
     with pytest.raises(ValueError, match="W8A8_DYNAMIC or W4A8_DYNAMIC"):
@@ -4610,7 +4623,9 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
         def tensor(self, name: str):
             return self.tensors[name]
 
-    rw = ResidentWeights(FakeW4A8Checkpoint(), tp_size=2, ep_size=16, packed_routed_weights=False)
+    with pytest.raises(ValueError, match="requires packed_routed_weights=True"):
+        ResidentWeights(FakeW4A8Checkpoint(), tp_size=2, ep_size=16, packed_routed_weights=False)
+    rw = ResidentWeights(FakeW4A8Checkpoint(), tp_size=2, ep_size=16, packed_routed_weights=True)
     w_out, sc_out = rw.projection("layers.0.ffn.experts.0.w1", output_major=True)
     assert torch.equal(w_out, expected_rows)
     assert torch.allclose(sc_out, torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
@@ -4622,6 +4637,30 @@ def test_w4a8_metadata_and_unpack_int4_rows(tmp_path):
         rw.projection("layers.0.ffn.experts.0.w2", output_major=True)
     with pytest.raises(ValueError, match="per-output-channel FP32 scales"):
         rw.projection("layers.0.ffn.experts.0.w3", output_major=True)
+
+    # Single-source geometry contract vs pypto-lib config in a fresh interpreter (when I4 is supported).
+    import subprocess
+    import sys
+
+    probe = (
+        "import inspect, sys\n"
+        "from pypto_serving.model.deepseek_v41_a3.lib_loader import resolve_w8a8_dir\n"
+        "from pypto_serving.model.deepseek_v41_a3.weights import AttentionFormat, forward_weight_layouts\n"
+        "w8a8_dir = resolve_w8a8_dir()\n"
+        "sys.path[:0] = [str(w8a8_dir.parents[1]), str(w8a8_dir)]\n"
+        "import config as w8a8_cfg\n"
+        "if 'routed_weight_dtype' in inspect.signature(w8a8_cfg.configure).parameters:\n"
+        "    w8a8_cfg.configure(input_dtype='BF16', rms_norm_eps=1e-20, routed_weight_dtype='I4')\n"
+        "    i4 = forward_weight_layouts(\n"
+        "        tp_size=2,\n"
+        "        attention_format=AttentionFormat('BF16', 1e-20, routed_weight_dtype='I4'),\n"
+        "        packed_routed_weights=True,\n"
+        "    )\n"
+        "    assert i4['routed_w1'][0] == (40 * 24, int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N))\n"
+        "    assert i4['routed_w2'][0] == (40 * 24, int(w8a8_cfg.ROUTED_DOWN_K), int(w8a8_cfg.ROUTED_DOWN_N))\n"
+        "    assert i4['routed_w3'][0] == (40 * 24, int(w8a8_cfg.ROUTED_UP_K), int(w8a8_cfg.ROUTED_UP_N))\n"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
 
 
 def test_dspark_weights_load_bf16_and_packed_w4a8_mtp_projections():
@@ -4749,6 +4788,8 @@ def test_dspark_weights_load_bf16_and_packed_w4a8_mtp_projections():
         full_tensors[f"{p}.ffn.gate.bias"] = torch.zeros((128,), dtype=torch.float32)
 
     for inp_dtype in ("BF16", "I8"):
+        read_counts: dict[str, int] = {}
+
         class FakeFullMtpCp:
             dims = small_dims
             attention_format = AttentionFormat(inp_dtype, 1e-6, routed_weight_dtype="I4")
@@ -4757,23 +4798,28 @@ def test_dspark_weights_load_bf16_and_packed_w4a8_mtp_projections():
             weight_map = {k: "mtp.safetensors" for k in full_tensors}
 
             def tensor(self, name: str):
+                read_counts[name] = read_counts.get(name, 0) + 1
                 return self.tensors[name]
 
         dw = DSparkA3Weights(FakeFullMtpCp(), tp_size=2, ep_size=16, include_drafter=True)
         ctx_out = dw.build_context_tensors()
+        assert read_counts["mtp.0.attn.wkv.weight"] == 1
         assert torch.equal(
             ctx_out["wkv"][0],
             pack_bf16_nz(expected_wkv_l0).reshape_as(ctx_out["wkv"][0]),
         )
+        read_counts.clear()
         lane_out = dw.build_drafter_lane_tensors(tp_rank=0)
+        assert read_counts["mtp.0.attn.wq_a.weight"] == 1
+        assert read_counts["mtp.0.attn.wkv.weight"] == 1
+        assert read_counts["mtp.0.attn.wq_b.weight"] == 1
         assert lane_out["wq_a"].shape[0] == DSPARK_DRAFT_LAYERS
         assert lane_out["wkv"].shape[0] == DSPARK_DRAFT_LAYERS
         assert lane_out["wq_b"].shape[0] == DSPARK_DRAFT_LAYERS
 
 
 def test_load_w8a8_modules_routed_weight_dtype_compat(monkeypatch, tmp_path):
-    """load_w8a8_modules supports older pypto-lib for I8, and compile_a3_programs wraps all I4 phases."""
-    import contextlib
+    """load_w8a8_modules supports older pypto-lib for I8, forwards I4 when supported, and tags _i4."""
     import importlib
     import sys
     from types import ModuleType, SimpleNamespace
@@ -4827,28 +4873,45 @@ def test_load_w8a8_modules_routed_weight_dtype_compat(monkeypatch, tmp_path):
             lib_root=tmp_path,
         )
 
-    # Verify _avoid_dunder_variant_names is active across prefill, decode, AND decode_dspark for I4.
-    active = False
-    compiled_under_sanitizer: dict[str, bool] = {}
+    def modern_configure(
+        *,
+        input_dtype="I8",
+        rms_norm_eps=1e-6,
+        routed_weight_dtype="I8",
+        tp=4,
+        dp=4,
+        ep=16,
+        request_slots=8,
+        decode_capacity=16,
+        capture_decode_taps=False,
+        engram_storage="host",
+        fused_moe=False,
+    ):
+        calls.append({
+            "input_dtype": input_dtype,
+            "routed_weight_dtype": routed_weight_dtype,
+            "fused_moe": fused_moe,
+        })
 
-    @contextlib.contextmanager
-    def spy_avoid_dunder():
-        nonlocal active
-        active = True
-        try:
-            yield
-        finally:
-            active = False
+    fake_cfg.configure = modern_configure  # type: ignore[attr-defined]
+    calls.clear()
+    lib_loader.load_w8a8_modules(
+        attention_format=AttentionFormat("BF16", 1e-20, routed_weight_dtype="I4"),
+        phases=(),
+        lib_root=tmp_path,
+    )
+    assert calls == [{"input_dtype": "BF16", "routed_weight_dtype": "I4", "fused_moe": False}]
+
+    compiled_names: list[str] = []
 
     class _SpyCompiler:
         def __init__(self, **kwargs):
             pass
 
         def compile(self, name: str, fn: object) -> object:
-            compiled_under_sanitizer[name] = active
+            compiled_names.append(name)
             return fn
 
-    monkeypatch.setattr(lib_loader, "_avoid_dunder_variant_names", spy_avoid_dunder)
     monkeypatch.setattr(lib_loader, "KernelCompiler", _SpyCompiler)
     i4_mods = {
         "config": SimpleNamespace(ROUTED_WEIGHT_DTYPE="I4", DECODE_CAPACITY=32, ENGRAM_STORAGE="device"),
@@ -4863,9 +4926,11 @@ def test_load_w8a8_modules_routed_weight_dtype_compat(monkeypatch, tmp_path):
         tp_size=1,
         include_fused_dspark=True,
     )
-    assert compiled_under_sanitizer["v41_a3_prefill_fwd_device_engram_i4"] is True
-    assert compiled_under_sanitizer["v41_a3_decode_fwd_cap32_i4"] is True
-    assert compiled_under_sanitizer["v41_a3_decode_fwd_dspark_cap32_i4"] is True
+    assert compiled_names == [
+        "v41_a3_prefill_fwd_device_engram_i4",
+        "v41_a3_decode_fwd_cap32_i4",
+        "v41_a3_decode_fwd_dspark_cap32_i4",
+    ]
 
 
 

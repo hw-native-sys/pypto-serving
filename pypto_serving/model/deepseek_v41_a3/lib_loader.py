@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import importlib
 import inspect
@@ -18,7 +17,6 @@ import logging
 import os
 from pathlib import Path
 import sys
-import threading
 from types import ModuleType
 
 from pypto_serving.model.common.compiler.compiler import KernelCompiler
@@ -28,10 +26,8 @@ from .weights import AttentionFormat
 
 DEFAULT_A3_RING_HEAP = (2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2)
 DEFAULT_A3_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 2 * 1024**3)
-DEFAULT_A3_W4A8_PREFILL_RING_HEAP = (4 * 1024**3, 4 * 1024**3, 4 * 1024**3, 4 * 1024**3)
 DEFAULT_A3_RING_DEP_POOL = 131072
 W8A8_SUBDIR = Path("models") / "deepseek_v4_1_flash_w8a8"
-_VARIANT_NAME_PATCH_LOCK = threading.Lock()
 
 
 def supports_fused_dspark(
@@ -210,7 +206,6 @@ def build_a3_run_config(
     ring_dep_pool: int | tuple[int, ...] | None = None,
     ring_task_window: int | tuple[int, ...] | None = None,
     include_prefill: bool = False,
-    routed_int4: bool = False,
     aicpu_thread_num: int = 4,
     num_sub_workers: int = 0,
 ):
@@ -223,10 +218,7 @@ def build_a3_run_config(
         num_sub_workers=num_sub_workers,
         runtime="tensormap_and_ringbuffer",
     )
-    if include_prefill:
-        default_heap = DEFAULT_A3_W4A8_PREFILL_RING_HEAP if routed_int4 else DEFAULT_A3_PREFILL_RING_HEAP
-    else:
-        default_heap = DEFAULT_A3_RING_HEAP
+    default_heap = DEFAULT_A3_PREFILL_RING_HEAP if include_prefill else DEFAULT_A3_RING_HEAP
     overrides: dict[str, object] = {
         "ring_heap": default_heap if ring_heap is None else ring_heap,
         "ring_dep_pool": DEFAULT_A3_RING_DEP_POOL if ring_dep_pool is None else ring_dep_pool,
@@ -234,46 +226,6 @@ def build_a3_run_config(
     if ring_task_window is not None:
         overrides["ring_task_window"] = ring_task_window
     return dataclasses.replace(base, **overrides)
-
-
-@contextlib.contextmanager
-def _avoid_dunder_variant_names():
-    """Work around PyPTO JIT generating '__N' variant suffixes rejected by IR auto-name checks."""
-    try:
-        import pypto.jit.decorator as jit_dec
-    except Exception:
-        yield
-        return
-    with _VARIANT_NAME_PATCH_LOCK:
-        orig_alloc = getattr(jit_dec, "_allocate_generated_names", None)
-        gen_names_for = getattr(jit_dec, "_generated_names_for", None)
-        if orig_alloc is None or gen_names_for is None:
-            yield
-            return
-
-        def _safe_allocate_generated_names(items):
-            used: set[str] = set()
-            names: dict[object, str] = {}
-            next_suffix: dict[str, int] = {}
-            for key, jit_func in items:
-                if key in names:
-                    continue
-                base = jit_func.__name__
-                candidate = base
-                suffix = next_suffix.get(base, 2)
-                while not used.isdisjoint(gen_names_for(jit_func, candidate)):
-                    candidate = f"{base}_v{suffix}"
-                    suffix += 1
-                next_suffix[base] = suffix
-                names[key] = candidate
-                used.update(gen_names_for(jit_func, candidate))
-            return names
-
-        jit_dec._allocate_generated_names = _safe_allocate_generated_names
-        try:
-            yield
-        finally:
-            jit_dec._allocate_generated_names = orig_alloc
 
 
 def compile_a3_programs(
@@ -296,45 +248,43 @@ def compile_a3_programs(
     )
     compiled: dict[str, object] = {}
     routed_tag = "_i4" if getattr(modules["config"], "ROUTED_WEIGHT_DTYPE", "I8") == "I4" else ""
-    ctx = _avoid_dunder_variant_names() if routed_tag else contextlib.nullcontext()
-    with ctx:
-        if "prefill" in phases:
-            prefill_name = (
-                f"v41_a3_prefill_fwd_device_engram{routed_tag}"
-                if getattr(modules["config"], "ENGRAM_STORAGE", "host") == "device"
-                else f"v41_a3_prefill_fwd{routed_tag}"
-            )
-            compiled["prefill"] = compiler.compile(prefill_name, modules["prefill_fwd"].l3_prefill_fwd)
-        if "decode" in phases:
-            cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
-            tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
-            compiled["decode"] = compiler.compile(
-                f"v41_a3_decode_fwd{tp_tag}_cap{cap}{routed_tag}", modules["decode_fwd"].l3_decode_fwd
-            )
-            if "input_pack" in modules:
-                compiled["input_pack"] = compiler.compile("v41_a3_input_pack", modules["input_pack"].l3_input_pack)
-        if "engram_device" in modules:
-            compiled["engram_device"] = compiler.compile(
-                "v41_a3_engram_device", modules["engram_device"].l3_device_lookup
-            )
-        if include_fused_dspark and "decode_fwd_dspark" in modules:
-            cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
-            tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
-            compiled["decode_dspark"] = compiler.compile(
-                f"v41_a3_decode_fwd_dspark{tp_tag}_cap{cap}{routed_tag}",
-                modules["decode_fwd_dspark"].l3_decode_fwd_dspark,
-            )
-        if include_dspark_context or include_dspark_drafter:
-            from .dspark import build_l3_context_tp
+    if "prefill" in phases:
+        prefill_name = (
+            f"v41_a3_prefill_fwd_device_engram{routed_tag}"
+            if getattr(modules["config"], "ENGRAM_STORAGE", "host") == "device"
+            else f"v41_a3_prefill_fwd{routed_tag}"
+        )
+        compiled["prefill"] = compiler.compile(prefill_name, modules["prefill_fwd"].l3_prefill_fwd)
+    if "decode" in phases:
+        cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
+        compiled["decode"] = compiler.compile(
+            f"v41_a3_decode_fwd{tp_tag}_cap{cap}{routed_tag}", modules["decode_fwd"].l3_decode_fwd
+        )
+        if "input_pack" in modules:
+            compiled["input_pack"] = compiler.compile("v41_a3_input_pack", modules["input_pack"].l3_input_pack)
+    if "engram_device" in modules:
+        compiled["engram_device"] = compiler.compile(
+            "v41_a3_engram_device", modules["engram_device"].l3_device_lookup
+        )
+    if include_fused_dspark and "decode_fwd_dspark" in modules:
+        cap = getattr(modules["config"], "DECODE_CAPACITY", 16)
+        tp_tag = "" if tp_size == 1 else f"_tp{tp_size}"
+        compiled["decode_dspark"] = compiler.compile(
+            f"v41_a3_decode_fwd_dspark{tp_tag}_cap{cap}{routed_tag}",
+            modules["decode_fwd_dspark"].l3_decode_fwd_dspark,
+        )
+    if include_dspark_context or include_dspark_drafter:
+        from .dspark import build_l3_context_tp
 
-            ctx_fn = build_l3_context_tp(modules["dspark_context"], tp_size)
-            compiled["dspark_context"] = compiler.compile(f"v41_a3_dspark_context_tp{tp_size}", ctx_fn)
-        if include_dspark_drafter:
-            from .dspark import build_l3_markov_ep16
+        ctx_fn = build_l3_context_tp(modules["dspark_context"], tp_size)
+        compiled["dspark_context"] = compiler.compile(f"v41_a3_dspark_context_tp{tp_size}", ctx_fn)
+    if include_dspark_drafter:
+        from .dspark import build_l3_markov_ep16
 
-            compiled["dspark_drafter"] = compiler.compile(
-                f"v41_a3_dspark_drafter_tp{tp_size}", modules["dspark_drafter"].l3_drafter
-            )
-            markov_fn = build_l3_markov_ep16(modules["dspark_markov"])
-            compiled["dspark_markov"] = compiler.compile("v41_a3_dspark_markov_ep16", markov_fn)
+        compiled["dspark_drafter"] = compiler.compile(
+            f"v41_a3_dspark_drafter_tp{tp_size}", modules["dspark_drafter"].l3_drafter
+        )
+        markov_fn = build_l3_markov_ep16(modules["dspark_markov"])
+        compiled["dspark_markov"] = compiler.compile("v41_a3_dspark_markov_ep16", markov_fn)
     return compiled

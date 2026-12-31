@@ -114,6 +114,10 @@ class AttentionFormat:
             if routed_formats == {"W4A8_DYNAMIC"}:
                 routed_weight_dtype = "I4"
             elif routed_formats == {"W8A8_DYNAMIC"}:
+                if declarations == {"W4A8_DYNAMIC"}:
+                    raise ValueError(
+                        "W4A8_DYNAMIC checkpoint cannot declare all routed experts as W8A8_DYNAMIC"
+                    )
                 routed_weight_dtype = "I8"
             else:
                 raise ValueError(
@@ -218,35 +222,40 @@ def unpack_int4_rows(packed: torch.Tensor) -> torch.Tensor:
     return torch.stack((low, high), dim=1).reshape(packed.shape[0] * 2, packed.shape[1])
 
 
-def projection_int4_nd_shape(matrix_count: int, rows: int, columns: int) -> tuple[int, int, int]:
-    """Return the physical shape of output-major ND packed INT4 weights [M, N, K // 2]."""
-    return matrix_count, columns, rows // 2
-
-
-def projection_int4_nz_shape(matrix_count: int, rows: int, columns: int) -> tuple[int, int, int]:
+def projection_int4_zn_shape(
+    matrix_count: int,
+    input_width: int,
+    output_width: int,
+) -> tuple[int, int, int]:
     """Return physical shape of L0B Zn INT4 fractals + trailing FP32 bias [M, rows, 256]."""
-    fractal_rows = (columns // 16) * (rows // 64) * 2
-    bias_rows = columns // 64
+    if input_width <= 0 or output_width <= 0 or input_width % 64 != 0 or output_width % 64 != 0:
+        raise ValueError(
+            f"INT4 Zn layout requires positive multiples of 64, got K={input_width}, N={output_width}"
+        )
+    fractal_rows = (output_width // 16) * (input_width // 64) * 2
+    bias_rows = output_width // 64
     return matrix_count, fractal_rows + bias_rows, 256
 
 
-def pack_projection_int4_nd(weight_nk: torch.Tensor) -> torch.Tensor:
-    """Pack output-major [N, K] signed INT4 values into [N, K // 2] INT8 (low=even, high=odd)."""
-    rows, cols = weight_nk.shape
-    pairs = weight_nk.to(torch.int8).reshape(rows, cols // 2, 2).view(torch.uint8)
-    packed = (pairs[..., 0] & 0xF) | ((pairs[..., 1] & 0xF) << 4)
-    return packed.view(torch.int8).contiguous()
-
-
-def pack_projection_int4_nz(weight_nk: torch.Tensor) -> torch.Tensor:
+def pack_projection_int4_zn(weight_nk: torch.Tensor) -> torch.Tensor:
     """Pack output-major [N, K] signed INT4 values into L0B Zn fractals + trailing 8*sum_k(W) bias."""
+    if weight_nk.ndim != 2:
+        raise ValueError(
+            f"expected a 2D [N, K] matrix for INT4 Zn packing, got shape={tuple(weight_nk.shape)}"
+        )
     n_dim, k_dim = weight_nk.shape
+    if n_dim <= 0 or k_dim <= 0 or n_dim % 64 != 0 or k_dim % 64 != 0:
+        raise ValueError(
+            f"INT4 Zn packing requires positive [N, K] multiples of 64, got shape={(n_dim, k_dim)}"
+        )
     w_i8 = weight_nk.to(torch.int8)
+    if int(w_i8.min().item()) < -8 or int(w_i8.max().item()) > 7:
+        raise ValueError("INT4 Zn packing input values out of signed INT4 range [-8, 7]")
     blocks = w_i8.reshape(n_dim // 16, 16, k_dim // 64, 32, 2).permute(0, 2, 1, 3, 4).contiguous()
     pairs = blocks.view(torch.uint8)
     packed = ((pairs[..., 0] & 0xF) | ((pairs[..., 1] & 0xF) << 4)).view(torch.int8)
     fractal_rows = packed.reshape((n_dim // 16) * (k_dim // 64) * 2, 256)
-    w_bias = (w_i8.to(torch.int32).sum(dim=1) * 8).to(torch.float32).contiguous()
+    w_bias = (w_i8.sum(dim=1, dtype=torch.int32) * 8).to(torch.float32).contiguous()
     bias_rows = w_bias.view(torch.int8).reshape(n_dim // 64, 256)
     return torch.cat((fractal_rows, bias_rows), dim=0).contiguous()
 
@@ -270,6 +279,7 @@ class Checkpoint:
         required = {
             "hidden_size": dims.hidden_size,
             "num_hidden_layers": dims.num_hidden_layers,
+            "n_routed_experts": dims.n_routed_experts,
             "num_attention_heads": dims.num_attention_heads,
             "head_dim": dims.head_dim,
             "sliding_window": dims.sliding_window,
@@ -298,9 +308,15 @@ class Checkpoint:
         if config.get("engram_rotation_config") != expected_rotation:
             raise ValueError("unsupported Engram key/value basis contract")
         description = json.loads(self._path("quant_model_description.json").read_text(encoding="utf-8"))
-        group_size = description.get("group_size", 0)
-        if group_size not in (0, None):
-            raise ValueError(f"only per-channel quantization (group_size=0) is supported, got {group_size!r}")
+        for gs_source, group_size in (
+            ("quantization_config", config.get("quantization_config", {}).get("group_size", 0)),
+            ("quant_model_description", description.get("group_size", 0)),
+        ):
+            if isinstance(group_size, bool) or group_size not in (0, None):
+                raise ValueError(
+                    f"only per-channel quantization (group_size=0) is supported, "
+                    f"got {gs_source}.group_size={group_size!r}"
+                )
         self.quant_description: dict[str, object] = description
         self.attention_format = AttentionFormat.from_metadata(config, description)
         rotation = description["optional"]["quarot"]["rotation_map"]["global_rotation"]
@@ -580,10 +596,9 @@ def forward_weight_layouts(
             bank_shape = projection_int8_nz_shape(matrices, input_width, output_width)
         elif name.startswith("routed_"):
             if attention_format.routed_weight_dtype == "I4":
-                if packed_routed_weights:
-                    bank_shape = projection_int4_nz_shape(matrices, input_width, output_width)
-                else:
-                    bank_shape = projection_int4_nd_shape(matrices, input_width, output_width)
+                if not packed_routed_weights:
+                    raise ValueError("routed_weight_dtype='I4' requires packed_routed_weights=True")
+                bank_shape = projection_int4_zn_shape(matrices, input_width, output_width)
             elif packed_routed_weights:
                 bank_shape = projection_int8_nz_shape(matrices, input_width, output_width)
             else:
@@ -773,16 +788,15 @@ class ResidentWeights:
                 slot = layer * self.local_experts + local
                 is_i4 = self.checkpoint.attention_format.routed_weight_dtype == "I4"
                 for projection in ("w1", "w2", "w3"):
+                    stem = f"layers.{layer}.ffn.experts.{expert}.{projection}"
+                    if is_i4 and getattr(checkpoint, "quant_description", {}).get(f"{stem}.weight") != "W4A8_DYNAMIC":
+                        raise ValueError(f"missing W4A8_DYNAMIC quantization entry for {stem}.weight")
                     weight, scale = self.projection(
-                        f"layers.{layer}.ffn.experts.{expert}.{projection}",
+                        stem,
                         output_major=is_i4 or not self.packed_routed_weights,
                     )
                     if is_i4:
-                        weight = (
-                            pack_projection_int4_nz(weight)
-                            if self.packed_routed_weights
-                            else pack_projection_int4_nd(weight)
-                        )
+                        weight = pack_projection_int4_zn(weight)
                     elif self.packed_routed_weights:
                         weight = pack_projection_int8_nz(weight)
                     copy("routed_" + projection, weight, slot, total_layers * self.local_experts)
@@ -1069,16 +1083,21 @@ class ResidentWeights:
                         expert = rank * self.local_experts + local
                         slot = layer * self.local_experts + local
                         for projection in ("w1", "w2", "w3"):
+                            stem = f"layers.{layer}.ffn.experts.{expert}.{projection}"
+                            if (
+                                is_i4
+                                and getattr(checkpoint, "quant_description", {}).get(f"{stem}.weight")
+                                != "W4A8_DYNAMIC"
+                            ):
+                                raise ValueError(
+                                    f"missing W4A8_DYNAMIC quantization entry for {stem}.weight"
+                                )
                             weight, scale = self.projection(
-                                f"layers.{layer}.ffn.experts.{expert}.{projection}",
+                                stem,
                                 output_major=is_i4 or not self.packed_routed_weights,
                             )
                             if is_i4:
-                                weight = (
-                                    pack_projection_int4_nz(weight)
-                                    if self.packed_routed_weights
-                                    else pack_projection_int4_nd(weight)
-                                )
+                                weight = pack_projection_int4_zn(weight)
                             elif self.packed_routed_weights:
                                 weight = pack_projection_int8_nz(weight)
                             copy_one(
