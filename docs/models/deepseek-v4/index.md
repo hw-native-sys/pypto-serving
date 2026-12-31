@@ -11,6 +11,11 @@ For DeepSeek V4.1 Flash, see [DeepSeek V4.1 Flash Deployment](../deepseek-v41/de
 
 MTP and DSpark use the [checkpoint conversion](mtp.md#checkpoint-conversion). MTP and DSpark have separate optional prepacked sidecars for their own weight layouts ([MTP prepacked weights](mtp.md#prepacked-weights), [DSpark prepacked weights](dspark.md#optional-prepacked-target-weights)). For the client workflow, see [Tool Calling](../../user-guide/tool-calling.md); for structural constraints on DSpark K=7, see [Tool Constraints](tool-constraints.md).
 
+## Performance on A3
+
+- [V4 Flash](v4-optimization.md) covers checkpoint reuse, Prefill staging and Decode admission.
+- [V4.1 Flash](../deepseek-v41/a3-optimization.md) explains bounded replay, DDR and PD overlap, Decode step limits and how to interpret multi-turn measurements.
+
 ## Function Tool Format
 
 DeepSeek V4 encodes tool definitions and history in its DSML message format. It accepts text messages with system, user, developer, assistant, and `latest_reminder` roles. Tool results are encoded in the original assistant call order even if the client supplies results out of order. The parser preserves DSML parameter types without schema-based coercion or guessed JSON repairs.

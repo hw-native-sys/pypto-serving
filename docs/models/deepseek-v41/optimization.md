@@ -1,5 +1,8 @@
 # DeepSeek V4.1-Flash optimizations
 
+For disaggregated W8A8 on A3, see [Optimizing V4.1 Flash serving on A3](a3-optimization.md)
+for prefix reuse, placement, transfer and Decode measurements.
+
 ## Sliding-window indices during prefill
 
 For a prefill segment with scratch storage and more than one query token,

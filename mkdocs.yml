@@ -109,6 +109,7 @@ nav:
       - GLM-5.3-Flash Optimization: models/glm53-optimization.md
       - DeepSeek V4:
           - Overview: models/deepseek-v4/index.md
+          - V4 Flash Optimization on A3: models/deepseek-v4/v4-optimization.md
           - MTP Deployment: models/deepseek-v4/mtp.md
           - DSpark Deployment: models/deepseek-v4/dspark.md
           - DSpark Tool Constraints: models/deepseek-v4/tool-constraints.md
@@ -118,6 +119,7 @@ nav:
       - DeepSeek V4.1:
           - Deployment: models/deepseek-v41/deployment.md
           - Optimization: models/deepseek-v41/optimization.md
+          - A3 Serving Optimization: models/deepseek-v41/a3-optimization.md
   - Reference:
       - HTTP API: api-reference/http.md
       - CLI: cli-reference/pypto-serving.md
