@@ -2413,6 +2413,15 @@ def _lib_supports_dynamic_state_slots(root: Path) -> bool:
     return False
 
 
+def supports_dynamic_state_slots(lib_root=None) -> bool:
+    """Return True when the selected pypto-lib declares STATE_SLOTS_DYN."""
+    try:
+        root = Path(lib_root) if lib_root is not None else _lib_root()
+    except (FileNotFoundError, MissingCompositeInterface):
+        return False
+    return _lib_supports_dynamic_state_slots(root)
+
+
 def selected_decode_topology(
     lib_root=None, *, dp_size=None, lm_head_tp=None, request_slots=None, decode_batch=None,
 ):
@@ -2482,7 +2491,6 @@ def selected_decode_topology(
             f"V4.1 serving requested {int(request_slots)} decode slots per DP, "
             f"which exceeds the selected pypto-lib DECODE_BATCH={max_lib_decode_batch}"
         )
-    allow_small_batch = os.environ.get("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "0").strip() == "1"
     if decode_batch is not None:
         if int(decode_batch) <= 0 or int(decode_batch) > max_lib_decode_batch:
             raise MissingCompositeInterface(
@@ -2498,11 +2506,7 @@ def selected_decode_topology(
         )
     else:
         if has_runtime_decode_batch and request_slots is not None:
-            resolved_decode_batch = (
-                int(request_slots)
-                if allow_small_batch and int(request_slots) > 0
-                else max(lib_decode_batch, int(request_slots))
-            )
+            resolved_decode_batch = max(lib_decode_batch, int(request_slots))
         else:
             resolved_decode_batch = lib_decode_batch
     if request_slots is not None and int(request_slots) > resolved_decode_batch:

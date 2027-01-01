@@ -129,8 +129,7 @@ def _make_stub_core(*, in_flight_steps: int = 0) -> tuple[ReplicaEngineCore, lis
     return core, published
 
 
-def test_aligned_first_token_defer_emit_and_cancel_cleanup(monkeypatch):
-    monkeypatch.setenv("PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN", "1")
+def test_aligned_first_token_defer_emit_and_cancel_cleanup():
     core, published = _make_stub_core(in_flight_steps=2)
 
     async def _run():
@@ -190,9 +189,8 @@ def test_aligned_first_token_defer_emit_and_cancel_cleanup(monkeypatch):
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("env_val,in_flight,max_new", [("1", 2, 1), ("1", 0, 8), ("0", 2, 8)])
-def test_aligned_first_token_emits_immediately_when_bypassed(monkeypatch, env_val, in_flight, max_new):
-    monkeypatch.setenv("PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN", env_val)
+@pytest.mark.parametrize("in_flight,max_new", [(2, 1), (0, 8)])
+def test_aligned_first_token_emits_immediately_when_bypassed(in_flight, max_new):
     core, published = _make_stub_core(in_flight_steps=in_flight)
 
     async def _run():

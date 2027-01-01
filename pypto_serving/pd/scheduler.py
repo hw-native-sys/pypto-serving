@@ -120,7 +120,12 @@ class PrefillScheduler(Scheduler):
         return True
 
     def _available_bindings(self):
-        return self._binding_limit - len(self.running) - len(self._prepared)
+        total_bound = len(self.running) + len(self._prepared)
+        physical = self.config.max_num_running_reqs - total_bound
+        if self._requires_single_prefill_dispatch():
+            return min(physical, self._binding_limit - total_bound)
+        active = sum(1 for request in self.running if not request.prefill_complete) + len(self._prepared)
+        return min(physical, self._binding_limit - active)
 
     def _can_admit_waiting(self):
         return self._available_bindings() > 0 and any(
@@ -308,7 +313,7 @@ class PrefillScheduler(Scheduler):
                    if group.sliding_window is not None and group.prefix_cacheable}
         assigned = chain(self.running, (step.request for step in self._prepared.values()))
         for request in assigned:
-            if not request.is_prefill or request.status.is_finished:
+            if not request.is_prefill or request.prefill_complete or request.status.is_finished:
                 continue
             partition = request.cache_partition
             first = self._prepared.get(request.request_id)
@@ -411,9 +416,15 @@ class PrefillScheduler(Scheduler):
                 if resident is not None:
                     return resident
             boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary)
+        handoff_partitions = (
+            {r.cache_partition for r in self.running if r.prefill_complete and r.cache_partition is not None}
+            if self._prefer_hbm and boundaries is None and boundary and not cache.enable_dplb
+            else frozenset()
+        )
         best, best_score = None, None
         deferred, deferred_score = None, None
         warm_wait = False
+        blocked_warm_rounds = None
         for offset, partition in enumerate(partitions):
             candidate = None
 
@@ -429,8 +440,11 @@ class PrefillScheduler(Scheduler):
                 match = tiering.match_prefix(hashes, boundary, partition=partition, score=False,
                                              checkpoint_boundaries=boundaries, candidate_filter=candidate_filter)
             elif boundary:
-                match = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=boundary,
-                                                        partition=partition, candidate_filter=candidate_filter)
+                match = cache.select_group_prefix_blocks(
+                    hashes, max_cache_hit_tokens=boundary, partition=partition,
+                    candidate_filter=candidate_filter,
+                    probe_slot_blocked_prefixes=partition in handoff_partitions,
+                )
             if not match[1]:
                 match = {}, 0, partition
             if match[1] and candidate is not None:
@@ -438,6 +452,11 @@ class PrefillScheduler(Scheduler):
             else:
                 candidate = self._candidate(request, match, token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
+            if candidate is None and match[1] and partition in handoff_partitions:
+                blocked_start = self._prefill_start(request, match[1])
+                blocked_rounds = self._prefill_rounds(blocked_start, request.num_prefill_tokens - blocked_start)
+                if blocked_warm_rounds is None or blocked_rounds < blocked_warm_rounds:
+                    blocked_warm_rounds = blocked_rounds
             if self._tiered_score and boundaries is not None and match[1] and (
                     candidate is None or (finish_only and candidate[2])):
                 # A shorter resident prefix can fit when a restore cannot.
@@ -481,6 +500,13 @@ class PrefillScheduler(Scheduler):
                     continue
             if best_score is None or score < best_score:
                 best, best_score = candidate, score
+        if blocked_warm_rounds is not None:
+            if best is None:
+                return _Assignment.WAIT_FOR_PREFIX
+            (_, hit, _), chunk, _, _ = best
+            start = self._prefill_start(request, hit)
+            if self._prefill_rounds(start, request.num_prefill_tokens - start, chunk) > blocked_warm_rounds:
+                return _Assignment.WAIT_FOR_PREFIX
         if warm_wait:
             if best is None:
                 return _Assignment.WAIT_FOR_PREFIX

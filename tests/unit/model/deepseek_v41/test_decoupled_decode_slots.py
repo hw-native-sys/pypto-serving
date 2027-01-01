@@ -183,6 +183,7 @@ def _write_fake_v41_lib(tmp_path, *, dynamic_decode_batch: bool = True, dynamic_
         + ("def _apply_runtime_decode_batch():\n    pass\n" if dynamic_decode_batch else "")
     )
     (model_dir / "config.py").write_text(cfg, encoding="utf-8")
+    (model_dir / "decode_fwd.py").write_text("", encoding="utf-8")
     (model_dir / "decode_fwd_dspark.py").write_text(
         "from .decode_metadata import STATE_SLOTS_DYN\n" if dynamic_state_slots else "X = 1\n",
         encoding="utf-8",
@@ -199,6 +200,10 @@ def test_topology_guard_serving_config_and_precompile_width(monkeypatch, tmp_pat
         sel(old_lib, dp_size=8, lm_head_tp=1, request_slots=16, decode_batch=5)
     new_lib = _write_fake_v41_lib(tmp_path / "new", dynamic_decode_batch=True, dynamic_state_slots=True)
     assert sel(new_lib, dp_size=8, lm_head_tp=1, request_slots=16, decode_batch=5).decode_batch == 5
+    assert npu_runner.supports_dynamic_state_slots(new_lib) is True
+    assert npu_runner.supports_dynamic_state_slots(old_lib) is False
+    monkeypatch.setenv("PYPTO_LIB_ROOT", str(new_lib))
+    assert npu_runner.supports_dynamic_state_slots() is True
 
     model = tmp_path / "ckpt"
     model.mkdir()
@@ -225,22 +230,29 @@ def test_topology_guard_serving_config_and_precompile_width(monkeypatch, tmp_pat
         )
 
     monkeypatch.setattr(npu_runner, "load_composite_bindings", fake_load)
-    monkeypatch.setenv("PYPTO_V41_DECODE_BATCH", "5")
-    monkeypatch.setenv("PYPTO_V41_ALLOW_SMALL_DECODE_BATCH", "1")
+    monkeypatch.setattr(npu_runner, "supports_dynamic_state_slots", lambda *_a, **_kw: True)
     common = dict(
         model_dir=str(model), checkpoint=ckpt_raw, platform="a5", devices=tuple(range(8)),
         dp_size=8, tp_size=1, ep_size=8, data_parallel_routing="least_pending_tokens", lm_head_tp=1,
         pd_role="decode", enable_chunked_prefill=True, long_prefill_token_threshold=4096,
         enable_prefix_caching=True, eplb=None,
     )
-    for max_batch, expected_policy in ((5, "round_robin"), (16, "fifo")):
+    for max_batch, expected_cap, expected_policy in ((5, 5, "fifo"), (64, None, "round_robin")):
         rt = RuntimeConfig(
             page_size=128, max_batch_size=max_batch, max_seq_len=1024, max_num_batched_tokens=4096,
         )
         cfg = serving_config.configure(ServingOptions(runtime=rt, **common))
-        assert calls[-1]["decode_batch"] == 5
-        assert cfg.runtime.max_decode_requests_per_partition == 5
+        assert calls[-1]["request_slots"] == 64 and calls[-1]["decode_batch"] == max_batch
+        assert cfg.runtime.max_batch_size == 64 * 8
+        assert cfg.runtime.max_decode_requests_per_partition == expected_cap
         assert cfg.runtime.decode_scheduling_policy == expected_policy
+    # Non-decode roles keep request_slots == --max-num-seqs without auto-expansion.
+    prefill_rt = RuntimeConfig(
+        page_size=128, max_batch_size=16, max_seq_len=1024, max_num_batched_tokens=4096,
+    )
+    prefill_cfg = serving_config.configure(ServingOptions(runtime=prefill_rt, **{**common, "pd_role": "prefill"}))
+    assert calls[-1]["request_slots"] == 16 and "decode_batch" not in calls[-1]
+    assert prefill_cfg.runtime.max_batch_size == 16 * 8 and prefill_cfg.runtime.decode_scheduling_policy == "round_robin"
 
     fixed_lib = _write_fake_v41_lib(tmp_path / "fixed", dynamic_decode_batch=False, dynamic_state_slots=False)
     captured = {}

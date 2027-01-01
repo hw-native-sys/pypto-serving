@@ -286,13 +286,15 @@ class PDDecodeCoreServer:
             await write_frame(writer, payload)
 
     def _build_descriptor(self) -> dict[str, Any]:
+        from .integration import decode_admission_limit
+
         service = self._app.service
         node = service.node
         headers: dict[str, str] = {}
         if service.closing:
             headers[CLOSING_HEADER] = "1"
-        max_running = getattr(getattr(service.core, "config", None), "max_num_running_reqs", None)
-        if type(max_running) is int and max_running > 0:
+        max_running = decode_admission_limit(service)
+        if max_running is not None:
             headers[MAX_RUNNING_HEADER] = str(max_running)
         if node is None:
             return {"status": 503, "body": {"error": "node initializing"}, "headers": headers}

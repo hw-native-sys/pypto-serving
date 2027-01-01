@@ -106,6 +106,28 @@ class PrefillCore(ReplicaEngineCore):
             raise
 
 
+def decode_admission_limit(service) -> int | None:
+    """Advertise Decode admission concurrency with DP prefix-skew headroom."""
+    core_cfg = getattr(getattr(service, "core", None), "config", None)
+    max_running = getattr(core_cfg, "max_num_running_reqs", None)
+    if type(max_running) is not int or max_running <= 0:
+        return None
+    cache = getattr(service, "cache", None)
+    groups = getattr(cache, "group_specs", ()) if cache is not None else ()
+    dp = getattr(cache, "group_partition_count", 1) if cache is not None else 1
+    if dp > 1 and getattr(cache, "enable_prefix_cache", False) and groups:
+        slots = min(
+            (g.max_requests_per_partition for g in groups if g.max_requests_per_partition is not None),
+            default=0,
+        )
+        if slots >= 16:
+            # Keep 25% per-DP skew headroom (e.g. 48/64 -> 384/512) so excess
+            # concurrency queues in Router's FIFO instead of filling DP ranks to
+            # slots_full and bouncing warm Decode prefixes cold.
+            return min(max_running, dp * (slots - slots // 4))
+    return max_running
+
+
 class Server(ServingServer):
     def __init__(self, service, engine, generate, *, chat_default_max_new_tokens=None):
         self.service, self.real_engine = service, engine
@@ -226,8 +248,8 @@ class Server(ServingServer):
         if self.service.closing:
             headers[CLOSING_HEADER] = "1"
         if self.service.role == "decode":
-            max_running = getattr(getattr(self.service.core, "config", None), "max_num_running_reqs", None)
-            if type(max_running) is int and max_running > 0:
+            max_running = decode_admission_limit(self.service)
+            if max_running is not None:
                 headers[MAX_RUNNING_HEADER] = str(max_running)
         if node is None:
             return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)

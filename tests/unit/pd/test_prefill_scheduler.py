@@ -320,3 +320,55 @@ def test_short_turns_yield_only_to_hits_and_bound_bypasses():
     sched.abort_request("long")
     run("cold", "hit8")
     assert not sched.has_work() and not sched._progress
+
+
+def test_chunked_binding_limit_excludes_completed_handoffs_and_guards_warm_slots():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_dplb=False)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 1), 16, num_blocks=256, num_partitions=2, max_requests_per_partition=2,
+    ),), max_batch_size=4)
+    config = SchedulerConfig(
+        max_num_running_reqs=4,
+        max_num_scheduled_tokens=64,
+        max_num_scheduled_tokens_per_partition=32,
+        max_prefill_tokens_per_request=32,
+        long_prefill_token_threshold=32,
+        max_seq_len=256,
+        enable_chunk_prefill=True,
+        enable_prefix_cache=True,
+    )
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=2, prefer_hbm=True)
+
+    # Seed a multi-chunk warm prefix on partition 0.
+    warm_tokens = prompt(1, 96)
+    cache.ensure_group_blocks("seed", len(warm_tokens), partition=0)
+    cache.cache_group_blocks("seed", cache.compute_group_block_hashes(warm_tokens), len(warm_tokens), {})
+    cache.release_all_group_requests("seed")
+
+    # Fill partition 0's physical slots (2/2) with completed Prefill requests awaiting KV handoff.
+    for i in range(2):
+        req = add(sched, f"handoff-{i}", warm_tokens + [9000 + i])
+        while not req.prefill_complete:
+            out = sched.schedule()
+            assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [(req.request_id, 0)]
+            sampled = {
+                s.request.request_id: [1]
+                for s in out.scheduled_requests
+                if s.num_computed_tokens + s.num_new_tokens >= s.request.num_prefill_tokens
+            }
+            sched.update_from_output(out, sampled)
+
+    # Completed handoffs do not consume binding_limit=2, so partition 1 stays usable;
+    # meanwhile a warm hit targeting full partition 0 waits instead of cold-spilling to partition 1.
+    warm_head = add(sched, "warm-head", warm_tokens + [9999])
+    other = add(sched, "other", [5000] * 16)
+    out = sched.schedule()
+    assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [("other", 1)]
+    assert warm_head.cache_partition is None and list(sched.waiting) == [warm_head]
+    sched.update_from_output(out, {"other": [1]})
+
+    # Once one handoff finishes on partition 0, warm-head binds there with full prefix reuse.
+    sched.finish_prefilled_request("handoff-0")
+    out = sched.schedule()
+    assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [("warm-head", 0)]
+    assert warm_head.prefix_cache_hit_tokens > 0

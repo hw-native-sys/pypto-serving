@@ -1199,11 +1199,6 @@ class ReplicaEngineCore:
         if pending_first is not None:
             pending_first.pop(request_id, None)
 
-    @staticmethod
-    def _align_prefilled_first_token_enabled() -> bool:
-        raw = os.environ.get("PYPTO_SERVING_ALIGN_PREFILLED_FIRST_TOKEN", "1").strip().lower()
-        return raw not in ("0", "false", "no", "off")
-
     def _emit_prefilled_first_outputs(
         self,
         first_outputs: Sequence[Any],
@@ -1292,8 +1287,7 @@ class ReplicaEngineCore:
         # step finishes (just as this request's first Decode step begins on
         # device) aligns TTST to ~1 Decode step and coalesces detok IPC.
         should_align = (
-            self._align_prefilled_first_token_enabled()
-            and stream
+            stream
             and not first_output.finished
             and not stop_strings
             and bool(getattr(self, "_batch_queue", None))

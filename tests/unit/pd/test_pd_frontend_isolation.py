@@ -213,6 +213,14 @@ def test_isolated_pd_decode_application_end_to_end():
         desc = client.get("/internal/pd/descriptor")
         assert desc.status_code == 200 and desc.json()["node_id"] == "decode-0"
         assert desc.headers.get(MAX_RUNNING_HEADER) == "16"
+        from pypto_serving.pd.integration import decode_admission_limit
+        assert decode_admission_limit(SimpleNamespace(
+            core=SimpleNamespace(config=SimpleNamespace(max_num_running_reqs=512)),
+            cache=SimpleNamespace(
+                group_partition_count=8, enable_prefix_cache=True,
+                group_specs=(SimpleNamespace(max_requests_per_partition=64),),
+            ),
+        )) == 384
         assert client.get("/metrics/json").json()["pd_core_pid"] == core_pid
         assert f"pypto_pd_core_pid {core_pid}" in client.get("/metrics").text
         assert client.post("/reset_prefix_cache").json()["cleared_blocks"] == 7
