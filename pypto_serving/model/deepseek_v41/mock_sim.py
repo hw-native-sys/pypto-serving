@@ -396,6 +396,11 @@ class V41TimedMockRunner:
         self.device_ids = tuple(device_ids) if device_ids is not None else tuple(range(dp_size))
         self.lm_head_tp = lm_head_tp
         self.request_slots = request_slots
+        self.decode_batch = (
+            runtime.max_decode_requests_per_partition
+            if runtime.max_decode_requests_per_partition is not None
+            else request_slots
+        )
         self.vocab_size = vocab_size
         self.timing = timing
         if runtime.num_speculative_tokens > 0:
@@ -409,7 +414,7 @@ class V41TimedMockRunner:
         self.bindings = type("_MockBindings", (), {
             "cache_groups": cache_groups,
             "segment_topology": SegmentTopology.for_decode(
-                tp=1, dp=dp_size, lm_head_tp=lm_head_tp,
+                tp=1, dp=dp_size, lm_head_tp=lm_head_tp, max_requests=self.decode_batch,
             ),
         })()
         self.ledger = RequestLedger(
@@ -797,6 +802,14 @@ class V41TimedMockRunner:
                     self._prefill_cond.wait()
                 if buffer_slot in self._in_flight_decode_slots:
                     raise RuntimeError(f"V4.1 mock decode buffer_slot {buffer_slot} is still in flight")
+                per_rank_counts: dict[int, int] = {}
+                for _, part, _, _, _ in raw_requests:
+                    per_rank_counts[part] = per_rank_counts.get(part, 0) + 1
+                    if per_rank_counts[part] > self.decode_batch:
+                        raise ValueError(
+                            f"V4.1 mock decode rank {part} batch {per_rank_counts[part]} "
+                            f"exceeds decode_batch={self.decode_batch}"
+                        )
                 planned_drafts: dict[str, tuple[int, ...]] = {}
                 predecessor_upper_bounds: dict[str, int] = {}
                 ends: list[int] = []
@@ -996,12 +1009,13 @@ class V41TimedMockRunner:
                 self._decode_cond.notify_all()
 
     def release_finished_requests(self, request_ids: Sequence[str]) -> None:
-        with self._lock:
+        with self._decode_cond:
             targets = [rid for rid in request_ids if rid in self.ledger.owners]
             if targets:
                 self.ledger.release(targets, self._reset_request)
             for rid in request_ids:
                 self._committed_upper_bounds.pop(rid, None)
+            self._decode_cond.notify_all()
 
     def close(self) -> None:
         self._wait_for_in_flight_prefills()

@@ -26,7 +26,7 @@ class _Assignment(Enum):
 
 class PrefillScheduler(Scheduler):
     def __init__(self, *, config, kv_cache_manager, waiting_window=5, binding_limit=None, prefer_hbm=False,
-                 short_turns=False, tiered_score=None, fill_gaps=False):
+                 short_turns=False, tiered_score=None, fill_gaps=False, jit_hbm=False):
         super().__init__(replace(config, stop_after_prefill=True), kv_cache_manager)
         # Limit early placement, not the physical slots or the ready/continuation queues.
         if binding_limit is not None and (type(binding_limit) is not int or binding_limit < 1):
@@ -37,6 +37,13 @@ class PrefillScheduler(Scheduler):
         self._tiered_score = tiered_score
         self._progress = {}  # request -> (chunks since last yield, turns yielded)
         self._fill_gaps = fill_gaps
+        self._jit_hbm = jit_hbm
+        self._jit_queues = defaultdict(deque)
+        self._jit_cold = deque()
+        self._jit_classified: set[str] = set()
+        self._jit_enqueued_seq: dict[str, int] = {}
+        self._jit_seq = 0
+        self._jit_warm_streak: defaultdict[int, int] = defaultdict(int)
         self.held_with_inflight_chunk: set[str] = set()
         if type(waiting_window) is not int or waiting_window < 1:
             raise ValueError("Prefill waiting window must be a positive integer")
@@ -94,10 +101,99 @@ class PrefillScheduler(Scheduler):
         # A pending send can free pages even with no compute batch in flight.
         return super()._schedule(output, allow_reject_stalled=False)
 
+    def _jit_hbm_active(self):
+        cache = self.kv_cache_manager
+        return (
+            self._jit_hbm
+            and cache.has_groups
+            and cache.tiering is None
+            and not cache.enable_dplb
+            and not self._requires_single_prefill_dispatch()
+        )
+
+    def _classify_jit_hbm(self, request):
+        """Return the warm HBM partition saving at least one chunk, or None if cold."""
+        boundary = request.group_checkpoint_boundary
+        if not boundary:
+            return None
+        cache = self.kv_cache_manager
+        _, hit, partition = cache.select_group_prefix_blocks(
+            request.group_block_hashes,
+            max_cache_hit_tokens=boundary,
+            probe_slot_blocked_prefixes=True,
+        )
+        if not hit or partition is None:
+            return None
+        start = self._prefill_start(request, hit)
+        warm_rounds = self._prefill_rounds(start, request.num_prefill_tokens - start)
+        cold_rounds = self._prefill_rounds(0, request.num_prefill_tokens)
+        return partition if warm_rounds < cold_rounds else None
+
+    def _index_jit_waiting(self, budget=32):
+        """Amortize per-request prefix classification into O(1) per-DP software queues."""
+        classified = 0
+        for request in self.waiting:
+            rid = request.request_id
+            if rid in self._jit_classified:
+                continue
+            self._jit_classified.add(rid)
+            self._jit_enqueued_seq[rid] = self._jit_seq
+            self._jit_seq += 1
+            part = self._classify_jit_hbm(request)
+            if part is None:
+                self._jit_cold.append(rid)
+            else:
+                self._jit_queues[part].append(rid)
+            classified += 1
+            if classified >= budget:
+                break
+
+    def _peek_jit_candidate(self, queue):
+        while queue:
+            rid = queue[0]
+            req = self.requests.get(rid)
+            if req is not None and req.status == RequestStatus.WAITING and not req.scheduling_held:
+                return req
+            queue.popleft()
+            self._jit_classified.discard(rid)
+            self._jit_enqueued_seq.pop(rid, None)
+        return None
+
+    def _pop_jit_candidate(self, queue):
+        req = self._peek_jit_candidate(queue)
+        if req is not None:
+            queue.popleft()
+        return req
+
     def _reserve_short_turn(self, request, partition):
-        ready = self._ready.get(partition)
         chunks, turns = self._progress.get(request.request_id, (0, 0))
-        if not ready or chunks < 4 or turns >= 8 or request.num_new_tokens_needed <= self._chunk:
+        if chunks < 4 or turns >= 8 or request.num_new_tokens_needed <= self._chunk:
+            return False
+        if self._jit_hbm_active():
+            self._index_jit_waiting(budget=16)
+            cache = self.kv_cache_manager
+            q = self._jit_queues.get(partition)
+            if not q:
+                return False
+            for rid in islice(q, 8):
+                other = self.requests.get(rid)
+                if (other is None or other.status != RequestStatus.WAITING
+                        or other.scheduling_held or not other.group_checkpoint_boundary):
+                    continue
+                _, hit, _ = cache.select_group_prefix_blocks(
+                    other.group_block_hashes,
+                    max_cache_hit_tokens=other.group_checkpoint_boundary,
+                    partition=partition,
+                )
+                if not hit:
+                    continue
+                start = self._prefill_start(other, hit)
+                if 0 < other.num_prefill_tokens - start <= self._chunk:
+                    self._yielding[partition] = (request.request_id, self._chunk)
+                    return True
+            return False
+        ready = self._ready.get(partition)
+        if not ready:
             return False
         # Pack only already-bound, single-step hits. Keep the continuation's
         # pages and leave the other ready entries in their original order.
@@ -120,7 +216,12 @@ class PrefillScheduler(Scheduler):
         return True
 
     def _available_bindings(self):
-        return self._binding_limit - len(self.running) - len(self._prepared)
+        total_bound = len(self.running) + len(self._prepared)
+        physical = self.config.max_num_running_reqs - total_bound
+        if self._requires_single_prefill_dispatch():
+            return min(physical, self._binding_limit - total_bound)
+        active = sum(1 for request in self.running if not request.prefill_complete) + len(self._prepared)
+        return min(physical, self._binding_limit - active)
 
     def _can_admit_waiting(self):
         return self._available_bindings() > 0 and any(
@@ -159,6 +260,12 @@ class PrefillScheduler(Scheduler):
         if partition_token_budgets is not None:
             for partition, available in partition_token_budgets.items():
                 self._remaining[partition] = min(self._remaining[partition], available)
+        if self._jit_hbm_active():
+            token_budget = self._schedule_jit_hbm(output, token_budget)
+            for partition, (key, _) in self._yielding.items():
+                if partition in self._admitted_partitions:
+                    self._progress[key] = (0, self._progress[key][1] + 1)
+            return output
         # Restore can complete during assignment. Requeue failed steps here
         # after their original waiting entries have been removed.
         for request_id in self._hbm_fallback:
@@ -172,6 +279,168 @@ class PrefillScheduler(Scheduler):
                 self._progress[key] = (0, self._progress[key][1] + 1)
         self._assign_waiting(token_budget, output=output)
         return output
+
+    def _schedule_jit_hbm(self, output, token_budget):
+        """Fill every idle DP partition O(1) from per-DP software queues, binding JIT."""
+        cache = self.kv_cache_manager
+        count = cache.group_partition_count
+        if not self.waiting or not token_budget or len(self.running) >= self.config.max_num_running_reqs:
+            return token_budget
+        idle_mask = tuple(self._group_budget(p, token_budget) > 0 for p in range(count))
+        if not any(idle_mask):
+            return token_budget
+        # Classify newly arrived waiting requests in bounded O(1) batches so the
+        # event loop never stalls under large arrival bursts.
+        self._index_jit_waiting(budget=max(32, count * 4))
+        admission_state = (self._admission_state(), idle_mask)
+        if self._blocked == admission_state:
+            return token_budget
+
+        work, headroom = self._group_loads()
+        admitted_any = False
+        order = tuple((self._next_partition + offset) % count for offset in range(count))
+        for partition in order:
+            if not token_budget or len(self.running) >= self.config.max_num_running_reqs:
+                break
+            yielding = partition in self._yielding
+            while (budget := self._group_budget(partition, token_budget)) > 0:
+                if len(self.running) >= self.config.max_num_running_reqs:
+                    break
+                placed = False
+                warm_q = self._jit_queues.get(partition)
+                cold_head = None if yielding else self._peek_jit_candidate(self._jit_cold)
+                warm_head = self._peek_jit_candidate(warm_q) if warm_q else None
+                # Bound warm-over-cold bypasses per DP partition so cold prompts
+                # never starve behind continuous warm arrivals.
+                cold_due = (
+                    cold_head is not None
+                    and (
+                        warm_head is None
+                        or (
+                            self._jit_warm_streak[partition] >= 4
+                            and self._jit_enqueued_seq.get(cold_head.request_id, 0)
+                            < self._jit_enqueued_seq.get(warm_head.request_id, 0)
+                        )
+                    )
+                )
+                if cold_due:
+                    req = self._pop_jit_candidate(self._jit_cold)
+                    if req is not None:
+                        step = self._try_bind_jit_request(
+                            output, req, partition, budget, headroom[partition], yielding=False,
+                        )
+                        if step is None:
+                            self._jit_cold.appendleft(req.request_id)
+                        else:
+                            placed = True
+                            admitted_any = True
+                            self._jit_warm_streak[partition] = 0
+                            token_budget -= step.num_new_tokens
+                            self._update_jit_headroom(req, step, partition, headroom)
+                if placed:
+                    continue
+                # 1. Prefer warm requests already classified to this DP partition.
+                deferred_warm = []
+                while warm_q:
+                    req = self._pop_jit_candidate(warm_q)
+                    if req is None:
+                        break
+                    step = self._try_bind_jit_request(
+                        output, req, partition, budget, headroom[partition], yielding=yielding,
+                    )
+                    if step is None:
+                        deferred_warm.append(req.request_id)
+                        if not yielding or len(deferred_warm) >= 8:
+                            break
+                        continue
+                    placed = True
+                    admitted_any = True
+                    if cold_head is not None:
+                        self._jit_warm_streak[partition] += 1
+                    else:
+                        self._jit_warm_streak[partition] = 0
+                    token_budget -= step.num_new_tokens
+                    self._update_jit_headroom(req, step, partition, headroom)
+                    break
+                for rid in reversed(deferred_warm):
+                    warm_q.appendleft(rid)
+                if placed:
+                    continue
+                if yielding or cold_due:
+                    break
+                # 2. Otherwise pull a cold request onto this idle DP partition.
+                req = self._pop_jit_candidate(self._jit_cold)
+                if req is None:
+                    break
+                step = self._try_bind_jit_request(
+                    output, req, partition, budget, headroom[partition], yielding=False,
+                )
+                if step is None:
+                    self._jit_cold.appendleft(req.request_id)
+                    break
+                admitted_any = True
+                self._jit_warm_streak[partition] = 0
+                token_budget -= step.num_new_tokens
+                self._update_jit_headroom(req, step, partition, headroom)
+            if partition in self._admitted_partitions:
+                self._next_partition = (partition + 1) % count
+
+        if not admitted_any and not output.scheduled_requests:
+            self._blocked = admission_state
+        return token_budget
+
+    def _try_bind_jit_request(self, output, request, partition, budget, part_headroom, *, yielding):
+        cache = self.kv_cache_manager
+        boundary = request.group_checkpoint_boundary
+        match = (
+            cache.select_group_prefix_blocks(
+                request.group_block_hashes, max_cache_hit_tokens=boundary, partition=partition,
+            )
+            if boundary
+            else ({}, 0, partition)
+        )
+        tables, hit, _ = match if match[1] else ({}, 0, partition)
+        start = self._prefill_start(request, hit)
+        suffix = request.num_prefill_tokens - start
+        if yielding and (not hit or suffix > budget):
+            return None
+        chunk = super()._limit_scheduled_tokens(request, budget, computed=start, partition=partition)
+        if not chunk or chunk > budget:
+            return None
+        end = start + chunk
+        full = cache.required_group_block_counts(request.num_prefill_tokens)
+        first_blocks = cache.required_group_block_counts(end)
+        margin = {name: max(part_headroom.get(name, 0), cnt - first_blocks[name]) for name, cnt in full.items()}
+        if not cache.can_place_group_prefix(partition, tables, hit, end, headroom=margin):
+            return None
+        first = ScheduledRequest(request, chunk, True)
+        try:
+            if hit:
+                self._record_waiting_group_prefix(request, cache.claim_group_prefix_blocks(
+                    request.request_id, tables, hit, partition, load_tokens=request.num_prompt_tokens,
+                ))
+            else:
+                self._record_waiting_group_prefix(request, ({}, 0, partition))
+            if not self._try_allocate_request_blocks(request, chunk, scheduled=first):
+                raise KVCacheCapacityError("Prefill JIT step no longer fits")
+        except KVCacheCapacityError:
+            self._release_waiting_prefix_blocks(request)
+            return None
+        except BaseException:
+            self._release_waiting_prefix_blocks(request)
+            raise
+        self.waiting.remove(request)
+        self._jit_classified.discard(request.request_id)
+        self._jit_enqueued_seq.pop(request.request_id, None)
+        return first if self._add_prefill_to_batch(first, output) else None
+
+    def _update_jit_headroom(self, request, step, partition, headroom):
+        self._admitted_partitions.add(partition)
+        if request.num_computed_tokens + step.num_new_tokens < request.num_prefill_tokens:
+            cache = self.kv_cache_manager
+            for name, target in cache.required_group_block_counts(request.num_prefill_tokens).items():
+                growth = target - len(request.allocated_group_block_ids.get(name, ()))
+                headroom[partition][name] = max(headroom[partition].get(name, 0), growth)
 
     def _take_ready(self, output, token_budget):
         cache = self.kv_cache_manager
@@ -308,7 +577,7 @@ class PrefillScheduler(Scheduler):
                    if group.sliding_window is not None and group.prefix_cacheable}
         assigned = chain(self.running, (step.request for step in self._prepared.values()))
         for request in assigned:
-            if not request.is_prefill or request.status.is_finished:
+            if not request.is_prefill or request.prefill_complete or request.status.is_finished:
                 continue
             partition = request.cache_partition
             first = self._prepared.get(request.request_id)
@@ -411,9 +680,15 @@ class PrefillScheduler(Scheduler):
                 if resident is not None:
                     return resident
             boundaries = tiering.matching_checkpoint_boundaries(hashes, boundary)
+        handoff_partitions = (
+            {r.cache_partition for r in self.running if r.prefill_complete and r.cache_partition is not None}
+            if self._prefer_hbm and boundaries is None and boundary and not cache.enable_dplb
+            else frozenset()
+        )
         best, best_score = None, None
         deferred, deferred_score = None, None
         warm_wait = False
+        blocked_warm_rounds = None
         for offset, partition in enumerate(partitions):
             candidate = None
 
@@ -429,8 +704,11 @@ class PrefillScheduler(Scheduler):
                 match = tiering.match_prefix(hashes, boundary, partition=partition, score=False,
                                              checkpoint_boundaries=boundaries, candidate_filter=candidate_filter)
             elif boundary:
-                match = cache.select_group_prefix_blocks(hashes, max_cache_hit_tokens=boundary,
-                                                        partition=partition, candidate_filter=candidate_filter)
+                match = cache.select_group_prefix_blocks(
+                    hashes, max_cache_hit_tokens=boundary, partition=partition,
+                    candidate_filter=candidate_filter,
+                    probe_slot_blocked_prefixes=partition in handoff_partitions,
+                )
             if not match[1]:
                 match = {}, 0, partition
             if match[1] and candidate is not None:
@@ -438,6 +716,11 @@ class PrefillScheduler(Scheduler):
             else:
                 candidate = self._candidate(request, match, token_budget, full, headroom[partition],
                                             occupied=bool(work[partition]))
+            if candidate is None and match[1] and partition in handoff_partitions:
+                blocked_start = self._prefill_start(request, match[1])
+                blocked_rounds = self._prefill_rounds(blocked_start, request.num_prefill_tokens - blocked_start)
+                if blocked_warm_rounds is None or blocked_rounds < blocked_warm_rounds:
+                    blocked_warm_rounds = blocked_rounds
             if self._tiered_score and boundaries is not None and match[1] and (
                     candidate is None or (finish_only and candidate[2])):
                 # A shorter resident prefix can fit when a restore cannot.
@@ -481,6 +764,13 @@ class PrefillScheduler(Scheduler):
                     continue
             if best_score is None or score < best_score:
                 best, best_score = candidate, score
+        if blocked_warm_rounds is not None:
+            if best is None:
+                return _Assignment.WAIT_FOR_PREFIX
+            (_, hit, _), chunk, _, _ = best
+            start = self._prefill_start(request, hit)
+            if self._prefill_rounds(start, request.num_prefill_tokens - start, chunk) > blocked_warm_rounds:
+                return _Assignment.WAIT_FOR_PREFIX
         if warm_wait:
             if best is None:
                 return _Assignment.WAIT_FOR_PREFIX
@@ -568,6 +858,8 @@ class PrefillScheduler(Scheduler):
         request_id = request.request_id
         self._displaced.pop(request_id, None)
         self._progress.pop(request_id, None)
+        self._jit_classified.discard(request_id)
+        self._jit_enqueued_seq.pop(request_id, None)
         if request.status.is_finished:
             self._hbm_fallback.discard(request_id)
         step = self._prepared.pop(request_id, None)

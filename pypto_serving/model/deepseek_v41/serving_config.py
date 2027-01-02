@@ -40,6 +40,7 @@ def resolve_draft_tokens(config: dict[str, object] | None, legacy_tokens: int | 
 def configure(options: ServingOptions) -> ModelServingConfig:
     from pypto_serving.model.deepseek_v41.npu_runner import (
         MAX_PREFILL_TOKENS_PER_DP, MissingCompositeInterface, SegmentTopology, load_composite_bindings,
+        supports_dynamic_state_slots,
     )
     from pypto_serving.model.deepseek_v41.weight_loader import RankPlacement
 
@@ -75,8 +76,21 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             f"V4.1 supports at most {MAX_PREFILL_TOKENS_PER_DP} batched tokens per DP partition "
             f"(--max-num-batched-tokens is per DP, got {runtime.max_num_batched_tokens})"
         )
-    request_slots = runtime.max_batch_size
+    if options.pd_role == "decode":
+        # On PD Decode, --max-num-seqs sets the per-DP active decode compute batch;
+        # resident KV/state slots auto-expand to MAX_SUPPORTED_REQUESTS_PER_DP when
+        # pypto-lib provides dynamic state slots (STATE_SLOTS_DYN) so incoming handoffs
+        # stage with zero decode bubbles and zero extra knobs.
+        decode_batch: int | None = runtime.max_batch_size
+        can_expand = v41_mock_sim_enabled() or supports_dynamic_state_slots()
+        request_slots = MAX_SUPPORTED_REQUESTS_PER_DP if can_expand else runtime.max_batch_size
+        prefill_max_requests = decode_batch
+    else:
+        decode_batch = None
+        request_slots = runtime.max_batch_size
+        prefill_max_requests = max(_MAX_REQUESTS_PER_DP, request_slots)
     global_max_seqs = request_slots * dp
+    explicit_decode_batch = decode_batch if decode_batch is not None and decode_batch < request_slots else None
     with draft_profile(runtime.num_speculative_tokens):
         if v41_mock_sim_enabled():
             from .task_args import build_cache_groups
@@ -94,17 +108,19 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             prefill = SegmentTopology.for_prefill(
                 dp=dp, max_tokens=runtime.max_num_batched_tokens,
                 lm_head_tp=lm_head_tp,
-                max_requests=max(_MAX_REQUESTS_PER_DP, request_slots),
+                max_requests=prefill_max_requests,
             )
         else:
+            binding_kwargs = dict(dp_size=dp, lm_head_tp=lm_head_tp, request_slots=request_slots)
+            if decode_batch is not None:
+                binding_kwargs["decode_batch"] = decode_batch
             bindings = load_composite_bindings(
-                options.model_dir, runtime.max_seq_len, dp_size=dp, lm_head_tp=lm_head_tp,
-                request_slots=request_slots,
+                options.model_dir, runtime.max_seq_len, **binding_kwargs,
             )
             prefill = SegmentTopology.for_prefill(
                 dp=dp, max_tokens=runtime.max_num_batched_tokens,
                 lm_head_tp=lm_head_tp,
-                max_requests=max(_MAX_REQUESTS_PER_DP, request_slots),
+                max_requests=prefill_max_requests,
             )
             bindings.require(RankPlacement(0, tp_size=1, dp_size=dp, ep_size=dp))
             if bindings.segment_topology is None:
@@ -137,6 +153,12 @@ def configure(options: ServingOptions) -> ModelServingConfig:
             max_batch_size=global_max_seqs,
             max_num_batched_tokens=step_tokens,
             max_num_batched_tokens_per_partition=per_dp_tokens,
+            max_decode_requests_per_partition=explicit_decode_batch,
+            decode_scheduling_policy=(
+                "fifo"
+                if explicit_decode_batch is not None and explicit_decode_batch < request_slots
+                else "round_robin"
+            ),
             max_prefill_tokens_per_request=per_dp_tokens,
             requires_homogeneous_prefill_decode=True,
             bounded_decoder_replay=runtime.bounded_decoder_replay,

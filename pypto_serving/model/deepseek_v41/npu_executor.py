@@ -199,12 +199,19 @@ class DeepSeekV41PyptoExecutor(ModelExecutor):
             return self._register_model(model_id, record, dp_size, request_slots, tokens)
 
     def _register_model(self, model_id, record, dp_size, request_slots, tokens):
-        bindings = self.bindings or load_composite_bindings(
-            record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
-            tokenizer=record.tokenizer, dp_size=dp_size,
-            lm_head_tp=self.lm_head_tp_size,
-            dspark_lowering_provider=self.dspark_lowering_provider,
-            request_slots=request_slots)
+        bindings = self.bindings
+        if bindings is None:
+            binding_kwargs = dict(
+                tokenizer=record.tokenizer, dp_size=dp_size,
+                lm_head_tp=self.lm_head_tp_size,
+                dspark_lowering_provider=self.dspark_lowering_provider,
+                request_slots=request_slots,
+            )
+            if record.runtime.max_decode_requests_per_partition is not None:
+                binding_kwargs["decode_batch"] = record.runtime.max_decode_requests_per_partition
+            bindings = load_composite_bindings(
+                record.runtime_model.extra["model_dir"], record.runtime.max_seq_len,
+                **binding_kwargs)
         if not bindings.cache_groups:
             raise MissingCompositeInterface("V4.1 requires explicit grouped cache layouts and capacities")
         if record.runtime.kv_cache_groups != bindings.cache_groups:

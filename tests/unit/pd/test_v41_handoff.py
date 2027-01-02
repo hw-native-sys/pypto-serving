@@ -824,3 +824,96 @@ def test_reserve_state_returns_exhausted_without_waiting_when_no_deferred_resets
     res = ext.handle("reserve_state", {"request": "r1", "partition": 0, "prompt_len": 16})
     assert res == {"capacity_exhausted": True}
     ledger.reserve_import.assert_called_once()
+
+
+def test_v41_prefill_options_bounds_hbm_binding_limit_and_avoids_burst_cold_spills():
+    from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+    from pypto_serving.pd.scheduler import PrefillScheduler
+    from pypto_serving.serving.memory.kv_cache import KvCacheManager
+    from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
+
+    adapter = V41Adapter()
+    groups_dp8 = (
+        KVCacheGroupSpec(
+            "window", (0,), KVCacheSpec(128, 16, 1), 3,
+            num_blocks=48, num_partitions=8, max_requests_per_partition=16,
+            sliding_window=128, prefix_cacheable=False,
+        ),
+        KVCacheGroupSpec(
+            "c2a", (1,), KVCacheSpec(128, 16, 2), 512,
+            num_blocks=2048, num_partitions=8, max_requests_per_partition=16,
+            sliding_window=None, prefix_cacheable=True,
+        ),
+    )
+    engine_dp8 = SimpleNamespace(
+        enable_prefix_cache=True,
+        enable_chunk_prefill=True,
+        max_num_running_reqs=128,
+        runtime_config=SimpleNamespace(kv_offload_bytes=0, kv_cache_groups=groups_dp8),
+    )
+    opts, worker = adapter.prefill_options(engine_dp8)
+    assert opts == {"prefer_hbm": True, "short_turns": True, "jit_hbm": True}
+    assert worker == {}
+
+    engine_no_chunk = SimpleNamespace(
+        enable_prefix_cache=True,
+        enable_chunk_prefill=False,
+        max_num_running_reqs=8,
+        runtime_config=SimpleNamespace(kv_offload_bytes=0, kv_cache_groups=groups_dp8),
+    )
+    assert adapter.prefill_options(engine_no_chunk) == ({"prefer_hbm": True}, {})
+    engine_ddr = SimpleNamespace(
+        enable_prefix_cache=True,
+        enable_chunk_prefill=True,
+        max_num_running_reqs=128,
+        runtime_config=SimpleNamespace(kv_offload_bytes=1 << 30, kv_cache_groups=groups_dp8),
+    )
+    assert adapter.prefill_options(engine_ddr) == ({}, {})
+
+    # Verify bounded binding_limit prevents slots_full cold spills under a burst.
+    cache = KvCacheManager(enable_prefix_cache=True, enable_dplb=False)
+    cache.init_groups(groups_dp8, max_batch_size=128)
+    cfg = SchedulerConfig(
+        max_num_running_reqs=128,
+        max_num_scheduled_tokens=4096 * 8,
+        max_num_scheduled_tokens_per_partition=4096,
+        max_prefill_tokens_per_request=4096,
+        long_prefill_token_threshold=4096,
+        max_seq_len=1048576,
+        enable_chunk_prefill=True,
+        enable_prefix_cache=True,
+    )
+    sched = PrefillScheduler(config=cfg, kv_cache_manager=cache, waiting_window=24, **opts)
+    warm_prompts = []
+    for idx in range(40):
+        part = idx % 8
+        tokens = [100000 + idx * 5000 + j for j in range(4096)]
+        hashes = cache.compute_group_block_hashes(tokens)
+        cache.ensure_group_blocks(f"seed-{idx}", len(tokens), partition=part)
+        cache.cache_group_blocks(f"seed-{idx}", hashes, len(tokens), {})
+        cache.release_all_group_requests(f"seed-{idx}")
+        warm_prompts.append((idx, tokens))
+    for i in range(8):
+        sched.add_request(Request(f"cold-{i}", [9000000 + i * 20000 + j for j in range(16384)], max_new_tokens=1))
+    for idx, tokens in warm_prompts:
+        sched.add_request(Request(f"hit-{idx}", tokens + [5000000 + idx * 2000 + j for j in range(512)], max_new_tokens=1))
+
+    misses = 0
+    max_step_ranks = 0
+    while sched.has_work():
+        out = sched.schedule()
+        assert not out.is_empty
+        max_step_ranks = max(max_step_ranks, len({s.cache_partition for s in out.scheduled_requests}))
+        assert not sched._prepared
+        sampled = {
+            s.request.request_id: [1]
+            for s in out.scheduled_requests
+            if s.num_computed_tokens + s.num_new_tokens >= s.request.num_prefill_tokens
+        }
+        sched.update_from_output(out, sampled)
+        sched.prepare_after_dispatch()
+        for rid in sampled:
+            if rid.startswith("hit-") and sched.requests[rid].prefix_cache_hit_tokens <= 0:
+                misses += 1
+            sched.finish_prefilled_request(rid)
+    assert misses == 0 and max_step_ranks == 8

@@ -1555,3 +1555,157 @@ def test_auto_hbm_budget_falls_back_cleanly_while_explicit_budget_raises():
             kv_memory_budget_bytes=1024,
             explicit_kv_budget=True,
         )
+
+
+def test_validate_page_tables_trust_int_pages_reuses_prev_row_and_checks_small_tail():
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=32)
+    initial = validate_page_tables(
+        [{"window": [0, 1], "c2a": [2, 3], "c1a": [4, 5]}],
+        [0],
+        [256],
+        groups,
+        defer_ownership=True,
+    )
+    prev_row = initial[0]
+
+    # Identical list contents reuse the exact prev_row object when trust_int_pages=True.
+    same = validate_page_tables(
+        [{"window": [0, 1], "c2a": [2, 3], "c1a": [4, 5]}],
+        [0],
+        [256],
+        groups,
+        defer_ownership=True,
+        previous_pages=initial,
+        trust_int_pages=True,
+    )
+    assert same[0] is prev_row
+
+    # Small tail append (<= 4 pages) rejects aliasing against prev_ids and within tail.
+    with pytest.raises(ValueError, match="must not alias its own cache pages"):
+        validate_page_tables(
+            [{"window": [0, 1, 9], "c2a": [2, 3, 2], "c1a": [4, 5, 6]}],
+            [0],
+            [384],
+            groups,
+            defer_ownership=True,
+            previous_pages=initial,
+            trust_int_pages=True,
+        )
+    with pytest.raises(ValueError, match="must not alias its own cache pages"):
+        validate_page_tables(
+            [{"window": [0, 1, 9], "c2a": [2, 3, 7, 7], "c1a": [4, 5, 6, 8]}],
+            [0],
+            [512],
+            groups,
+            defer_ownership=True,
+            previous_pages=initial,
+            trust_int_pages=True,
+        )
+
+    # Strict mode (trust_int_pages=False) still rejects bools equal to ints in prefix.
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        validate_page_tables(
+            [{"window": [False, True], "c2a": [2, 3], "c1a": [4, 5]}],
+            [0],
+            [256],
+            groups,
+            defer_ownership=True,
+            previous_pages=initial,
+            trust_int_pages=False,
+        )
+
+
+def test_submit_dspark_decode_uses_worker_bind_tensors_when_available():
+    class FakeWorker:
+        def __init__(self):
+            self.bind_calls = []
+            self.submit_calls = []
+            self.run_calls = []
+
+        def bind_tensors(self, compiled, *tensors):
+            token = ("BINDING", len(self.bind_calls), tensors)
+            self.bind_calls.append((compiled, tensors))
+            return token
+
+        def submit(self, compiled, *args, config=None):
+            self.submit_calls.append((compiled, args, config))
+            return "HANDLE"
+
+        def run(self, compiled, *args, config=None):
+            self.run_calls.append((compiled, args, config))
+
+    param_infos = (
+        SimpleNamespace(name="t0", shape=(4,)),
+        SimpleNamespace(name="s0", shape=None),
+        SimpleNamespace(name="t1", shape=(2, 2)),
+    )
+    compiled = SimpleNamespace(_get_metadata=lambda: (param_infos, None, None))
+    worker = FakeWorker()
+    res = V41ResidentResources.__new__(V41ResidentResources)
+    res.__dict__.update(
+        worker=worker,
+        closed=False,
+        failed=False,
+        dspark_programs={"decode": SimpleNamespace(compiled=compiled)},
+        dspark_param_names={"decode": ("t0", "s0", "t1")},
+        run_config=None,
+        dspark_host_resources=object(),
+        dspark_buffers=None,
+        dspark_weights=object(),
+        dspark_embedding=object(),
+        dspark_cache=object(),
+    )
+    res._record_first_dispatch = lambda _: None
+    bound_args = ("TENSOR0", 42, "TENSOR1")
+
+    assert res.submit_dspark_decode(bound_args) == "HANDLE"
+    assert res.submit_dspark_decode(bound_args) == "HANDLE"
+    res.run_dspark_decode_bound(bound_args)
+
+    assert len(worker.bind_calls) == 1
+    assert worker.bind_calls[0] == (compiled, ("TENSOR0", "TENSOR1"))
+    expected_binding = ("BINDING", 0, ("TENSOR0", "TENSOR1"))
+    assert len(worker.submit_calls) == 2
+    assert worker.submit_calls[0][1] == (expected_binding, 42)
+    assert worker.submit_calls[1][1] == (expected_binding, 42)
+    assert len(worker.run_calls) == 1
+    assert worker.run_calls[0][1] == (expected_binding, 42)
+
+
+def test_resolve_prepared_decode_plan_reuses_rebased_page_proxies():
+    from types import MappingProxyType
+    from pypto_serving.model.deepseek_v41.npu_runner import V41ModelRunner
+
+    groups = _make_v41_groups(dp_size=1, max_reqs=2, blocks=16)
+    ledger = RequestLedger(max_requests=2, max_seq_len=1024, partitions=1, sliding_groups=("window",))
+    s0 = ledger.begin_prefill([
+        ("r0", 0, 0, [1] * 128, 128, {"window": [0], "c2a": [1], "c1a": [2]}),
+    ])
+    ledger.commit(s0)
+    # Simulate predecessor commit with accepted_count < K+1 (committed length=130, upper bound=134).
+    d0 = ledger.begin_decode(
+        [("r0", 0, 128, 5, {"window": [0, 3], "c2a": [1, 4], "c1a": [2, 5]})],
+        drafts={"r0": (0, 0, 0, 0, 0)},
+        max_in_flight=2,
+        optimistic=True,
+    )
+    ledger.commit(d0, accepted_counts=[2])  # length=130
+    ledger.owners["r0"].anchor_token = 5
+
+    runner = V41ModelRunner.__new__(V41ModelRunner)
+    runner.runtime = SimpleNamespace(num_speculative_tokens=5)
+    runner.bindings = SimpleNamespace(cache_groups=groups)
+    runner._committed_upper_bounds = {"r0": 134}
+
+    pages = MappingProxyType({"window": (0, 3), "c2a": (1, 4), "c1a": (2, 5)})
+    prepared = SimpleNamespace(
+        buffer_slot=0,
+        requests=(("r0", 0, 134, 7, pages),),
+        planned_drafts={"r0": (0, 0, 0, 0, 0)},
+        predecessor_upper_bounds={"r0": 134},
+    )
+
+    rebased_reqs, rebased_drafts = runner._resolve_prepared_decode_plan(ledger, prepared, optimistic=True)
+    assert rebased_reqs[0][2] == 130  # rebased from optimistic 134 to committed 130
+    assert rebased_reqs[0][4] is pages
+    assert rebased_drafts["r0"] == (0, 0, 0, 0, 0)

@@ -475,7 +475,7 @@ def run_serve(
         raise ImportError("Serving mode requires uvicorn. Install with: pip install uvicorn") from e
 
     from pypto_serving.model.tokenizer import load_tokenizer
-    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine
+    from pypto_serving.serving.server.frontend_engine import FrontendEngineClient
     from pypto_serving.serving.server.server import create_serving_app
 
     model_id = config.model_id
@@ -485,10 +485,7 @@ def run_serve(
         initially_active=False,
     )
     tokenizer = load_tokenizer(config.model_dir)
-    async_engine = AsyncLLMEngine(
-        config=config,
-        tokenizer=tokenizer
-    )
+    async_engine = FrontendEngineClient(config=config, tokenizer=tokenizer)
 
     app = create_serving_app(
         async_engine,

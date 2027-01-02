@@ -622,6 +622,14 @@ class RequestLedger:
                     if prev_len == 0:
                         if len(pages) > 1 and len(set(pages)) != len(pages):
                             raise ValueError("request must not alias its own cache pages")
+                    elif len(pages) - prev_len <= 4:
+                        for idx in range(prev_len, len(pages)):
+                            page = pages[idx]
+                            if page in previous:
+                                raise ValueError("request must not alias its own cache pages")
+                            for prior in range(prev_len, idx):
+                                if pages[prior] == page:
+                                    raise ValueError("request must not alias its own cache pages")
                     else:
                         prev_set = set(previous)
                         for idx in range(prev_len, len(pages)):
@@ -720,6 +728,10 @@ class RequestLedger:
                 and all(pages.get(name) is owner_pages[name] for name in owner_pages)
             ):
                 immutable_pages = owner_pages
+            elif isinstance(pages, MappingProxyType) and all(
+                type(ids) is tuple for ids in pages.values()
+            ):
+                immutable_pages = pages
             else:
                 immutable_pages = MappingProxyType({
                     name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()
@@ -773,6 +785,10 @@ class RequestLedger:
                 and all(pages.get(name) is owner_pages[name] for name in owner_pages)
             ):
                 immutable_pages = owner_pages
+            elif isinstance(pages, MappingProxyType) and all(
+                type(ids) is tuple for ids in pages.values()
+            ):
+                immutable_pages = pages
             else:
                 immutable_pages = MappingProxyType({
                     name: ids if type(ids) is tuple else tuple(ids) for name, ids in pages.items()

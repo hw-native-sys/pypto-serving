@@ -33,7 +33,12 @@ from pypto_serving.serving.engine.async_engine import (
 )
 from pypto_serving.serving.reasoning import OutputParserSpec
 from pypto_serving.serving.sched.scheduler import Scheduler
-from pypto_serving.serving.server.server import ChatCompletionRequest, CompletionRequest, ServingServer
+from pypto_serving.serving.server.server import (
+    ChatCompletionRequest,
+    CompletionRequest,
+    ConstraintPreflight,
+    ServingServer,
+)
 from pypto_serving.serving.server.serving_worker import spawn_worker
 from pypto_serving.serving.utils.gc_utils import defer_full_gc
 from .adapter import select_adapter
@@ -99,6 +104,28 @@ class PrefillCore(ReplicaEngineCore):
             for scheduled in output.scheduled_requests:
                 self.scheduler.discard_scheduled_request(scheduled)
             raise
+
+
+def decode_admission_limit(service) -> int | None:
+    """Advertise Decode admission concurrency with DP prefix-skew headroom."""
+    core_cfg = getattr(getattr(service, "core", None), "config", None)
+    max_running = getattr(core_cfg, "max_num_running_reqs", None)
+    if type(max_running) is not int or max_running <= 0:
+        return None
+    cache = getattr(service, "cache", None)
+    groups = getattr(cache, "group_specs", ()) if cache is not None else ()
+    dp = getattr(cache, "group_partition_count", 1) if cache is not None else 1
+    if dp > 1 and getattr(cache, "enable_prefix_cache", False) and groups:
+        slots = min(
+            (g.max_requests_per_partition for g in groups if g.max_requests_per_partition is not None),
+            default=0,
+        )
+        if slots >= 16:
+            # Keep 25% per-DP skew headroom (e.g. 48/64 -> 384/512) so excess
+            # concurrency queues in Router's FIFO instead of filling DP ranks to
+            # slots_full and bouncing warm Decode prefixes cold.
+            return min(max_running, dp * (slots - slots // 4))
+    return max_running
 
 
 class Server(ServingServer):
@@ -221,8 +248,8 @@ class Server(ServingServer):
         if self.service.closing:
             headers[CLOSING_HEADER] = "1"
         if self.service.role == "decode":
-            max_running = getattr(getattr(self.service.core, "config", None), "max_num_running_reqs", None)
-            if type(max_running) is int and max_running > 0:
+            max_running = decode_admission_limit(self.service)
+            if max_running is not None:
                 headers[MAX_RUNNING_HEADER] = str(max_running)
         if node is None:
             return JSONResponse(dict(error="node initializing"), status_code=503, headers=headers)
@@ -356,7 +383,16 @@ def _prefill_options(adapter, engine_config, config):
 
 class Application:
     def __init__(
-        self, engine_config, config, role, endpoint, tokenizer, generate, *, chat_default_max_new_tokens=None
+        self,
+        engine_config,
+        config,
+        role,
+        endpoint,
+        tokenizer,
+        generate,
+        *,
+        chat_default_max_new_tokens=None,
+        create_http_server=True,
     ):
         self.boot = uuid.uuid4().hex
         self.adapter = select_adapter(engine_config.executor_cls)
@@ -392,14 +428,19 @@ class Application:
         if role == "prefill":
             self.core.service = self.service
             self.core.publish = self.wrap_results()
-        self.server = Server(
-            self.service,
-            self.engine,
-            generate,
-            chat_default_max_new_tokens=chat_default_max_new_tokens,
-        )
-        self.app = self.server.app
-        self.app.router.lifespan_context = self.lifespan
+        if create_http_server:
+            self.server = Server(
+                self.service,
+                self.engine,
+                generate,
+                chat_default_max_new_tokens=chat_default_max_new_tokens,
+            )
+            self.app = self.server.app
+            self.app.router.lifespan_context = self.lifespan
+        else:
+            self.service.preflight = ConstraintPreflight(self.engine)
+            self.server = None
+            self.app = None
 
     @asynccontextmanager
     async def lifespan(self, app):
@@ -480,7 +521,8 @@ class Application:
                 cleanup.callback(self.channel.close)
             if self.progress is not None:
                 cleanup.push_async_callback(self.progress.close)
-            cleanup.push_async_callback(self.server.close_inputs)
+            if self.server is not None:
+                cleanup.push_async_callback(self.server.close_inputs)
             if not self.engine_started:
                 return
             try:
@@ -527,14 +569,26 @@ def run(args, engine_config, generate, *, chat_default_max_new_tokens=None):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
-    application = Application(
-        engine_config,
-        config,
-        args.pd_role,
-        endpoint,
-        load_tokenizer(engine_config.model_dir),
-        generate,
-        chat_default_max_new_tokens=chat_default_max_new_tokens,
-    )
+    if args.pd_role == "decode":
+        from .frontend_isolation import IsolatedDecodeApplication
+
+        application = IsolatedDecodeApplication(
+            engine_config,
+            config,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
+    else:
+        application = Application(
+            engine_config,
+            config,
+            args.pd_role,
+            endpoint,
+            load_tokenizer(engine_config.model_dir),
+            generate,
+            chat_default_max_new_tokens=chat_default_max_new_tokens,
+        )
     access_log = os.environ.get("PYPTO_SERVING_ACCESS_LOG", "0") == "1"
     serve(application, args.host, args.port, access_log=access_log)

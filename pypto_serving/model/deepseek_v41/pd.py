@@ -80,6 +80,8 @@ class V41Adapter(ModelAdapter):
 
     def prefill_options(self, engine_config):
         if engine_config.enable_prefix_cache and not engine_config.runtime_config.kv_offload_bytes:
+            if engine_config.enable_chunk_prefill:
+                return dict(prefer_hbm=True, short_turns=True, jit_hbm=True), {}
             return dict(prefer_hbm=True), {}
         return {}, {}
 

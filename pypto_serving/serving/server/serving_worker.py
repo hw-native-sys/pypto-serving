@@ -9,15 +9,21 @@
 
 from __future__ import annotations
 
+from collections import deque
+import fcntl
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import queue
+import select
+import struct
 import sys
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -376,7 +382,8 @@ class WorkerProcess:
     def _resolve_step_page_tables(self, cmd: StepCommand) -> None:
         """Reconstruct full grouped page tables from FIFO IPC deltas.
 
-        Unchanged groups reuse the exact cached immutable tuple so downstream
+        Unchanged groups reuse the exact cached immutable tuple and unchanged
+        requests reuse the exact cached MappingProxyType so downstream
         validators and staging tables hit O(1) identity fast paths.
         """
         tables = getattr(self, "_req_page_tables", None)
@@ -392,13 +399,31 @@ class WorkerProcess:
             delta_groups = item.block_ids_delta_by_group
             if not full_groups and not delta_groups:
                 continue
-            req_tables = tables.setdefault(item.request_id, {})
+            slot = tables.get(item.request_id)
+            if slot is None:
+                req_tables: dict[str, tuple[list[int], tuple[int, ...]]] = {}
+                slot = [req_tables, None]
+                tables[item.request_id] = slot
+            else:
+                req_tables = slot[0]
+            if not full_groups and slot[1] is not None and len(delta_groups) == len(req_tables):
+                all_empty = True
+                for delta in delta_groups.values():
+                    if delta:
+                        all_empty = False
+                        break
+                if all_empty:
+                    item.block_ids_by_group = slot[1]
+                    item.block_ids_delta_by_group = {}
+                    continue
+            changed = slot[1] is None
             resolved = {}
             for name, full_ids in full_groups.items():
                 lst = list(full_ids)
                 tup = tuple(lst)
                 req_tables[name] = (lst, tup)
                 resolved[name] = tup
+                changed = True
             for name, delta in delta_groups.items():
                 entry = req_tables.get(name)
                 if entry is None:
@@ -410,8 +435,15 @@ class WorkerProcess:
                     lst.extend(delta)
                     tup = tuple(lst)
                     req_tables[name] = (lst, tup)
+                    changed = True
                 resolved[name] = tup
-            item.block_ids_by_group = resolved
+            if changed or len(resolved) != len(req_tables):
+                proxy = MappingProxyType(resolved)
+                if len(resolved) == len(req_tables):
+                    slot[1] = proxy
+                item.block_ids_by_group = proxy
+            else:
+                item.block_ids_by_group = slot[1]
             item.block_ids_delta_by_group = {}
 
     def _serial_busy_loop(self) -> None:
@@ -565,6 +597,18 @@ class WorkerProcess:
                         error=str(exc),
                     )
                 work_queue.put((cmd, prepared, release_cache_entries))
+                if (
+                    isinstance(cmd, StepCommand)
+                    and cmd.prefill_requests
+                    and owned_slot is not None
+                    and getattr(self.executor, "supports_async_prefill_reclaim", False)
+                    and (prepared is None or prepared.prefill_prepared is None)
+                ):
+                    # Synchronous prefill fallback executes on prefill_slot=0 in the
+                    # device lane; wait for it to finish before preparing slot 0.
+                    barrier = _RegistrationBarrier(threading.Event())
+                    work_queue.put((barrier, None, {}))
+                    barrier.completed.wait()
                 if isinstance(cmd, ShutdownCommand):
                     break
         finally:
@@ -2196,6 +2240,10 @@ def _worker_entry(
     """Entry point for the worker subprocess."""
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # Restore default SIGTERM handling so spawned workers do not inherit SIG_IGN
+    # from an isolated EngineCore / PD Decode core parent and still respond to
+    # escalated process.terminate().
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     # Spawned workers do not inherit the parent's logging config; configure a
     # stderr handler so per-stage progress logs (weight load, preflight) are
@@ -2257,6 +2305,245 @@ def _worker_entry(
         get_profiler(initially_active=False).stop()
 
 
+_F_SETPIPE_SZ = 1031
+_PIPE_BUFFER_BYTES = 1 << 20
+_PIPE_FRAME_HEADER = struct.Struct("!I")
+
+
+class _DirectPipeQueue:
+    """Drop-in unidirectional queue over ``multiprocessing.Pipe``.
+
+    Uses a non-blocking direct ``os.write`` fast path (zero feeder-thread GIL
+    overhead in the normal case), falls back to a lazy daemon drainer thread if
+    the kernel pipe buffer ever fills so the asyncio event loop never blocks,
+    supports bounded ``put(..., timeout=...)`` for cooperative shutdown, and
+    exposes ``recv_fd()`` so asyncio can wait via ``add_reader``.
+    """
+
+    def __init__(self, recv_conn, send_conn) -> None:
+        self._recv = recv_conn
+        self._send = send_conn
+        self._init_runtime_state()
+
+    def _init_runtime_state(self) -> None:
+        self._send_lock = threading.Lock()
+        self._send_cond = threading.Condition(self._send_lock)
+        self._recv_lock = threading.Lock()
+        self._pending: deque[memoryview] = deque()
+        self._drain_thread: threading.Thread | None = None
+        self._nonblock_set = False
+        self._closed = False
+        self._send_error: BaseException | None = None
+
+    def __getstate__(self):
+        return (self._recv, self._send)
+
+    def __setstate__(self, state):
+        self._recv, self._send = state
+        self._init_runtime_state()
+
+    def _ensure_nonblocking_send(self) -> int:
+        fd = self._send.fileno()
+        if not self._nonblock_set:
+            os.set_blocking(fd, False)
+            self._nonblock_set = True
+        return fd
+
+    def _ensure_drainer_locked(self) -> None:
+        if self._drain_thread is not None and self._drain_thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._drain_loop,
+            name="direct-pipe-drain",
+            daemon=True,
+        )
+        self._drain_thread = thread
+        thread.start()
+
+    def _drain_loop(self) -> None:
+        while True:
+            with self._send_cond:
+                while not self._pending and not self._closed:
+                    self._send_cond.wait(timeout=0.5)
+                if self._closed or not self._pending or self._send is None:
+                    return
+                try:
+                    fd = self._send.fileno()
+                except (OSError, ValueError):
+                    return
+            try:
+                _, writable, _ = select.select([], [fd], [], 0.05)
+            except (OSError, ValueError):
+                return
+            if not writable:
+                continue
+            with self._send_cond:
+                if self._closed or not self._pending or self._send is None:
+                    return
+                chunk = self._pending[0]
+                try:
+                    written = os.write(fd, chunk)
+                except BlockingIOError:
+                    continue
+                except (BrokenPipeError, OSError) as exc:
+                    self._send_error = exc
+                    self._pending.clear()
+                    self._send_cond.notify_all()
+                    return
+                if written >= len(chunk):
+                    self._pending.popleft()
+                    if not self._pending:
+                        self._send_cond.notify_all()
+                elif written > 0:
+                    self._pending[0] = chunk[written:]
+
+    def put(self, item, block: bool = True, timeout: float | None = None) -> None:
+        if self._send is None:
+            raise RuntimeError("DirectPipeQueue endpoint is read-only")
+        if type(item) is bytes:
+            payload = b"B" + item
+        else:
+            payload = b"P" + pickle.dumps(item, protocol=pickle.HIGHEST_PROTOCOL)
+        frame = _PIPE_FRAME_HEADER.pack(len(payload)) + payload
+
+        with self._send_cond:
+            if self._closed:
+                raise BrokenPipeError("DirectPipeQueue is closed")
+            if self._send_error is not None:
+                raise self._send_error
+            fd = self._ensure_nonblocking_send()
+
+            if timeout is not None or not block:
+                deadline = monotonic() + (0.0 if not block else max(0.0, timeout or 0.0))
+                while self._pending:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0.0:
+                        raise queue.Full
+                    self._send_cond.wait(timeout=remaining)
+                    if self._closed:
+                        raise BrokenPipeError("DirectPipeQueue is closed")
+                    if self._send_error is not None:
+                        raise self._send_error
+                view = memoryview(frame)
+                written = 0
+                total = len(view)
+                while written < total:
+                    try:
+                        n = os.write(fd, view[written:])
+                        written += n
+                        continue
+                    except BlockingIOError:
+                        pass
+                    remaining = deadline - monotonic()
+                    if remaining <= 0.0:
+                        if written > 0:
+                            self._pending.append(view[written:])
+                            self._ensure_drainer_locked()
+                        raise queue.Full
+                    _, writable, _ = select.select([], [fd], [], remaining)
+                    if not writable:
+                        if written > 0:
+                            self._pending.append(view[written:])
+                            self._ensure_drainer_locked()
+                        raise queue.Full
+                return
+
+            if not self._pending:
+                try:
+                    written = os.write(fd, frame)
+                except BlockingIOError:
+                    written = 0
+                if written == len(frame):
+                    return
+                self._pending.append(memoryview(frame)[written:])
+            else:
+                self._pending.append(memoryview(frame))
+            self._ensure_drainer_locked()
+            self._send_cond.notify_all()
+
+    @staticmethod
+    def _decode(payload: bytes):
+        tag = payload[:1]
+        if tag == b"B":
+            return payload[1:]
+        if tag == b"P":
+            return pickle.loads(payload[1:])
+        raise ValueError("corrupted direct pipe frame")
+
+    @staticmethod
+    def _read_exact(fd: int, size: int) -> bytes:
+        buf = bytearray(size)
+        view = memoryview(buf)
+        received = 0
+        while received < size:
+            chunk = os.read(fd, size - received)
+            if not chunk:
+                raise EOFError("DirectPipeQueue writer closed")
+            end = received + len(chunk)
+            view[received:end] = chunk
+            received = end
+        return bytes(buf)
+
+    def get(self, block: bool = True, timeout: float | None = None):
+        if self._recv is None:
+            raise RuntimeError("DirectPipeQueue endpoint is write-only")
+        with self._recv_lock:
+            fd = self._recv.fileno()
+            if not block:
+                readable, _, _ = select.select([fd], [], [], 0.0)
+                if not readable:
+                    raise queue.Empty
+            elif timeout is not None:
+                readable, _, _ = select.select([fd], [], [], max(0.0, timeout))
+                if not readable:
+                    raise queue.Empty
+            header = self._read_exact(fd, _PIPE_FRAME_HEADER.size)
+            (size,) = _PIPE_FRAME_HEADER.unpack(header)
+            return self._decode(self._read_exact(fd, size))
+
+    def get_nowait(self):
+        return self.get(block=False)
+
+    def recv_fd(self) -> int:
+        if self._recv is None:
+            raise RuntimeError("DirectPipeQueue endpoint is write-only")
+        return self._recv.fileno()
+
+    def empty(self) -> bool:
+        if self._recv is None:
+            return True
+        try:
+            readable, _, _ = select.select([self._recv.fileno()], [], [], 0.0)
+            return not readable
+        except (OSError, ValueError):
+            return True
+
+    def close(self) -> None:
+        with self._send_cond:
+            self._closed = True
+            self._pending.clear()
+            self._send_cond.notify_all()
+        for conn in (self._recv, self._send):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _make_direct_pipe_pair(ctx) -> tuple[_DirectPipeQueue, _DirectPipeQueue, bool]:
+    pipe_fn = getattr(ctx, "Pipe", None)
+    if pipe_fn is None:
+        q = ctx.Queue()
+        return q, q, False
+    recv_conn, send_conn = pipe_fn(duplex=False)
+    try:
+        fcntl.fcntl(send_conn.fileno(), _F_SETPIPE_SZ, _PIPE_BUFFER_BYTES)
+    except OSError:
+        pass
+    return _DirectPipeQueue(recv_conn, None), _DirectPipeQueue(None, send_conn), True
+
+
 def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=None):
     """Spawn a worker process and return its process, queues, and ready state.
 
@@ -2268,8 +2555,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     the output queue carries the startup error.
     """
     ctx = mp.get_context("spawn")
-    input_queue = ctx.Queue()
-    output_queue = ctx.Queue()
+    input_reader, input_writer, input_is_pipe = _make_direct_pipe_pair(ctx)
+    output_reader, output_writer, output_is_pipe = _make_direct_pipe_pair(ctx)
     profile_output_queue = ctx.Queue()
     ready_event = ctx.Event()
     cache_capacity = ctx.Array("q", 3 + len(config.resolve_runtime_config().kv_cache_groups))
@@ -2278,8 +2565,8 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
         target=_worker_entry,
         args=(
             config,
-            input_queue,
-            output_queue,
+            input_reader,
+            output_writer,
             ready_event,
             cache_capacity,
             profile_output_queue,
@@ -2291,11 +2578,18 @@ def spawn_worker(config: EngineConfig, *, services_factory=None, on_starting=Non
     # Once start() is attempted, failure remains on the acknowledgement path.
     if on_starting is not None:
         on_starting()
-    process.start()
+    try:
+        process.start()
+    finally:
+        # Parent closes child-owned pipe ends so broken-pipe / EOF propagate on crash.
+        if input_is_pipe:
+            input_reader.close()
+        if output_is_pipe:
+            output_writer.close()
     return (
         process,
-        input_queue,
-        output_queue,
+        input_writer,
+        output_reader,
         profile_output_queue,
         ready_event,
         cache_capacity,

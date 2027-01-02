@@ -295,19 +295,26 @@ def test_v41_dp4_http_answer(tmp_path, num_speculative_tokens):
     # Install the prefix/replay probe only in spawned serving workers, then
     # restore PYTHONPATH before PyPTO probes the isolated PTOAS interpreter
     # so sitecustomize never invalidates or bypasses the persistent JIT cache.
+    # Serving spawns pypto-engine-core -> serving-worker (2 spawn hops).
     (probe_dir / "sitecustomize.py").write_text(
         "import os, sys\n"
         "if '--multiprocessing-fork' in sys.argv:\n"
-        "    orig = os.environ.pop('_PYPTO_V41_ORIG_PYTHONPATH', None)\n"
-        "    if orig:\n"
-        "        os.environ['PYTHONPATH'] = orig\n"
-        "    elif orig == '':\n"
-        "        os.environ.pop('PYTHONPATH', None)\n"
-        "    from tests.v41_prefix_probe import install\n"
-        f"    install({str(probe_dir)!r})\n",
+        "    remaining = int(os.environ.get('_PYPTO_V41_PROBE_REMAINING', '0'))\n"
+        "    if remaining > 1:\n"
+        "        os.environ['_PYPTO_V41_PROBE_REMAINING'] = str(remaining - 1)\n"
+        "    elif remaining == 1:\n"
+        "        os.environ.pop('_PYPTO_V41_PROBE_REMAINING', None)\n"
+        "        orig = os.environ.pop('_PYPTO_V41_ORIG_PYTHONPATH', None)\n"
+        "        if orig:\n"
+        "            os.environ['PYTHONPATH'] = orig\n"
+        "        elif orig == '':\n"
+        "            os.environ.pop('PYTHONPATH', None)\n"
+        "        from tests.v41_prefix_probe import install\n"
+        f"        install({str(probe_dir)!r})\n",
         encoding="utf-8",
     )
     env["_PYPTO_V41_ORIG_PYTHONPATH"] = orig_pythonpath
+    env["_PYPTO_V41_PROBE_REMAINING"] = "2"
     repo_root = str(Path(__file__).resolve().parents[1])
     pp_parts = [str(probe_dir)]
     if repo_root not in orig_pythonpath.split(os.pathsep):

@@ -124,16 +124,17 @@ def precompile_v41_programs(
 def _precompile(*, platform, dp, max_num_batched_tokens, max_num_seqs, num_speculative_tokens, chip_runtime,
                 lm_head_tp, lib_root, skip_if_uncacheable):
     resolved_lm_head_tp = dp if lm_head_tp is None else lm_head_tp
-    decode_batch = max(16, int(max_num_seqs))
+    decode_batch = int(max_num_seqs)
     root = _resolve_lib_root(None if lib_root is None else str(lib_root))
     decode_topology = selected_decode_topology(
-        root, dp_size=dp, lm_head_tp=resolved_lm_head_tp, request_slots=decode_batch,
+        root, dp_size=dp, lm_head_tp=resolved_lm_head_tp,
+        request_slots=decode_batch, decode_batch=decode_batch,
     )
     prefill_topology = SegmentTopology.for_prefill(
         dp=dp,
         max_tokens=min(max_num_batched_tokens, MAX_PREFILL_TOKENS_PER_DP),
         lm_head_tp=resolved_lm_head_tp,
-        max_requests=decode_batch,
+        max_requests=decode_topology.decode_batch,
     )
     device_ids = list(range(dp))
     run_config = replace(

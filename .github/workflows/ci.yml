@@ -410,9 +410,9 @@ jobs:
           checkout-path: dist-checkout
           needs-device: 'true'
           runtime-platform: a5
-          # PyPTO 16c676fe (PTOAS v0.85, outer Calendar buckets #4089, Calendar PGO
-          # HOST reads #4107, Simpler e9517832); paired with pypto-lib >= 82cbbc00.
-          pypto-revision: ${{ inputs.pypto-revision || '16c676fee8d1118b555c42def67843ee52b47e6e' }}
+          # PyPTO 7014e594 (PTOAS v0.85, Simpler f9a76b5a incl. #4094,
+          # bind_tensors + async rt.submit); paired with pypto-lib >= 788c67bd (#2431).
+          pypto-revision: ${{ inputs.pypto-revision || '7014e594b8aefe9950eccd81c488b80810e6b522' }}
           pypto-repository: ${{ inputs.pypto-repository || 'hw-native-sys/pypto' }}
           toolchain: bundle
           build-namespace: pypto-serving-v41-a5

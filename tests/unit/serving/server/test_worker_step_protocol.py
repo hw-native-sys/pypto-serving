@@ -1192,6 +1192,89 @@ def test_mixed_decode_does_not_overwrite_prepared_next_step():
     assert not thread.is_alive()
 
 
+def test_async_prefill_fallback_waits_before_preparing_next_slot_zero():
+    """Synchronous prefill fallback on slot 0 must finish before prepare touches slot 0."""
+    import time
+    from pypto_serving.config.types import PrefillResult
+
+    fallback_active = False
+    race_detected = False
+
+    class Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = False
+        supports_async_prefill_reclaim = True
+        supports_async_terminal_prefill = False
+        supports_device_embedding = True
+        supports_device_decode_embedding = False
+        supports_device_sampling = True
+        device_topk_sampling_k = 0
+        max_prefill_batch_size = None
+
+        @staticmethod
+        def prepare_prefill(_model, batch, *, buffer_slot):
+            nonlocal race_detected
+            if buffer_slot == 1:
+                return None  # Trigger synchronous fallback on device lane.
+            if fallback_active:
+                race_detected = True
+            return {"slot": buffer_slot, "ids": list(batch.request_ids)}
+
+        @staticmethod
+        def run_prefill_in_slot(_model, batch, *, buffer_slot=0, prepared=None):
+            nonlocal fallback_active
+            if prepared is None:
+                fallback_active = True
+                time.sleep(0.05)
+                fallback_active = False
+            return PrefillResult(
+                last_hidden=None,
+                logits=torch.zeros((len(batch.request_ids), 16)),
+                sampled_token_ids=torch.full((len(batch.request_ids),), 11, dtype=torch.int64),
+            )
+
+        @staticmethod
+        def finalize_prefill(*_args, **_kwargs):
+            return None
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = Queue(), Queue()
+    worker.profile_output_queue = None
+    worker.executor = Executor()
+    worker.sampler = _FixedSampler(token_id=11)
+    worker.model_record = SimpleNamespace(runtime_model=_model(max_batch_size=2, eos_token_id=0))
+    worker._req_cache = {
+        "p1": NewRequestData("p1", [1], 0.0, 1.0, None),
+        "p2": NewRequestData("p2", [2], 0.0, 1.0, None),
+    }
+    worker._last_tokens = {}
+    step1 = StepCommand(
+        new_requests=[], prefill_requests=[PrefillRequest("p1", [1], 0, [])],
+        decode_requests=[], finished_request_ids=[], step_id=1,
+    )
+    step2 = StepCommand(
+        new_requests=[], prefill_requests=[PrefillRequest("p2", [2], 0, [])],
+        decode_requests=[], finished_request_ids=[], step_id=2,
+    )
+    thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    thread.start()
+    try:
+        worker.input_queue.put(encode_command(step1))
+        worker.input_queue.put(encode_command(step2))
+        for expected in ({"p1": [11]}, {"p2": [11]}):
+            result = decode_result(worker.output_queue.get(timeout=5))
+            assert result.error is None
+            assert result.new_tokens == expected
+    finally:
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not race_detected
+
+
 @pytest.mark.parametrize('stage', ['setup', 'start', 'success'])
 def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypatch, stage):
     from pypto_serving.serving.server import serving_worker
@@ -1387,3 +1470,223 @@ def test_feedback_submit_failure_reaches_synchronous_worker_fatal_result():
     worker._execute_step = fail
     result = worker._run_step_command(SimpleNamespace(step_id=24), None)
     assert result.executor_fatal and worker._executor_fatal_error == result.error
+
+
+def test_direct_pipe_queue_roundtrip_and_fallback():
+    import multiprocessing as mp
+    import queue as std_queue
+
+    ctx = mp.get_context("spawn")
+    reader, writer, is_pipe = serving_worker._make_direct_pipe_pair(ctx)
+    assert is_pipe is True
+    try:
+        assert reader.recv_fd() >= 0
+        assert reader.empty() is True
+        with pytest.raises(std_queue.Empty):
+            reader.get_nowait()
+
+        writer.put(b"hello-bytes")
+        assert reader.empty() is False
+        assert reader.get_nowait() == b"hello-bytes"
+
+        writer.put({"step": 3, "tokens": [10, 20]})
+        assert reader.get(timeout=1.0) == {"step": 3, "tokens": [10, 20]}
+
+        with pytest.raises(RuntimeError):
+            reader.put(b"nope")
+        with pytest.raises(RuntimeError):
+            writer.get_nowait()
+    finally:
+        reader.close()
+        writer.close()
+
+    fallback_ctx = SimpleNamespace(Queue=std_queue.Queue)
+    fb_reader, fb_writer, fb_is_pipe = serving_worker._make_direct_pipe_pair(fallback_ctx)
+    assert fb_is_pipe is False
+    assert fb_reader is fb_writer
+
+
+def test_resolve_step_page_tables_reuses_mapping_proxy_identity():
+    from types import MappingProxyType
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._req_page_tables = {}
+
+    req0 = DecodeRequest(
+        "r0", 1, 128, [], block_ids_by_group={"window": [0], "c2a": [1, 2]},
+    )
+    worker._resolve_step_page_tables(StepCommand([], [], [req0], []))
+    first_proxy = req0.block_ids_by_group
+    assert isinstance(first_proxy, MappingProxyType)
+    assert dict(first_proxy) == {"window": (0,), "c2a": (1, 2)}
+
+    # Empty delta must preserve exact MappingProxyType identity.
+    req1 = DecodeRequest(
+        "r0", 2, 130, [], block_ids_by_group={}, block_ids_delta_by_group={"window": [], "c2a": []},
+    )
+    worker._resolve_step_page_tables(StepCommand([], [], [req1], []))
+    assert req1.block_ids_by_group is first_proxy
+
+    # Appended block produces a new proxy with extended tuple.
+    req2 = DecodeRequest(
+        "r0", 3, 256, [], block_ids_by_group={}, block_ids_delta_by_group={"window": [3], "c2a": [4]},
+    )
+    worker._resolve_step_page_tables(StepCommand([], [], [req2], []))
+    assert req2.block_ids_by_group is not first_proxy
+    assert dict(req2.block_ids_by_group) == {"window": (0, 3), "c2a": (1, 2, 4)}
+
+    # Finished request is evicted from page-table cache.
+    worker._resolve_step_page_tables(StepCommand([], [], [], ["r0"]))
+    assert "r0" not in worker._req_page_tables
+
+
+def test_recv_output_raw_epoll_fast_path_and_wakeup():
+    import asyncio
+    import multiprocessing as mp
+    import time
+
+    ctx = mp.get_context("spawn")
+    reader, writer, _ = serving_worker._make_direct_pipe_pair(ctx)
+
+    async def run():
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._output_queue = reader
+
+        # Immediate hit via get_nowait() without waiting on epoll.
+        writer.put(b"fast")
+        assert await core._recv_output_raw(1.0) == b"fast"
+
+        # Asynchronous epoll wakeup when writer produces slightly later.
+        def delayed_put():
+            time.sleep(0.015)
+            writer.put(b"woken")
+
+        t = threading.Thread(target=delayed_put)
+        t.start()
+        try:
+            assert await core._recv_output_raw(1.0) == b"woken"
+        finally:
+            t.join(timeout=2.0)
+
+        # Fallback queue without recv_fd still works through to_thread.
+        plain = Queue()
+        plain.put(b"fallback")
+        core._output_queue = plain
+        assert await core._recv_output_raw(1.0) == b"fallback"
+
+    try:
+        asyncio.run(run())
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_direct_pipe_queue_nonblocking_overflow_and_bounded_timeout():
+    import multiprocessing as mp
+    import queue as std_queue
+    import time
+
+    ctx = mp.get_context("spawn")
+    reader, writer, _ = serving_worker._make_direct_pipe_pair(ctx)
+    payload = b"x" * 65536
+    try:
+        # Fill past the 1 MiB kernel pipe buffer without blocking the caller.
+        t0 = time.monotonic()
+        for i in range(24):
+            writer.put(f"{i:04d}:".encode() + payload)
+        assert time.monotonic() - t0 < 1.0
+
+        # A bounded put while the pipe is full must time out quickly with queue.Full.
+        t1 = time.monotonic()
+        with pytest.raises(std_queue.Full):
+            writer.put(b"shutdown", timeout=0.05)
+        assert time.monotonic() - t1 < 0.5
+
+        # Draining the reader recovers every overflowing frame in exact FIFO order.
+        for i in range(24):
+            got = reader.get(timeout=2.0)
+            assert got == f"{i:04d}:".encode() + payload
+
+        # Once drained, bounded put succeeds immediately.
+        writer.put(b"shutdown", timeout=0.5)
+        assert reader.get(timeout=1.0) == b"shutdown"
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_await_and_apply_oldest_handles_pipe_disconnect_cleanly():
+    import asyncio
+    from collections import deque
+
+    class _EOFQueue:
+        def get(self, timeout=None):
+            raise EOFError("worker closed pipe")
+
+    async def run():
+        core = ReplicaEngineCore.__new__(ReplicaEngineCore)
+        core._output_queue = _EOFQueue()
+        core._step_timeout = 1.0
+        core._discard_result_step_ids = set()
+        core._initialization_steps = set()
+        core._worker_free_ids_by_step = {1: ()}
+        core._pending_free_ids = []
+        core._executor_fatal_error = None
+        req = SimpleNamespace(request_id="r-eof")
+        sched_out = SimpleNamespace(scheduled_requests=[SimpleNamespace(request=req)])
+        core._batch_queue = deque([(1, sched_out)])
+        ctx = SimpleNamespace(queue=asyncio.Queue(), terminal_output_queued=False)
+        core._request_contexts = {"r-eof": ctx}
+        aborted = []
+        core.scheduler = SimpleNamespace(
+            requests={"r-eof": req},
+            discard_scheduled_request=lambda _sr: None,
+            abort_request=lambda rid: aborted.append(rid),
+        )
+        ok = await core._await_and_apply_oldest()
+        assert ok is False
+        assert core._executor_fatal_error is not None
+        assert "r-eof" in aborted
+        out = await asyncio.wait_for(ctx.queue.get(), timeout=1.0)
+        assert out.finished is True and out.finish_reason == "error"
+
+    asyncio.run(run())
+
+
+def test_scheduler_resets_prompt_group_blocks_all_cached_on_preemption():
+    from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
+    from pypto_serving.serving.memory.kv_cache import KvCacheManager
+    from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+
+    groups = (
+        KVCacheGroupSpec(
+            name="c2a",
+            layer_indices=(0,),
+            spec=KVCacheSpec(block_size=4, page_size_bytes=64),
+            num_blocks=8,
+            max_blocks_per_seq=4,
+            num_partitions=1,
+            max_requests_per_partition=2,
+        ),
+    )
+    kv = KvCacheManager(block_size=4, num_blocks=8, enable_prefix_cache=True)
+    kv.init_groups(groups, max_batch_size=2)
+    sched = Scheduler(SchedulerConfig(max_num_running_reqs=2, max_seq_len=16), kv)
+    req = Request("r-preempt", [1, 2, 3, 4], max_new_tokens=4)
+    req.status = RequestStatus.RUNNING
+    req.cache_partition = 0
+    req.allocated_group_block_ids = {
+        k: list(v) for k, v in kv.ensure_group_blocks("r-preempt", 4, partition=0).items()
+    }
+    req.num_group_blocks_cached = {"c2a": 1}
+    req.prompt_group_blocks_all_cached = True
+    sched._free_request_blocks(req)
+    assert req.num_group_blocks_cached == {}
+    assert req.prompt_group_blocks_all_cached is False
+
+
+def test_worker_entry_restores_sigterm_default_handler():
+    import inspect
+
+    src = inspect.getsource(serving_worker._worker_entry)
+    assert "signal.signal(signal.SIGTERM, signal.SIG_DFL)" in src

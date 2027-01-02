@@ -299,6 +299,39 @@ def test_busy_node_is_evicted_once_the_grace_period_expires(monkeypatch):
     asyncio.run(run())
 
 
+def test_transient_probe_transport_error_does_not_demote_before_retries_exhaust():
+    async def run():
+        cfg = config()
+        peers = Peers(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            original_get = router.proxy.probe_client.get
+            attempts = 0
+            saw_unready = False
+
+            async def flaky_get(url, **kwargs):
+                nonlocal attempts, saw_unready
+                if url.startswith("http://p0"):
+                    attempts += 1
+                    if attempts == 1:
+                        raise httpx.RemoteProtocolError("stale keep-alive closed")
+                    saw_unready = router.proxy.nodes.get("p0") is None
+                    raise httpx.ReadTimeout("busy after reconnect")
+                return await original_get(url, **kwargs)
+
+            router.proxy.probe_client.get = flaky_get
+            try:
+                await router.health.probe_once()
+            finally:
+                router.proxy.probe_client.get = original_get
+
+            assert attempts == 2
+            assert not saw_unready
+            assert router.proxy.nodes.get("p0") is not None
+            assert router.registry.state("p0").ready
+    asyncio.run(run())
+
+
 def test_health_cycle_is_bounded_when_a_probe_hangs(monkeypatch):
     from pypto_serving.router import routing
 

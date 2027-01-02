@@ -320,3 +320,137 @@ def test_short_turns_yield_only_to_hits_and_bound_bypasses():
     sched.abort_request("long")
     run("cold", "hit8")
     assert not sched.has_work() and not sched._progress
+
+
+def test_chunked_binding_limit_excludes_completed_handoffs_and_guards_warm_slots():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_dplb=False)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 1), 16, num_blocks=256, num_partitions=2, max_requests_per_partition=2,
+    ),), max_batch_size=4)
+    config = SchedulerConfig(
+        max_num_running_reqs=4,
+        max_num_scheduled_tokens=64,
+        max_num_scheduled_tokens_per_partition=32,
+        max_prefill_tokens_per_request=32,
+        long_prefill_token_threshold=32,
+        max_seq_len=256,
+        enable_chunk_prefill=True,
+        enable_prefix_cache=True,
+    )
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, binding_limit=2, prefer_hbm=True)
+
+    # Seed a multi-chunk warm prefix on partition 0.
+    warm_tokens = prompt(1, 96)
+    cache.ensure_group_blocks("seed", len(warm_tokens), partition=0)
+    cache.cache_group_blocks("seed", cache.compute_group_block_hashes(warm_tokens), len(warm_tokens), {})
+    cache.release_all_group_requests("seed")
+
+    # Fill partition 0's physical slots (2/2) with completed Prefill requests awaiting KV handoff.
+    for i in range(2):
+        req = add(sched, f"handoff-{i}", warm_tokens + [9000 + i])
+        while not req.prefill_complete:
+            out = sched.schedule()
+            assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [(req.request_id, 0)]
+            sampled = {
+                s.request.request_id: [1]
+                for s in out.scheduled_requests
+                if s.num_computed_tokens + s.num_new_tokens >= s.request.num_prefill_tokens
+            }
+            sched.update_from_output(out, sampled)
+
+    # Completed handoffs do not consume binding_limit=2, so partition 1 stays usable;
+    # meanwhile a warm hit targeting full partition 0 waits instead of cold-spilling to partition 1.
+    warm_head = add(sched, "warm-head", warm_tokens + [9999])
+    other = add(sched, "other", [5000] * 16)
+    out = sched.schedule()
+    assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [("other", 1)]
+    assert warm_head.cache_partition is None and list(sched.waiting) == [warm_head]
+    sched.update_from_output(out, {"other": [1]})
+
+    # Once one handoff finishes on partition 0, warm-head binds there with full prefix reuse.
+    sched.finish_prefilled_request("handoff-0")
+    out = sched.schedule()
+    assert [(s.request.request_id, s.cache_partition) for s in out.scheduled_requests] == [("warm-head", 0)]
+    assert warm_head.prefix_cache_hit_tokens > 0
+
+
+def test_jit_hbm_fills_all_idle_ranks_without_head_of_line_blocking():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_dplb=False)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 1), 16, num_blocks=256, num_partitions=4, max_requests_per_partition=4,
+    ),), max_batch_size=16)
+    config = SchedulerConfig(
+        max_num_running_reqs=16,
+        max_num_scheduled_tokens=128,
+        max_num_scheduled_tokens_per_partition=32,
+        max_prefill_tokens_per_request=32,
+        long_prefill_token_threshold=32,
+        max_seq_len=256,
+        enable_chunk_prefill=True,
+        enable_prefix_cache=True,
+    )
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, prefer_hbm=True, jit_hbm=True)
+    # Seed distinct warm prefixes on all 4 partitions.
+    prefixes = []
+    for p in range(4):
+        toks = [10000 * (p + 1) + j for j in range(64)]
+        cache.ensure_group_blocks(f"seed-{p}", len(toks), partition=p)
+        cache.cache_group_blocks(f"seed-{p}", cache.compute_group_block_hashes(toks), len(toks), {})
+        cache.release_all_group_requests(f"seed-{p}")
+        prefixes.append(toks)
+    # Put a multi-chunk request running on partition 0, then queue 3 warm hits for busy
+    # partition 0 ahead of warm hits for idle partitions 1, 2, 3.
+    busy = add(sched, "busy-0", prefixes[0] + [70000 + j for j in range(64)])
+    out0 = sched.schedule()
+    assert [(s.request.request_id, s.cache_partition) for s in out0.scheduled_requests] == [("busy-0", 0)]
+    sched.update_from_output(out0, {})
+    for i in range(3):
+        add(sched, f"wait-p0-{i}", prefixes[0] + [80000 + i])
+    for p in (1, 2, 3):
+        add(sched, f"hit-p{p}", prefixes[p] + [90000 + p])
+    out1 = sched.schedule()
+    scheduled = {(s.request.request_id, s.cache_partition) for s in out1.scheduled_requests}
+    # All 4 ranks fire in one step: busy-0 continues on 0, hit-p1/p2/p3 bypass wait-p0-* onto 1/2/3,
+    # and wait-p0-* remain cleanly in waiting without cold-spilling or pre-binding.
+    assert scheduled == {("busy-0", 0), ("hit-p1", 1), ("hit-p2", 2), ("hit-p3", 3)}
+    assert not sched._prepared
+    assert [r.request_id for r in sched.waiting] == ["wait-p0-0", "wait-p0-1", "wait-p0-2"]
+
+
+def test_jit_hbm_bounds_warm_bypass_so_cold_requests_do_not_starve():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_dplb=False)
+    cache.init_groups((KVCacheGroupSpec(
+        "kv", (0,), KVCacheSpec(16, 1), 16, num_blocks=256, num_partitions=1, max_requests_per_partition=8,
+    ),), max_batch_size=8)
+    config = SchedulerConfig(
+        max_num_running_reqs=8,
+        max_num_scheduled_tokens=32,
+        max_num_scheduled_tokens_per_partition=32,
+        max_prefill_tokens_per_request=32,
+        long_prefill_token_threshold=32,
+        max_seq_len=256,
+        enable_chunk_prefill=True,
+        enable_prefix_cache=True,
+    )
+    sched = PrefillScheduler(config=config, kv_cache_manager=cache, prefer_hbm=True, jit_hbm=True)
+    warm_prefix = list(range(1, 65))
+    cache.ensure_group_blocks("seed", len(warm_prefix), partition=0)
+    cache.cache_group_blocks("seed", cache.compute_group_block_hashes(warm_prefix), len(warm_prefix), {})
+    cache.release_all_group_requests("seed")
+
+    # Queue an older cold prompt followed by a steady stream of warm prompts.
+    add(sched, "cold-old", [50000 + j for j in range(32)])
+    for i in range(6):
+        add(sched, f"warm-{i}", warm_prefix + [90000 + i * 32 + j for j in range(32)])
+
+    admitted_order = []
+    for _ in range(6):
+        out = sched.schedule()
+        assert len(out.scheduled_requests) == 1
+        rid = out.scheduled_requests[0].request.request_id
+        admitted_order.append(rid)
+        sched.update_from_output(out, {rid: [1]})
+        sched.finish_prefilled_request(rid)
+
+    # Warm turns may bypass at most 4 times before the older cold request runs.
+    assert admitted_order[:5] == ["warm-0", "warm-1", "warm-2", "warm-3", "cold-old"]

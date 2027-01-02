@@ -130,6 +130,7 @@ class DSparkResourceLayout:
     engram_history: int = DSPARK_ENGRAM_HISTORY
     draft_tokens: int = field(default_factory=draft_width)
     max_batch_per_dp: int = DSPARK_MAX_BATCH_PER_DP
+    max_state_slots: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.draft_tokens) is not int or self.draft_tokens not in SUPPORTED_DRAFT_WIDTHS:
@@ -152,6 +153,19 @@ class DSparkResourceLayout:
                 f"DSpark max_batch_per_dp must be in [1, {MAX_SUPPORTED_REQUESTS_PER_DP}], "
                 f"got {self.max_batch_per_dp}"
             )
+        if self.max_state_slots is not None and (
+            type(self.max_state_slots) is not int
+            or not self.max_batch_per_dp <= self.max_state_slots <= MAX_SUPPORTED_REQUESTS_PER_DP
+        ):
+            raise ValueError(
+                "DSpark max_state_slots must be in "
+                f"[{self.max_batch_per_dp}, {MAX_SUPPORTED_REQUESTS_PER_DP}], "
+                f"got {self.max_state_slots}"
+            )
+
+    @property
+    def state_slots(self) -> int:
+        return self.max_batch_per_dp if self.max_state_slots is None else self.max_state_slots
 
     @property
     def target_rows(self) -> int:
@@ -172,12 +186,13 @@ class DSparkResourceLayout:
     @property
     def state_shapes(self) -> Mapping[str, tuple[int, ...]]:
         batch = self.max_batch_per_dp
+        slots = self.state_slots
         pool_rows = self.compact_pool_rows
         return {
             "slot_ids": (self.dp_size, batch),
             "generations": (self.dp_size, batch),
-            "state_tokens": (self.dp_size, batch, self.draft_tokens + 1),
-            "state_meta": (self.dp_size, batch, self.state_meta_width),
+            "state_tokens": (self.dp_size, slots, self.draft_tokens + 1),
+            "state_meta": (self.dp_size, slots, self.state_meta_width),
             "mtp_token_ids_pool": (self.dp_size, pool_rows),
             "mtp_confidence_pool": (self.dp_size, pool_rows),
             "mtp_logprobs_index_pool": (self.dp_size, pool_rows, DSPARK_COMPACT_TOPK),
@@ -323,7 +338,7 @@ class DSparkHostResources:
                     for key, value in self.cache_tables.items()
                 },
                 init_slot_mask=_shared(
-                    self.layout.state_shapes["slot_ids"], self.layout.state_dtypes["slot_ids"],
+                    (self.layout.dp_size, self.layout.state_slots), self.layout.state_dtypes["slot_ids"],
                 ),
                 init_state_tokens=_shared(
                     self.layout.state_shapes["state_tokens"], self.layout.state_dtypes["state_tokens"],
@@ -575,7 +590,9 @@ def allocate_dspark_host_resources(
             generations=generations,
             workspace=slot_workspace,
             cache_tables=_alloc_cache_tables(),
-            init_slot_mask=_shared(layout.state_shapes["slot_ids"], layout.state_dtypes["slot_ids"]),
+            init_slot_mask=_shared(
+                (layout.dp_size, layout.state_slots), layout.state_dtypes["slot_ids"],
+            ),
             init_state_tokens=_shared(
                 layout.state_shapes["state_tokens"], layout.state_dtypes["state_tokens"],
             ),
