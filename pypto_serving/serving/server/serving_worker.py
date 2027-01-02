@@ -597,6 +597,18 @@ class WorkerProcess:
                         error=str(exc),
                     )
                 work_queue.put((cmd, prepared, release_cache_entries))
+                if (
+                    isinstance(cmd, StepCommand)
+                    and cmd.prefill_requests
+                    and owned_slot is not None
+                    and getattr(self.executor, "supports_async_prefill_reclaim", False)
+                    and (prepared is None or prepared.prefill_prepared is None)
+                ):
+                    # Synchronous prefill fallback executes on prefill_slot=0 in the
+                    # device lane; wait for it to finish before preparing slot 0.
+                    barrier = _RegistrationBarrier(threading.Event())
+                    work_queue.put((barrier, None, {}))
+                    barrier.completed.wait()
                 if isinstance(cmd, ShutdownCommand):
                     break
         finally:

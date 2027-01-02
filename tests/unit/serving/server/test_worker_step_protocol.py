@@ -1192,6 +1192,89 @@ def test_mixed_decode_does_not_overwrite_prepared_next_step():
     assert not thread.is_alive()
 
 
+def test_async_prefill_fallback_waits_before_preparing_next_slot_zero():
+    """Synchronous prefill fallback on slot 0 must finish before prepare touches slot 0."""
+    import time
+    from pypto_serving.config.types import PrefillResult
+
+    fallback_active = False
+    race_detected = False
+
+    class Executor:
+        supports_async_decode_prepare = True
+        supports_async_decode_reclaim = False
+        supports_async_prefill_reclaim = True
+        supports_async_terminal_prefill = False
+        supports_device_embedding = True
+        supports_device_decode_embedding = False
+        supports_device_sampling = True
+        device_topk_sampling_k = 0
+        max_prefill_batch_size = None
+
+        @staticmethod
+        def prepare_prefill(_model, batch, *, buffer_slot):
+            nonlocal race_detected
+            if buffer_slot == 1:
+                return None  # Trigger synchronous fallback on device lane.
+            if fallback_active:
+                race_detected = True
+            return {"slot": buffer_slot, "ids": list(batch.request_ids)}
+
+        @staticmethod
+        def run_prefill_in_slot(_model, batch, *, buffer_slot=0, prepared=None):
+            nonlocal fallback_active
+            if prepared is None:
+                fallback_active = True
+                time.sleep(0.05)
+                fallback_active = False
+            return PrefillResult(
+                last_hidden=None,
+                logits=torch.zeros((len(batch.request_ids), 16)),
+                sampled_token_ids=torch.full((len(batch.request_ids),), 11, dtype=torch.int64),
+            )
+
+        @staticmethod
+        def finalize_prefill(*_args, **_kwargs):
+            return None
+
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker._services = None
+    worker._batch_builder = worker._make_decode_batch
+    worker.config = SimpleNamespace(resolve_async_scheduling=lambda: True)
+    worker.input_queue, worker.output_queue = Queue(), Queue()
+    worker.profile_output_queue = None
+    worker.executor = Executor()
+    worker.sampler = _FixedSampler(token_id=11)
+    worker.model_record = SimpleNamespace(runtime_model=_model(max_batch_size=2, eos_token_id=0))
+    worker._req_cache = {
+        "p1": NewRequestData("p1", [1], 0.0, 1.0, None),
+        "p2": NewRequestData("p2", [2], 0.0, 1.0, None),
+    }
+    worker._last_tokens = {}
+    step1 = StepCommand(
+        new_requests=[], prefill_requests=[PrefillRequest("p1", [1], 0, [])],
+        decode_requests=[], finished_request_ids=[], step_id=1,
+    )
+    step2 = StepCommand(
+        new_requests=[], prefill_requests=[PrefillRequest("p2", [2], 0, [])],
+        decode_requests=[], finished_request_ids=[], step_id=2,
+    )
+    thread = threading.Thread(target=worker.busy_loop, daemon=True)
+    thread.start()
+    try:
+        worker.input_queue.put(encode_command(step1))
+        worker.input_queue.put(encode_command(step2))
+        for expected in ({"p1": [11]}, {"p2": [11]}):
+            result = decode_result(worker.output_queue.get(timeout=5))
+            assert result.error is None
+            assert result.new_tokens == expected
+    finally:
+        worker.input_queue.put(encode_command(ShutdownCommand()))
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not race_detected
+
+
 @pytest.mark.parametrize('stage', ['setup', 'start', 'success'])
 def test_worker_start_notification_does_not_authorize_uncreated_owners(monkeypatch, stage):
     from pypto_serving.serving.server import serving_worker

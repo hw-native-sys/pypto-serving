@@ -852,24 +852,16 @@ def test_v41_prefill_options_bounds_hbm_binding_limit_and_avoids_burst_cold_spil
         runtime_config=SimpleNamespace(kv_offload_bytes=0, kv_cache_groups=groups_dp8),
     )
     opts, worker = adapter.prefill_options(engine_dp8)
-    assert opts == {"prefer_hbm": True, "binding_limit": 16, "short_turns": True}
+    assert opts == {"prefer_hbm": True, "short_turns": True, "jit_hbm": True}
     assert worker == {}
 
-    # Smoke topologies with slots < dp stay unbounded so all ranks remain usable.
-    groups_smoke = (
-        KVCacheGroupSpec(
-            "window", (0,), KVCacheSpec(128, 16, 1), 3,
-            num_blocks=6, num_partitions=4, max_requests_per_partition=2,
-            sliding_window=128, prefix_cacheable=False,
-        ),
-    )
-    engine_smoke = SimpleNamespace(
+    engine_no_chunk = SimpleNamespace(
         enable_prefix_cache=True,
-        enable_chunk_prefill=True,
+        enable_chunk_prefill=False,
         max_num_running_reqs=8,
-        runtime_config=SimpleNamespace(kv_offload_bytes=0, kv_cache_groups=groups_smoke),
+        runtime_config=SimpleNamespace(kv_offload_bytes=0, kv_cache_groups=groups_dp8),
     )
-    assert adapter.prefill_options(engine_smoke) == ({"prefer_hbm": True}, {})
+    assert adapter.prefill_options(engine_no_chunk) == ({"prefer_hbm": True}, {})
     engine_ddr = SimpleNamespace(
         enable_prefix_cache=True,
         enable_chunk_prefill=True,
@@ -907,9 +899,12 @@ def test_v41_prefill_options_bounds_hbm_binding_limit_and_avoids_burst_cold_spil
         sched.add_request(Request(f"hit-{idx}", tokens + [5000000 + idx * 2000 + j for j in range(512)], max_new_tokens=1))
 
     misses = 0
+    max_step_ranks = 0
     while sched.has_work():
         out = sched.schedule()
         assert not out.is_empty
+        max_step_ranks = max(max_step_ranks, len({s.cache_partition for s in out.scheduled_requests}))
+        assert not sched._prepared
         sampled = {
             s.request.request_id: [1]
             for s in out.scheduled_requests
@@ -921,4 +916,4 @@ def test_v41_prefill_options_bounds_hbm_binding_limit_and_avoids_burst_cold_spil
             if rid.startswith("hit-") and sched.requests[rid].prefix_cache_hit_tokens <= 0:
                 misses += 1
             sched.finish_prefilled_request(rid)
-    assert misses == 0
+    assert misses == 0 and max_step_ranks == 8

@@ -230,11 +230,12 @@ class PDCoordinator:
             except httpx.PoolTimeout:
                 if attempt == attempts - 1:
                     raise  # Local connection pressure does not demote a node.
-            except (asyncio.TimeoutError, httpx.ReadTimeout):
+            except (asyncio.TimeoutError, httpx.TimeoutException):
                 if self._probe_read_timed_out(spec.name):
                     return True
             except (httpx.TransportError, OSError):
-                self._unready(spec.name)
+                if attempt == attempts - 1:
+                    self._unready(spec.name)
             else:
                 break
         else:
